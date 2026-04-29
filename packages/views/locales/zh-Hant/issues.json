@@ -439,6 +439,9 @@
     "toggle_collapse": "切換泳道"
   },
   "board": {
+    "move_visible_to_done": "將可見任務移到已完成",
+    "moved_visible_to_done": "已將 {{count}} 個任務移到已完成",
+    "move_visible_to_done_failed": "移動任務失敗",
     "hide_column": "隱藏列",
     "add_issue_tooltip": "新建任務",
     "empty_column": "無任務",

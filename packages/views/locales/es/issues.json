@@ -437,6 +437,9 @@
     "toggle_collapse": "Plegar o desplegar el carril"
   },
   "board": {
+    "move_visible_to_done": "Mover visibles a Hecho",
+    "moved_visible_to_done": "Se movieron {{count}} a Hecho",
+    "move_visible_to_done_failed": "No se pudieron mover las tareas a Hecho",
     "hide_column": "Ocultar columna",
     "add_issue_tooltip": "Añadir tarea",
     "empty_column": "Sin tareas",

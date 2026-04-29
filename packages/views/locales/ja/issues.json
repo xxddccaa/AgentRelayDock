@@ -439,6 +439,9 @@
     "toggle_collapse": "レーンの開閉"
   },
   "board": {
+    "move_visible_to_done": "表示中のチケットを完了へ移動",
+    "moved_visible_to_done": "{{count}} 件を完了へ移動しました",
+    "move_visible_to_done_failed": "チケットを完了へ移動できませんでした",
     "hide_column": "列を非表示",
     "add_issue_tooltip": "タスクを追加",
     "empty_column": "タスクなし",

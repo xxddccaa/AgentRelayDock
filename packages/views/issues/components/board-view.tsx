@@ -27,6 +27,7 @@ import { useViewStore } from "@multica/core/issues/stores/view-store-context";
 import { propertyIdFromViewKey } from "@multica/core/issues/stores/view-store";
 import { propertyListOptions, useSetIssueProperty, useUnsetIssueProperty } from "@multica/core/properties";
 import { useWorkspaceId } from "@multica/core/hooks";
+import { useBatchUpdateIssues } from "@multica/core/issues/mutations";
 import type { IssueGrouping, StaticSortField } from "@multica/core/issues/stores/view-store";
 import { useActorName } from "@multica/core/workspace/hooks";
 import { BoardColumn, BOARD_CARD_WIDTH, type BoardColumnGroup } from "./board-column";
@@ -307,6 +308,23 @@ function BoardViewImpl({
   );
   const setIssuePropertyMutation = useSetIssueProperty();
   const unsetIssuePropertyMutation = useUnsetIssueProperty();
+  const moveVisibleToDone = useBatchUpdateIssues();
+  const handleMoveVisibleToDone = useCallback(
+    async (status: IssueStatus, issueIds: string[]) => {
+      if (status === "done" || issueIds.length === 0 || moveVisibleToDone.isPending) return;
+
+      try {
+        await moveVisibleToDone.mutateAsync({
+          ids: issueIds,
+          updates: { status: "done" },
+        });
+        toast.success(t(($) => $.board.moved_visible_to_done, { count: issueIds.length }));
+      } catch {
+        toast.error(t(($) => $.board.move_visible_to_done_failed));
+      }
+    },
+    [moveVisibleToDone, t],
+  );
   const applyPropertyGroupValue = useCallback(
     (group: BoardColumnGroup, issueId: string) => {
       if (group.propertyId === undefined) return;
@@ -897,6 +915,8 @@ function BoardViewImpl({
                 projectId={projectId}
                 onCreateIssue={onCreateIssue}
                 sortLabel={sortLabel}
+                movingToDone={moveVisibleToDone.isPending}
+                onMoveVisibleToDone={handleMoveVisibleToDone}
               />
             ) : (
               groupPagination?.[group.id] ? (
@@ -911,6 +931,8 @@ function BoardViewImpl({
                   projectId={projectId}
                   onCreateIssue={onCreateIssue}
                   sortLabel={sortLabel}
+                  movingToDone={moveVisibleToDone.isPending}
+                  onMoveVisibleToDone={handleMoveVisibleToDone}
                 />
               ) : (
                 <BoardColumn
@@ -924,6 +946,8 @@ function BoardViewImpl({
                   onCreateIssue={onCreateIssue}
                   totalCount={group.totalCount}
                   sortLabel={sortLabel}
+                  movingToDone={moveVisibleToDone.isPending}
+                  onMoveVisibleToDone={handleMoveVisibleToDone}
                 />
               )
             ),
@@ -989,6 +1013,8 @@ const ServerPaginatedBoardColumn = memo(function ServerPaginatedBoardColumn({
   projectId,
   onCreateIssue,
   sortLabel,
+  movingToDone,
+  onMoveVisibleToDone,
 }: {
   group: BoardColumnGroup;
   issueIds: string[];
@@ -999,6 +1025,8 @@ const ServerPaginatedBoardColumn = memo(function ServerPaginatedBoardColumn({
   projectId?: string;
   onCreateIssue?: (defaults: IssueCreateDefaults) => void;
   sortLabel?: string | null;
+  movingToDone?: boolean;
+  onMoveVisibleToDone?: (status: IssueStatus, issueIds: string[]) => void;
 }) {
   const footer = page ? (
     <ListLoadMoreFooter
@@ -1021,6 +1049,8 @@ const ServerPaginatedBoardColumn = memo(function ServerPaginatedBoardColumn({
       projectId={projectId}
       onCreateIssue={onCreateIssue}
       sortLabel={sortLabel}
+      movingToDone={movingToDone}
+      onMoveVisibleToDone={onMoveVisibleToDone}
       footer={footer}
     />
   );

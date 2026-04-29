@@ -447,6 +447,9 @@
     "toggle_collapse": "Alternar raia"
   },
   "board": {
+    "move_visible_to_done": "Mover visíveis para Concluído",
+    "moved_visible_to_done": "{{count}} movidas para Concluído",
+    "move_visible_to_done_failed": "Falha ao mover tarefas para Concluído",
     "hide_column": "Ocultar coluna",
     "add_issue_tooltip": "Adicionar tarefa",
     "empty_column": "Nenhuma tarefa",

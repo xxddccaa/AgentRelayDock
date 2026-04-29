@@ -3,7 +3,7 @@
 import { memo, useCallback, useMemo, useState, type ReactNode } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { Virtuoso } from "react-virtuoso";
-import { Ban, EyeOff, FolderMinus, MoreHorizontal, Plus, UserMinus } from "@multica/ui/icons";
+import { Ban, CheckCircle2, EyeOff, FolderMinus, MoreHorizontal, Plus, UserMinus } from "@multica/ui/icons";
 import { useDroppable } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import type {
@@ -18,6 +18,7 @@ import {
   DropdownMenuTrigger,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
 } from "@multica/ui/components/ui/dropdown-menu";
 import { TruncatedTooltip } from "@multica/ui/components/common/truncated-tooltip";
 import { UI_EASE_IN, UI_EASE_OUT, UI_MOTION_DURATION } from "@multica/ui/lib/motion";
@@ -112,6 +113,8 @@ export const BoardColumn = memo(function BoardColumn({
   projectId,
   onCreateIssue,
   sortLabel,
+  movingToDone = false,
+  onMoveVisibleToDone,
 }: {
   group: BoardColumnGroup;
   issueIds: string[];
@@ -124,6 +127,8 @@ export const BoardColumn = memo(function BoardColumn({
   projectId?: string;
   onCreateIssue?: (defaults: IssueCreateDefaults) => void;
   sortLabel?: string | null;
+  movingToDone?: boolean;
+  onMoveVisibleToDone?: (status: IssueStatus, issueIds: string[]) => void;
 }) {
   const status = group.status;
   const wsId = useWorkspaceId();
@@ -290,6 +295,18 @@ export const BoardColumn = memo(function BoardColumn({
                     }
                   />
                   <DropdownMenuContent align="end">
+                    {status !== "done" && (
+                      <>
+                        <DropdownMenuItem
+                          disabled={issueIds.length === 0 || movingToDone}
+                          onClick={() => onMoveVisibleToDone?.(status, issueIds)}
+                        >
+                          <CheckCircle2 className="size-3.5" />
+                          {t(($) => $.board.move_visible_to_done)}
+                        </DropdownMenuItem>
+                        <DropdownMenuSeparator />
+                      </>
+                    )}
                     <DropdownMenuItem
                       disabled={statusFixedByView}
                       title={statusFixedByView ? t(($) => $.filters.in_view) : undefined}

@@ -447,6 +447,9 @@
     "toggle_collapse": "Replier ou déplier le couloir"
   },
   "board": {
+    "move_visible_to_done": "Déplacer les visibles vers Terminé",
+    "moved_visible_to_done": "{{count}} déplacées vers Terminé",
+    "move_visible_to_done_failed": "Échec du déplacement des tâches vers Terminé",
     "hide_column": "Masquer la colonne",
     "add_issue_tooltip": "Ajouter une tâche",
     "empty_column": "Aucune tâche",

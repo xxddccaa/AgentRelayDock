@@ -462,6 +462,9 @@
     "toggle_collapse": "Свернуть/развернуть дорожку"
   },
   "board": {
+    "move_visible_to_done": "Переместить видимые в Готово",
+    "moved_visible_to_done": "Перемещено в Готово: {{count}}",
+    "move_visible_to_done_failed": "Не удалось переместить задачи в Готово",
     "hide_column": "Скрыть столбец",
     "add_issue_tooltip": "Добавить задачу",
     "empty_column": "Нет задач",
