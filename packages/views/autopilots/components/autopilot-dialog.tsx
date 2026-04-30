@@ -94,7 +94,8 @@ export type AutopilotDialogProps =
       onOpenChange: (v: boolean) => void;
       onOpenChangeComplete?: (open: boolean) => void;
       initial?: Partial<AutopilotInitial>;
-      initialSchedule?: Pick<ScheduleConfig, "time" | "days">;
+      initialSchedule?: Partial<ScheduleConfig>;
+      intent?: "create" | "duplicate";
     }
   | {
       mode: "edit";
@@ -130,6 +131,7 @@ export function AutopilotDialog(props: AutopilotDialogProps) {
   const [isExpanded, setIsExpanded] = useState(false);
 
   const isCreate = props.mode === "create";
+  const isDuplicate = isCreate && props.intent === "duplicate";
   const initial: Partial<AutopilotInitial> = isCreate
     ? props.initial ?? {}
     : props.initial;
@@ -352,7 +354,11 @@ export function AutopilotDialog(props: AutopilotDialogProps) {
         }
         onOpenChange(false);
         if (triggerOk) {
-          toast.success(t(($) => $.dialog.toast_created));
+          toast.success(
+            isDuplicate
+              ? t(($) => $.dialog.toast_copied)
+              : t(($) => $.dialog.toast_created),
+          );
         } else {
           // Partial success: autopilot saved, schedule failed. Show the
           // server-provided reason so the user can act on it (cron syntax
@@ -446,7 +452,11 @@ export function AutopilotDialog(props: AutopilotDialogProps) {
         )}
       >
         <DialogTitle className="sr-only">
-          {isCreate ? t(($) => $.dialog.sr_create) : t(($) => $.dialog.sr_edit)}
+          {isCreate
+            ? isDuplicate
+              ? t(($) => $.dialog.sr_duplicate)
+              : t(($) => $.dialog.sr_create)
+            : t(($) => $.dialog.sr_edit)}
         </DialogTitle>
 
         {/* Header */}
@@ -458,12 +468,18 @@ export function AutopilotDialog(props: AutopilotDialogProps) {
               </span>
               <span className="font-medium text-foreground">
                 {isCreate
-                  ? t(($) => $.dialog.header_create)
+                  ? isDuplicate
+                    ? t(($) => $.dialog.header_duplicate)
+                    : t(($) => $.dialog.header_create)
                   : t(($) => $.dialog.header_edit)}
               </span>
             </div>
             <span className="text-faint-foreground">·</span>
-            <span className="text-muted-foreground">{t(($) => $.dialog.subtitle)}</span>
+            <span className="text-muted-foreground">
+              {isDuplicate
+                ? t(($) => $.dialog.subtitle_duplicate)
+                : t(($) => $.dialog.subtitle)}
+            </span>
             {workspaceName && (
               <>
                 <ChevronRight className="size-3 text-faint-foreground" />
@@ -698,10 +714,14 @@ export function AutopilotDialog(props: AutopilotDialogProps) {
             >
               {submitting
                 ? isCreate
-                  ? t(($) => $.dialog.creating)
+                  ? isDuplicate
+                    ? t(($) => $.dialog.copying)
+                    : t(($) => $.dialog.creating)
                   : t(($) => $.dialog.saving)
                 : isCreate
-                  ? t(($) => $.dialog.create)
+                  ? isDuplicate
+                    ? t(($) => $.dialog.create_copy)
+                    : t(($) => $.dialog.create)
                   : t(($) => $.dialog.save)}
             </Button>
           </div>

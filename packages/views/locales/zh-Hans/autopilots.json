@@ -60,6 +60,7 @@
     }
   },
   "detail": {
+    "duplicate": "复制",
     "not_found": "未找到该自动化",
     "not_found_description": "它可能已被删除，或你没有访问权限。",
     "back_to_list": "全部自动化",
@@ -293,6 +294,12 @@
     "toast_update_failed": "更新 Webhook 失败"
   },
   "dialog": {
+    "sr_duplicate": "复制自动化任务",
+    "header_duplicate": "复制自动化任务",
+    "subtitle_duplicate": "保存前请检查复制后的设置",
+    "create_copy": "创建副本",
+    "copying": "正在复制...",
+    "toast_copied": "自动化任务已复制",
     "sr_create": "新建自动化",
     "sr_edit": "编辑自动化",
     "header_create": "新建自动化",
@@ -499,6 +506,8 @@
     "section_creator": "创建者"
   },
   "actions": {
+    "duplicate": "复制",
+    "duplicate_failed": "加载自动化任务失败，无法复制",
     "row_menu": "自动化操作",
     "pause": "暂停",
     "resume": "恢复",

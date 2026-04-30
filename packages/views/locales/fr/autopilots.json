@@ -60,6 +60,7 @@
     }
   },
   "detail": {
+    "duplicate": "Dupliquer",
     "not_found": "Automatisation introuvable",
     "not_found_description": "Elle a peut-être été supprimée, ou vous n'y avez pas accès.",
     "back_to_list": "Toutes les automatisations",
@@ -294,6 +295,12 @@
     "toast_update_failed": "Échec de la mise à jour du webhook"
   },
   "dialog": {
+    "sr_duplicate": "Dupliquer l’autopilote",
+    "header_duplicate": "Dupliquer l’autopilote",
+    "subtitle_duplicate": "Vérifiez les paramètres copiés avant d’enregistrer",
+    "create_copy": "Créer une copie",
+    "copying": "Copie en cours...",
+    "toast_copied": "Autopilote dupliqué",
     "sr_create": "Nouvelle automatisation",
     "sr_edit": "Modifier l'automatisation",
     "header_create": "Nouvelle automatisation",
@@ -500,6 +507,8 @@
     "section_creator": "Créé par"
   },
   "actions": {
+    "duplicate": "Dupliquer",
+    "duplicate_failed": "Échec du chargement de l’autopilote à dupliquer",
     "row_menu": "Actions de l'automatisation",
     "pause": "Mettre en pause",
     "resume": "Reprendre",

@@ -60,6 +60,7 @@
     }
   },
   "detail": {
+    "duplicate": "複製",
     "not_found": "オートパイロットが見つかりません",
     "not_found_description": "削除されたか、アクセス権がない可能性があります。",
     "back_to_list": "すべてのオートパイロット",
@@ -293,6 +294,12 @@
     "toast_update_failed": "Webhook の更新に失敗しました"
   },
   "dialog": {
+    "sr_duplicate": "オートパイロットを複製",
+    "header_duplicate": "オートパイロットを複製",
+    "subtitle_duplicate": "保存前にコピーした設定を確認してください",
+    "create_copy": "コピーを作成",
+    "copying": "コピー中...",
+    "toast_copied": "オートパイロットをコピーしました",
     "sr_create": "新規オートパイロット",
     "sr_edit": "オートパイロットを編集",
     "header_create": "新規オートパイロット",
@@ -499,6 +506,8 @@
     "section_creator": "作成者"
   },
   "actions": {
+    "duplicate": "複製",
+    "duplicate_failed": "オートパイロットを読み込めなかったため、コピーできませんでした",
     "row_menu": "自動化の操作",
     "pause": "一時停止",
     "resume": "再開",

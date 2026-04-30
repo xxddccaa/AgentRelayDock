@@ -1,7 +1,9 @@
 "use client";
 
 import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
+  Copy,
   ExternalLink,
   Loader2,
   Pause,
@@ -10,6 +12,7 @@ import {
 } from "@multica/ui/icons";
 import { toast } from "sonner";
 import type { Autopilot } from "@multica/core/types";
+import { autopilotDetailOptions } from "@multica/core/autopilots/queries";
 import {
   useDeleteAutopilot,
   useUpdateAutopilot,
@@ -34,6 +37,8 @@ import {
   CollectionBatchBar,
   CollectionRowMenu,
 } from "../../layout/collection-list";
+import { AutopilotDialog } from "./autopilot-dialog";
+import { buildAutopilotDuplicatePreset, type AutopilotDuplicatePreset } from "./autopilot-duplicate";
 
 // Delete dialog — single row (kebab) and batch share one implementation.
 
@@ -145,8 +150,25 @@ export function AutopilotRowActions({ row }: { row: Autopilot }) {
   const { t: tCommon } = useT("common");
   const wsPaths = useWorkspacePaths();
   const intentNavigate = useIntentNavigate();
+  const queryClient = useQueryClient();
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [duplicateOpen, setDuplicateOpen] = useState(false);
+  const [duplicating, setDuplicating] = useState(false);
+  const [duplicatePreset, setDuplicatePreset] = useState<AutopilotDuplicatePreset | null>(null);
   const setStatus = useSetStatus();
+
+  const handleDuplicate = async () => {
+    setDuplicating(true);
+    try {
+      const detail = await queryClient.fetchQuery(autopilotDetailOptions(row.workspace_id, row.id));
+      setDuplicatePreset(buildAutopilotDuplicatePreset(detail.autopilot, detail.triggers));
+      setDuplicateOpen(true);
+    } catch {
+      toast.error(t(($) => $.actions.duplicate_failed));
+    } finally {
+      setDuplicating(false);
+    }
+  };
 
   // Apart from the navigation entry the kebab only holds write actions
   // (pause/resume/delete), so hide it entirely for members without write
@@ -169,6 +191,11 @@ export function AutopilotRowActions({ row }: { row: Autopilot }) {
         >
           <ExternalLink className="size-3.5" />
           {tCommon(($) => $.navigation.open_in_new_tab)}
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem disabled={duplicating} onClick={handleDuplicate}>
+          <Copy className="size-3.5" />
+          {t(($) => $.actions.duplicate)}
         </DropdownMenuItem>
         <DropdownMenuSeparator />
         {row.status === "active" && (
@@ -197,6 +224,16 @@ export function AutopilotRowActions({ row }: { row: Autopilot }) {
         open={deleteOpen}
         onOpenChange={setDeleteOpen}
       />
+      {duplicateOpen && duplicatePreset && (
+        <AutopilotDialog
+          mode="create"
+          open={duplicateOpen}
+          onOpenChange={setDuplicateOpen}
+          initial={duplicatePreset.initial}
+          initialSchedule={duplicatePreset.initialSchedule}
+          intent="duplicate"
+        />
+      )}
     </>
   );
 }

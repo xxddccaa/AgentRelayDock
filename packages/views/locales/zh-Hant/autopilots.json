@@ -60,6 +60,7 @@
     }
   },
   "detail": {
+    "duplicate": "複製",
     "not_found": "未找到該自動化",
     "not_found_description": "它可能已被刪除，或你沒有訪問權限。",
     "back_to_list": "全部自動化",
@@ -293,6 +294,12 @@
     "toast_update_failed": "更新 Webhook 失敗"
   },
   "dialog": {
+    "sr_duplicate": "複製自動化任務",
+    "header_duplicate": "複製自動化任務",
+    "subtitle_duplicate": "儲存前請檢查複製後的設定",
+    "create_copy": "建立副本",
+    "copying": "正在複製...",
+    "toast_copied": "自動化任務已複製",
     "sr_create": "新建自動化",
     "sr_edit": "編輯自動化",
     "header_create": "新建自動化",
@@ -499,6 +506,8 @@
     "section_creator": "建立者"
   },
   "actions": {
+    "duplicate": "複製",
+    "duplicate_failed": "載入自動化任務失敗，無法複製",
     "row_menu": "自動化操作",
     "pause": "暫停",
     "resume": "恢復",

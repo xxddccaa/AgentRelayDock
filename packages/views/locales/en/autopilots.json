@@ -60,6 +60,7 @@
     }
   },
   "detail": {
+    "duplicate": "Duplicate",
     "not_found": "Autopilot not found",
     "not_found_description": "It may have been deleted or you may not have access.",
     "back_to_list": "All autopilots",
@@ -294,6 +295,12 @@
     "toast_update_failed": "Failed to update webhook"
   },
   "dialog": {
+    "sr_duplicate": "Duplicate autopilot",
+    "header_duplicate": "Duplicate autopilot",
+    "subtitle_duplicate": "Review copied settings before saving",
+    "create_copy": "Create copy",
+    "copying": "Copying...",
+    "toast_copied": "Autopilot copied",
     "sr_create": "New autopilot",
     "sr_edit": "Edit autopilot",
     "header_create": "New autopilot",
@@ -500,6 +507,8 @@
     "section_creator": "Created by"
   },
   "actions": {
+    "duplicate": "Duplicate",
+    "duplicate_failed": "Failed to load autopilot for copying",
     "row_menu": "Autopilot actions",
     "pause": "Pause",
     "resume": "Resume",

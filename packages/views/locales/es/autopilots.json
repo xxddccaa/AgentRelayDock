@@ -60,6 +60,7 @@
     }
   },
   "detail": {
+    "duplicate": "Duplicar",
     "not_found": "Automatización no encontrada",
     "pause_aria": "Pausar automatización",
     "activate_aria": "Activar automatización",
@@ -294,6 +295,12 @@
     "toast_update_failed": "No se ha podido actualizar el webhook"
   },
   "dialog": {
+    "sr_duplicate": "Duplicar automatización",
+    "header_duplicate": "Duplicar automatización",
+    "subtitle_duplicate": "Revisa la configuración copiada antes de guardar",
+    "create_copy": "Crear copia",
+    "copying": "Duplicando...",
+    "toast_copied": "Automatización duplicada",
     "sr_create": "Nueva automatización",
     "sr_edit": "Editar automatización",
     "header_create": "Nueva automatización",
@@ -500,6 +507,8 @@
     "section_creator": "Creado por"
   },
   "actions": {
+    "duplicate": "Duplicar",
+    "duplicate_failed": "No se pudo cargar la automatización para duplicarla",
     "row_menu": "Acciones de automatización",
     "pause": "Pausar",
     "resume": "Reanudar",

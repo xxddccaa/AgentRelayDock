@@ -3,6 +3,7 @@
 import { useMemo, useState, type ReactNode } from "react";
 import {
   Zap, Play, Clock, Plus, Trash2, CheckCircle2, XCircle, Loader2, Pencil,
+  Copy,
   Ban, ChevronDown, ChevronRight, MoreHorizontal, Link2, ArrowUpRight, FilePlus2,
   Webhook, RotateCw, Server, FileQuestion, FileText, Square, Archive,
 } from "@multica/ui/icons";
@@ -76,6 +77,7 @@ import type { AgentTask } from "@multica/core/types/agent";
 import { ReadonlyContent } from "../../editor";
 import { TranscriptButton } from "../../common/task-transcript";
 import { AutopilotDialog } from "./autopilot-dialog";
+import { buildAutopilotDuplicatePreset } from "./autopilot-duplicate";
 import { EditScheduleTriggerDialog } from "./edit-schedule-trigger-dialog";
 import { EditWebhookTriggerDialog } from "./edit-webhook-trigger-dialog";
 import { useRunAutopilotNow } from "./use-run-autopilot-now";
@@ -1088,6 +1090,7 @@ export function AutopilotDetailPage({ autopilotId }: { autopilotId: string }) {
 
   const [triggerDialogOpen, setTriggerDialogOpen] = useState(false);
   const [editDialogOpen, setEditDialogOpen] = useState(false);
+  const [duplicateDialogOpen, setDuplicateDialogOpen] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
@@ -1137,6 +1140,7 @@ export function AutopilotDetailPage({ autopilotId }: { autopilotId: string }) {
   }
 
   const { autopilot, triggers } = data;
+  const duplicatePreset = buildAutopilotDuplicatePreset(autopilot, triggers);
   const collaborators = data.collaborators ?? [];
   // Treat an absent can_write (older server) as "allowed" — the backend is the
   // real gate, so the UI only hides controls when the server explicitly says
@@ -1181,6 +1185,12 @@ export function AutopilotDetailPage({ autopilotId }: { autopilotId: string }) {
           {/* The dialog edits the whole autopilot (title, prompt, agent,
               triggers, access), so Edit sits with Run now rather than on the
               Prompt section. */}
+          {canWrite && (
+            <Button size="sm" variant="outline" onClick={() => setDuplicateDialogOpen(true)}>
+              <Copy className="size-3.5" />
+              {t(($) => $.detail.duplicate)}
+            </Button>
+          )}
           {canWrite && (
             <Button size="sm" variant="outline" onClick={() => setEditDialogOpen(true)}>
               <Pencil className="size-3.5" />
@@ -1380,6 +1390,16 @@ export function AutopilotDetailPage({ autopilotId }: { autopilotId: string }) {
           triggers={triggers}
           collaborators={collaborators}
           canManageAccess={canManageAccess}
+        />
+      )}
+      {duplicateDialogOpen && (
+        <AutopilotDialog
+          mode="create"
+          open={duplicateDialogOpen}
+          onOpenChange={setDuplicateDialogOpen}
+          initial={duplicatePreset.initial}
+          initialSchedule={duplicatePreset.initialSchedule}
+          intent="duplicate"
         />
       )}
       <AlertDialog
