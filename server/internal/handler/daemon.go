@@ -5388,6 +5388,10 @@ func (h *Handler) CompleteTask(w http.ResponseWriter, r *http.Request) {
 
 	h.emitIssueExecutedOnFirstCompletion(r, task)
 
+	// The relay sees only tasks whose terminal transaction just committed here,
+	// so a replayed callback cannot advance it twice.
+	h.advanceIssueRelayOnTaskTerminal(r.Context(), *task, true, relayTerminalOutput(result, ""), "")
+
 	// MUL-4195: guarantee at-least-once processing. If a member posted a
 	// deliberate comment while this run was executing (or one was merged into
 	// it after its context was built), schedule a single follow-up so the
@@ -6125,6 +6129,8 @@ func (h *Handler) failTask(w http.ResponseWriter, r *http.Request, taskID, works
 		return
 	}
 	h.TaskService.NotifyTaskFinished(*task)
+
+	h.advanceIssueRelayOnTaskTerminal(r.Context(), *task, false, relayTerminalOutput(nil, req.Error), req.FailureReason)
 
 	// Best-effort revoke of the mat_ task token minted at claim. Same
 	// rationale as CompleteTask — eager deletion shrinks the post-

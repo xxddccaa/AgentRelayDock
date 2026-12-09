@@ -49,6 +49,7 @@ export function useTypeLabels(): Record<InboxItemType, string> {
     app_action_reminder: t(($) => $.types.app_action_reminder),
     app_connect_requested: t(($) => $.types.app_connect_requested),
     app_action_result: t(($) => $.types.app_action_result),
+    relay_b2_blocked: t(($) => $.types.relay_b2_blocked),
   };
 }
 

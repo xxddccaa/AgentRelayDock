@@ -185,6 +185,7 @@ export type {
 export type { IssueSubscriber, IssueSubscriberDelivery } from "./subscriber";
 export type * from "./events";
 export type * from "./api";
+export type * from "./relay";
 export type { Attachment } from "./attachment";
 export {
   attachmentDownloadPath,

@@ -1,0 +1,95 @@
+package issuerelay
+
+import (
+	"fmt"
+	"strings"
+)
+
+// The notes below ride on the task's handoff note, which the daemon renders in
+// the run's opening prompt. They carry the output protocol the parsers read,
+// so an agent that follows them is machine-readable without a bespoke prompt.
+
+// StartNote is the first coding round's handoff.
+func StartNote(maxTotalRounds int, focusedTestCmd string) string {
+	return CodingNote(1, maxTotalRounds, focusedTestCmd, "Start", "Implement this issue.")
+}
+
+// CodingNote is the coder's handoff for one round.
+func CodingNote(round, maxTotalRounds int, focusedTestCmd, heading, body string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Relay round %d/%d — Coding\n", round, maxTotalRounds)
+	if body != "" {
+		fmt.Fprintf(&b, "\n%s:\n%s\n", heading, clip(body, 4000))
+	}
+	if focusedTestCmd != "" {
+		fmt.Fprintf(&b, "\nRun only the focused tests, not the full suite: %s\n", focusedTestCmd)
+	}
+	b.WriteString("\nWhen done, end with a short summary of what changed and which tests ran.")
+	return b.String()
+}
+
+// ReviewNote is the reviewer's handoff for one round.
+func ReviewNote(round, maxTotalRounds, maxContextRounds int, coderOutput string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Relay round %d/%d — Review\n", round, maxTotalRounds)
+	if FreshForReview(round, maxContextRounds) {
+		b.WriteString("\nFresh diff review: earlier review context was reset. Read the complete diff for this issue from scratch.\n")
+	}
+	if coderOutput = clip(coderOutput, handoffOutputRunes); coderOutput != "" {
+		fmt.Fprintf(&b, "\nCoder summary:\n%s\n", coderOutput)
+	}
+	b.WriteString(`
+Reply in exactly this format:
+VERDICT: APPROVE | REVISE | BLOCKED
+[A] a change the coder can just make
+[B1] an engineering trade-off inside one module
+  Option A: ...
+  Option B: ...
+  Recommended: A
+[B2] a human red line (schema, API contract, cross-repo, ambiguity)
+  Option A: ...
+  Option B: ...
+  Recommended: B
+[D] a finding you are ignoring, with the reason
+Use VERDICT: APPROVE only when there is no [A], [B1] or [B2] item.`)
+	return b.String()
+}
+
+// LeadNote is the lead agent's handoff for a B1 trade-off.
+func LeadNote(round, maxTotalRounds int, title, context string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Relay round %d/%d — B1 decision\n", round, maxTotalRounds)
+	fmt.Fprintf(&b, "\nDecide this trade-off using the project specs: %s\n", title)
+	if context != "" {
+		fmt.Fprintf(&b, "\n%s\n", clip(context, 3000))
+	}
+	b.WriteString(`
+Reply in exactly this format:
+LEAD_DECISION: A | B | ESCALATE_B2
+RATIONALE: why, citing the spec you relied on
+Use ESCALATE_B2 when the choice touches a schema, API contract, another repository, or is ambiguous.`)
+	return b.String()
+}
+
+// FullTestNote is the handoff for the full acceptance run after approval.
+func FullTestNote(round, maxTotalRounds int, fullTestCmd string) string {
+	return fmt.Sprintf(`Relay round %d/%d — Full test
+The reviewer approved. Run the full acceptance command: %s
+
+Reply in exactly this format:
+FULL_TEST: PASS | FAIL | FIXED_FOR_REVIEW
+Then a short summary. Use FIXED_FOR_REVIEW only if you changed code to fix a failure and the change needs another review; use FAIL if the failure still needs a coding round.`, round, maxTotalRounds, fullTestCmd)
+}
+
+// HumanDecisionNote is the coder's handoff after a person settles a decision.
+func HumanDecisionNote(round, maxTotalRounds int, focusedTestCmd, title, chosen, optionLabel, note string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Decision: %s\nChosen: %s", title, chosen)
+	if optionLabel != "" {
+		fmt.Fprintf(&b, " — %s", optionLabel)
+	}
+	if note != "" {
+		fmt.Fprintf(&b, "\nInstructions from the person: %s", note)
+	}
+	return CodingNote(round, maxTotalRounds, focusedTestCmd, "Human decision", b.String())
+}

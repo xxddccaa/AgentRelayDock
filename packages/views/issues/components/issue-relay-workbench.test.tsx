@@ -6,7 +6,7 @@ import type { ReactNode } from "react";
 import { api } from "@multica/core/api";
 import { issueKeys } from "@multica/core/issues/queries";
 import { TooltipProvider } from "@multica/ui/components/ui/tooltip";
-import type { AgentTask } from "@multica/core/types";
+import type { Agent, AgentTask, IssueRelayState, RelayDecision, RelayRun } from "@multica/core/types";
 import { renderWithI18n } from "../../test/i18n";
 import { IssueRelayWorkbench, pickWorkbenchTask } from "./issue-relay-workbench";
 
@@ -21,12 +21,18 @@ vi.mock("@multica/core/api", () => ({
   api: {
     listTasksByIssue: vi.fn(), cancelTask: vi.fn(), rerunTask: vi.fn(),
     createTaskSupplement: vi.fn(), createComment: vi.fn(), listTaskMessages: vi.fn(),
+    listAgents: vi.fn(), getIssueRelay: vi.fn(), startIssueRelay: vi.fn(),
+    pauseIssueRelay: vi.fn(), resumeIssueRelay: vi.fn(), resolveIssueRelayDecision: vi.fn(),
   },
   dispatchReasonCode: dispatchReasonCodeMock,
   errorCode: errorCodeMock,
 }));
 vi.mock("@multica/core/hooks", () => ({ useWorkspaceId: () => "workspace" }));
-vi.mock("@multica/core/workspace/hooks", () => ({ useActorName: () => ({ getActorName: () => "Coder" }) }));
+vi.mock("@multica/core/workspace/hooks", () => ({
+  useActorName: () => ({
+    getActorName: (_type: string, id: string) => (id === "agent-1" ? "Coder" : `Agent ${id}`),
+  }),
+}));
 vi.mock("../../common/actor-avatar", () => ({ ActorAvatar: () => <span /> }));
 vi.mock("../../common/task-transcript/agent-transcript-dialog", () => ({
   AgentTranscriptDialog: () => <div role="dialog">Full transcript</div>,
@@ -40,8 +46,50 @@ function task(overrides: Partial<AgentTask> = {}): AgentTask {
   };
 }
 
-function setup(tasks: AgentTask[]): { container: HTMLElement; client: QueryClient } {
+function agent(overrides: Partial<Agent> = {}): Agent {
+  return {
+    id: "agent-1", workspace_id: "workspace", runtime_id: "runtime-1", name: "Coder",
+    description: "", instructions: "", avatar_url: null, runtime_mode: "local",
+    runtime_config: {}, custom_args: [], visibility: "workspace", permission_mode: "private",
+    invocation_targets: [], status: "idle", max_concurrent_tasks: 1, model: "", owner_id: null,
+    skills: [], created_at: "2026-09-07T00:00:00Z", updated_at: "2026-09-07T00:00:00Z",
+    archived_at: null, archived_by: null, ...overrides,
+  };
+}
+
+function relayRun(overrides: Partial<RelayRun> = {}): RelayRun {
+  return {
+    id: "run-1", issue_id: "issue-1", coder_agent_id: "agent-1", reviewer_agent_id: "agent-2",
+    lead_agent_id: null, stage: "coding", round: 1, max_context_rounds: 8, max_total_rounds: 10,
+    focused_test_cmd: null, full_test_cmd: null, active_task_id: "task-1",
+    pending_handoff_note: null, last_summary: null, blocked_reason: null, paused_from_stage: null,
+    revision: 1, created_by_user_id: "user-1", created_at: "2026-09-07T00:00:00Z",
+    updated_at: "2026-09-07T00:00:00Z", force_fresh_session: false, can_resume: false,
+    ...overrides,
+  };
+}
+
+function decision(overrides: Partial<RelayDecision> = {}): RelayDecision {
+  return {
+    id: "decision-1", relay_run_id: "run-1", round: 1, category: "b2", title: "Choose an approach",
+    context_summary: "The migration changes a public contract.",
+    options: [
+      { id: "A", label: "Keep the old contract", recommended: false },
+      { id: "B", label: "Adopt the new contract", recommended: true },
+    ],
+    status: "pending", decision_source: null, chosen_option: null, resolution_note: null,
+    resolved_by_actor_type: null, resolved_by_actor_id: null, created_at: "2026-09-07T00:00:00Z",
+    resolved_at: null, ...overrides,
+  };
+}
+
+function setup(
+  tasks: AgentTask[],
+  options: { relay?: IssueRelayState; agents?: Agent[] } = {},
+): { container: HTMLElement; client: QueryClient } {
   vi.mocked(api.listTasksByIssue).mockResolvedValue(tasks);
+  vi.mocked(api.listAgents).mockResolvedValue(options.agents ?? []);
+  vi.mocked(api.getIssueRelay).mockResolvedValue(options.relay ?? { run: null, decisions: [] });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   const wrap = (children: ReactNode) => (
     <TooltipProvider><QueryClientProvider client={client}>{children}</QueryClientProvider></TooltipProvider>
@@ -405,5 +453,180 @@ describe("IssueRelayWorkbench", () => {
     setup([task({ status: "completed" })]);
     await userEvent.click(await screen.findByRole("button", { name: "Transcript" }));
     expect(await screen.findByRole("dialog")).toHaveTextContent("Full transcript");
+  });
+});
+
+describe("8+2 relay", () => {
+  it("offers no relay entry point with fewer than two runnable agents", async () => {
+    setup([], { agents: [agent()] });
+    await waitFor(() => expect(api.listAgents).toHaveBeenCalled());
+    expect(screen.queryByRole("button", { name: "Start 8+2 Relay" })).not.toBeInTheDocument();
+    expect(document.querySelector("[data-relay-workbench]")).toBeNull();
+  });
+
+  it("starts a relay from an empty workbench with the configured commands", async () => {
+    const started: IssueRelayState = { run: relayRun(), decisions: [] };
+    vi.mocked(api.startIssueRelay).mockImplementation(async () => {
+      vi.mocked(api.getIssueRelay).mockResolvedValue(started);
+      return started;
+    });
+    setup([], { agents: [agent(), agent({ id: "agent-2", name: "Reviewer" })] });
+    await userEvent.click(await screen.findByRole("button", { name: "Start 8+2 Relay" }));
+    await userEvent.type(screen.getByRole("textbox", { name: "Focused test command" }), "pnpm test");
+    await userEvent.type(screen.getByRole("textbox", { name: "Full test command" }), "make check");
+    await userEvent.click(screen.getByRole("button", { name: "Start relay" }));
+
+    await waitFor(() => expect(api.startIssueRelay).toHaveBeenCalledWith("issue-1", {
+      coder_agent_id: "agent-1",
+      reviewer_agent_id: "agent-2",
+      focused_test_cmd: "pnpm test",
+      full_test_cmd: "make check",
+    }));
+    expect(await screen.findByTestId("relay-round-badge")).toHaveTextContent("R1/10 (8+2)");
+  });
+
+  it("shows the round, fresh round-9 review, and pause/resume controls", async () => {
+    const paused: IssueRelayState = { run: relayRun({ stage: "paused", round: 9, can_resume: true }), decisions: [] };
+    vi.mocked(api.pauseIssueRelay).mockImplementation(async () => {
+      vi.mocked(api.getIssueRelay).mockResolvedValue(paused);
+      return paused;
+    });
+    vi.mocked(api.resumeIssueRelay).mockResolvedValue({ run: relayRun({ stage: "reviewing", round: 9 }), decisions: [] });
+    setup([], {
+      relay: { run: relayRun({ stage: "reviewing", round: 9, force_fresh_session: true }), decisions: [] },
+    });
+
+    expect(await screen.findByTestId("relay-round-badge")).toHaveTextContent("R9/10 (8+2)");
+    expect(screen.getByText("Round 9 clean full-diff review")).toBeInTheDocument();
+    expect(screen.getByText("Reviewing")).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Pause" }));
+    await waitFor(() => expect(api.pauseIssueRelay).toHaveBeenCalledWith("issue-1"));
+    await userEvent.click(await screen.findByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(api.resumeIssueRelay).toHaveBeenCalledWith("issue-1"));
+  });
+
+  it("does not show the fresh-review pill while coding in round 9", async () => {
+    setup([], { relay: { run: relayRun({ stage: "coding", round: 9 }), decisions: [] } });
+    expect(await screen.findByTestId("relay-round-badge")).toHaveTextContent("R9/10 (8+2)");
+    expect(screen.queryByText("Round 9 clean full-diff review")).not.toBeInTheDocument();
+  });
+
+  it("resumes a blocked run with no pending B2 decision", async () => {
+    vi.mocked(api.resumeIssueRelay).mockResolvedValue({ run: relayRun({ stage: "coding" }), decisions: [] });
+    setup([], { relay: { run: relayRun({ stage: "b2_blocked", can_resume: true }), decisions: [] } });
+
+    await userEvent.click(await screen.findByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(api.resumeIssueRelay).toHaveBeenCalledWith("issue-1"));
+  });
+
+  it("resumes a failed run", async () => {
+    vi.mocked(api.resumeIssueRelay).mockResolvedValue({ run: relayRun({ stage: "coding" }), decisions: [] });
+    setup([], { relay: { run: relayRun({ stage: "failed", can_resume: true }), decisions: [] } });
+
+    await userEvent.click(await screen.findByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(api.resumeIssueRelay).toHaveBeenCalledWith("issue-1"));
+  });
+
+  it("leaves a pending B2 decision to its card instead of offering a second resume", async () => {
+    setup([], {
+      relay: { run: relayRun({ stage: "b2_blocked", can_resume: true }), decisions: [decision()] },
+    });
+
+    expect(await screen.findByTestId("relay-b2-card")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Resume" })).not.toBeInTheDocument();
+  });
+
+  it("submits a B2 redline decision with the picked option and note", async () => {
+    vi.mocked(api.resolveIssueRelayDecision).mockResolvedValue({ run: relayRun({ stage: "coding" }), decisions: [] });
+    setup([], {
+      relay: { run: relayRun({ stage: "b2_blocked", round: 4 }), decisions: [decision()] },
+    });
+
+    const card = await screen.findByTestId("relay-b2-card");
+    expect(within(card).getByText("Human Redline Decision Required (B2)")).toBeInTheDocument();
+    expect(within(card).getByText("Recommended")).toBeInTheDocument();
+    await userEvent.click(within(card).getByRole("button", { name: /^B/ }));
+    await userEvent.type(within(card).getByRole("textbox", { name: "Custom decision" }), "Ship B");
+    await userEvent.click(within(card).getByRole("button", { name: "Approve & Resume" }));
+
+    await waitFor(() => expect(api.resolveIssueRelayDecision).toHaveBeenCalledWith("issue-1", "decision-1", {
+      chosen_option: "B",
+      resolution_note: "Ship B",
+      override: false,
+    }));
+  });
+
+  it("sends a custom B2 decision when no option is picked", async () => {
+    vi.mocked(api.resolveIssueRelayDecision).mockResolvedValue({ run: relayRun({ stage: "coding" }), decisions: [] });
+    setup([], {
+      relay: { run: relayRun({ stage: "b2_blocked" }), decisions: [decision()] },
+    });
+
+    const card = await screen.findByTestId("relay-b2-card");
+    await userEvent.type(within(card).getByRole("textbox", { name: "Custom decision" }), "Split the migration");
+    await userEvent.click(within(card).getByRole("button", { name: "Approve & Resume" }));
+
+    await waitFor(() => expect(api.resolveIssueRelayDecision).toHaveBeenCalledWith("issue-1", "decision-1", {
+      chosen_option: "custom",
+      resolution_note: "Split the migration",
+      override: false,
+    }));
+  });
+
+  it("logs a lead B1 decision and lets a person override it", async () => {
+    vi.mocked(api.resolveIssueRelayDecision).mockResolvedValue({ run: relayRun({ stage: "coding" }), decisions: [] });
+    setup([], {
+      relay: {
+        run: relayRun({ stage: "coding" }),
+        decisions: [decision({
+          category: "b1", status: "resolved", decision_source: "lead_agent",
+          chosen_option: "A", resolution_note: "Keeps the contract stable",
+        })],
+      },
+    });
+
+    const log = await screen.findByTestId("relay-b1-log");
+    expect(within(log).getByText("Lead Auto-Decisions (B1)")).toBeInTheDocument();
+    expect(within(log).getByText("Decided by Lead")).toBeInTheDocument();
+    expect(within(log).getByText("Keeps the contract stable")).toBeInTheDocument();
+
+    await userEvent.click(within(log).getByRole("button", { name: "Override" }));
+    await userEvent.click(within(log).getByRole("button", { name: /^B/ }));
+    await userEvent.type(within(log).getByRole("textbox", { name: "Custom decision" }), "Use the new contract");
+    await userEvent.click(within(log).getByRole("button", { name: "Apply Override & Re-run" }));
+
+    await waitFor(() => expect(api.resolveIssueRelayDecision).toHaveBeenCalledWith("issue-1", "decision-1", {
+      chosen_option: "B",
+      resolution_note: "Use the new contract",
+      override: true,
+    }));
+  });
+
+  it("labels a B1 still waiting on the lead as pending instead of decided", async () => {
+    setup([], {
+      relay: {
+        run: relayRun({ stage: "b1_pending" }),
+        decisions: [decision({ category: "b1", status: "pending", decision_source: null, chosen_option: null })],
+      },
+    });
+
+    const log = await screen.findByTestId("relay-b1-log");
+    expect(within(log).getByText("Lead deciding")).toBeInTheDocument();
+    expect(within(log).queryByText("Decided by Lead")).not.toBeInTheDocument();
+    expect(within(log).queryByRole("button", { name: "Override" })).not.toBeInTheDocument();
+  });
+
+  it("hides the Override action in stages the decision endpoint rejects", async () => {
+    setup([], {
+      relay: {
+        run: relayRun({ stage: "reviewing" }),
+        decisions: [decision({ category: "b1", status: "resolved", decision_source: "lead_agent", chosen_option: "A" })],
+      },
+    });
+
+    const log = await screen.findByTestId("relay-b1-log");
+    expect(within(log).getByText("Decided by Lead")).toBeInTheDocument();
+    expect(within(log).queryByRole("button", { name: "Override" })).not.toBeInTheDocument();
   });
 });

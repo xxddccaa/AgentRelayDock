@@ -53,6 +53,7 @@ const TYPE_GROUP: Partial<Record<InboxItemType, InboxTypeGroup>> = {
   blockers_done: "change",
   task_completed: "run",
   task_failed: "run",
+  relay_b2_blocked: "run",
   agent_blocked: "run",
   agent_completed: "run",
 };

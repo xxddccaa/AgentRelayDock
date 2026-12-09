@@ -38,6 +38,7 @@ import {
   pruneDeletedIssueFromParentChildrenCaches,
 } from "./delete-cache";
 import { useWorkspaceId } from "../hooks";
+import type { IssueRelayState, ResolveIssueRelayDecisionInput, StartIssueRelayInput } from "../types/relay";
 import { refreshSubscribedIssues } from "./subscribed";
 import { getCurrentWsId } from "../platform/workspace-storage";
 import { useRecentContextStore } from "../chat/recent-context-store";
@@ -1368,4 +1369,51 @@ export function useRetryIssueRun(issueId: string) {
     mutationFn: (taskId: string) => api.rerunIssue(issueId, taskId),
     onSuccess: () => client.invalidateQueries({ queryKey: issueKeys.tasks(issueId) }),
   });
+}
+
+/**
+ * Every relay write returns the full state. Seed the cache with it so the
+ * workbench flips immediately, then invalidate both the relay and the task
+ * list: a start, pause, or decision can dispatch or cancel a run.
+ */
+function useIssueRelayWrite<TVars>(
+  issueId: string,
+  mutationFn: (vars: TVars) => Promise<IssueRelayState>,
+) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn,
+    onSuccess: (data) => {
+      client.setQueryData(issueKeys.relay(issueId), data);
+      void client.invalidateQueries({ queryKey: issueKeys.relay(issueId) });
+      void client.invalidateQueries({ queryKey: issueKeys.tasks(issueId) });
+    },
+    // A failed or interrupted write can still have changed server state (for
+    // example a decision committed before a later dispatch failed), so drop
+    // both caches instead of leaving a stale B2 card or task list behind.
+    onError: () => {
+      void client.invalidateQueries({ queryKey: issueKeys.relay(issueId) });
+      void client.invalidateQueries({ queryKey: issueKeys.tasks(issueId) });
+    },
+  });
+}
+
+export function useStartIssueRelay(issueId: string) {
+  return useIssueRelayWrite(issueId, (input: StartIssueRelayInput) => api.startIssueRelay(issueId, input));
+}
+
+export function usePauseIssueRelay(issueId: string) {
+  return useIssueRelayWrite<void>(issueId, () => api.pauseIssueRelay(issueId));
+}
+
+export function useResumeIssueRelay(issueId: string) {
+  return useIssueRelayWrite<void>(issueId, () => api.resumeIssueRelay(issueId));
+}
+
+export function useResolveIssueRelayDecision(issueId: string) {
+  return useIssueRelayWrite(
+    issueId,
+    ({ decisionId, input }: { decisionId: string; input: ResolveIssueRelayDecisionInput }) =>
+      api.resolveIssueRelayDecision(issueId, decisionId, input),
+  );
 }

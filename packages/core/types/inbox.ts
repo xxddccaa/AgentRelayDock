@@ -52,7 +52,10 @@ export type InboxItemType =
   | "app_action_requested"
   | "app_action_reminder"
   | "app_connect_requested"
-  | "app_action_result";
+  | "app_action_result"
+  // A running 8+2 relay hit a B2 human-redline decision or a failed run and
+  // waits for a person. Details carry relay_run_id and decision_id.
+  | "relay_b2_blocked";
 
 /**
  * One workspace's unread inbox count in the cross-workspace summary

@@ -1,0 +1,202 @@
+package issuerelay
+
+import "testing"
+
+func base(stage string, round int) Input {
+	return Input{Stage: stage, Round: round, MaxContextRounds: 8, MaxTotalRounds: 10, HasLead: true, Succeeded: true}
+}
+
+func TestNextCodingGoesToReviewWithFreshOnlyAtRound9(t *testing.T) {
+	for round := 1; round <= 10; round++ {
+		in := base(StageCoding, round)
+		in.Output = "done"
+		p := Next(in)
+		if p.Stage != StageReviewing || p.Dispatch != RoleReviewer || p.Round != round {
+			t.Fatalf("round %d: %+v", round, p)
+		}
+		if want := round == 9; p.ForceFresh != want {
+			t.Fatalf("round %d: ForceFresh = %v, want %v", round, p.ForceFresh, want)
+		}
+	}
+}
+
+func TestNextReviewRevisesIntoNextCodingRound(t *testing.T) {
+	in := base(StageReviewing, 3)
+	in.Output = "VERDICT: REVISE\n[A] fix it"
+	p := Next(in)
+	if p.Stage != StageCoding || p.Round != 4 || p.Dispatch != RoleCoder || p.ForceFresh {
+		t.Fatalf("%+v", p)
+	}
+}
+
+func TestNextReviewExhaustsAtRound10(t *testing.T) {
+	in := base(StageReviewing, 10)
+	in.Output = "VERDICT: REVISE\n[A] still broken"
+	p := Next(in)
+	if p.Stage != StageB2Blocked || p.NewDecision == nil || p.NewDecision.Category != DecisionB2 || !p.Notify {
+		t.Fatalf("%+v", p)
+	}
+	if p.NewDecision.Title != "Limit reached: 10 rounds completed" {
+		t.Fatalf("title = %q", p.NewDecision.Title)
+	}
+}
+
+func TestNextReviewB2Blocks(t *testing.T) {
+	in := base(StageReviewing, 2)
+	in.Output = "VERDICT: BLOCKED\n[B2] add column\nOption A: migrate\nOption B: reuse\nRecommended: A"
+	p := Next(in)
+	if p.Stage != StageB2Blocked || !p.Notify || len(p.NewDecision.Options) != 2 || !p.NewDecision.Options[0].Recommended {
+		t.Fatalf("%+v", p)
+	}
+}
+
+func TestNextReviewB1GoesToLeadOrEscalatesWithoutOne(t *testing.T) {
+	in := base(StageReviewing, 2)
+	in.Output = "VERDICT: REVISE\n[B1] cache?\nOption A: yes\nOption B: no"
+	p := Next(in)
+	if p.Stage != StageB1Pending || p.Dispatch != RoleLead || p.NewDecision.Category != DecisionB1 || p.Notify {
+		t.Fatalf("%+v", p)
+	}
+	in.HasLead = false
+	p = Next(in)
+	if p.Stage != StageB2Blocked || p.NewDecision.Category != DecisionB2 || !p.Notify {
+		t.Fatalf("no lead: %+v", p)
+	}
+}
+
+func TestNextReviewApproveGoesToFullTestOrApproved(t *testing.T) {
+	in := base(StageReviewing, 4)
+	in.Output = "VERDICT: APPROVE"
+	if p := Next(in); p.Stage != StageApproved || p.Dispatch != RoleNone {
+		t.Fatalf("no full cmd: %+v", p)
+	}
+	in.FullTestCmd = "make check"
+	if p := Next(in); p.Stage != StageFullTesting || p.Dispatch != RoleCoder || p.Round != 4 {
+		t.Fatalf("full cmd: %+v", p)
+	}
+}
+
+func TestNextReviewApproveWithBlockingItemDoesNotApprove(t *testing.T) {
+	in := base(StageReviewing, 4)
+	in.FullTestCmd = "make check"
+	in.Output = "VERDICT: APPROVE\n[A] one more thing"
+	if p := Next(in); p.Stage != StageCoding {
+		t.Fatalf("%+v", p)
+	}
+}
+
+func TestNextReviewUnparseableBlocks(t *testing.T) {
+	in := base(StageReviewing, 4)
+	in.Output = "looks great to me"
+	if p := Next(in); p.Stage != StageB2Blocked || !p.Notify {
+		t.Fatalf("%+v", p)
+	}
+}
+
+func TestNextLeadDecision(t *testing.T) {
+	in := base(StageB1Pending, 3)
+	in.B1Title = "cache?"
+	in.B1Options = []Option{{ID: "A", Label: "yes"}, {ID: "B", Label: "no"}}
+	in.Output = "LEAD_DECISION: B\nRATIONALE: simpler"
+	p := Next(in)
+	if p.Stage != StageCoding || p.Round != 4 || p.ResolveB1 == nil || p.ResolveB1.Chosen != "B" || p.ResolveB1.Escalated {
+		t.Fatalf("%+v", p)
+	}
+
+	in.Output = "LEAD_DECISION: ESCALATE_B2\nRATIONALE: schema"
+	p = Next(in)
+	if p.Stage != StageB2Blocked || p.ResolveB1 == nil || !p.ResolveB1.Escalated || p.NewDecision.Category != DecisionB2 || len(p.NewDecision.Options) != 2 {
+		t.Fatalf("escalate: %+v", p)
+	}
+
+	in.Output = "no idea"
+	if p = Next(in); p.Stage != StageB2Blocked {
+		t.Fatalf("garbage must escalate: %+v", p)
+	}
+}
+
+func TestNextLeadDecisionAtRoundLimitBlocks(t *testing.T) {
+	in := base(StageB1Pending, 10)
+	in.Output = "LEAD_DECISION: A"
+	if p := Next(in); p.Stage != StageB2Blocked {
+		t.Fatalf("%+v", p)
+	}
+}
+
+func TestNextFullTest(t *testing.T) {
+	in := base(StageFullTesting, 5)
+	in.FullTestCmd = "make check"
+
+	in.Output = "FULL_TEST: PASS"
+	if p := Next(in); p.Stage != StageApproved {
+		t.Fatalf("pass: %+v", p)
+	}
+	in.Output = "FULL_TEST: FAIL\nTestX"
+	if p := Next(in); p.Stage != StageCoding || p.Round != 6 || p.Dispatch != RoleCoder {
+		t.Fatalf("fail: %+v", p)
+	}
+	in.Output = "FULL_TEST: FIXED_FOR_REVIEW\npatched"
+	if p := Next(in); p.Stage != StageReviewing || p.Round != 6 || p.Dispatch != RoleReviewer || p.ForceFresh {
+		t.Fatalf("fixed: %+v", p)
+	}
+	in.Round = 8
+	if p := Next(in); p.Round != 9 || !p.ForceFresh {
+		t.Fatalf("fixed into round 9 must be fresh: %+v", p)
+	}
+	in.Round = 10
+	if p := Next(in); p.Stage != StageB2Blocked {
+		t.Fatalf("fixed at limit: %+v", p)
+	}
+	in.Output = "FULL_TEST: FAIL"
+	if p := Next(in); p.Stage != StageB2Blocked {
+		t.Fatalf("fail at limit: %+v", p)
+	}
+	in.Round = 5
+	in.Output = "who knows"
+	if p := Next(in); p.Stage != StageB2Blocked {
+		t.Fatalf("unknown must block, never pass: %+v", p)
+	}
+}
+
+func TestNextFailureBlocks(t *testing.T) {
+	for _, stage := range []string{StageCoding, StageReviewing, StageB1Pending, StageFullTesting} {
+		in := base(stage, 2)
+		in.Succeeded = false
+		in.Output = "daemon crashed\nstack"
+		p := Next(in)
+		if p.Stage != StageB2Blocked || !p.Notify || p.BlockedReason == "" || p.NewDecision == nil {
+			t.Fatalf("%s: %+v", stage, p)
+		}
+	}
+}
+
+func TestResolveNextRoundGrowsBudgetOnlyWhenExhausted(t *testing.T) {
+	if next, budget := ResolveNextRound(4, 10); next != 5 || budget != 10 {
+		t.Fatalf("mid-run: %d/%d", next, budget)
+	}
+	if next, budget := ResolveNextRound(10, 10); next != 11 || budget != 11 {
+		t.Fatalf("exhausted: %d/%d", next, budget)
+	}
+}
+
+func TestResumeStage(t *testing.T) {
+	cases := []struct {
+		stage string
+		round int
+		role  string
+		fresh bool
+	}{
+		{StageCoding, 3, RoleCoder, false},
+		{StageReviewing, 3, RoleReviewer, false},
+		{StageReviewing, 9, RoleReviewer, true},
+		{StageB1Pending, 3, RoleLead, false},
+		{StageFullTesting, 3, RoleCoder, false},
+		{StageApproved, 3, RoleNone, false},
+	}
+	for _, tc := range cases {
+		role, fresh := ResumeStage(tc.stage, tc.round, 8)
+		if role != tc.role || fresh != tc.fresh {
+			t.Fatalf("%s/%d => %q,%v", tc.stage, tc.round, role, fresh)
+		}
+	}
+}

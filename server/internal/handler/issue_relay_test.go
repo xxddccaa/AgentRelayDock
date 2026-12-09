@@ -1,0 +1,971 @@
+package handler
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+
+	"github.com/multica-ai/multica/server/internal/issuerelay"
+	"github.com/multica-ai/multica/server/internal/testutil"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
+)
+
+// relayFixture is one issue with a coder, a reviewer, a lead and the relay
+// state the test drives through the real handlers.
+type relayFixture struct {
+	issueID             string
+	coderID, reviewerID string
+	leadID              string
+	runtimeID           string
+}
+
+func newRelayFixture(t *testing.T) relayFixture {
+	t.Helper()
+	runtimeID := dbfx.Runtime(t, "relay fixture runtime", testutil.Cols{"workspace_id": testWorkspaceID})
+	f := relayFixture{
+		issueID:    dbfx.Issue(t, "relay fixture issue", testutil.Cols{"status": "in_progress"}),
+		runtimeID:  runtimeID,
+		coderID:    dbfx.Agent(t, "relay fixture coder", runtimeID),
+		reviewerID: dbfx.Agent(t, "relay fixture reviewer", runtimeID),
+		leadID:     dbfx.Agent(t, "relay fixture lead", runtimeID),
+	}
+	t.Cleanup(func() {
+		dbfx.Exec(t, `DELETE FROM inbox_item WHERE issue_id = $1`, f.issueID)
+		dbfx.Exec(t, `DELETE FROM issue_relay_decision WHERE issue_id = $1`, f.issueID)
+		dbfx.Exec(t, `DELETE FROM issue_relay_run WHERE issue_id = $1`, f.issueID)
+		dbfx.Exec(t, `DELETE FROM agent_task_queue WHERE issue_id = $1`, f.issueID)
+		dbfx.Exec(t, `DELETE FROM issue WHERE id = $1`, f.issueID)
+	})
+	return f
+}
+
+// relayURLParam builds a request whose chi params are set, as the router would.
+func relayURLParam(method string, body any, params map[string]string) *http.Request {
+	req := newRequest(method, "/api/issues/x/relay", body)
+	rctx := chi.NewRouteContext()
+	for k, v := range params {
+		rctx.URLParams.Add(k, v)
+	}
+	return req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+}
+
+type relayCallResponse struct {
+	Run       RelayRunResponse        `json:"run"`
+	Decisions []RelayDecisionResponse `json:"decisions"`
+}
+
+func (f relayFixture) start(t *testing.T, withLead bool, fullTestCmd string) relayCallResponse {
+	t.Helper()
+	body := map[string]any{
+		"coder_agent_id":    f.coderID,
+		"reviewer_agent_id": f.reviewerID,
+		"focused_test_cmd":  "go test ./internal/issuerelay/...",
+		"full_test_cmd":     fullTestCmd,
+	}
+	if withLead {
+		body["lead_agent_id"] = f.leadID
+	}
+	w := httptest.NewRecorder()
+	testHandler.StartIssueRelay(w, relayURLParam("POST", body, map[string]string{"id": f.issueID}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("start relay: %d %s", w.Code, w.Body.String())
+	}
+	var out relayCallResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode start relay: %v", err)
+	}
+	return out
+}
+
+func (f relayFixture) run(t *testing.T) db.IssueRelayRun {
+	t.Helper()
+	run, err := testHandler.Queries.GetIssueRelayRunByIssue(context.Background(), parseUUID(f.issueID))
+	if err != nil {
+		t.Fatalf("load relay run: %v", err)
+	}
+	return run
+}
+
+func (f relayFixture) decisions(t *testing.T, runID string) []db.IssueRelayDecision {
+	t.Helper()
+	rows, err := testHandler.Queries.ListIssueRelayDecisionsByRun(context.Background(), parseUUID(runID))
+	if err != nil {
+		t.Fatalf("list decisions: %v", err)
+	}
+	return rows
+}
+
+func (f relayFixture) tasks(t *testing.T) []db.AgentTaskQueue {
+	t.Helper()
+	var ids []string
+	rows, err := testPool.Query(context.Background(),
+		`SELECT id::text FROM agent_task_queue WHERE issue_id = $1 ORDER BY created_at, id`, f.issueID)
+	if err != nil {
+		t.Fatalf("list task ids: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scan task id: %v", err)
+		}
+		ids = append(ids, id)
+	}
+	out := make([]db.AgentTaskQueue, 0, len(ids))
+	for _, id := range ids {
+		task, err := testHandler.Queries.GetAgentTask(context.Background(), parseUUID(id))
+		if err != nil {
+			t.Fatalf("load task %s: %v", id, err)
+		}
+		out = append(out, task)
+	}
+	return out
+}
+
+// latestTaskFor returns the newest task of one agent.
+func (f relayFixture) latestTaskFor(t *testing.T, agentID string) db.AgentTaskQueue {
+	t.Helper()
+	var found db.AgentTaskQueue
+	for _, task := range f.tasks(t) {
+		if uuidToString(task.AgentID) == agentID {
+			found = task
+		}
+	}
+	if !found.ID.Valid {
+		t.Fatalf("no task for agent %s", agentID)
+	}
+	return found
+}
+
+// taskCountFor counts every task ever queued for one agent on this issue.
+func (f relayFixture) taskCountFor(t *testing.T, agentID string) int {
+	t.Helper()
+	n := 0
+	for _, task := range f.tasks(t) {
+		if uuidToString(task.AgentID) == agentID {
+			n++
+		}
+	}
+	return n
+}
+
+func (f relayFixture) liveTasks(t *testing.T) int {
+	t.Helper()
+	n := 0
+	for _, task := range f.tasks(t) {
+		switch task.Status {
+		case "queued", "dispatched", "running", "waiting_local_directory":
+			n++
+		}
+	}
+	return n
+}
+
+// complete marks taskID running and delivers its successful terminal callback.
+func completeRelayTask(t *testing.T, taskID, output string) {
+	t.Helper()
+	markRelayTaskRunning(t, taskID)
+	if w := completeTaskViaHandler(t, taskID, output); w.Code != http.StatusOK {
+		t.Fatalf("complete task: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func failRelayTask(t *testing.T, taskID, errMsg string) {
+	t.Helper()
+	markRelayTaskRunning(t, taskID)
+	if w := failTaskViaHandler(t, taskID); w.Code != http.StatusOK {
+		t.Fatalf("fail task: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func markRelayTaskRunning(t *testing.T, taskID string) {
+	t.Helper()
+	dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'running', started_at = now() WHERE id = $1`, taskID)
+}
+
+// relayInboxCount counts the blocked-relay notices this issue produced.
+func (f relayFixture) relayInboxCount(t *testing.T) int {
+	t.Helper()
+	var n int
+	dbfx.QueryRow(t,
+		`SELECT count(*) FROM inbox_item WHERE issue_id = $1 AND type = 'relay_b2_blocked'`, f.issueID).Scan(&n)
+	return n
+}
+
+func (f relayFixture) resolve(t *testing.T, decisionID string, body map[string]any) *httptest.ResponseRecorder {
+	t.Helper()
+	w := httptest.NewRecorder()
+	testHandler.ResolveIssueRelayDecision(w, relayURLParam("POST", body,
+		map[string]string{"id": f.issueID, "decisionId": decisionID}))
+	return w
+}
+
+func TestIssueRelayStartDispatchesCodingAndRejectsASecondStart(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+
+	out := f.start(t, false, "")
+	if out.Run.Stage != issuerelay.StageCoding || out.Run.Round != 1 || out.Run.ActiveTaskID == nil {
+		t.Fatalf("run after start = %+v", out.Run)
+	}
+	coderTask := f.latestTaskFor(t, f.coderID)
+	if uuidToString(coderTask.ID) != *out.Run.ActiveTaskID {
+		t.Fatalf("active task %q is not the coder's task %q", *out.Run.ActiveTaskID, uuidToString(coderTask.ID))
+	}
+	if coderTask.ForceFreshSession {
+		t.Fatal("round 1 must resume the coder's session, not reset it")
+	}
+	if coderTask.HandoffNote.String == "" {
+		t.Fatal("the first round must carry its start note")
+	}
+
+	// The issue now belongs to the coder, which is what binds its tasks.
+	var assignee string
+	dbfx.QueryRow(t, `SELECT assignee_id::text FROM issue WHERE id = $1`, f.issueID).Scan(&assignee)
+	if assignee != f.coderID {
+		t.Fatalf("issue assignee = %s, want the coder %s", assignee, f.coderID)
+	}
+
+	w := httptest.NewRecorder()
+	testHandler.StartIssueRelay(w, relayURLParam("POST", map[string]any{
+		"coder_agent_id": f.coderID, "reviewer_agent_id": f.reviewerID,
+	}, map[string]string{"id": f.issueID}))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("second start: %d %s, want 409", w.Code, w.Body.String())
+	}
+
+	// Completing the coding run hands the same round to the reviewer.
+	completeRelayTask(t, uuidToString(coderTask.ID), "implemented")
+	run := f.run(t)
+	if run.Stage != issuerelay.StageReviewing || run.Round != 1 {
+		t.Fatalf("after coding: stage=%s round=%d", run.Stage, run.Round)
+	}
+	if reviewerTask := f.latestTaskFor(t, f.reviewerID); reviewerTask.ForceFreshSession {
+		t.Fatal("round 1 review must resume, not reset, the reviewer's session")
+	}
+
+	// A replayed callback is a 200 that changes nothing: same stage, one task.
+	before := f.liveTasks(t)
+	if w := completeTaskViaHandler(t, uuidToString(coderTask.ID), "implemented"); w.Code != http.StatusOK {
+		t.Fatalf("replayed complete: %d %s", w.Code, w.Body.String())
+	}
+	if after := f.liveTasks(t); after != before {
+		t.Fatalf("replayed callback changed the task set: %d -> %d", before, after)
+	}
+	if replayed := f.run(t); replayed.Stage != issuerelay.StageReviewing || replayed.Revision != run.Revision {
+		t.Fatalf("replayed callback advanced the run: %+v", replayed)
+	}
+}
+
+// round 9 of the 10-round budget is the clean-slate review: every earlier round
+// reuses the reviewer's session, round 9 does not.
+func TestIssueRelayReviewerSessionResetsOnlyAtRoundNine(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, false, "")
+
+	for round := 1; round <= 9; round++ {
+		run := f.run(t)
+		if run.Stage != issuerelay.StageCoding || int(run.Round) != round {
+			t.Fatalf("expected coding round %d, got %s round %d", round, run.Stage, run.Round)
+		}
+		completeRelayTask(t, uuidToString(run.ActiveTaskID), "round done")
+		review := f.latestTaskFor(t, f.reviewerID)
+		if got, want := review.ForceFreshSession, round == 9; got != want {
+			t.Fatalf("review of round %d: force_fresh_session=%v, want %v", round, got, want)
+		}
+		if round == 9 {
+			break
+		}
+		completeRelayTask(t, uuidToString(review.ID), "VERDICT: REVISE\n[A] tighten the loop")
+	}
+}
+
+func TestIssueRelayRoundLimitBlocksWithB2AndNotifies(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	started := f.start(t, false, "")
+	// Jump to the last round with its review in flight rather than replaying
+	// nine rounds; the transition under test depends only on this state. The
+	// starter coding task is settled first so only the seeded review is live.
+	dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'cancelled', completed_at = now() WHERE id = $1`, *started.Run.ActiveTaskID)
+	review := dbfx.Task(t, f.reviewerID, testutil.Cols{
+		"issue_id": f.issueID, "runtime_id": f.runtimeID, "status": "queued",
+	})
+	dbfx.Exec(t, `UPDATE issue_relay_run SET stage = 'reviewing', round = 10, active_task_id = $2 WHERE issue_id = $1`,
+		f.issueID, review)
+
+	completeRelayTask(t, review, "VERDICT: REVISE\n[A] still wrong")
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageB2Blocked {
+		t.Fatalf("stage = %s, want b2_blocked", run.Stage)
+	}
+	if run.BlockedReason.String != "Limit reached: 10 rounds completed" {
+		t.Fatalf("blocked_reason = %q", run.BlockedReason.String)
+	}
+	decisions := f.decisions(t, uuidToString(run.ID))
+	if len(decisions) != 1 || decisions[0].Category != issuerelay.DecisionB2 || decisions[0].Status != issuerelay.StatusPending {
+		t.Fatalf("decisions = %+v", decisions)
+	}
+	if decisions[0].Title != "Limit reached: 10 rounds completed" {
+		t.Fatalf("decision title = %q", decisions[0].Title)
+	}
+	if n := f.relayInboxCount(t); n != 1 {
+		t.Fatalf("relay_b2_blocked inbox items = %d, want 1", n)
+	}
+	if f.liveTasks(t) != 0 {
+		t.Fatalf("a blocked run must not leave a live task: %+v", f.tasks(t))
+	}
+}
+
+func TestIssueRelayB1LeadDecidesAndAHumanCanOverride(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, true, "")
+
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID),
+		"VERDICT: REVISE\n[B1] cache the lookup?\nOption A: in-memory map\nOption B: no cache\nRecommended: B")
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageB1Pending {
+		t.Fatalf("stage = %s, want b1_pending", run.Stage)
+	}
+	b1 := f.decisions(t, uuidToString(run.ID))
+	if len(b1) != 1 || b1[0].Category != issuerelay.DecisionB1 || b1[0].Status != issuerelay.StatusPending {
+		t.Fatalf("B1 decision = %+v", b1)
+	}
+	if opts := decodeRelayOptions(b1[0].OptionsJson); len(opts) != 2 || opts[1].ID != "B" || !opts[1].Recommended {
+		t.Fatalf("B1 options = %+v", opts)
+	}
+
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.leadID).ID),
+		"LEAD_DECISION: B\nRATIONALE: simplest option that meets the spec")
+
+	run = f.run(t)
+	if run.Stage != issuerelay.StageCoding || run.Round != 2 {
+		t.Fatalf("after the lead: stage=%s round=%d", run.Stage, run.Round)
+	}
+	settled := f.decisions(t, uuidToString(run.ID))
+	if settled[0].Status != issuerelay.StatusResolved || settled[0].DecisionSource.String != issuerelay.SourceLeadAgent || settled[0].ChosenOption.String != "B" {
+		t.Fatalf("lead decision row = %+v", settled[0])
+	}
+
+	// A person disagrees with the lead: the B1 is overridden and the coder
+	// starts another round with the human's choice.
+	w := f.resolve(t, uuidToString(settled[0].ID), map[string]any{
+		"chosen_option": "A", "resolution_note": "the map is bounded", "override": true,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("override: %d %s", w.Code, w.Body.String())
+	}
+	run = f.run(t)
+	if run.Stage != issuerelay.StageCoding || run.Round != 3 {
+		t.Fatalf("after override: stage=%s round=%d", run.Stage, run.Round)
+	}
+	overridden := f.decisions(t, uuidToString(run.ID))[0]
+	if overridden.Status != issuerelay.StatusOverridden || overridden.ChosenOption.String != "A" || overridden.DecisionSource.String != issuerelay.SourceHuman {
+		t.Fatalf("overridden decision = %+v", overridden)
+	}
+	note := f.latestTaskFor(t, f.coderID).HandoffNote.String
+	if !strings.Contains(note, "in-memory map") || !strings.Contains(note, "the map is bounded") {
+		t.Fatalf("coder handoff does not carry the human decision: %q", note)
+	}
+}
+
+// A B1 while no lead is configured escalates straight to a human, because
+// nobody else can make the call.
+func TestIssueRelayB1WithoutLeadBlocksOnAHuman(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, false, "")
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID), "VERDICT: REVISE\n[B1] pick a cache")
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageB2Blocked || f.relayInboxCount(t) != 1 {
+		t.Fatalf("run = %s inbox = %d", run.Stage, f.relayInboxCount(t))
+	}
+	if n := f.taskCountFor(t, f.leadID); n != 0 {
+		t.Fatalf("a B1 with no lead queued %d lead tasks", n)
+	}
+}
+
+func TestIssueRelayB2BlocksUntilAHumanDecides(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, false, "")
+
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID),
+		"VERDICT: BLOCKED\n[B2] add a column to issue\nOption A: new migration\nOption B: reuse metadata\nRecommended: A")
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageB2Blocked || run.ActiveTaskID.Valid {
+		t.Fatalf("run = %+v", run)
+	}
+	if f.relayInboxCount(t) != 1 {
+		t.Fatalf("inbox = %d, want one relay_b2_blocked item", f.relayInboxCount(t))
+	}
+	decision := f.decisions(t, uuidToString(run.ID))[0]
+	if decision.Category != issuerelay.DecisionB2 || decision.Status != issuerelay.StatusPending {
+		t.Fatalf("decision = %+v", decision)
+	}
+
+	w := f.resolve(t, uuidToString(decision.ID), map[string]any{
+		"chosen_option": "A", "resolution_note": "migration is approved",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("resolve B2: %d %s", w.Code, w.Body.String())
+	}
+	run = f.run(t)
+	if run.Stage != issuerelay.StageCoding || run.Round != 2 {
+		t.Fatalf("after B2: stage=%s round=%d", run.Stage, run.Round)
+	}
+	if run.BlockedReason.Valid {
+		t.Fatalf("blocked_reason must clear when the run moves on: %q", run.BlockedReason.String)
+	}
+	resolved := f.decisions(t, uuidToString(run.ID))[0]
+	if resolved.Status != issuerelay.StatusResolved || resolved.ChosenOption.String != "A" || resolved.ResolvedByActorType.String != "member" {
+		t.Fatalf("resolved decision = %+v", resolved)
+	}
+	if f.latestTaskFor(t, f.coderID).ID.Valid == false {
+		t.Fatal("the coder must get the next round")
+	}
+}
+
+// A B2 raised because the budget ran out must still let the run continue: the
+// person's decision raises the budget by exactly the round it starts.
+func TestIssueRelayResolvingAnExhaustedRunRaisesTheBudgetByOne(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	started := f.start(t, false, "")
+	// The starter coding task is done; a stale pending task would be refused by
+	// the issue+agent single-pending-task rule when the decision dispatches.
+	dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'cancelled', completed_at = now() WHERE id = $1`, *started.Run.ActiveTaskID)
+	review := dbfx.Task(t, f.reviewerID, testutil.Cols{
+		"issue_id": f.issueID, "runtime_id": f.runtimeID, "status": "queued",
+	})
+	dbfx.Exec(t, `UPDATE issue_relay_run SET stage = 'reviewing', round = 10, active_task_id = $2 WHERE issue_id = $1`,
+		f.issueID, review)
+	completeRelayTask(t, review, "VERDICT: REVISE\n[A] nope")
+
+	run := f.run(t)
+	decision := f.decisions(t, uuidToString(run.ID))[0]
+	if w := f.resolve(t, uuidToString(decision.ID), map[string]any{"chosen_option": "continue"}); w.Code != http.StatusOK {
+		t.Fatalf("resolve: %d %s", w.Code, w.Body.String())
+	}
+	run = f.run(t)
+	if run.Stage != issuerelay.StageCoding || run.Round != 11 || run.MaxTotalRounds != 11 {
+		t.Fatalf("after an exhausted-run decision: stage=%s round=%d budget=%d", run.Stage, run.Round, run.MaxTotalRounds)
+	}
+}
+
+func TestIssueRelayApprovalRunsFullTestAndLoopsOnFailure(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, false, "make check")
+
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID), "VERDICT: APPROVE")
+	run := f.run(t)
+	if run.Stage != issuerelay.StageFullTesting {
+		t.Fatalf("stage = %s, want full_testing", run.Stage)
+	}
+	fullTest := f.latestTaskFor(t, f.coderID)
+	if !strings.Contains(fullTest.HandoffNote.String, "make check") {
+		t.Fatalf("full-test handoff lacks the command: %q", fullTest.HandoffNote.String)
+	}
+
+	// A failure returns to the 8+2 loop with a fresh coding round.
+	completeRelayTask(t, uuidToString(fullTest.ID), "FULL_TEST: FAIL\nTestX failed after the fix")
+	run = f.run(t)
+	if run.Stage != issuerelay.StageCoding || run.Round != 2 {
+		t.Fatalf("after a failed full test: stage=%s round=%d", run.Stage, run.Round)
+	}
+
+	// The next approval passes and the run finishes.
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "fixed")
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID), "VERDICT: APPROVE")
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "FULL_TEST: PASS\nall green")
+	run = f.run(t)
+	if run.Stage != issuerelay.StageApproved || f.liveTasks(t) != 0 {
+		t.Fatalf("after PASS: stage=%s live tasks=%d", run.Stage, f.liveTasks(t))
+	}
+
+	// An approved run can be restarted from round 1.
+	out := f.start(t, false, "make check")
+	if out.Run.Stage != issuerelay.StageCoding || out.Run.Round != 1 {
+		t.Fatalf("restart: %+v", out.Run)
+	}
+}
+
+func TestIssueRelayFailsClosedWithoutAVerdict(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, false, "")
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID), "looks fine to me!")
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageB2Blocked {
+		t.Fatalf("unparseable review reached %s; it must never count as approval", run.Stage)
+	}
+}
+
+func TestIssueRelayPauseFreezesTheRunAndResumeRedispatches(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	started := f.start(t, false, "")
+	codingTask := *started.Run.ActiveTaskID
+
+	w := httptest.NewRecorder()
+	testHandler.PauseIssueRelay(w, relayURLParam("POST", nil, map[string]string{"id": f.issueID}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("pause: %d %s", w.Code, w.Body.String())
+	}
+	run := f.run(t)
+	if run.Stage != issuerelay.StagePaused || run.PausedFromStage.String != issuerelay.StageCoding {
+		t.Fatalf("paused run = %+v", run)
+	}
+
+	// The task that was already running finishes; a paused run ignores it.
+	completeRelayTask(t, codingTask, "implemented")
+	if after := f.run(t); after.Stage != issuerelay.StagePaused || after.Round != 1 {
+		t.Fatalf("a paused run must ignore a terminal task: %+v", after)
+	}
+
+	w = httptest.NewRecorder()
+	testHandler.ResumeIssueRelay(w, relayURLParam("POST", nil, map[string]string{"id": f.issueID}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("resume: %d %s", w.Code, w.Body.String())
+	}
+	run = f.run(t)
+	if run.Stage != issuerelay.StageCoding || run.PausedFromStage.Valid {
+		t.Fatalf("resumed run = %+v", run)
+	}
+	if run.ActiveTaskID.Valid == false || uuidToString(run.ActiveTaskID) == codingTask {
+		t.Fatalf("resume must dispatch a new task: active=%v old=%s", run.ActiveTaskID, codingTask)
+	}
+	if f.liveTasks(t) != 1 {
+		t.Fatalf("resume left %d live tasks, want exactly the redispatched one", f.liveTasks(t))
+	}
+
+	// Pausing again on a non-working stage is refused rather than guessed at.
+	w = httptest.NewRecorder()
+	testHandler.PauseIssueRelay(w, relayURLParam("POST", nil, map[string]string{"id": f.issueID}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("pause coding again: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestIssueRelayAStalledTaskIsOpenedForRepair(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	started := f.start(t, false, "")
+
+	// The run's task fails permanently: the relay surfaces it instead of
+	// silently dropping the round.
+	failRelayTask(t, *started.Run.ActiveTaskID, "agent crashed")
+	run := f.run(t)
+	if run.Stage != issuerelay.StageB2Blocked {
+		t.Fatalf("stage = %s, want b2_blocked", run.Stage)
+	}
+	if run.BlockedReason.String == "" || f.relayInboxCount(t) != 1 {
+		t.Fatalf("blocked_reason=%q inbox=%d", run.BlockedReason.String, f.relayInboxCount(t))
+	}
+}
+
+// Only a person may start, pause, resume or decide; an agent's machine
+// credential is refused before the handler runs.
+func TestIssueRelayControlRequiresAHumanActor(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+
+	called := false
+	guarded := RequireHumanActor(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called = true }))
+	req := newRequest("POST", "/api/issues/x/relay", map[string]any{})
+	req.Header.Set("X-Actor-Source", "task_token")
+	w := httptest.NewRecorder()
+	guarded.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden || called {
+		t.Fatalf("machine credential: %d called=%v, want 403", w.Code, called)
+	}
+
+	req = newRequest("POST", "/api/issues/x/relay", map[string]any{})
+	w = httptest.NewRecorder()
+	guarded.ServeHTTP(w, req)
+	if !called {
+		t.Fatal("a member actor must reach the handler")
+	}
+
+	// The route itself refuses the same credential.
+	started := f.start(t, false, "")
+	startReq := relayURLParam("POST", nil, map[string]string{"id": f.issueID})
+	startReq.Header.Set("X-Actor-Source", "task_token")
+	w = httptest.NewRecorder()
+	RequireHumanActor(http.HandlerFunc(testHandler.PauseIssueRelay)).ServeHTTP(w, startReq)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("pause as an agent: %d %s", w.Code, w.Body.String())
+	}
+	if f.run(t).Stage != issuerelay.StageCoding || !f.run(t).ActiveTaskID.Valid {
+		t.Fatal("a refused pause must not touch the run")
+	}
+	_ = started
+}
+
+func TestIssueRelayStartRejectsTheSameCoderAndReviewer(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+
+	cases := []struct {
+		name     string
+		coder    string
+		reviewer string
+		lead     string
+		wantMsg  string
+	}{
+		{"identical", f.coderID, f.coderID, "", "coder and reviewer must be different agents"},
+		{"case variation", f.coderID, strings.ToUpper(f.coderID), "", "coder and reviewer must be different agents"},
+		{"whitespace variation", f.coderID, " " + f.coderID + " ", "", ""},
+		{"lead is the coder", f.coderID, f.reviewerID, f.coderID, "lead_agent_id must differ from coder_agent_id"},
+		{"lead is the reviewer", f.coderID, f.reviewerID, f.reviewerID, "lead_agent_id must differ from reviewer_agent_id"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := map[string]any{
+				"coder_agent_id":    tc.coder,
+				"reviewer_agent_id": tc.reviewer,
+			}
+			if tc.lead != "" {
+				body["lead_agent_id"] = tc.lead
+			}
+			w := httptest.NewRecorder()
+			testHandler.StartIssueRelay(w, relayURLParam("POST", body, map[string]string{"id": f.issueID}))
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("start: %d %s, want 400", w.Code, w.Body.String())
+			}
+			if tc.wantMsg != "" && !strings.Contains(w.Body.String(), tc.wantMsg) {
+				t.Fatalf("body = %s, want %q", w.Body.String(), tc.wantMsg)
+			}
+		})
+	}
+
+	if run, found, _ := testHandler.loadIssueRelayRun(context.Background(), parseUUID(f.issueID)); found {
+		t.Fatalf("a refused start created a run: %+v", run)
+	}
+}
+
+// A human owner stays assigned: the relay dispatches to its own coder, but
+// replacing the member would stop the blocked notice from reaching them. The
+// assignee is deliberately not the member who starts the relay, so the notice
+// can only come from the preserved assignment.
+func TestIssueRelayStartPreservesAMemberAssigneeAndNotifiesThem(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	assigneeID := dbfx.User(t, "Relay Assignee", "relay-assignee-"+uuid.NewString()[:8]+"@example.test")
+	dbfx.Member(t, testWorkspaceID, assigneeID, "member")
+	dbfx.Exec(t, `UPDATE issue SET assignee_type = 'member', assignee_id = $2 WHERE id = $1`, f.issueID, assigneeID)
+
+	started := f.start(t, false, "")
+	var assigneeType, assignee string
+	dbfx.QueryRow(t, `SELECT assignee_type, assignee_id::text FROM issue WHERE id = $1`, f.issueID).Scan(&assigneeType, &assignee)
+	if assigneeType != "member" || assignee != assigneeID {
+		t.Fatalf("assignee = %s/%s, want the member %s", assigneeType, assignee, assigneeID)
+	}
+
+	completeRelayTask(t, *started.Run.ActiveTaskID, "implemented")
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID),
+		"VERDICT: BLOCKED\n[B2] change the contract\nOption A: keep\nOption B: change\nRecommended: A")
+
+	if run := f.run(t); run.Stage != issuerelay.StageB2Blocked {
+		t.Fatalf("stage = %s, want b2_blocked", run.Stage)
+	}
+	var notified int
+	dbfx.QueryRow(t,
+		`SELECT count(*) FROM inbox_item WHERE issue_id = $1 AND type = 'relay_b2_blocked' AND recipient_id = $2`,
+		f.issueID, assigneeID).Scan(&notified)
+	if notified != 1 {
+		t.Fatalf("member assignee received %d relay_b2_blocked notices, want 1", notified)
+	}
+}
+
+func TestIssueRelayResumeRefusesWhileAB2IsPending(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	started := f.start(t, false, "")
+	failRelayTask(t, *started.Run.ActiveTaskID, "agent crashed")
+	if run := f.run(t); run.Stage != issuerelay.StageB2Blocked {
+		t.Fatalf("stage = %s, want b2_blocked", run.Stage)
+	}
+
+	w := httptest.NewRecorder()
+	testHandler.ResumeIssueRelay(w, relayURLParam("POST", nil, map[string]string{"id": f.issueID}))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("resume with a pending B2: %d %s, want 409", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "resolve the pending B2 decision to resume") {
+		t.Fatalf("body = %s", w.Body.String())
+	}
+	if run := f.run(t); run.Stage != issuerelay.StageB2Blocked {
+		t.Fatalf("a refused resume changed the stage to %s", run.Stage)
+	}
+}
+
+func TestIssueRelayResumeOpensABlockedRunWithoutAPendingDecision(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	started := f.start(t, false, "")
+	failRelayTask(t, *started.Run.ActiveTaskID, "agent crashed")
+	blocked := f.run(t)
+	if blocked.Stage != issuerelay.StageB2Blocked {
+		t.Fatalf("stage = %s, want b2_blocked", blocked.Stage)
+	}
+	// An external actor settled the red line without advancing the run; resume
+	// is then the way to put the coder back to work.
+	dbfx.Exec(t, `UPDATE issue_relay_decision SET status = 'resolved', resolved_at = now()
+		WHERE relay_run_id = $1 AND status = 'pending'`, blocked.ID)
+
+	w := httptest.NewRecorder()
+	testHandler.ResumeIssueRelay(w, relayURLParam("POST", nil, map[string]string{"id": f.issueID}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("resume: %d %s", w.Code, w.Body.String())
+	}
+	run := f.run(t)
+	if run.Stage != issuerelay.StageCoding {
+		t.Fatalf("resumed stage = %s, want coding", run.Stage)
+	}
+	if run.BlockedReason.Valid {
+		t.Fatalf("resume kept blocked_reason %q", run.BlockedReason.String)
+	}
+	if !run.ActiveTaskID.Valid || f.liveTasks(t) != 1 {
+		t.Fatalf("resume did not dispatch exactly one live task: %+v", f.tasks(t))
+	}
+}
+
+func TestIssueRelayResumeOpensAFailedRun(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	started := f.start(t, false, "")
+	dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'cancelled', completed_at = now() WHERE id = $1`, *started.Run.ActiveTaskID)
+	dbfx.Exec(t, `UPDATE issue_relay_run SET stage = 'failed', active_task_id = NULL, blocked_reason = 'agent crashed' WHERE issue_id = $1`, f.issueID)
+
+	w := httptest.NewRecorder()
+	testHandler.ResumeIssueRelay(w, relayURLParam("POST", nil, map[string]string{"id": f.issueID}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("resume: %d %s", w.Code, w.Body.String())
+	}
+	run := f.run(t)
+	if run.Stage != issuerelay.StageCoding || run.BlockedReason.Valid {
+		t.Fatalf("resumed run = %+v", run)
+	}
+	if !run.ActiveTaskID.Valid || f.liveTasks(t) != 1 {
+		t.Fatalf("resume did not dispatch exactly one live task: %+v", f.tasks(t))
+	}
+}
+
+// failRelayTask leaves the failed stage's pending decision for a person. The
+// tests below settle it out of band so resume can reopen the work stage.
+func settlePendingRelayDecisions(t *testing.T, runID any) {
+	t.Helper()
+	dbfx.Exec(t, `UPDATE issue_relay_decision SET status = 'resolved', resolved_at = now()
+		WHERE relay_run_id = $1 AND status = 'pending'`, runID)
+}
+
+func resumeRelay(t *testing.T, issueID string) *httptest.ResponseRecorder {
+	t.Helper()
+	w := httptest.NewRecorder()
+	testHandler.ResumeIssueRelay(w, relayURLParam("POST", nil, map[string]string{"id": issueID}))
+	return w
+}
+
+// A full-test failure blocks the run, but reopening it must dispatch the
+// full-test note again: dispatching a coding note would silently drop the
+// acceptance run the reviewer asked for.
+func TestIssueRelayResumeAfterFullTestFailureKeepsFullTestNote(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, false, "make check")
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID), "VERDICT: APPROVE")
+
+	fullTest := f.latestTaskFor(t, f.coderID)
+	if !strings.Contains(fullTest.HandoffNote.String, "FULL_TEST") {
+		t.Fatalf("full-test handoff = %q", fullTest.HandoffNote.String)
+	}
+	failRelayTask(t, uuidToString(fullTest.ID), "full test crashed")
+	blocked := f.run(t)
+	if blocked.Stage != issuerelay.StageB2Blocked {
+		t.Fatalf("stage = %s, want b2_blocked", blocked.Stage)
+	}
+	settlePendingRelayDecisions(t, blocked.ID)
+
+	w := resumeRelay(t, f.issueID)
+	if w.Code != http.StatusOK {
+		t.Fatalf("resume: %d %s", w.Code, w.Body.String())
+	}
+	run := f.run(t)
+	if run.Stage != issuerelay.StageFullTesting {
+		t.Fatalf("resumed stage = %s, want full_testing", run.Stage)
+	}
+	resumed := f.latestTaskFor(t, f.coderID)
+	if uuidToString(resumed.ID) == uuidToString(fullTest.ID) {
+		t.Fatal("resume must dispatch a new task, not reuse the failed one")
+	}
+	note := resumed.HandoffNote.String
+	if !strings.Contains(note, "Full test") || !strings.Contains(note, "make check") {
+		t.Fatalf("resumed full-test handoff = %q", note)
+	}
+	if strings.Contains(note, "— Coding") {
+		t.Fatalf("resumed full testing with a coding note: %q", note)
+	}
+}
+
+// A lead failure blocks the run; reopening must ask the lead the same B1
+// question, not hand the coder a coding round.
+func TestIssueRelayResumeAfterLeadFailureKeepsLeadNote(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, true, "")
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID),
+		"VERDICT: REVISE\n[B1] cache the lookup?\nOption A: in-memory map\nOption B: no cache\nRecommended: B")
+
+	leadTask := f.latestTaskFor(t, f.leadID)
+	failRelayTask(t, uuidToString(leadTask.ID), "lead agent crashed")
+	blocked := f.run(t)
+	if blocked.Stage != issuerelay.StageB2Blocked {
+		t.Fatalf("stage = %s, want b2_blocked", blocked.Stage)
+	}
+	settlePendingRelayDecisions(t, blocked.ID)
+
+	w := resumeRelay(t, f.issueID)
+	if w.Code != http.StatusOK {
+		t.Fatalf("resume: %d %s", w.Code, w.Body.String())
+	}
+	run := f.run(t)
+	if run.Stage != issuerelay.StageB1Pending {
+		t.Fatalf("resumed stage = %s, want b1_pending", run.Stage)
+	}
+	if n := f.taskCountFor(t, f.leadID); n != 2 {
+		t.Fatalf("lead tasks = %d, want the original and the resumed one", n)
+	}
+	note := f.latestTaskFor(t, f.leadID).HandoffNote.String
+	if !strings.Contains(note, "B1 decision") || !strings.Contains(note, "LEAD_DECISION") {
+		t.Fatalf("resumed lead handoff = %q", note)
+	}
+	if strings.Contains(note, "— Coding") {
+		t.Fatalf("resumed b1_pending with a coding note: %q", note)
+	}
+}
+
+// A transition can commit while binding its task fails, leaving a working
+// stage with no active task. That run must offer Resume and redispatch its own
+// stage instead of requiring Pause first.
+func TestIssueRelayResumeRedispatchesAWorkingStageWithNoTask(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, false, "make check")
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID), "VERDICT: APPROVE")
+
+	fullTest := f.latestTaskFor(t, f.coderID)
+	dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'cancelled', completed_at = now() WHERE id = $1`, fullTest.ID)
+	dbfx.Exec(t, `UPDATE issue_relay_run SET active_task_id = NULL WHERE issue_id = $1`, f.issueID)
+
+	w := httptest.NewRecorder()
+	testHandler.GetIssueRelay(w, relayURLParam("GET", nil, map[string]string{"id": f.issueID}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("get relay: %d %s", w.Code, w.Body.String())
+	}
+	var view relayCallResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil {
+		t.Fatalf("decode relay: %v", err)
+	}
+	if !view.Run.CanResume {
+		t.Fatalf("a working stage without a task must be resumable: %+v", view.Run)
+	}
+
+	w = resumeRelay(t, f.issueID)
+	if w.Code != http.StatusOK {
+		t.Fatalf("resume: %d %s", w.Code, w.Body.String())
+	}
+	run := f.run(t)
+	if run.Stage != issuerelay.StageFullTesting || !run.ActiveTaskID.Valid {
+		t.Fatalf("resumed run = %+v", run)
+	}
+	if note := f.latestTaskFor(t, f.coderID).HandoffNote.String; !strings.Contains(note, "Full test") {
+		t.Fatalf("resumed full-test handoff = %q", note)
+	}
+}
+
+func TestIssueRelayIsRemovedWithItsIssue(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, false, "")
+	run := f.run(t)
+	dbfx.Exec(t, `INSERT INTO issue_relay_decision (id, relay_run_id, workspace_id, issue_id, round, category, title) VALUES (gen_random_uuid(), $1, $2, $3, 1, 'b2', 'cleanup probe')`,
+		run.ID, run.WorkspaceID, run.IssueID)
+
+	w := httptest.NewRecorder()
+	testHandler.DeleteIssue(w, relayURLParam("DELETE", nil, map[string]string{"id": f.issueID}))
+	if w.Code != http.StatusOK && w.Code != http.StatusNoContent {
+		t.Fatalf("delete issue: %d %s", w.Code, w.Body.String())
+	}
+	for _, table := range []string{"issue_relay_run", "issue_relay_decision"} {
+		var n int
+		dbfx.QueryRow(t, `SELECT count(*) FROM `+table+` WHERE issue_id = $1`, f.issueID).Scan(&n)
+		if n != 0 {
+			t.Fatalf("%s still has %d rows after the issue was deleted", table, n)
+		}
+	}
+}

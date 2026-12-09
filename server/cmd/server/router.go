@@ -2451,6 +2451,13 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Post("/pull-requests", h.LinkIssuePullRequest)
 					r.Delete("/pull-requests/{prId}", h.UnlinkIssuePullRequest)
 					r.Put("/pr-auto-complete", h.SetIssuePRAutoComplete)
+					// 8+2 relay control: a person starts, pauses, resumes and
+					// decides; every read stays a plain member read.
+					r.Get("/relay", h.GetIssueRelay)
+					r.With(handler.RequireHumanActor).Post("/relay", h.StartIssueRelay)
+					r.With(handler.RequireHumanActor).Post("/relay/pause", h.PauseIssueRelay)
+					r.With(handler.RequireHumanActor).Post("/relay/resume", h.ResumeIssueRelay)
+					r.With(handler.RequireHumanActor).Post("/relay/decisions/{decisionId}/resolve", h.ResolveIssueRelayDecision)
 				})
 			})
 

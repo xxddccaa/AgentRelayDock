@@ -10,6 +10,9 @@ const (
 	EventIssueAttachmentsChanged = "issue_attachments:changed"
 	// Personal: one member's unread mark on an issue changed (MUL-8438).
 	EventIssueUnreadChanged = "issue_unread:changed"
+	// An issue's 8+2 relay run or one of its decisions changed. Payload carries
+	// ids and the stage only; clients refetch the relay.
+	EventIssueRelayUpdated = "issue_relay:updated"
 
 	// Comment events
 	EventCommentCreated       = "comment:created"

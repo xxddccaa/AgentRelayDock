@@ -1,0 +1,1212 @@
+package handler
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/multica-ai/multica/server/internal/inbox"
+	"github.com/multica-ai/multica/server/internal/issuerelay"
+	"github.com/multica-ai/multica/server/internal/service"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/dbid"
+	"github.com/multica-ai/multica/server/pkg/protocol"
+)
+
+// relayInboxType is the notification a blocked relay sends the people who can
+// unblock it.
+const relayInboxType = "relay_b2_blocked"
+
+// errRelayRunMoved reports that the run changed between computing a transition
+// and acting on it.
+var errRelayRunMoved = errors.New("relay run changed while dispatching")
+
+// RelayRunResponse is the relay view clients render.
+type RelayRunResponse struct {
+	ID                string                  `json:"id"`
+	IssueID           string                  `json:"issue_id"`
+	CoderAgentID      string                  `json:"coder_agent_id"`
+	ReviewerAgentID   string                  `json:"reviewer_agent_id"`
+	LeadAgentID       *string                 `json:"lead_agent_id"`
+	Stage             string                  `json:"stage"`
+	Round             int32                   `json:"round"`
+	MaxContextRounds  int32                   `json:"max_context_rounds"`
+	MaxTotalRounds    int32                   `json:"max_total_rounds"`
+	FocusedTestCmd    *string                 `json:"focused_test_cmd"`
+	FullTestCmd       *string                 `json:"full_test_cmd"`
+	ActiveTaskID      *string                 `json:"active_task_id"`
+	PendingHandoff    *string                 `json:"pending_handoff_note"`
+	LastSummary       *string                 `json:"last_summary"`
+	BlockedReason     *string                 `json:"blocked_reason"`
+	PausedFromStage   *string                 `json:"paused_from_stage"`
+	Revision          int32                   `json:"revision"`
+	CreatedByUserID   string                  `json:"created_by_user_id"`
+	CreatedAt         string                  `json:"created_at"`
+	UpdatedAt         string                  `json:"updated_at"`
+	ForceFreshSession bool                    `json:"force_fresh_session"`
+	CanResume         bool                    `json:"can_resume"`
+	Decisions         []RelayDecisionResponse `json:"-"`
+}
+
+// RelayDecisionResponse is one B1/B2 record.
+type RelayDecisionResponse struct {
+	ID                  string          `json:"id"`
+	RelayRunID          string          `json:"relay_run_id"`
+	Round               int32           `json:"round"`
+	Category            string          `json:"category"`
+	Title               string          `json:"title"`
+	ContextSummary      string          `json:"context_summary"`
+	Options             json.RawMessage `json:"options"`
+	Status              string          `json:"status"`
+	DecisionSource      *string         `json:"decision_source"`
+	ChosenOption        *string         `json:"chosen_option"`
+	ResolutionNote      *string         `json:"resolution_note"`
+	ResolvedByActorType *string         `json:"resolved_by_actor_type"`
+	ResolvedByActorID   *string         `json:"resolved_by_actor_id"`
+	CreatedAt           string          `json:"created_at"`
+	ResolvedAt          *string         `json:"resolved_at"`
+}
+
+func relayRunResponse(run db.IssueRelayRun, decisions []db.IssueRelayDecision) RelayRunResponse {
+	out := RelayRunResponse{
+		ID:                uuidToString(run.ID),
+		IssueID:           uuidToString(run.IssueID),
+		CoderAgentID:      uuidToString(run.CoderAgentID),
+		ReviewerAgentID:   uuidToString(run.ReviewerAgentID),
+		LeadAgentID:       uuidToPtr(run.LeadAgentID),
+		Stage:             run.Stage,
+		Round:             run.Round,
+		MaxContextRounds:  run.MaxContextRounds,
+		MaxTotalRounds:    run.MaxTotalRounds,
+		FocusedTestCmd:    textToPtr(run.FocusedTestCmd),
+		FullTestCmd:       textToPtr(run.FullTestCmd),
+		ActiveTaskID:      uuidToPtr(run.ActiveTaskID),
+		PendingHandoff:    textToPtr(run.PendingHandoffNote),
+		LastSummary:       textToPtr(run.LastSummary),
+		BlockedReason:     textToPtr(run.BlockedReason),
+		PausedFromStage:   textToPtr(run.PausedFromStage),
+		Revision:          run.Revision,
+		CreatedByUserID:   uuidToString(run.CreatedByUserID),
+		CreatedAt:         timestampToString(run.CreatedAt),
+		UpdatedAt:         timestampToString(run.UpdatedAt),
+		ForceFreshSession: run.Stage == issuerelay.StageReviewing && issuerelay.FreshForReview(int(run.Round), int(run.MaxContextRounds)),
+		CanResume:         relayCanResume(run),
+		Decisions:         make([]RelayDecisionResponse, 0, len(decisions)),
+	}
+	for _, d := range decisions {
+		out.Decisions = append(out.Decisions, RelayDecisionResponse{
+			ID:                  uuidToString(d.ID),
+			RelayRunID:          uuidToString(d.RelayRunID),
+			Round:               d.Round,
+			Category:            d.Category,
+			Title:               d.Title,
+			ContextSummary:      d.ContextSummary,
+			Options:             json.RawMessage(d.OptionsJson),
+			Status:              d.Status,
+			DecisionSource:      textToPtr(d.DecisionSource),
+			ChosenOption:        textToPtr(d.ChosenOption),
+			ResolutionNote:      textToPtr(d.ResolutionNote),
+			ResolvedByActorType: textToPtr(d.ResolvedByActorType),
+			ResolvedByActorID:   uuidToPtr(d.ResolvedByActorID),
+			CreatedAt:           timestampToString(d.CreatedAt),
+			ResolvedAt:          timestampToPtr(d.ResolvedAt),
+		})
+	}
+	return out
+}
+
+// relayCanResume reports whether Resume has work to do: a paused, blocked or
+// failed run, or a working stage left without a task after a dispatch failed
+// between committing the transition and binding the new task.
+func relayCanResume(run db.IssueRelayRun) bool {
+	switch run.Stage {
+	case issuerelay.StagePaused, issuerelay.StageB2Blocked, issuerelay.StageFailed:
+		return true
+	}
+	return relayStageWorking(run.Stage) && !run.ActiveTaskID.Valid
+}
+
+// relayStageWorking reports whether the stage has an agent that can be
+// dispatched to work it.
+func relayStageWorking(stage string) bool {
+	switch stage {
+	case issuerelay.StageCoding, issuerelay.StageReviewing, issuerelay.StageB1Pending, issuerelay.StageFullTesting:
+		return true
+	}
+	return false
+}
+
+// respondRelay writes the run and its decisions as {run, decisions}.
+func (h *Handler) respondRelay(ctx context.Context, w http.ResponseWriter, status int, run db.IssueRelayRun) {
+	decisions, err := h.Queries.ListIssueRelayDecisionsByRun(ctx, run.ID)
+	if err != nil {
+		slog.Warn("list issue relay decisions failed", "relay_run_id", uuidToString(run.ID), "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
+	resp := relayRunResponse(run, decisions)
+	writeJSON(w, status, map[string]any{"run": resp, "decisions": resp.Decisions})
+}
+
+// loadIssueRelayRun reads the run for issueID. ok is false with no error when
+// the issue has never started a relay.
+func (h *Handler) loadIssueRelayRun(ctx context.Context, issueID pgtype.UUID) (db.IssueRelayRun, bool, error) {
+	run, err := h.Queries.GetIssueRelayRunByIssue(ctx, issueID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return db.IssueRelayRun{}, false, nil
+	}
+	if err != nil {
+		return db.IssueRelayRun{}, false, err
+	}
+	return run, true, nil
+}
+
+// GetIssueRelay returns the issue's relay, or nulls before one starts.
+func (h *Handler) GetIssueRelay(w http.ResponseWriter, r *http.Request) {
+	issue, ok := h.loadIssueForUser(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	run, found, err := h.loadIssueRelayRun(r.Context(), issue.ID)
+	if err != nil {
+		slog.Warn("get issue relay failed", "issue_id", uuidToString(issue.ID), "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
+	if !found {
+		writeJSON(w, http.StatusOK, map[string]any{"run": nil, "decisions": []RelayDecisionResponse{}})
+		return
+	}
+	h.respondRelay(r.Context(), w, http.StatusOK, run)
+}
+
+// StartIssueRelayRequest configures and starts the 8+2 relay on an issue.
+type StartIssueRelayRequest struct {
+	CoderAgentID    string `json:"coder_agent_id"`
+	ReviewerAgentID string `json:"reviewer_agent_id"`
+	LeadAgentID     string `json:"lead_agent_id"`
+	FocusedTestCmd  string `json:"focused_test_cmd"`
+	FullTestCmd     string `json:"full_test_cmd"`
+}
+
+// StartIssueRelay starts, restarts, or reconfigures the issue's relay and
+// dispatches its first coding round.
+func (h *Handler) StartIssueRelay(w http.ResponseWriter, r *http.Request) {
+	issue, ok := h.loadIssueForUser(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	var req StartIssueRelayRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if strings.TrimSpace(req.CoderAgentID) == "" || strings.TrimSpace(req.ReviewerAgentID) == "" {
+		writeError(w, http.StatusBadRequest, "coder_agent_id and reviewer_agent_id are required")
+		return
+	}
+	agents, ok := h.validateRelayAgents(w, r, issue.WorkspaceID, req)
+	if !ok {
+		return
+	}
+	// Compare the resolved agents, not the raw strings: the same UUID can arrive
+	// in a different case or spelling and must still be refused.
+	if sameUUID(agents["coder"].ID, agents["reviewer"].ID) {
+		writeError(w, http.StatusBadRequest, "coder and reviewer must be different agents")
+		return
+	}
+	if lead, ok := agents["lead"]; ok {
+		if sameUUID(lead.ID, agents["coder"].ID) {
+			writeError(w, http.StatusBadRequest, "lead_agent_id must differ from coder_agent_id")
+			return
+		}
+		if sameUUID(lead.ID, agents["reviewer"].ID) {
+			writeError(w, http.StatusBadRequest, "lead_agent_id must differ from reviewer_agent_id")
+			return
+		}
+	}
+	userID, _ := requireUserID(w, r)
+	actorUserID := parseUUID(userID)
+
+	// A run that is still working a stage keeps its task; restarting it would
+	// orphan that task, so a person pauses it first.
+	existing, found, err := h.loadIssueRelayRun(r.Context(), issue.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
+	if found && !relayStageRestartable(existing.Stage) {
+		writeError(w, http.StatusConflict, "the relay is already running; pause it before restarting")
+		return
+	}
+	if found && existing.ActiveTaskID.Valid && h.relayTaskLive(r.Context(), existing.ActiveTaskID) {
+		writeError(w, http.StatusConflict, "the relay's run is still active; pause it before restarting")
+		return
+	}
+
+	tx, err := h.TxStarter.Begin(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to start relay")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	qtx := h.Queries.WithTx(tx)
+
+	assignedIssue, err := qtx.SetIssueRelayIssueAgentAssignee(r.Context(), db.SetIssueRelayIssueAgentAssigneeParams{
+		ID: issue.ID, WorkspaceID: issue.WorkspaceID, AssigneeID: agents["coder"].ID,
+	})
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		// A member owns the issue: keep that assignee. The relay still has its
+		// own coder, but replacing a person would stop blocked notices from
+		// reaching them.
+	case err != nil:
+		slog.Warn("start issue relay: bind assignee failed", "issue_id", uuidToString(issue.ID), "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to start relay")
+		return
+	default:
+		issue = assignedIssue
+	}
+	note := issuerelay.StartNote(issuerelay.DefaultMaxTotalRounds, req.FocusedTestCmd)
+	run, err := qtx.UpsertStartIssueRelayRun(r.Context(), db.UpsertStartIssueRelayRunParams{
+		ID:                 dbid.NewV7(),
+		WorkspaceID:        issue.WorkspaceID,
+		IssueID:            issue.ID,
+		CoderAgentID:       agents["coder"].ID,
+		ReviewerAgentID:    agents["reviewer"].ID,
+		LeadAgentID:        agentIDOrInvalid(agents["lead"]),
+		FocusedTestCmd:     textOrNull(req.FocusedTestCmd),
+		FullTestCmd:        textOrNull(req.FullTestCmd),
+		PendingHandoffNote: textOrNull(note),
+		CreatedByUserID:    actorUserID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusConflict, "the relay is already running; pause it before restarting")
+		return
+	}
+	if err != nil {
+		slog.Warn("start issue relay: upsert failed", "issue_id", uuidToString(issue.ID), "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to start relay")
+		return
+	}
+	if err := qtx.ResolvePendingIssueRelayDecisionsByRun(r.Context(), db.ResolvePendingIssueRelayDecisionsByRunParams{
+		RelayRunID:          run.ID,
+		ResolutionNote:      "Relay restarted",
+		ResolvedByActorType: textOrNull("member"),
+		ResolvedByActorID:   actorUserID,
+	}); err != nil {
+		slog.Warn("start issue relay: settle decisions failed", "relay_run_id", uuidToString(run.ID), "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to start relay")
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to start relay")
+		return
+	}
+
+	run, err = h.dispatchRelayStage(r.Context(), issue, run, issuerelay.RoleCoder, false, note, actorUserID)
+	if err != nil {
+		h.writeRelayDispatchError(w, r, issue, run, err)
+		return
+	}
+	h.publishRelayUpdated(r.Context(), issue, run)
+	h.respondRelay(r.Context(), w, http.StatusOK, run)
+}
+
+// PauseIssueRelay pauses a working relay, remembering the stage to restore.
+func (h *Handler) PauseIssueRelay(w http.ResponseWriter, r *http.Request) {
+	issue, ok := h.loadIssueForUser(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	run, found, err := h.loadIssueRelayRun(r.Context(), issue.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "relay not started")
+		return
+	}
+	paused, err := h.Queries.PauseIssueRelayRun(r.Context(), db.PauseIssueRelayRunParams{ID: run.ID, Revision: run.Revision})
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusConflict, "the relay is not in a pausable stage; reload and retry")
+		return
+	}
+	if err != nil {
+		slog.Warn("pause issue relay failed", "relay_run_id", uuidToString(run.ID), "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to pause relay")
+		return
+	}
+	// The task already running keeps running. Its terminal callback finds the
+	// run paused and changes nothing, so resuming re-dispatches the stage.
+	h.publishRelayUpdated(r.Context(), issue, paused)
+	h.respondRelay(r.Context(), w, http.StatusOK, paused)
+}
+
+// ResumeIssueRelay restores a paused run, or reopens a blocked or failed one,
+// and dispatches its work stage again when no live task covers it.
+func (h *Handler) ResumeIssueRelay(w http.ResponseWriter, r *http.Request) {
+	issue, ok := h.loadIssueForUser(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	run, found, err := h.loadIssueRelayRun(r.Context(), issue.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "relay not started")
+		return
+	}
+	userID, _ := requireUserID(w, r)
+	actorUserID := parseUUID(userID)
+
+	switch run.Stage {
+	case issuerelay.StagePaused:
+		h.resumePausedRelay(w, r, issue, run, actorUserID)
+	case issuerelay.StageB2Blocked:
+		// A pending red line is a question only a person can answer; resuming
+		// around it would leave the run guessing. The decision endpoint is the
+		// way forward while one exists.
+		if _, err := h.Queries.GetLatestPendingIssueRelayDecision(r.Context(), run.ID); err == nil {
+			writeError(w, http.StatusConflict, "resolve the pending B2 decision to resume")
+			return
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			slog.Warn("resume issue relay: load pending decision failed", "relay_run_id", uuidToString(run.ID), "error", err)
+			writeError(w, http.StatusInternalServerError, "failed to resume relay")
+			return
+		}
+		h.reopenRelayStage(w, r, issue, run, actorUserID)
+	case issuerelay.StageFailed:
+		h.reopenRelayStage(w, r, issue, run, actorUserID)
+	default:
+		if !relayStageWorking(run.Stage) || run.ActiveTaskID.Valid {
+			writeError(w, http.StatusConflict, "the relay is not paused or blocked")
+			return
+		}
+		// The transition committed but binding its task did not, so no terminal
+		// callback will move the run. Dispatch the same stage again with the
+		// note it should have carried.
+		role, fresh := issuerelay.ResumeStage(run.Stage, int(run.Round), int(run.MaxContextRounds))
+		if role == issuerelay.RoleNone {
+			writeError(w, http.StatusConflict, "the relay is not paused or blocked")
+			return
+		}
+		dispatched, dispatchErr := h.dispatchRelayStage(r.Context(), issue, run, role, fresh, h.relayStageResumeNote(r.Context(), run, role), actorUserID)
+		if dispatchErr != nil && !errors.Is(dispatchErr, errRelayRunMoved) {
+			h.writeRelayDispatchError(w, r, issue, dispatched, dispatchErr)
+			return
+		}
+		h.publishRelayUpdated(r.Context(), issue, dispatched)
+		h.respondRelay(r.Context(), w, http.StatusOK, dispatched)
+	}
+}
+
+// resumePausedRelay restores the stage recorded before the pause.
+func (h *Handler) resumePausedRelay(w http.ResponseWriter, r *http.Request, issue db.Issue, run db.IssueRelayRun, actorUserID pgtype.UUID) {
+	clearActive := run.ActiveTaskID.Valid && !h.relayTaskLive(r.Context(), run.ActiveTaskID)
+	resumed, err := h.Queries.ResumeIssueRelayRun(r.Context(), db.ResumeIssueRelayRunParams{
+		ID: run.ID, Revision: run.Revision, ClearActive: clearActive,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusConflict, "the relay changed while resuming; reload and retry")
+		return
+	}
+	if err != nil {
+		slog.Warn("resume issue relay failed", "relay_run_id", uuidToString(run.ID), "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to resume relay")
+		return
+	}
+	role, fresh := issuerelay.ResumeStage(resumed.Stage, int(resumed.Round), int(resumed.MaxContextRounds))
+	live := resumed.ActiveTaskID.Valid && !clearActive && h.relayTaskLive(r.Context(), resumed.ActiveTaskID)
+	if role != issuerelay.RoleNone && !live {
+		if fresh {
+			// A pause that lands between rounds leaves no note; rebuild the one
+			// the stage would have carried.
+			resumed, err = h.dispatchRelayStage(r.Context(), issue, resumed, role, fresh, h.relayStageResumeNote(r.Context(), resumed, role), actorUserID)
+			if err != nil && !errors.Is(err, errRelayRunMoved) {
+				h.writeRelayDispatchError(w, r, issue, resumed, err)
+				return
+			}
+		} else if note := h.relayStageResumeNote(r.Context(), resumed, role); note != "" {
+			resumed, err = h.dispatchRelayStage(r.Context(), issue, resumed, role, false, note, actorUserID)
+			if err != nil && !errors.Is(err, errRelayRunMoved) {
+				h.writeRelayDispatchError(w, r, issue, resumed, err)
+				return
+			}
+		}
+	}
+	h.publishRelayUpdated(r.Context(), issue, resumed)
+	h.respondRelay(r.Context(), w, http.StatusOK, resumed)
+}
+
+// reopenRelayStage moves a blocked or failed run back into the stage it was
+// working and dispatches that stage's agent again.
+func (h *Handler) reopenRelayStage(w http.ResponseWriter, r *http.Request, issue db.Issue, run db.IssueRelayRun, actorUserID pgtype.UUID) {
+	clearActive := run.ActiveTaskID.Valid && !h.relayTaskLive(r.Context(), run.ActiveTaskID)
+	target := h.relayResumeTarget(r.Context(), run)
+	reopened, err := h.Queries.ReopenIssueRelayStage(r.Context(), db.ReopenIssueRelayStageParams{
+		ID:          run.ID,
+		Revision:    run.Revision,
+		Stage:       target,
+		ClearActive: clearActive,
+		Stages:      []string{issuerelay.StageB2Blocked, issuerelay.StageFailed},
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusConflict, "the relay changed while resuming; reload and retry")
+		return
+	}
+	if err != nil {
+		slog.Warn("reopen issue relay failed", "relay_run_id", uuidToString(run.ID), "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to resume relay")
+		return
+	}
+	role, fresh := issuerelay.ResumeStage(reopened.Stage, int(reopened.Round), int(reopened.MaxContextRounds))
+	live := reopened.ActiveTaskID.Valid && !clearActive && h.relayTaskLive(r.Context(), reopened.ActiveTaskID)
+	if role != issuerelay.RoleNone && !live {
+		dispatched, dispatchErr := h.dispatchRelayStage(r.Context(), issue, reopened, role, fresh, h.relayStageResumeNote(r.Context(), reopened, role), actorUserID)
+		if dispatchErr != nil && !errors.Is(dispatchErr, errRelayRunMoved) {
+			h.writeRelayDispatchError(w, r, issue, reopened, dispatchErr)
+			return
+		}
+		reopened = dispatched
+	}
+	h.publishRelayUpdated(r.Context(), issue, reopened)
+	h.respondRelay(r.Context(), w, http.StatusOK, reopened)
+}
+
+// relayResumeTarget names the work stage a blocked or failed run reopens into.
+// A pause records its stage, so that is authoritative. Without it, the last
+// processed task identifies the role, and the handoff note separates the
+// coder's coding stage from the full-test stage. Coding is the safe default.
+func (h *Handler) relayResumeTarget(ctx context.Context, run db.IssueRelayRun) string {
+	if run.PausedFromStage.Valid {
+		switch run.PausedFromStage.String {
+		case issuerelay.StageCoding, issuerelay.StageReviewing, issuerelay.StageB1Pending, issuerelay.StageFullTesting:
+			return run.PausedFromStage.String
+		}
+	}
+	if run.LastProcessedTaskID.Valid {
+		if task, err := h.Queries.GetAgentTask(ctx, run.LastProcessedTaskID); err == nil {
+			switch {
+			case sameUUID(task.AgentID, run.ReviewerAgentID):
+				return issuerelay.StageReviewing
+			case sameUUID(task.AgentID, run.LeadAgentID):
+				return issuerelay.StageB1Pending
+			case sameUUID(task.AgentID, run.CoderAgentID):
+				if relayNoteMentionsFullTest(task.HandoffNote.String) {
+					return issuerelay.StageFullTesting
+				}
+				return issuerelay.StageCoding
+			}
+		}
+	}
+	return issuerelay.StageCoding
+}
+
+// ResolveIssueRelayDecisionRequest settles a B2, or overrides a decided B1.
+type ResolveIssueRelayDecisionRequest struct {
+	ChosenOption   string `json:"chosen_option"`
+	ResolutionNote string `json:"resolution_note"`
+	Override       bool   `json:"override"`
+}
+
+// ResolveIssueRelayDecision records a human decision and dispatches the coder
+// with it.
+//
+// The next round is round+1. When that passes max_total_rounds — the usual case
+// for a B2 raised because the budget ran out — the budget grows by exactly that
+// one round. A person has just spent their judgment on this decision, so the
+// run must be able to act on it instead of re-blocking before the coder starts.
+func (h *Handler) ResolveIssueRelayDecision(w http.ResponseWriter, r *http.Request) {
+	issue, ok := h.loadIssueForUser(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	decisionID, ok := parseUUIDOrBadRequest(w, chi.URLParam(r, "decisionId"), "decision id")
+	if !ok {
+		return
+	}
+	var req ResolveIssueRelayDecisionRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	req.ChosenOption = strings.TrimSpace(req.ChosenOption)
+	if req.ChosenOption == "" {
+		writeError(w, http.StatusBadRequest, "chosen_option is required")
+		return
+	}
+	if len(req.ChosenOption) > 64 {
+		writeError(w, http.StatusBadRequest, "chosen_option is too long")
+		return
+	}
+
+	run, found, err := h.loadIssueRelayRun(r.Context(), issue.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "relay not started")
+		return
+	}
+	decision, err := h.Queries.GetIssueRelayDecisionByID(r.Context(), decisionID)
+	if err != nil || !sameUUID(decision.RelayRunID, run.ID) {
+		writeError(w, http.StatusNotFound, "decision not found")
+		return
+	}
+
+	// A pending decision is resolved; a decided B1 is overridden by a person who
+	// disagrees with the lead's call. A settled B2 is final — overriding the
+	// red line a person already answered would let one member reverse another
+	// without a trace of who did what.
+	fromStatus, newStatus := issuerelay.StatusPending, issuerelay.StatusResolved
+	if decision.Status != issuerelay.StatusPending {
+		if !req.Override || decision.Category != issuerelay.DecisionB1 || decision.Status != issuerelay.StatusResolved {
+			writeError(w, http.StatusConflict, "this decision is already resolved")
+			return
+		}
+		fromStatus, newStatus = issuerelay.StatusResolved, issuerelay.StatusOverridden
+	}
+	if !decisionResolvableStage(run.Stage) {
+		writeError(w, http.StatusConflict, "the relay is not waiting on a decision")
+		return
+	}
+
+	userID, _ := requireUserID(w, r)
+	actorUserID := parseUUID(userID)
+
+	tx, err := h.TxStarter.Begin(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to resolve decision")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	qtx := h.Queries.WithTx(tx)
+
+	if _, err := qtx.ResolveIssueRelayDecision(r.Context(), db.ResolveIssueRelayDecisionParams{
+		ID:                  decision.ID,
+		Status:              newStatus,
+		DecisionSource:      textOrNull(issuerelay.SourceHuman),
+		ChosenOption:        textOrNull(req.ChosenOption),
+		ResolutionNote:      textOrNull(req.ResolutionNote),
+		ResolvedByActorType: textOrNull("member"),
+		ResolvedByActorID:   actorUserID,
+		FromStatuses:        []string{fromStatus},
+	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, http.StatusConflict, "this decision changed while resolving; reload and retry")
+			return
+		}
+		slog.Warn("resolve issue relay decision failed", "decision_id", uuidToString(decision.ID), "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to resolve decision")
+		return
+	}
+	// One person's decision settles the red line for the whole run: leaving a
+	// sibling B2 pending would list a question nobody has to answer any more.
+	if err := qtx.ResolvePendingIssueRelayDecisionsByRun(r.Context(), db.ResolvePendingIssueRelayDecisionsByRunParams{
+		RelayRunID:          run.ID,
+		ResolutionNote:      "Settled with another decision on this run",
+		ResolvedByActorType: textOrNull("member"),
+		ResolvedByActorID:   actorUserID,
+	}); err != nil {
+		slog.Warn("settle sibling relay decisions failed", "relay_run_id", uuidToString(run.ID), "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to resolve decision")
+		return
+	}
+
+	nextRound, budget := issuerelay.ResolveNextRound(int(run.Round), int(run.MaxTotalRounds))
+	note := issuerelay.HumanDecisionNote(nextRound, budget, textToPtrValue(run.FocusedTestCmd), decision.Title, req.ChosenOption, relayOptionLabel(decision, req.ChosenOption), req.ResolutionNote)
+	advanced, err := qtx.AdvanceIssueRelayRunWithRevision(r.Context(), db.AdvanceIssueRelayRunWithRevisionParams{
+		ID:                 run.ID,
+		Revision:           run.Revision,
+		Stage:              issuerelay.StageCoding,
+		Round:              int32(nextRound),
+		MaxTotalRounds:     pgtype.Int4{Int32: int32(budget), Valid: true},
+		PendingHandoffNote: textOrNull(note),
+		LastSummary:        textOrNull(clipText("Human decision: "+req.ChosenOption+" "+req.ResolutionNote, 600)),
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusConflict, "the relay changed while resolving; reload and retry")
+		return
+	}
+	if err != nil {
+		slog.Warn("advance issue relay after decision failed", "relay_run_id", uuidToString(run.ID), "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to resolve decision")
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to resolve decision")
+		return
+	}
+
+	// The round the run was working from is superseded by this decision — an
+	// override reverses the lead's choice it implemented, and a blocked run's
+	// task is already terminal. Cancelling it first is what keeps the agent
+	// from holding two pending runs on this issue, which the single-pending
+	// rule would refuse.
+	//
+	// The decision and the advanced run are already committed, so a failure
+	// here must not turn the request into an error the client reads as "not
+	// decided": log it, announce the committed state, and let a later resume
+	// dispatch the coding task.
+	if run.ActiveTaskID.Valid && h.relayTaskLive(r.Context(), run.ActiveTaskID) {
+		if _, err := h.TaskService.CancelTask(r.Context(), run.ActiveTaskID); err != nil {
+			slog.Warn("cancel superseded relay task failed", "task_id", uuidToString(run.ActiveTaskID), "error", err)
+		}
+	}
+	if _, err := h.dispatchRelayStage(r.Context(), issue, advanced, issuerelay.RoleCoder, false, note, actorUserID); err != nil && !errors.Is(err, errRelayRunMoved) {
+		slog.Warn("dispatch relay round after decision failed", "relay_run_id", uuidToString(advanced.ID), "error", err)
+	}
+	if reloaded, found, err := h.loadIssueRelayRun(r.Context(), issue.ID); err == nil && found {
+		advanced = reloaded
+	}
+	h.publishRelayUpdated(r.Context(), issue, advanced)
+	h.respondRelay(r.Context(), w, http.StatusOK, advanced)
+}
+
+// ResolveIssueRelayPauseConflict is not a route; it documents nothing.
+func relayStageRestartable(stage string) bool {
+	switch stage {
+	case issuerelay.StageApproved, issuerelay.StageFailed, issuerelay.StageB2Blocked, issuerelay.StagePaused:
+		return true
+	}
+	return false
+}
+
+// decisionResolvableStage reports whether a person's answer can move the run:
+// a red line blocks it, and an override replaces a lead call the coder is
+// already working from.
+func decisionResolvableStage(stage string) bool {
+	switch stage {
+	case issuerelay.StageB2Blocked, issuerelay.StageB1Pending, issuerelay.StageCoding, issuerelay.StageFailed:
+		return true
+	}
+	return false
+}
+
+// validateRelayAgents resolves every named agent inside the issue's workspace
+// and refuses an archived one or one without a runtime: the relay can only
+// dispatch to runnable agents.
+func (h *Handler) validateRelayAgents(w http.ResponseWriter, r *http.Request, workspaceID pgtype.UUID, req StartIssueRelayRequest) (map[string]db.Agent, bool) {
+	ids := map[string]string{"coder": req.CoderAgentID, "reviewer": req.ReviewerAgentID}
+	if req.LeadAgentID != "" {
+		ids["lead"] = req.LeadAgentID
+	}
+	agents := make(map[string]db.Agent, len(ids))
+	for role, raw := range ids {
+		id, ok := parseUUIDOrBadRequest(w, raw, role+"_agent_id")
+		if !ok {
+			return nil, false
+		}
+		agent, err := h.Queries.GetAgentInWorkspace(r.Context(), db.GetAgentInWorkspaceParams{ID: id, WorkspaceID: workspaceID})
+		if err != nil {
+			if writeQueryCancellation(w, r, err) {
+				return nil, false
+			}
+			writeError(w, http.StatusBadRequest, role+" agent not found in this workspace")
+			return nil, false
+		}
+		if agent.ArchivedAt.Valid {
+			writeError(w, http.StatusBadRequest, role+" agent is archived")
+			return nil, false
+		}
+		if !agent.RuntimeID.Valid {
+			writeError(w, http.StatusBadRequest, role+" agent has no runtime and cannot run")
+			return nil, false
+		}
+		agents[role] = agent
+	}
+	return agents, true
+}
+
+// writeRelayDispatchError maps a failed stage dispatch onto its answer.
+func (h *Handler) writeRelayDispatchError(w http.ResponseWriter, r *http.Request, issue db.Issue, run db.IssueRelayRun, err error) {
+	switch {
+	case errors.Is(err, service.ErrIssueInTriage):
+		h.writeDispatchBlocked(w, http.StatusForbidden, ReasonIssueInTriage)
+	case errors.Is(err, service.ErrProjectAccessDenied):
+		h.writeDispatchBlocked(w, http.StatusForbidden, ReasonProjectAccessBlocked)
+	case errors.Is(err, service.ErrDuplicatePendingTask):
+		slog.Warn("relay dispatch hit a duplicate pending task", "issue_id", uuidToString(issue.ID), "relay_run_id", uuidToString(run.ID))
+		writeError(w, http.StatusConflict, "the agent already has a pending run on this issue; wait for it or cancel it first")
+	default:
+		slog.Warn("relay dispatch failed", "issue_id", uuidToString(issue.ID), "relay_run_id", uuidToString(run.ID), "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to dispatch the relay's next run")
+	}
+}
+
+// dispatchRelayStage enqueues the task for role and binds it to the run. A bind
+// race — the run advanced or was paused between the swap and the enqueue —
+// cancels the fresh task instead of leaving it to run unowned.
+func (h *Handler) dispatchRelayStage(ctx context.Context, issue db.Issue, run db.IssueRelayRun, role string, fresh bool, note string, actorUserID pgtype.UUID) (db.IssueRelayRun, error) {
+	task, err := h.TaskService.EnqueueRelayTask(ctx, issue, relayAgentForRole(run, role), fresh, note, actorUserID)
+	if err != nil {
+		return run, err
+	}
+	bound, err := h.Queries.SetIssueRelayRunActiveTask(ctx, db.SetIssueRelayRunActiveTaskParams{
+		ID:           run.ID,
+		Stage:        run.Stage,
+		Round:        run.Round,
+		ActiveTaskID: task.ID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		if _, cancelErr := h.TaskService.CancelTask(ctx, task.ID); cancelErr != nil {
+			slog.Warn("cancel orphaned relay task failed", "task_id", uuidToString(task.ID), "error", cancelErr)
+		}
+		return run, errRelayRunMoved
+	}
+	if err != nil {
+		return run, err
+	}
+	return bound, nil
+}
+
+// relayTaskLive reports whether taskID can still reach a terminal state.
+func (h *Handler) relayTaskLive(ctx context.Context, taskID pgtype.UUID) bool {
+	task, err := h.Queries.GetAgentTask(ctx, taskID)
+	if err != nil {
+		return false
+	}
+	switch task.Status {
+	case "queued", "dispatched", "running", "waiting_local_directory":
+		return true
+	}
+	return false
+}
+
+func relayAgentForRole(run db.IssueRelayRun, role string) pgtype.UUID {
+	switch role {
+	case issuerelay.RoleReviewer:
+		return run.ReviewerAgentID
+	case issuerelay.RoleLead:
+		return run.LeadAgentID
+	}
+	return run.CoderAgentID
+}
+
+// relayStageResumeNote rebuilds the handoff a stage carries when it is
+// dispatched again. A working run already holds the note for the task it was
+// waiting on; a blocked transition clears it, so the stage is reconstructed
+// from the task that produced it. Full testing and B1 must never silently
+// resume as an ordinary coding round.
+func (h *Handler) relayStageResumeNote(ctx context.Context, run db.IssueRelayRun, role string) string {
+	if note := textToPtrValue(run.PendingHandoffNote); note != "" {
+		return note
+	}
+	lastTask, lastTaskOK := h.relayLastTask(ctx, run.LastProcessedTaskID)
+	switch run.Stage {
+	case issuerelay.StageFullTesting:
+		if lastTaskOK && sameUUID(lastTask.AgentID, run.CoderAgentID) && relayNoteMentionsFullTest(lastTask.HandoffNote.String) {
+			return lastTask.HandoffNote.String
+		}
+		return issuerelay.FullTestNote(int(run.Round), int(run.MaxTotalRounds), textToPtrValue(run.FullTestCmd))
+	case issuerelay.StageB1Pending:
+		if decision, err := h.Queries.GetLatestPendingIssueRelayDecision(ctx, run.ID); err == nil {
+			return issuerelay.LeadNote(int(run.Round), int(run.MaxTotalRounds), decision.Title, decision.ContextSummary)
+		}
+		if lastTaskOK && sameUUID(lastTask.AgentID, run.LeadAgentID) && strings.TrimSpace(lastTask.HandoffNote.String) != "" {
+			return lastTask.HandoffNote.String
+		}
+		return issuerelay.LeadNote(int(run.Round), int(run.MaxTotalRounds), "Relay resumed after a pause.", "")
+	case issuerelay.StageReviewing:
+		if lastTaskOK && sameUUID(lastTask.AgentID, run.ReviewerAgentID) && strings.TrimSpace(lastTask.HandoffNote.String) != "" {
+			return lastTask.HandoffNote.String
+		}
+		return issuerelay.ReviewNote(int(run.Round), int(run.MaxTotalRounds), int(run.MaxContextRounds), textToPtrValue(run.LastSummary))
+	case issuerelay.StageCoding:
+		if lastTaskOK && sameUUID(lastTask.AgentID, run.CoderAgentID) &&
+			!relayNoteMentionsFullTest(lastTask.HandoffNote.String) && strings.TrimSpace(lastTask.HandoffNote.String) != "" {
+			return lastTask.HandoffNote.String
+		}
+		return issuerelay.CodingNote(int(run.Round), int(run.MaxTotalRounds), textToPtrValue(run.FocusedTestCmd), "Relay resumed", "Continue from the issue's current state.")
+	}
+	switch role {
+	case issuerelay.RoleReviewer:
+		return issuerelay.ReviewNote(int(run.Round), int(run.MaxTotalRounds), int(run.MaxContextRounds), "Relay resumed after a pause.")
+	case issuerelay.RoleLead:
+		return issuerelay.LeadNote(int(run.Round), int(run.MaxTotalRounds), "Relay resumed after a pause.", "")
+	}
+	return issuerelay.CodingNote(int(run.Round), int(run.MaxTotalRounds), textToPtrValue(run.FocusedTestCmd), "Relay resumed", "Continue from the issue's current state.")
+}
+
+// relayLastTask loads the task a stage was dispatched from, if it still exists.
+func (h *Handler) relayLastTask(ctx context.Context, taskID pgtype.UUID) (db.AgentTaskQueue, bool) {
+	if !taskID.Valid {
+		return db.AgentTaskQueue{}, false
+	}
+	task, err := h.Queries.GetAgentTask(ctx, taskID)
+	if err != nil {
+		return db.AgentTaskQueue{}, false
+	}
+	return task, true
+}
+
+// relayNoteMentionsFullTest recognizes the full-test handoff, whose note
+// carries the FULL_TEST protocol line the reviewer-approved run must answer.
+func relayNoteMentionsFullTest(note string) bool {
+	return strings.Contains(note, "— Full test") || strings.Contains(note, "FULL_TEST")
+}
+
+// relayOptionLabel finds the chosen option's label on a decision.
+func relayOptionLabel(decision db.IssueRelayDecision, chosen string) string {
+	for _, o := range decodeRelayOptions(decision.OptionsJson) {
+		if o.ID == chosen {
+			return o.Label
+		}
+	}
+	return ""
+}
+
+func decodeRelayOptions(raw []byte) []issuerelay.Option {
+	var options []issuerelay.Option
+	if err := json.Unmarshal(raw, &options); err != nil {
+		return nil
+	}
+	return options
+}
+
+// publishRelayUpdated announces the run; clients refetch it on the event.
+func (h *Handler) publishRelayUpdated(ctx context.Context, issue db.Issue, run db.IssueRelayRun) {
+	h.publish(protocol.EventIssueRelayUpdated, uuidToString(issue.WorkspaceID), "member", "", map[string]any{
+		"issue_id":     uuidToString(issue.ID),
+		"relay_run_id": uuidToString(run.ID),
+		"stage":        run.Stage,
+		"round":        run.Round,
+	})
+}
+
+// advanceIssueRelayOnTaskTerminal is the relay's half of a terminal task
+// callback, run after the task's own terminal transaction committed.
+func (h *Handler) advanceIssueRelayOnTaskTerminal(ctx context.Context, task db.AgentTaskQueue, succeeded bool, rawOutput, failureReason string) {
+	if !task.IssueID.Valid {
+		return
+	}
+	run, found, err := h.loadIssueRelayRun(ctx, task.IssueID)
+	if err != nil {
+		slog.Warn("relay advance: load run failed", "task_id", uuidToString(task.ID), "error", err)
+		return
+	}
+	if !found || !relayShouldProcess(run, task) {
+		return
+	}
+	// A failed task is surfaced to a person, but first the relay follows the
+	// task's own automatic retry: the retry child continues this same step.
+	if !succeeded {
+		if child, ok := h.relayRetryChild(ctx, task); ok {
+			if _, err := h.Queries.RepointIssueRelayActiveTask(ctx, db.RepointIssueRelayActiveTaskParams{
+				ID: run.ID, OldTaskID: task.ID, NewTaskID: child,
+			}); err == nil {
+				return
+			}
+		}
+	}
+	issue, err := h.Queries.GetIssue(ctx, task.IssueID)
+	if err != nil {
+		slog.Warn("relay advance: load issue failed", "task_id", uuidToString(task.ID), "error", err)
+		return
+	}
+
+	in := issuerelay.Input{
+		Stage:            run.Stage,
+		Round:            int(run.Round),
+		MaxContextRounds: int(run.MaxContextRounds),
+		MaxTotalRounds:   int(run.MaxTotalRounds),
+		HasLead:          run.LeadAgentID.Valid,
+		FocusedTestCmd:   textToPtrValue(run.FocusedTestCmd),
+		FullTestCmd:      textToPtrValue(run.FullTestCmd),
+		Succeeded:        succeeded,
+		Output:           rawOutput,
+	}
+	var pending db.IssueRelayDecision
+	if run.Stage == issuerelay.StageB1Pending {
+		pending, err = h.Queries.GetLatestPendingIssueRelayDecision(ctx, run.ID)
+		if err == nil {
+			in.B1Title = pending.Title
+			in.B1Context = pending.ContextSummary
+			in.B1Options = decodeRelayOptions(pending.OptionsJson)
+		}
+	}
+	plan := issuerelay.Next(in)
+
+	// The lead answers the B1 that put it to work, so that is the row its
+	// decision settles — inside the same transaction as the transition.
+	var resolveDecisionID pgtype.UUID
+	if run.Stage == issuerelay.StageB1Pending && plan.ResolveB1 != nil {
+		resolveDecisionID = pending.ID
+	}
+	advanced, ok := h.applyRelayPlan(ctx, task, run, plan, resolveDecisionID)
+	if !ok {
+		return
+	}
+	if plan.Dispatch == issuerelay.RoleNone {
+		if plan.Notify {
+			h.notifyRelayBlocked(ctx, issue, advanced, plan, failureReason)
+		}
+		h.publishRelayUpdated(ctx, issue, advanced)
+		return
+	}
+	dispatched, err := h.dispatchRelayStage(ctx, issue, advanced, plan.Dispatch, plan.ForceFresh, plan.Handoff, run.CreatedByUserID)
+	if err != nil {
+		// The run already sits at its next stage with no active task, which is
+		// exactly the state Resume repairs. Surface and stop.
+		slog.Warn("relay advance: dispatch failed", "relay_run_id", uuidToString(run.ID), "stage", advanced.Stage, "error", err)
+		h.publishRelayUpdated(ctx, issue, advanced)
+		return
+	}
+	h.publishRelayUpdated(ctx, issue, dispatched)
+}
+
+// relayShouldProcess applies the ownership and replay guards: only the task the
+// run dispatched, only once, and only while the run works a stage.
+func relayShouldProcess(run db.IssueRelayRun, task db.AgentTaskQueue) bool {
+	switch run.Stage {
+	case issuerelay.StagePaused, issuerelay.StageApproved, issuerelay.StageFailed, issuerelay.StageB2Blocked:
+		return false
+	}
+	if !sameUUID(run.ActiveTaskID, task.ID) || sameUUID(run.LastProcessedTaskID, task.ID) {
+		return false
+	}
+	if run.Stage == issuerelay.StageB1Pending {
+		return sameUUID(run.LeadAgentID, task.AgentID)
+	}
+	return true
+}
+
+// relayRetryChild returns the task's own automatic retry, when the failure path
+// created one. A retry continues the same relay step, so the run must follow it
+// instead of blocking on a failure that is already being retried.
+func (h *Handler) relayRetryChild(ctx context.Context, task db.AgentTaskQueue) (pgtype.UUID, bool) {
+	if !task.ParentTaskID.Valid && task.Attempt >= task.MaxAttempts {
+		return pgtype.UUID{}, false
+	}
+	child, err := h.Queries.GetIssueRelayRetryChildTask(ctx, task.ID)
+	if err != nil {
+		return pgtype.UUID{}, false
+	}
+	return child, true
+}
+
+// applyRelayPlan performs the plan's transition and decision writes in one
+// transaction under the revision CAS.
+func (h *Handler) applyRelayPlan(ctx context.Context, task db.AgentTaskQueue, run db.IssueRelayRun, plan issuerelay.Plan, resolveDecisionID pgtype.UUID) (db.IssueRelayRun, bool) {
+	tx, err := h.TxStarter.Begin(ctx)
+	if err != nil {
+		slog.Warn("relay advance: begin failed", "relay_run_id", uuidToString(run.ID), "error", err)
+		return run, false
+	}
+	defer tx.Rollback(ctx)
+	qtx := h.Queries.WithTx(tx)
+
+	if plan.NewDecision != nil {
+		options, marshalErr := json.Marshal(plan.NewDecision.Options)
+		if marshalErr != nil || plan.NewDecision.Options == nil {
+			options = []byte("[]")
+		}
+		if _, err := qtx.CreateIssueRelayDecision(ctx, db.CreateIssueRelayDecisionParams{
+			ID:             dbid.NewV7(),
+			RelayRunID:     run.ID,
+			WorkspaceID:    run.WorkspaceID,
+			IssueID:        run.IssueID,
+			Round:          run.Round,
+			Category:       plan.NewDecision.Category,
+			Title:          plan.NewDecision.Title,
+			ContextSummary: plan.NewDecision.Context,
+			OptionsJson:    options,
+			Status:         issuerelay.StatusPending,
+		}); err != nil {
+			slog.Warn("relay advance: create decision failed", "relay_run_id", uuidToString(run.ID), "error", err)
+			return run, false
+		}
+	}
+
+	advanced, err := qtx.AdvanceIssueRelayRunWithRevision(ctx, db.AdvanceIssueRelayRunWithRevisionParams{
+		ID:                  run.ID,
+		Revision:            run.Revision,
+		Stage:               plan.Stage,
+		Round:               int32(plan.Round),
+		LastProcessedTaskID: task.ID,
+		PendingHandoffNote:  textOrNull(plan.Handoff),
+		LastSummary:         textOrNull(plan.Summary),
+		BlockedReason:       textOrNull(plan.BlockedReason),
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		slog.Info("relay advance: lost the revision swap", "relay_run_id", uuidToString(run.ID), "task_id", uuidToString(task.ID))
+		return run, false
+	}
+	if err != nil {
+		slog.Warn("relay advance: swap failed", "relay_run_id", uuidToString(run.ID), "error", err)
+		return run, false
+	}
+	if plan.ResolveB1 != nil && resolveDecisionID.Valid {
+		if err := resolveRelayDecisionInTx(ctx, qtx, resolveDecisionID, run, plan.ResolveB1); err != nil {
+			slog.Warn("relay advance: record lead decision failed", "relay_run_id", uuidToString(run.ID), "error", err)
+			return run, false
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		slog.Warn("relay advance: commit failed", "relay_run_id", uuidToString(run.ID), "error", err)
+		return run, false
+	}
+	return advanced, true
+}
+
+// resolveRelayDecisionInTx records the lead agent's B1 answer on its decision
+// row, in the same transaction that advanced the run.
+func resolveRelayDecisionInTx(ctx context.Context, qtx *db.Queries, decisionID pgtype.UUID, run db.IssueRelayRun, resolution *issuerelay.B1Resolution) error {
+	note := resolution.Rationale
+	if resolution.Escalated {
+		note = "Lead agent escalated to a person. " + note
+	}
+	_, err := qtx.ResolveIssueRelayDecision(ctx, db.ResolveIssueRelayDecisionParams{
+		ID:                  decisionID,
+		Status:              issuerelay.StatusResolved,
+		DecisionSource:      textOrNull(issuerelay.SourceLeadAgent),
+		ChosenOption:        textOrNull(resolution.Chosen),
+		ResolutionNote:      textOrNull(note),
+		ResolvedByActorType: textOrNull("agent"),
+		ResolvedByActorID:   run.LeadAgentID,
+		FromStatuses:        []string{issuerelay.StatusPending},
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	return err
+}
+
+// notifyRelayBlocked tells each person responsible for the issue that the relay
+// stopped and why.
+func (h *Handler) notifyRelayBlocked(ctx context.Context, issue db.Issue, run db.IssueRelayRun, plan issuerelay.Plan, failureReason string) {
+	details := map[string]string{
+		"relay_run_id":   uuidToString(run.ID),
+		"issue_id":       uuidToString(issue.ID),
+		"stage":          run.Stage,
+		"blocked_reason": plan.BlockedReason,
+		"failure_reason": failureReason,
+	}
+	// Point the notice at the decision it asks about so the inbox can deep-link
+	// to the B2 card instead of the bare issue.
+	if pending, err := h.Queries.GetLatestPendingIssueRelayDecision(ctx, run.ID); err == nil {
+		details["decision_id"] = uuidToString(pending.ID)
+	}
+	encoded, _ := json.Marshal(details)
+	title := clipText(relayIssueLabel(issue)+" relay blocked", 200)
+	body := plan.BlockedReason
+	if plan.NewDecision != nil {
+		title = plan.NewDecision.Title
+		body = plan.NewDecision.Context
+	}
+	for _, recipient := range h.relayRecipients(ctx, issue, run) {
+		_, _, err := inbox.Deliver(ctx, h.Queries, h.Bus, inbox.Notification{
+			Params: db.CreateInboxItemParams{
+				ID:            dbid.NewV7(),
+				WorkspaceID:   issue.WorkspaceID,
+				RecipientType: "member",
+				RecipientID:   recipient,
+				Type:          relayInboxType,
+				Severity:      "action_required",
+				IssueID:       issue.ID,
+				Title:         title,
+				Body:          textOrNull(body),
+				ActorType:     textOrNull("system"),
+				ActorID:       pgtype.UUID{},
+				Details:       encoded,
+			},
+			IssueStatus:       &issue.Status,
+			IgnorePreferences: true,
+		})
+		if err != nil {
+			slog.Warn("relay blocked notice failed", "relay_run_id", uuidToString(run.ID), "recipient_id", uuidToString(recipient), "error", err)
+		}
+	}
+}
+
+// relayRecipients is the relay's initiator plus the issue's member creator and
+// assignee, deduplicated. Agents are excluded: only a person can settle a B2.
+func (h *Handler) relayRecipients(ctx context.Context, issue db.Issue, run db.IssueRelayRun) []pgtype.UUID {
+	seen := make(map[string]bool, 4)
+	out := make([]pgtype.UUID, 0, 3)
+	add := func(id pgtype.UUID) {
+		if !id.Valid || seen[uuidToString(id)] {
+			return
+		}
+		if _, err := h.Queries.GetMemberByUserAndWorkspace(ctx, db.GetMemberByUserAndWorkspaceParams{UserID: id, WorkspaceID: issue.WorkspaceID}); err != nil {
+			return
+		}
+		seen[uuidToString(id)] = true
+		out = append(out, id)
+	}
+	add(run.CreatedByUserID)
+	if issue.CreatorType == "member" {
+		add(issue.CreatorID)
+	}
+	if issue.AssigneeType.Valid && issue.AssigneeType.String == "member" {
+		add(issue.AssigneeID)
+	}
+	add(issue.RequesterUserID)
+	return out
+}
+
+// relayIssueLabel renders the issue's identifier for a notice title.
+func relayIssueLabel(issue db.Issue) string {
+	return "#" + strconv.Itoa(int(issue.Number))
+}
+
+func sameUUID(a, b pgtype.UUID) bool {
+	return a.Valid && b.Valid && a.Bytes == b.Bytes
+}
+
+func agentIDOrInvalid(agent db.Agent) pgtype.UUID {
+	if !agent.ID.Valid {
+		return pgtype.UUID{}
+	}
+	return agent.ID
+}
+
+func textOrNull(s string) pgtype.Text {
+	s = strings.TrimSpace(s)
+	return pgtype.Text{String: s, Valid: s != ""}
+}
+
+func textToPtrValue(t pgtype.Text) string {
+	if t.Valid {
+		return t.String
+	}
+	return ""
+}
+
+func clipText(s string, max int) string {
+	s = strings.TrimSpace(s)
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max]) + "…"
+}
+
+// relayTerminalOutput extracts the text a terminal task report carries: the
+// error on failure, otherwise the run's final output.
+func relayTerminalOutput(result []byte, errMsg string) string {
+	if errMsg != "" {
+		return errMsg
+	}
+	var payload struct {
+		Output string `json:"output"`
+	}
+	if json.Unmarshal(result, &payload) == nil && payload.Output != "" {
+		return payload.Output
+	}
+	return string(result)
+}

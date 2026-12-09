@@ -21,6 +21,7 @@ export type WSEventType =
   | "issue:updated"
   | "issue_attachments:changed"
   | "issue:deleted"
+  | "issue_relay:updated"
   | "comment:created"
   | "comment:updated"
   | "comment:deleted"
@@ -151,6 +152,15 @@ export interface IssueUpdatedPayload {
 
 export interface IssueDeletedPayload {
   issue_id: string;
+}
+
+/** The relay changed; clients refetch the issue's relay state. */
+export interface IssueRelayUpdatedPayload {
+  issue_id: string;
+  workspace_id?: string;
+  relay_run_id?: string;
+  stage?: string;
+  round?: number;
 }
 
 export interface IssueLabelsChangedPayload {
@@ -687,6 +697,7 @@ export interface ChatSessionCreatedPayload {
 export interface WSEventPayloadMap {
   "issue:created": IssueCreatedPayload;
   "issue:updated": IssueUpdatedPayload;
+  "issue_relay:updated": IssueRelayUpdatedPayload;
   "issue:deleted": IssueDeletedPayload;
   "issue_attachments:changed": IssueAttachmentsChangedPayload;
   "issue_labels:changed": IssueLabelsChangedPayload;

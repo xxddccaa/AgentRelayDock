@@ -1,0 +1,293 @@
+package issuerelay
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestParseReviewOutputVerdicts(t *testing.T) {
+	cases := []struct {
+		name       string
+		raw        string
+		want       string
+		downgraded bool
+	}{
+		{"explicit approve", "Looks good.\nVERDICT: APPROVE\n[D] style nit, ignoring", VerdictApprove, false},
+		{"markdown wrapped", "- **VERDICT: APPROVE**", VerdictApprove, false},
+		{"lowercase", "verdict: revise\n[A] rename x", VerdictRevise, false},
+		{"fullwidth colon", "VERDICT：REVISE\n[A] fix", VerdictRevise, false},
+		{"blocked", "VERDICT: BLOCKED", VerdictBlocked, false},
+		{"empty", "", VerdictUnknown, false},
+		{"prose only", "I think this is fine, approve it.", VerdictUnknown, false},
+		{"approve prefix word is not a verdict", "VERDICT: APPROVED-ISH", VerdictUnknown, false},
+		{"approve with A item is revise", "VERDICT: APPROVE\n[A] missing nil check", VerdictRevise, true},
+		{"approve with B1 item is revise", "VERDICT: APPROVE\n[B1] cache or not", VerdictRevise, true},
+		{"approve with B2 item is blocked", "VERDICT: APPROVE\n[B2] drop a column", VerdictBlocked, true},
+		{"approve with only D stays approve", "VERDICT: APPROVE\n[D] ignoring", VerdictApprove, false},
+		{"most restrictive verdict wins", "e.g. VERDICT: APPROVE\nVERDICT: REVISE\n[A] x", VerdictRevise, false},
+		{"missing verdict with B2", "[B2] change the API contract", VerdictBlocked, false},
+		{"missing verdict with A", "[A] do it", VerdictRevise, false},
+		{"quoted example cannot approve a block", "VERDICT: APPROVE\nVERDICT: BLOCKED", VerdictBlocked, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseReviewOutput(tc.raw)
+			if got.Verdict != tc.want {
+				t.Fatalf("verdict = %q, want %q", got.Verdict, tc.want)
+			}
+			if got.Downgraded != tc.downgraded {
+				t.Fatalf("downgraded = %v, want %v", got.Downgraded, tc.downgraded)
+			}
+		})
+	}
+}
+
+func TestParseReviewOutputItems(t *testing.T) {
+	raw := `VERDICT: REVISE
+[A] add a nil check in loader
+[B1] Cache the lookup?
+  Option A: in-memory map
+  Option B: no cache
+  Recommended: B
+[B2]: Add a column to issue
+- Option A: new migration
+- Option B: reuse metadata
+- Recommended: Option A (spec says so)
+[D] naming nit - matches existing code`
+	got := ParseReviewOutput(raw)
+	// A [B2] item is a human red line, so even a REVISE verdict blocks.
+	if got.Verdict != VerdictBlocked || len(got.Items) != 4 {
+		t.Fatalf("got %+v", got)
+	}
+	b1 := got.ItemsOf(CategoryB1)[0]
+	if b1.Text != "Cache the lookup?" || b1.OptionA != "in-memory map" || b1.OptionB != "no cache" || b1.Recommended != "B" {
+		t.Fatalf("b1 = %+v", b1)
+	}
+	b2 := got.ItemsOf(CategoryB2)[0]
+	if b2.Text != "Add a column to issue" || b2.OptionA != "new migration" || b2.Recommended != "A" {
+		t.Fatalf("b2 = %+v", b2)
+	}
+	if len(got.ItemsOf(CategoryD)) != 1 || len(got.ItemsOf(CategoryA)) != 1 {
+		t.Fatalf("items = %+v", got.Items)
+	}
+}
+
+func TestParseReviewOutputOptionsBindToTheirItem(t *testing.T) {
+	got := ParseReviewOutput("VERDICT: REVISE\n[A] first\nOption A: stray\n[B1] second\nOption A: real")
+	if got.ItemsOf(CategoryA)[0].OptionA != "stray" {
+		t.Fatalf("A item lost its own option: %+v", got.Items)
+	}
+	if got.ItemsOf(CategoryB1)[0].OptionA != "real" {
+		t.Fatalf("B1 item = %+v", got.ItemsOf(CategoryB1)[0])
+	}
+}
+
+func TestParseReviewOutputJSONFallback(t *testing.T) {
+	fenced := "Result:\n```json\n" + `{"verdict":"revise","items":[{"category":"b1","text":"pick one","option_a":"x","option_b":"y","recommended":"a"},{"category":"zzz","text":"dropped"}]}` + "\n```"
+	got := ParseReviewOutput(fenced)
+	if got.Verdict != VerdictRevise || len(got.Items) != 1 {
+		t.Fatalf("got %+v", got)
+	}
+	if it := got.Items[0]; it.Category != CategoryB1 || it.OptionA != "x" || it.Recommended != "A" {
+		t.Fatalf("item = %+v", it)
+	}
+
+	bare := ParseReviewOutput(`{"verdict":"APPROVE","items":[]}`)
+	if bare.Verdict != VerdictApprove {
+		t.Fatalf("bare json verdict = %q", bare.Verdict)
+	}
+
+	blocking := ParseReviewOutput(`{"verdict":"APPROVE","items":[{"category":"B2","text":"contract"}]}`)
+	if blocking.Verdict != VerdictBlocked || !blocking.Downgraded {
+		t.Fatalf("json approve with B2 must block: %+v", blocking)
+	}
+}
+
+func TestParseReviewOutputTextWinsOverJSON(t *testing.T) {
+	raw := "VERDICT: REVISE\n[A] x\n```json\n{\"verdict\":\"APPROVE\"}\n```"
+	if got := ParseReviewOutput(raw); got.Verdict != VerdictRevise {
+		t.Fatalf("verdict = %q", got.Verdict)
+	}
+}
+
+// A text verdict and a JSON item block are two halves of one review. Reading
+// only one of them let "VERDICT: APPROVE" approve a review whose blocking
+// items arrived in the fenced JSON.
+func TestParseReviewOutputMergesTextVerdictWithJSONItems(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			"approve text with A item in json",
+			"VERDICT: APPROVE\n```json\n{\"items\":[{\"category\":\"A\",\"text\":\"fix the nil check\"}]}\n```",
+			VerdictRevise,
+		},
+		{
+			"approve text with B1 item in json",
+			"VERDICT: APPROVE\n```json\n{\"items\":[{\"category\":\"B1\",\"text\":\"pick a cache\"}]}\n```",
+			VerdictRevise,
+		},
+		{
+			"approve text with B2 item in json",
+			"VERDICT: APPROVE\n```json\n{\"items\":[{\"category\":\"B2\",\"text\":\"change the contract\"}]}\n```",
+			VerdictBlocked,
+		},
+		{
+			"approve text and approve json with B2 item",
+			"VERDICT: APPROVE\n```json\n{\"verdict\":\"APPROVE\",\"items\":[{\"category\":\"B2\",\"text\":\"change the contract\"}]}\n```",
+			VerdictBlocked,
+		},
+		{
+			"json revise outranks approve text",
+			"VERDICT: APPROVE\n```json\n{\"verdict\":\"REVISE\",\"items\":[]}\n```",
+			VerdictRevise,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseReviewOutput(tc.raw)
+			if got.Verdict == VerdictApprove {
+				t.Fatalf("merged verdict = %q; blocking items in one half must not approve", got.Verdict)
+			}
+			if got.Verdict != tc.want {
+				t.Fatalf("verdict = %q, want %q", got.Verdict, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseReviewOutputMergesItemsFromTextAndJSON(t *testing.T) {
+	raw := "VERDICT: REVISE\n[A] from text\n```json\n" +
+		"{\"items\":[{\"category\":\"A\",\"text\":\"from text\",\"option_a\":\"x\"},{\"category\":\"B1\",\"text\":\"from json\"}]}" +
+		"\n```"
+	got := ParseReviewOutput(raw)
+	if len(got.Items) != 2 {
+		t.Fatalf("items = %+v, want the shared A item deduplicated and both distinct findings kept", got.Items)
+	}
+	if len(got.ItemsOf(CategoryA)) != 1 || len(got.ItemsOf(CategoryB1)) != 1 {
+		t.Fatalf("items = %+v", got.Items)
+	}
+	if got.ItemsOf(CategoryA)[0].OptionA != "x" {
+		t.Fatalf("deduplicated A item lost its option: %+v", got.ItemsOf(CategoryA)[0])
+	}
+}
+
+func TestParseReviewOutputMergesEveryFencedJSONBlock(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			"approve block then B2 block",
+			"```json\n{\"verdict\":\"APPROVE\"}\n```\n\n```json\n{\"items\":[{\"category\":\"B2\",\"text\":\"contract\"}]}\n```",
+			VerdictBlocked,
+		},
+		{
+			"approve block then B1 block",
+			"```json\n{\"verdict\":\"APPROVE\"}\n```\n```json\n{\"items\":[{\"category\":\"B1\",\"text\":\"pick a cache\"}]}\n```",
+			VerdictRevise,
+		},
+		{
+			"approve block then A block",
+			"```json\n{\"verdict\":\"APPROVE\"}\n```\n```json\n{\"items\":[{\"category\":\"A\",\"text\":\"add the nil check\"}]}\n```",
+			VerdictRevise,
+		},
+		{
+			"revise text with B2 item",
+			"VERDICT: REVISE\n[B2] change the API contract",
+			VerdictBlocked,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseReviewOutput(tc.raw)
+			if got.Verdict != tc.want {
+				t.Fatalf("verdict = %q, want %q; every half of the review must be read", got.Verdict, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseReviewOutputMalformedJSONIsUnknown(t *testing.T) {
+	for _, raw := range []string{"{not json", "```json\n{\"verdict\": \n```", `{"verdict":"MAYBE"}`, `{"items":"x"}`} {
+		if got := ParseReviewOutput(raw); got.Verdict != VerdictUnknown {
+			t.Fatalf("%q => %q, want UNKNOWN", raw, got.Verdict)
+		}
+	}
+}
+
+func TestParseLeadOutput(t *testing.T) {
+	cases := []struct {
+		name      string
+		raw       string
+		decision  string
+		rationale string
+	}{
+		{"A", "LEAD_DECISION: A\nRATIONALE: spec says so", "A", "spec says so"},
+		{"B lowercase", "lead_decision: b\nrationale: cheaper", "B", "cheaper"},
+		{"escalate", "LEAD_DECISION: ESCALATE_B2\nRATIONALE: touches schema", LeadEscalateB2, "touches schema"},
+		{"escalate loose", "LEAD_DECISION: escalate b2", LeadEscalateB2, ""},
+		{"markdown", "**LEAD_DECISION: A**\n**RATIONALE:** because", "A", "because"},
+		{"multiline rationale", "LEAD_DECISION: B\nRATIONALE: first\nsecond line", "B", "first\nsecond line"},
+		{"conflict escalates", "LEAD_DECISION: A\nLEAD_DECISION: B", LeadEscalateB2, ""},
+		{"repeat same", "LEAD_DECISION: A\nLEAD_DECISION: A", "A", ""},
+		{"none", "I would pick A.", "", ""},
+		{"not a letter", "LEAD_DECISION: ALPHA", "", ""},
+		{"empty", "", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseLeadOutput(tc.raw)
+			if got.Decision != tc.decision {
+				t.Fatalf("decision = %q, want %q", got.Decision, tc.decision)
+			}
+			if got.Rationale != tc.rationale {
+				t.Fatalf("rationale = %q, want %q", got.Rationale, tc.rationale)
+			}
+			if got.Valid() != (tc.decision != "") {
+				t.Fatalf("Valid() = %v", got.Valid())
+			}
+		})
+	}
+}
+
+func TestParseFullTestOutput(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		status  string
+		summary string
+	}{
+		{"pass", "FULL_TEST: PASS\nall 120 tests green", FullTestPass, "all 120 tests green"},
+		{"pass inline", "FULL_TEST: PASS - ok", FullTestPass, "ok"},
+		{"fail", "FULL_TEST: FAIL\nTestX failed", FullTestFail, "TestX failed"},
+		{"fixed", "full_test: fixed_for_review\npatched nil deref", FullTestFixedForReview, "patched nil deref"},
+		{"markdown", "**FULL_TEST: PASS**", FullTestPass, ""},
+		{"fail beats pass", "FULL_TEST: PASS\nFULL_TEST: FAIL", FullTestFail, ""},
+		{"fixed beats pass", "FULL_TEST: PASS\nFULL_TEST: FIXED_FOR_REVIEW", FullTestFixedForReview, ""},
+		{"none", "tests passed I think", FullTestUnknown, ""},
+		{"empty", "", FullTestUnknown, ""},
+		{"passed word is not PASS", "FULL_TEST: PASSED", FullTestUnknown, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseFullTestOutput(tc.raw)
+			if got.Status != tc.status {
+				t.Fatalf("status = %q, want %q", got.Status, tc.status)
+			}
+			if tc.summary != "" && !strings.Contains(got.Summary, tc.summary) {
+				t.Fatalf("summary = %q, want it to contain %q", got.Summary, tc.summary)
+			}
+		})
+	}
+}
+
+func TestParseFullTestOutputTruncatesSummary(t *testing.T) {
+	got := ParseFullTestOutput("FULL_TEST: FAIL\n" + strings.Repeat("é", fullTestSummaryMaxRunes*2))
+	if n := len([]rune(got.Summary)); n > fullTestSummaryMaxRunes+1 {
+		t.Fatalf("summary has %d runes", n)
+	}
+}

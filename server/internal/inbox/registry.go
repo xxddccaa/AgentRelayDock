@@ -64,6 +64,8 @@ var typeGroups = map[string]string{
 	"app_action_requested":  "",
 	"app_action_reminder":   "",
 	"app_connect_requested": "",
+	// An 8+2 relay is blocked on a human decision (B2) or a failed run.
+	"relay_b2_blocked": "",
 }
 
 // legacyTypes are types earlier releases wrote and this server no longer
