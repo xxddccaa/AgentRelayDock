@@ -2077,5 +2077,28 @@
     "marker_notify": "すべて終了すると {{name}} に通知されます。",
     "marker_unavailable": "{{name}} は現在実行できないため、すべて終了しても自動では開始しません。",
     "marker_unassigned": "担当者がいないため、すべて終了しても自動では開始しません。"
+  },
+  "relay_workbench": {
+    "label": "実行ワークベンチ",
+    "workdir": "作業ディレクトリ",
+    "branch": "ブランチ",
+    "session": "セッション",
+    "session_copy": "セッション ID をコピー",
+    "session_copied": "セッション ID をコピーしました",
+    "session_copy_failed": "セッション ID をコピーできませんでした",
+    "session_fresh": "新規",
+    "session_resumed": "再開",
+    "rollout_missing": "前のセッションなし",
+    "rollout_missing_hint": "前のセッションを再開できなかったため、この実行は以前のコンテキストなしで開始されました。",
+    "steer_label": "実行中のエージェントへのメッセージ",
+    "steer_placeholder": "この実行に指示を追加...",
+    "steer_send": "送信",
+    "steer_failed": "メッセージを送信できませんでした",
+    "continue_session": "セッションを継続",
+    "continue_session_hint": "この実行のセッションを再開して再実行",
+    "fresh_session": "新規セッション",
+    "fresh_session_hint": "この実行のコンテキストなしで新しいセッションで再実行",
+    "rerun_failed": "再実行を開始できませんでした",
+    "transcript": "トランスクリプト"
   }
 }

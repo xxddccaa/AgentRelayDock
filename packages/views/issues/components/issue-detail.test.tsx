@@ -2099,7 +2099,8 @@ describe("IssueDetail (shared)", () => {
     expect(threadRow(secondRow!).previousElementSibling).toBe(threadRow(slots[0]!));
     expect(threadRow(secondRow!).nextElementSibling).toBe(threadRow(slots[1]!));
     expect(threadRow(thirdRow!).nextElementSibling).toBe(threadRow(slots[2]!));
-    fireEvent.click(within(slots[0] as HTMLElement).getByRole("button", { name: /View activity/ }));
+    // A queued run is active, so its activity is open without a click.
+    expect(within(slots[0] as HTMLElement).getByRole("button", { name: /View activity/ })).toHaveAttribute("aria-expanded", "true");
     await within(slots[0] as HTMLElement).findByText("No activity recorded yet.");
     for (const index of [0, 1]) {
       const reply: TimelineEntry = { ...mockTimeline[1]!, id: `answer-${index}`, parent_id: index === 0 ? null : root.id,
@@ -4802,6 +4803,37 @@ describe("IssueDetail (shared)", () => {
     const header = (await screen.findByText("Activity")).parentElement?.parentElement;
     await waitFor(() => expect(header?.querySelector('[data-slot="avatar-group"]')).not.toBeNull());
     expect(header?.querySelector('[data-trigger="popover"]')).toBeNull();
+    document.body.innerHTML = "";
+  });
+
+  it("shows the relay workbench above the timeline for the issue's current run", async () => {
+    mockApiObj.listTimeline.mockResolvedValue([]);
+    mockApiObj.listTasksByIssue.mockResolvedValue([{
+      id: "wb-task", agent_id: "agent-1", runtime_id: "rt-1", issue_id: "issue-1",
+      kind: "direct", status: "completed", priority: 0, session_id: "sess-1234567890",
+      created_at: "2026-01-16T00:00:00Z", started_at: null, dispatched_at: null,
+      completed_at: "2026-01-16T00:05:00Z", result: null, error: null, delivered_comment_ids: [],
+    } satisfies AgentTask]);
+    renderIssueDetail();
+    const bench = await screen.findByRole("region", { name: "Run workbench" });
+    expect(bench).toHaveTextContent("sess-123");
+    expect(within(bench).getByRole("button", { name: "Continue session" })).toBeInTheDocument();
+    document.body.innerHTML = "";
+  });
+
+  it("does not show the relay workbench to a guest", async () => {
+    mockApiObj.listMembers.mockResolvedValue([
+      { user_id: "user-1", name: "Test User", email: "test@test.com", role: "guest" },
+    ]);
+    mockApiObj.listTasksByIssue.mockResolvedValue([{
+      id: "wb-task", agent_id: "agent-1", runtime_id: "rt-1", issue_id: "issue-1",
+      kind: "direct", status: "running", priority: 0,
+      created_at: "2026-01-16T00:00:00Z", started_at: null, dispatched_at: null,
+      completed_at: null, result: null, error: null, delivered_comment_ids: [],
+    } satisfies AgentTask]);
+    renderIssueDetail();
+    expect(await screen.findByText("Subscribe")).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Run workbench" })).toBeNull();
     document.body.innerHTML = "";
   });
 

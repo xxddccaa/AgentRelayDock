@@ -130,6 +130,7 @@ import { collectThreadParticipants, collectThreadReplies, deriveThreadResolution
 import { IssueAgentHeaderChip } from "./issue-agent-header-chip";
 import { IssuePresenceHeaderChip } from "./issue-presence-header-chip";
 import { ExecutionLogSection } from "./execution-log-section";
+import { IssueRelayWorkbench } from "./issue-relay-workbench";
 import { WakeupsSection } from "./wakeups-section";
 import { QuickActionsSection } from "./quick-actions-section";
 import { PluginPanelSection } from "../../plugins";
@@ -4585,6 +4586,8 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
                 ? agents.find((agent) => agent.id === issue.assignee_id) ?? null
                 : undefined}
             />
+
+            {!guest && <IssueRelayWorkbench issueId={issue.id} />}
 
             {/* The "agent is working" live signal now lives in the header
                 (IssueAgentHeaderChip) so it stays in one fixed place and

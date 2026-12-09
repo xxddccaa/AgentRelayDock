@@ -42,8 +42,9 @@ function thinkingPreview(content: string | undefined, formatText: (text: string)
   return traceEventSummary({ type: "thinking", content: redactSecrets(formatText(content ?? "")) });
 }
 
-export function useInlineCommentRunState() {
-  const [expanded, setExpanded] = useState(false);
+/** `defaultExpanded` only seeds the first render; the reader's own toggle always wins afterwards. */
+export function useInlineCommentRunState(defaultExpanded = false) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
   const [fullLogOpen, setFullLogOpen] = useState(false);
   // A click carrying no detail count came from Enter/Space. Only that reader
   // needs focus handed back when the log closes; giving it back after a
@@ -132,7 +133,7 @@ function RunStopControl({ task }: { task: AgentTask }) {
   </>;
 }
 
-export function InlineCommentRun({ run, className, viewState, showIdentity = false, presentation = "inline", replyTo, replacesFailureNotice = false }: {
+export function InlineCommentRun({ run, className, viewState, showIdentity = false, presentation = "inline", replyTo, replacesFailureNotice = false, defaultExpanded = false }: {
   run: CommentRun;
   className?: string;
   viewState?: InlineCommentRunState;
@@ -142,6 +143,8 @@ export function InlineCommentRun({ run, className, viewState, showIdentity = fal
   replyTo?: ReactNode;
   /** The run's reply is only its failure notice, which this block stands in for. */
   replacesFailureNotice?: boolean;
+  /** Start with the step list open; ignored when the parent supplies `viewState`. */
+  defaultExpanded?: boolean;
 }) {
   const { task, hasReply } = run;
   const { t } = useT("issues");
@@ -161,7 +164,7 @@ export function InlineCommentRun({ run, className, viewState, showIdentity = fal
   // Without a reply, how the run ended is the block's content, not metadata.
   const outcomeIsContent = showIdentity && ended;
   const active = isActiveCommentRun(task);
-  const localViewState = useInlineCommentRunState();
+  const localViewState = useInlineCommentRunState(defaultExpanded);
   const state = viewState ?? localViewState;
   const { expanded, setExpanded, fullLogOpen, setFullLogOpen, openFullLog, logFromKeyboard } = state;
   const [now, setNow] = useState(Date.now);

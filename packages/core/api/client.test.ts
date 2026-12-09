@@ -1921,6 +1921,61 @@ describe("ApiClient", () => {
     });
   });
 
+  describe("rerunTask", () => {
+    const rerunResponse = {
+      id: "task-2",
+      agent_id: "agent-1",
+      runtime_id: "runtime-1",
+      issue_id: "issue-1",
+      status: "queued",
+      priority: 0,
+      dispatched_at: null,
+      started_at: null,
+      completed_at: null,
+      result: null,
+      error: null,
+      created_at: "2026-06-12T06:39:00Z",
+      force_fresh_session: true,
+    };
+
+    function stubRerun(body: unknown) {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify(body), {
+          status: 202,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+
+    it("posts fresh=false by default and parses the new run", async () => {
+      const fetchMock = stubRerun(rerunResponse);
+      const task = await new ApiClient("https://api.example.test").rerunTask("task-1");
+
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(url).toBe("https://api.example.test/api/tasks/task-1/rerun");
+      expect(init.method).toBe("POST");
+      expect(JSON.parse(String(init.body))).toEqual({ fresh: false });
+      expect(task.id).toBe("task-2");
+    });
+
+    it("posts fresh=true when a new session is requested", async () => {
+      const fetchMock = stubRerun(rerunResponse);
+      await new ApiClient("https://api.example.test").rerunTask("task-1", { fresh: true });
+
+      const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(JSON.parse(String(init.body))).toEqual({ fresh: true });
+    });
+
+    it("rejects a malformed rerun response", async () => {
+      stubRerun({ nope: true });
+      await expect(new ApiClient("https://api.example.test").rerunTask("task-1")).rejects.toThrow(
+        "Invalid task rerun response",
+      );
+    });
+  });
+
   describe("cancelTaskById response parsing", () => {
     const taskResponse = {
       id: "task-1",

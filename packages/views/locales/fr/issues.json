@@ -2171,5 +2171,28 @@
     "marker_notify": "{{name}} sera notifié une fois celles-ci terminées.",
     "marker_unavailable": "{{name}} ne peut pas s'exécuter pour l'instant : rien ne démarrera une fois celles-ci terminées.",
     "marker_unassigned": "Aucun responsable : rien ne démarrera une fois celles-ci terminées."
+  },
+  "relay_workbench": {
+    "label": "Poste d'exécution",
+    "workdir": "Répertoire de travail",
+    "branch": "Branche",
+    "session": "Session",
+    "session_copy": "Copier l'ID de session",
+    "session_copied": "ID de session copié",
+    "session_copy_failed": "Impossible de copier l'ID de session",
+    "session_fresh": "Nouvelle",
+    "session_resumed": "Reprise",
+    "rollout_missing": "Session précédente perdue",
+    "rollout_missing_hint": "La session précédente n'a pas pu être reprise, cette exécution a donc démarré sans son contexte.",
+    "steer_label": "Message pour l'agent en cours d'exécution",
+    "steer_placeholder": "Guider cette exécution...",
+    "steer_send": "Envoyer",
+    "steer_failed": "Impossible d'envoyer le message",
+    "continue_session": "Continuer la session",
+    "continue_session_hint": "Relancer en reprenant la session de cette exécution",
+    "fresh_session": "Nouvelle session",
+    "fresh_session_hint": "Relancer dans une nouvelle session sans le contexte de cette exécution",
+    "rerun_failed": "Impossible de lancer la nouvelle exécution",
+    "transcript": "Transcription"
   }
 }

@@ -2171,5 +2171,28 @@
     "marker_notify": "{{name}} recibirá una notificación cuando terminen.",
     "marker_unavailable": "{{name}} no puede ejecutarse ahora, así que nada comenzará cuando terminen.",
     "marker_unassigned": "Sin responsable: nada comenzará cuando terminen."
+  },
+  "relay_workbench": {
+    "label": "Panel de ejecución",
+    "workdir": "Directorio de trabajo",
+    "branch": "Rama",
+    "session": "Sesión",
+    "session_copy": "Copiar ID de sesión",
+    "session_copied": "ID de sesión copiado",
+    "session_copy_failed": "No se pudo copiar el ID de sesión",
+    "session_fresh": "Nueva",
+    "session_resumed": "Reanudada",
+    "rollout_missing": "Sesión anterior perdida",
+    "rollout_missing_hint": "No se pudo reanudar la sesión anterior, así que esta ejecución empezó sin su contexto.",
+    "steer_label": "Mensaje para el agente en ejecución",
+    "steer_placeholder": "Guiar esta ejecución...",
+    "steer_send": "Enviar",
+    "steer_failed": "No se pudo enviar el mensaje",
+    "continue_session": "Continuar sesión",
+    "continue_session_hint": "Repetir y reanudar la sesión de esta ejecución",
+    "fresh_session": "Sesión nueva",
+    "fresh_session_hint": "Repetir en una sesión nueva sin el contexto de esta ejecución",
+    "rerun_failed": "No se pudo iniciar la repetición",
+    "transcript": "Transcripción"
   }
 }

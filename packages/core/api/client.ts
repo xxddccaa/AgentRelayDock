@@ -3677,6 +3677,19 @@ export class ApiClient {
     });
   }
 
+  /** Rerun a specific run on its issue. `fresh` starts a new provider session instead of resuming the run's own. */
+  async rerunTask(taskId: string, options?: { fresh?: boolean }): Promise<AgentTask> {
+    const raw = await this.fetch<unknown>(`/api/tasks/${taskId}/rerun`, {
+      method: "POST",
+      body: JSON.stringify({ fresh: Boolean(options?.fresh) }),
+    });
+    const task = parseWithFallback<AgentTask | null>(raw, AgentTaskSchema, null, {
+      endpoint: "POST /api/tasks/:id/rerun",
+    });
+    if (!task) throw new Error("Invalid task rerun response");
+    return task;
+  }
+
   async retrySourceContextQuickCreate(taskId: string): Promise<AgentTask> {
     const raw = await this.fetch<unknown>(`/api/tasks/${taskId}/retry-source-context`, {
       method: "POST",

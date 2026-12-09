@@ -2171,5 +2171,28 @@
     "marker_notify": "{{name}} é notificado assim que terminarem.",
     "marker_unavailable": "{{name}} não pode executar agora, então nada inicia quando terminarem.",
     "marker_unassigned": "Sem responsável, então nada inicia quando terminarem."
+  },
+  "relay_workbench": {
+    "label": "Painel de execução",
+    "workdir": "Diretório de trabalho",
+    "branch": "Branch",
+    "session": "Sessão",
+    "session_copy": "Copiar ID da sessão",
+    "session_copied": "ID da sessão copiado",
+    "session_copy_failed": "Não foi possível copiar o ID da sessão",
+    "session_fresh": "Nova",
+    "session_resumed": "Retomada",
+    "rollout_missing": "Sessão anterior perdida",
+    "rollout_missing_hint": "Não foi possível retomar a sessão anterior, então esta execução começou sem o contexto dela.",
+    "steer_label": "Mensagem para o agente em execução",
+    "steer_placeholder": "Orientar esta execução...",
+    "steer_send": "Enviar",
+    "steer_failed": "Não foi possível enviar a mensagem",
+    "continue_session": "Continuar sessão",
+    "continue_session_hint": "Executar de novo retomando a sessão desta execução",
+    "fresh_session": "Sessão nova",
+    "fresh_session_hint": "Executar de novo em uma sessão nova, sem o contexto desta execução",
+    "rerun_failed": "Não foi possível iniciar a nova execução",
+    "transcript": "Transcrição"
   }
 }
