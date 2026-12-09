@@ -479,9 +479,11 @@ function FilterDependencyErrorState({
           ? t(($) => $.working_filter_error.title)
           : kind === "unread"
             ? t(($) => $.unread_filter_error.title)
-            : kind === "relation"
-              ? t(($) => $.relation_filter_error.title)
-              : t(($) => $.status_catalog_error.title)
+            : kind === "relay"
+              ? t(($) => $.relay_filter_error.title)
+              : kind === "relation"
+                ? t(($) => $.relation_filter_error.title)
+                : t(($) => $.status_catalog_error.title)
       }
       description={
         kind === "status"

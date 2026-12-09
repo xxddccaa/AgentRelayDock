@@ -49,6 +49,9 @@
   "unread_filter_error": {
     "title": "无法加载未读任务"
   },
+  "relay_filter_error": {
+    "title": "无法加载协作板"
+  },
   "status_catalog_error": {
     "title": "状态列表加载失败",
     "hint": "加载状态后才能显示任务。",
@@ -168,6 +171,8 @@
     "agents_description": "分配给智能体的任务"
   },
   "filters": {
+    "section_relay": "8+2 接力",
+    "b2_blocked": "B2 待拍板",
     "tooltip": "筛选",
     "active_section": "已启用",
     "placeholder": "筛选...",
@@ -2079,6 +2084,28 @@
     "marker_unassigned": "未指派负责人，阻塞结束后不会自动开始。"
   },
   "relay": {
+    "board": {
+      "b2_blocked": "B2 · R{{round}}/{{total}}",
+      "b1_pending": "B1 总控 · R{{round}}/{{total}}",
+      "full_testing": "全量测试 · R{{round}}/{{total}}",
+      "approved": "8+2 已通过",
+      "active": "8+2 · R{{round}}/{{total}}",
+      "stage_round": "{{stage}} · R{{round}}/{{total}}"
+    },
+    "overview": {
+      "button": "接力总览",
+      "b2_filter": "B2 待审批 ({{count}})",
+      "title": "接力与总控总览",
+      "description": "在此工作区直接审批阻塞的接力，并审计总控的决策。",
+      "b2_section": "等待人类拍板 (B2)",
+      "b1_section": "总控 B1 决策与审计",
+      "all_section": "全部 8+2 接力",
+      "empty_b2": "暂无等待你拍板的 B2 决策。",
+      "empty_b1": "暂无总控决策记录。",
+      "empty_all": "此工作区暂无接力任务。",
+      "no_blocked_reason": "未记录原因",
+      "round_badge": "R{{round}}/{{total}}"
+    },
     "start_button": "启动 8+2 接力",
     "configure_title": "配置 8+2 接力",
     "coder_label": "编码 Agent",

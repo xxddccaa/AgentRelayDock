@@ -51,6 +51,9 @@
   "unread_filter_error": {
     "title": "Couldn't load your unread issues"
   },
+  "relay_filter_error": {
+    "title": "Couldn't load the relay board"
+  },
   "status_catalog_error": {
     "title": "Couldn't load the status list",
     "hint": "Issues can't be shown until statuses load.",
@@ -171,6 +174,8 @@
     "agents_description": "Issues assigned to AI agents"
   },
   "filters": {
+    "section_relay": "8+2 relay",
+    "b2_blocked": "B2 decisions",
     "tooltip": "Filter",
     "active_section": "Active",
     "placeholder": "Filter...",
@@ -2173,6 +2178,28 @@
     "marker_unassigned": "No assignee, so nothing starts when these end."
   },
   "relay": {
+    "board": {
+      "b2_blocked": "B2 · R{{round}}/{{total}}",
+      "b1_pending": "B1 Lead · R{{round}}/{{total}}",
+      "full_testing": "Full test · R{{round}}/{{total}}",
+      "approved": "8+2 Approved",
+      "active": "8+2 · R{{round}}/{{total}}",
+      "stage_round": "{{stage}} · R{{round}}/{{total}}"
+    },
+    "overview": {
+      "button": "Relay Overview",
+      "b2_filter": "B2 Decisions ({{count}})",
+      "title": "Relay Overview",
+      "description": "Approve blocked relays and audit the Lead's decisions across this workspace.",
+      "b2_section": "Blocked on Human (B2)",
+      "b1_section": "Lead B1 Decisions & Audit",
+      "all_section": "All 8+2 Relays",
+      "empty_b2": "No B2 decision is waiting on you.",
+      "empty_b1": "No Lead decision recorded yet.",
+      "empty_all": "No relay in this workspace.",
+      "no_blocked_reason": "No reason recorded",
+      "round_badge": "R{{round}}/{{total}}"
+    },
     "start_button": "Start 8+2 Relay",
     "configure_title": "Configure 8+2 Relay",
     "coder_label": "Coder agent",

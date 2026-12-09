@@ -676,6 +676,8 @@ function SwimLaneViewImpl({
     runningIssueIds: activeFiltersProp?.runningIssueIds,
     unreadFilter: activeFiltersProp?.unreadFilter ?? false,
     unreadIssueIds: activeFiltersProp?.unreadIssueIds,
+    b2BlockedFilter: activeFiltersProp?.b2BlockedFilter ?? false,
+    relayBlockedIssueIds: activeFiltersProp?.relayBlockedIssueIds,
     creatorFilters: activeFiltersProp?.creatorFilters ?? [],
     projectFilters: activeFiltersProp?.projectFilters ?? [],
     includeNoProject: activeFiltersProp?.includeNoProject ?? false,

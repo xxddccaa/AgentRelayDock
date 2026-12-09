@@ -178,6 +178,7 @@ function getActiveFilterCount(
     agentRunningFilter?: boolean;
     agentIdleFilter?: boolean;
     unreadFilter?: boolean;
+    b2BlockedFilter?: boolean;
   },
   // Inside a saved view only the user's additions on top of the view's own
   // query count — the baseline is the view, not "active filtering".
@@ -227,6 +228,7 @@ function getActiveFilterCount(
   if (state.agentRunningFilter && !baseline?.agentRunning) count++;
   if (state.agentIdleFilter && !baseline?.agentIdle) count++;
   if (state.unreadFilter && !baseline?.unread) count++;
+  if (state.b2BlockedFilter) count++;
   return count;
 }
 
@@ -1098,6 +1100,7 @@ export function IssueFilterMenu({
   const agentRunningFilter = useViewStore((s) => s.agentRunningFilter);
   const agentIdleFilter = useViewStore((s) => s.agentIdleFilter);
   const unreadFilter = useViewStore((s) => s.unreadFilter);
+  const b2BlockedFilter = useViewStore((s) => s.b2BlockedFilter);
   const viewStoreApi = useViewStoreApi();
   const act = viewStoreApi.getState();
   const advancedMode = advancedFilter !== null;
@@ -1163,6 +1166,7 @@ export function IssueFilterMenu({
         agentRunningFilter,
         agentIdleFilter,
         unreadFilter,
+        b2BlockedFilter,
       },
       viewBaseline,
     ) > 0;
@@ -1920,6 +1924,7 @@ export function IssueDisplayControls({
   const agentRunningFilter = useViewStore((s) => s.agentRunningFilter);
   const agentIdleFilter = useViewStore((s) => s.agentIdleFilter);
   const unreadFilter = useViewStore((s) => s.unreadFilter);
+  const b2BlockedFilter = useViewStore((s) => s.b2BlockedFilter);
   const cardPropertyIds = useViewStore((s) => s.cardPropertyIds);
   const sortBy = useViewStore((s) => s.sortBy);
   const sortDirection = useViewStore((s) => s.sortDirection);
@@ -2003,6 +2008,7 @@ export function IssueDisplayControls({
       agentRunningFilter,
       agentIdleFilter,
       unreadFilter,
+      b2BlockedFilter,
     },
     viewBaseline,
   );

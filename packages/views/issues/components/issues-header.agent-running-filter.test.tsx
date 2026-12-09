@@ -141,6 +141,31 @@ describe("IssueFilterMenu agent status", () => {
   });
 });
 
+describe("IssueFilterMenu B2 relay filter", () => {
+  it("shows Reset and clears the B2 filter when it is the only active filter", async () => {
+    const store = renderFilterMenu({ b2BlockedFilter: true });
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Reset all filters" }));
+    await waitFor(() => expect(store.getState().b2BlockedFilter).toBe(false));
+  });
+
+  it("clears the B2 filter inside a saved view and restores the view's own filters", async () => {
+    const baseline = baselineFromQuery({ statusFilters: ["todo"] });
+    const store = renderFilterMenu(
+      { b2BlockedFilter: true, statusFilters: ["todo", "in_progress"] },
+      baseline,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Reset all filters" }));
+    await waitFor(() => {
+      expect(store.getState().b2BlockedFilter).toBe(false);
+      expect(store.getState().statusFilters).toEqual(["todo"]);
+    });
+  });
+});
+
 const readStateRow = () => screen.getByRole("menuitem", { name: /^Read state/ });
 
 async function openReadState() {

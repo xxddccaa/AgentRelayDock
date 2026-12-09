@@ -402,6 +402,131 @@ func (q *Queries) ListIssueRelayDecisionsByRun(ctx context.Context, relayRunID p
 	return items, nil
 }
 
+const listWorkspaceRelayDecisions = `-- name: ListWorkspaceRelayDecisions :many
+SELECT id, relay_run_id, workspace_id, issue_id, round, category, title, context_summary, options_json, status, decision_source, chosen_option, resolution_note, resolved_by_actor_type, resolved_by_actor_id, created_at, resolved_at FROM issue_relay_decision
+WHERE relay_run_id = ANY($1::uuid[])
+ORDER BY created_at DESC, id DESC
+`
+
+// Loaded in one query for the whole board so summary rows do not fan out into
+// one decision read per run. Scoped to the visible runs so a hidden-project
+// relay's decisions never leave the server.
+func (q *Queries) ListWorkspaceRelayDecisions(ctx context.Context, relayRunIds []pgtype.UUID) ([]IssueRelayDecision, error) {
+	rows, err := q.db.Query(ctx, listWorkspaceRelayDecisions, relayRunIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []IssueRelayDecision{}
+	for rows.Next() {
+		var i IssueRelayDecision
+		if err := rows.Scan(
+			&i.ID,
+			&i.RelayRunID,
+			&i.WorkspaceID,
+			&i.IssueID,
+			&i.Round,
+			&i.Category,
+			&i.Title,
+			&i.ContextSummary,
+			&i.OptionsJson,
+			&i.Status,
+			&i.DecisionSource,
+			&i.ChosenOption,
+			&i.ResolutionNote,
+			&i.ResolvedByActorType,
+			&i.ResolvedByActorID,
+			&i.CreatedAt,
+			&i.ResolvedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWorkspaceRelayRuns = `-- name: ListWorkspaceRelayRuns :many
+SELECT r.id, r.workspace_id, r.issue_id, r.coder_agent_id, r.reviewer_agent_id, r.lead_agent_id, r.stage, r.round, r.max_context_rounds, r.max_total_rounds, r.focused_test_cmd, r.full_test_cmd, r.active_task_id, r.last_processed_task_id, r.pending_handoff_note, r.last_summary, r.blocked_reason, r.paused_from_stage, r.revision, r.created_by_user_id, r.created_at, r.updated_at, i.number AS issue_number, i.title AS issue_title,
+       i.status AS issue_status,
+       w.issue_prefix AS issue_prefix
+FROM issue_relay_run r
+JOIN issue i ON i.id = r.issue_id
+JOIN workspace w ON w.id = r.workspace_id
+WHERE r.workspace_id = $1
+  AND ($2::text IS NULL OR r.stage = $2::text)
+  AND ($3::uuid[] IS NULL OR NOT (COALESCE(i.project_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY($3::uuid[])))
+ORDER BY (CASE WHEN r.stage = 'b2_blocked' THEN 0 WHEN r.stage = 'b1_pending' THEN 1 ELSE 2 END) ASC,
+         r.updated_at DESC
+`
+
+type ListWorkspaceRelayRunsParams struct {
+	WorkspaceID      pgtype.UUID   `json:"workspace_id"`
+	Stage            pgtype.Text   `json:"stage"`
+	HiddenProjectIds []pgtype.UUID `json:"hidden_project_ids"`
+}
+
+type ListWorkspaceRelayRunsRow struct {
+	IssueRelayRun IssueRelayRun `json:"issue_relay_run"`
+	IssueNumber   int32         `json:"issue_number"`
+	IssueTitle    string        `json:"issue_title"`
+	IssueStatus   string        `json:"issue_status"`
+	IssuePrefix   string        `json:"issue_prefix"`
+}
+
+// The workspace board: every relay run with the issue it works on and the
+// workspace prefix needed to render its identifier. Blocked red lines sort
+// first, then runs waiting on the lead, then everything still working.
+func (q *Queries) ListWorkspaceRelayRuns(ctx context.Context, arg ListWorkspaceRelayRunsParams) ([]ListWorkspaceRelayRunsRow, error) {
+	rows, err := q.db.Query(ctx, listWorkspaceRelayRuns, arg.WorkspaceID, arg.Stage, arg.HiddenProjectIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListWorkspaceRelayRunsRow{}
+	for rows.Next() {
+		var i ListWorkspaceRelayRunsRow
+		if err := rows.Scan(
+			&i.IssueRelayRun.ID,
+			&i.IssueRelayRun.WorkspaceID,
+			&i.IssueRelayRun.IssueID,
+			&i.IssueRelayRun.CoderAgentID,
+			&i.IssueRelayRun.ReviewerAgentID,
+			&i.IssueRelayRun.LeadAgentID,
+			&i.IssueRelayRun.Stage,
+			&i.IssueRelayRun.Round,
+			&i.IssueRelayRun.MaxContextRounds,
+			&i.IssueRelayRun.MaxTotalRounds,
+			&i.IssueRelayRun.FocusedTestCmd,
+			&i.IssueRelayRun.FullTestCmd,
+			&i.IssueRelayRun.ActiveTaskID,
+			&i.IssueRelayRun.LastProcessedTaskID,
+			&i.IssueRelayRun.PendingHandoffNote,
+			&i.IssueRelayRun.LastSummary,
+			&i.IssueRelayRun.BlockedReason,
+			&i.IssueRelayRun.PausedFromStage,
+			&i.IssueRelayRun.Revision,
+			&i.IssueRelayRun.CreatedByUserID,
+			&i.IssueRelayRun.CreatedAt,
+			&i.IssueRelayRun.UpdatedAt,
+			&i.IssueNumber,
+			&i.IssueTitle,
+			&i.IssueStatus,
+			&i.IssuePrefix,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const pauseIssueRelayRun = `-- name: PauseIssueRelayRun :one
 UPDATE issue_relay_run SET
     paused_from_stage = stage,

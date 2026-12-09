@@ -1387,6 +1387,9 @@ function useIssueRelayWrite<TVars>(
       client.setQueryData(issueKeys.relay(issueId), data);
       void client.invalidateQueries({ queryKey: issueKeys.relay(issueId) });
       void client.invalidateQueries({ queryKey: issueKeys.tasks(issueId) });
+      // Board badges and the overview queue read the workspace projection, so
+      // they must drop it too or an approval keeps showing after it lands.
+      void client.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
     },
     // A failed or interrupted write can still have changed server state (for
     // example a decision committed before a later dispatch failed), so drop
@@ -1394,6 +1397,7 @@ function useIssueRelayWrite<TVars>(
     onError: () => {
       void client.invalidateQueries({ queryKey: issueKeys.relay(issueId) });
       void client.invalidateQueries({ queryKey: issueKeys.tasks(issueId) });
+      void client.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
     },
   });
 }

@@ -51,6 +51,9 @@
   "unread_filter_error": {
     "title": "Não foi possível carregar suas tarefas não lidas"
   },
+  "relay_filter_error": {
+    "title": "Não foi possível carregar o quadro de relays"
+  },
   "status_catalog_error": {
     "title": "Não foi possível carregar a lista de status",
     "hint": "As tarefas não podem ser exibidas até que os status sejam carregados.",
@@ -171,6 +174,8 @@
     "agents_description": "Tarefas atribuídas a agentes de IA"
   },
   "filters": {
+    "section_relay": "Revezamento 8+2",
+    "b2_blocked": "Decisões B2",
     "tooltip": "Filtrar",
     "active_section": "Ativos",
     "placeholder": "Filtrar...",
@@ -2173,6 +2178,28 @@
     "marker_unassigned": "Sem responsável, então nada inicia quando terminarem."
   },
   "relay": {
+    "board": {
+      "b2_blocked": "B2 · R{{round}}/{{total}}",
+      "b1_pending": "B1 Lead · R{{round}}/{{total}}",
+      "full_testing": "Teste completo · R{{round}}/{{total}}",
+      "approved": "8+2 aprovado",
+      "active": "8+2 · R{{round}}/{{total}}",
+      "stage_round": "{{stage}} · R{{round}}/{{total}}"
+    },
+    "overview": {
+      "button": "Visão geral do revezamento",
+      "b2_filter": "Decisões B2 ({{count}})",
+      "title": "Visão geral do revezamento",
+      "description": "Aprove revezamentos bloqueados e audite as decisões do Lead neste espaço de trabalho.",
+      "b2_section": "Aguardando uma pessoa (B2)",
+      "b1_section": "Decisões B1 do Lead e auditoria",
+      "all_section": "Todos os revezamentos 8+2",
+      "empty_b2": "Nenhuma decisão B2 aguarda você.",
+      "empty_b1": "Nenhuma decisão do Lead registrada ainda.",
+      "empty_all": "Nenhum revezamento neste espaço de trabalho.",
+      "no_blocked_reason": "Nenhum motivo registrado",
+      "round_badge": "R{{round}}/{{total}}"
+    },
     "start_button": "Iniciar revezamento 8+2",
     "configure_title": "Configurar revezamento 8+2",
     "coder_label": "Agente programador",

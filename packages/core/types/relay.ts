@@ -88,3 +88,24 @@ export interface ResolveIssueRelayDecisionInput {
   resolution_note?: string;
   override?: boolean;
 }
+
+/**
+ * One workspace board row: the relay run flattened at the top level, the issue
+ * it works on, and the decisions the overview panel renders without a second
+ * request.
+ */
+export interface WorkspaceRelaySummary extends RelayRun {
+  issue_identifier: string;
+  issue_title: string;
+  issue_status: string;
+  /** Number of B2 decisions still waiting on a person for this run. */
+  pending_b2_count: number;
+  /** The newest pending B2 decision, or null when none is waiting. */
+  pending_b2_decision: RelayDecision | null;
+  /** Every B1 decision recorded for this run, newest first. */
+  b1_decisions: RelayDecision[];
+}
+
+export interface WorkspaceRelaysResponse {
+  relays: WorkspaceRelaySummary[];
+}

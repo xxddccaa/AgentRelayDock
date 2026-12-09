@@ -103,25 +103,138 @@ func relayRunResponse(run db.IssueRelayRun, decisions []db.IssueRelayDecision) R
 		Decisions:         make([]RelayDecisionResponse, 0, len(decisions)),
 	}
 	for _, d := range decisions {
-		out.Decisions = append(out.Decisions, RelayDecisionResponse{
-			ID:                  uuidToString(d.ID),
-			RelayRunID:          uuidToString(d.RelayRunID),
-			Round:               d.Round,
-			Category:            d.Category,
-			Title:               d.Title,
-			ContextSummary:      d.ContextSummary,
-			Options:             json.RawMessage(d.OptionsJson),
-			Status:              d.Status,
-			DecisionSource:      textToPtr(d.DecisionSource),
-			ChosenOption:        textToPtr(d.ChosenOption),
-			ResolutionNote:      textToPtr(d.ResolutionNote),
-			ResolvedByActorType: textToPtr(d.ResolvedByActorType),
-			ResolvedByActorID:   uuidToPtr(d.ResolvedByActorID),
-			CreatedAt:           timestampToString(d.CreatedAt),
-			ResolvedAt:          timestampToPtr(d.ResolvedAt),
-		})
+		out.Decisions = append(out.Decisions, relayDecisionResponse(d))
 	}
 	return out
+}
+
+func relayDecisionResponse(d db.IssueRelayDecision) RelayDecisionResponse {
+	return RelayDecisionResponse{
+		ID:                  uuidToString(d.ID),
+		RelayRunID:          uuidToString(d.RelayRunID),
+		Round:               d.Round,
+		Category:            d.Category,
+		Title:               d.Title,
+		ContextSummary:      d.ContextSummary,
+		Options:             json.RawMessage(d.OptionsJson),
+		Status:              d.Status,
+		DecisionSource:      textToPtr(d.DecisionSource),
+		ChosenOption:        textToPtr(d.ChosenOption),
+		ResolutionNote:      textToPtr(d.ResolutionNote),
+		ResolvedByActorType: textToPtr(d.ResolvedByActorType),
+		ResolvedByActorID:   uuidToPtr(d.ResolvedByActorID),
+		CreatedAt:           timestampToString(d.CreatedAt),
+		ResolvedAt:          timestampToPtr(d.ResolvedAt),
+	}
+}
+
+// WorkspaceRelaySummary is one board row: the run, the issue it works on, and
+// the decisions the overview panel renders without a second request.
+type WorkspaceRelaySummary struct {
+	RelayRunResponse
+	IssueIdentifier   string                  `json:"issue_identifier"`
+	IssueTitle        string                  `json:"issue_title"`
+	IssueStatus       string                  `json:"issue_status"`
+	PendingB2Count    int                     `json:"pending_b2_count"`
+	PendingB2Decision *RelayDecisionResponse  `json:"pending_b2_decision"`
+	B1Decisions       []RelayDecisionResponse `json:"b1_decisions"`
+}
+
+// ListWorkspaceRelays returns every relay run the caller may see in a
+// workspace, ordered with blocked red lines first.
+func (h *Handler) ListWorkspaceRelays(w http.ResponseWriter, r *http.Request) {
+	workspaceID := workspaceIDFromURL(r, "id")
+	if _, ok := h.workspaceMember(w, r, workspaceID); !ok {
+		return
+	}
+	wsUUID, ok := parseUUIDOrBadRequest(w, workspaceID, "workspace id")
+	if !ok {
+		return
+	}
+	var stageFilter pgtype.Text
+	if raw := strings.TrimSpace(r.URL.Query().Get("stage")); raw != "" {
+		if !relayStageKnown(raw) {
+			writeError(w, http.StatusBadRequest, "invalid stage")
+			return
+		}
+		stageFilter = pgtype.Text{String: raw, Valid: true}
+	}
+	// A hidden private project must hide its relay rows and their decisions
+	// exactly like a missing one; failing to resolve access fails closed.
+	hidden, ok := h.requestHiddenProjects(w, r, workspaceID)
+	if !ok {
+		return
+	}
+	runs, err := h.Queries.ListWorkspaceRelayRuns(r.Context(), db.ListWorkspaceRelayRunsParams{
+		WorkspaceID:      wsUUID,
+		Stage:            stageFilter,
+		HiddenProjectIds: hidden.Param(),
+	})
+	if err != nil {
+		slog.Warn("list workspace relays failed", "workspace_id", workspaceID, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to list relays")
+		return
+	}
+	decisions := []db.IssueRelayDecision{}
+	if len(runs) > 0 {
+		runIDs := make([]pgtype.UUID, len(runs))
+		for i, row := range runs {
+			runIDs[i] = row.IssueRelayRun.ID
+		}
+		decisions, err = h.Queries.ListWorkspaceRelayDecisions(r.Context(), runIDs)
+		if err != nil {
+			slog.Warn("list workspace relay decisions failed", "workspace_id", workspaceID, "error", err)
+			writeError(w, http.StatusInternalServerError, "failed to list relays")
+			return
+		}
+	}
+
+	summaries := make([]WorkspaceRelaySummary, len(runs))
+	byRun := make(map[string]*WorkspaceRelaySummary, len(runs))
+	for i, row := range runs {
+		summaries[i] = WorkspaceRelaySummary{
+			RelayRunResponse: relayRunResponse(row.IssueRelayRun, nil),
+			IssueIdentifier:  service.IssueIdentifier(row.IssuePrefix, row.IssueNumber),
+			IssueTitle:       row.IssueTitle,
+			IssueStatus:      row.IssueStatus,
+			B1Decisions:      []RelayDecisionResponse{},
+		}
+		byRun[uuidToString(row.IssueRelayRun.ID)] = &summaries[i]
+	}
+	// Decisions arrive newest first, so the first pending B2 seen for a run is
+	// the latest one to show in the queue.
+	for _, d := range decisions {
+		summary := byRun[uuidToString(d.RelayRunID)]
+		if summary == nil {
+			continue
+		}
+		decision := relayDecisionResponse(d)
+		switch d.Category {
+		case issuerelay.DecisionB2:
+			if d.Status != issuerelay.StatusPending {
+				continue
+			}
+			summary.PendingB2Count++
+			if summary.PendingB2Decision == nil {
+				summary.PendingB2Decision = &decision
+			}
+		case issuerelay.DecisionB1:
+			summary.B1Decisions = append(summary.B1Decisions, decision)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"relays": summaries})
+}
+
+// relayStageKnown reports whether stage is one the relay can hold, so an
+// unknown filter is rejected instead of silently returning nothing.
+func relayStageKnown(stage string) bool {
+	switch stage {
+	case issuerelay.StageCoding, issuerelay.StageReviewing, issuerelay.StageB1Pending,
+		issuerelay.StageB2Blocked, issuerelay.StageFullTesting, issuerelay.StageApproved,
+		issuerelay.StagePaused, issuerelay.StageFailed:
+		return true
+	}
+	return false
 }
 
 // relayCanResume reports whether Resume has work to do: a paused, blocked or
@@ -881,6 +994,7 @@ func decodeRelayOptions(raw []byte) []issuerelay.Option {
 // publishRelayUpdated announces the run; clients refetch it on the event.
 func (h *Handler) publishRelayUpdated(ctx context.Context, issue db.Issue, run db.IssueRelayRun) {
 	h.publish(protocol.EventIssueRelayUpdated, uuidToString(issue.WorkspaceID), "member", "", map[string]any{
+		"workspace_id": uuidToString(issue.WorkspaceID),
 		"issue_id":     uuidToString(issue.ID),
 		"relay_run_id": uuidToString(run.ID),
 		"stage":        run.Stage,

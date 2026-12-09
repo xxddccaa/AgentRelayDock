@@ -183,6 +183,9 @@ export function baselineFromQuery(query: Record<string, unknown>): IssueViewBase
       agentRunningFilter,
       agentIdleFilter,
       unreadFilter,
+      // The B2 relay filter is ephemeral board state: a saved view never pins
+      // it, and a reset must clear it with the rest.
+      b2BlockedFilter: false,
       dateFilter,
     },
   };

@@ -294,6 +294,22 @@ describe("issue surface view store registry", () => {
     expect(getIssueSurfaceViewStateRegistrySnapshot()["project:b"]).toBeUndefined();
   });
 
+  it("toggles the B2 blocked filter and resets it with the other filters", async () => {
+    setCurrentWorkspace("acme", "ws_a");
+    await flush();
+    const store = getIssueSurfaceViewStore("workspace:b2-filter");
+
+    expect(store.getState().b2BlockedFilter).toBe(false);
+    store.getState().toggleB2BlockedFilter();
+    expect(store.getState().b2BlockedFilter).toBe(true);
+    store.getState().setB2BlockedFilter(false);
+    expect(store.getState().b2BlockedFilter).toBe(false);
+
+    store.getState().setB2BlockedFilter(true);
+    store.getState().clearFilters();
+    expect(store.getState().b2BlockedFilter).toBe(false);
+  });
+
   it("works as a real StoreApi with ViewStoreProvider subscriptions", async () => {
     setCurrentWorkspace("acme", "ws_a");
     await flush();

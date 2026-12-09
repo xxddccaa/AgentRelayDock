@@ -49,6 +49,9 @@
   "unread_filter_error": {
     "title": "읽지 않은 태스크를 불러오지 못했습니다"
   },
+  "relay_filter_error": {
+    "title": "릴레이 보드를 불러오지 못했습니다"
+  },
   "status_catalog_error": {
     "title": "상태 목록을 불러오지 못했습니다",
     "hint": "상태를 불러와야 태스크를 표시할 수 있습니다.",
@@ -168,6 +171,8 @@
     "agents_description": "AI 에이전트에게 할당된 태스크"
   },
   "filters": {
+    "section_relay": "8+2 릴레이",
+    "b2_blocked": "B2 결정 대기",
     "tooltip": "필터",
     "active_section": "적용 중",
     "placeholder": "필터...",
@@ -2079,6 +2084,28 @@
     "marker_unassigned": "담당자가 없어 모두 종료되어도 자동으로 시작되지 않습니다."
   },
   "relay": {
+    "board": {
+      "b2_blocked": "B2 · R{{round}}/{{total}}",
+      "b1_pending": "B1 리드 · R{{round}}/{{total}}",
+      "full_testing": "전체 테스트 · R{{round}}/{{total}}",
+      "approved": "8+2 승인됨",
+      "active": "8+2 · R{{round}}/{{total}}",
+      "stage_round": "{{stage}} · R{{round}}/{{total}}"
+    },
+    "overview": {
+      "button": "릴레이 개요",
+      "b2_filter": "B2 결정 ({{count}})",
+      "title": "릴레이 개요",
+      "description": "이 워크스페이스에서 차단된 릴레이를 승인하고 리드의 결정을 감사합니다.",
+      "b2_section": "사람 승인 대기 (B2)",
+      "b1_section": "리드 B1 결정 및 감사",
+      "all_section": "모든 8+2 릴레이",
+      "empty_b2": "승인을 기다리는 B2 결정이 없습니다.",
+      "empty_b1": "아직 리드 결정이 없습니다.",
+      "empty_all": "이 워크스페이스에 릴레이가 없습니다.",
+      "no_blocked_reason": "기록된 사유가 없습니다",
+      "round_badge": "R{{round}}/{{total}}"
+    },
     "start_button": "8+2 릴레이 시작",
     "configure_title": "8+2 릴레이 설정",
     "coder_label": "코딩 에이전트",

@@ -49,6 +49,9 @@
   "unread_filter_error": {
     "title": "未読のタスクを読み込めませんでした"
   },
+  "relay_filter_error": {
+    "title": "リレーボードを読み込めませんでした"
+  },
   "status_catalog_error": {
     "title": "ステータス一覧を読み込めませんでした",
     "hint": "ステータスを読み込むまでタスクを表示できません。",
@@ -168,6 +171,8 @@
     "agents_description": "AI エージェントに割り当てられたタスク"
   },
   "filters": {
+    "section_relay": "8+2 リレー",
+    "b2_blocked": "B2 の判断待ち",
     "tooltip": "フィルター",
     "active_section": "適用中",
     "placeholder": "フィルター...",
@@ -2079,6 +2084,28 @@
     "marker_unassigned": "担当者がいないため、すべて終了しても自動では開始しません。"
   },
   "relay": {
+    "board": {
+      "b2_blocked": "B2 · R{{round}}/{{total}}",
+      "b1_pending": "B1 リード · R{{round}}/{{total}}",
+      "full_testing": "全テスト · R{{round}}/{{total}}",
+      "approved": "8+2 承認済み",
+      "active": "8+2 · R{{round}}/{{total}}",
+      "stage_round": "{{stage}} · R{{round}}/{{total}}"
+    },
+    "overview": {
+      "button": "リレー概要",
+      "b2_filter": "B2 の判断 ({{count}})",
+      "title": "リレー概要",
+      "description": "このワークスペースのブロック中のリレーを承認し、リードの判断を監査します。",
+      "b2_section": "人の判断待ち (B2)",
+      "b1_section": "リードの B1 判断と監査",
+      "all_section": "すべての 8+2 リレー",
+      "empty_b2": "あなたの判断を待つ B2 はありません。",
+      "empty_b1": "リードの判断はまだ記録されていません。",
+      "empty_all": "このワークスペースにリレーはありません。",
+      "no_blocked_reason": "理由は記録されていません",
+      "round_badge": "R{{round}}/{{total}}"
+    },
     "start_button": "8+2 リレーを開始",
     "configure_title": "8+2 リレーの設定",
     "coder_label": "コーディング Agent",

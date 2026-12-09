@@ -346,6 +346,108 @@ func TestIssueTableUnreadIssueIDsAreExplicit(t *testing.T) {
 	}
 }
 
+func TestIssueTableRelayBlockedIssueIDsAreExplicit(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+
+	base := issueTableQuerySpec{
+		Scope: issueTableScope{Kind: "workspace"},
+		Sort:  issueTableSortRequest{Field: "position", Direction: "asc"},
+	}
+	withEmpty := base
+	withEmpty.Filters.RelayBlockedIssueIDs = []string{}
+	withEmptyUnread := base
+	withEmptyUnread.Filters.UnreadIssueIDs = []string{}
+
+	unfilteredFingerprint, err := canonicalIssueTableFingerprint(testWorkspaceID, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyFingerprint, err := canonicalIssueTableFingerprint(testWorkspaceID, withEmpty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyUnreadFingerprint, err := canonicalIssueTableFingerprint(testWorkspaceID, withEmptyUnread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unfilteredFingerprint == emptyFingerprint {
+		t.Fatal("explicit empty relay_blocked_issue_ids must not share the unfiltered cursor fingerprint")
+	}
+	if emptyUnreadFingerprint == emptyFingerprint {
+		t.Fatal("explicit empty relay_blocked_issue_ids must not share the empty unread_issue_ids fingerprint")
+	}
+
+	w := httptest.NewRecorder()
+	compiled, ok := testHandler.compileIssueTableQuery(
+		w,
+		newRequest(http.MethodPost, "/api/issues/table/rows", nil),
+		withEmpty,
+	)
+	if !ok {
+		t.Fatalf("compile empty filter: %d %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(compiled.where, "FALSE") {
+		t.Fatalf("explicit empty relay_blocked_issue_ids predicate = %q, want FALSE", compiled.where)
+	}
+
+	withIssue := base
+	withIssue.Filters.RelayBlockedIssueIDs = []string{"00000000-0000-4000-8000-000000000001"}
+	w = httptest.NewRecorder()
+	compiled, ok = testHandler.compileIssueTableQuery(
+		w,
+		newRequest(http.MethodPost, "/api/issues/table/rows", nil),
+		withIssue,
+	)
+	if !ok {
+		t.Fatalf("compile issue filter: %d %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(compiled.where, "i.id = ANY(") {
+		t.Errorf("relay-blocked predicate = %q, want issue-id membership", compiled.where)
+	}
+
+	invalid := base
+	invalid.Filters.RelayBlockedIssueIDs = []string{"not-a-uuid"}
+	w = httptest.NewRecorder()
+	if _, ok := testHandler.compileIssueTableQuery(
+		w,
+		newRequest(http.MethodPost, "/api/issues/table/rows", nil),
+		invalid,
+	); ok || w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid relay_blocked_issue_ids: ok=%v code=%d, want 400", ok, w.Code)
+	}
+
+	blocked := dbfx.Issue(t, "relay filter blocked", testutil.Cols{"status": "in_progress"})
+	clear := dbfx.Issue(t, "relay filter clear", testutil.Cols{"status": "in_progress"})
+	rowsRecorder := httptest.NewRecorder()
+	testHandler.ListIssueTableRows(
+		rowsRecorder,
+		newRequest(http.MethodPost, "/api/issues/table/rows", map[string]any{
+			"query": map[string]any{
+				"scope": map[string]any{"kind": "workspace"},
+				"filters": map[string]any{
+					"relay_blocked_issue_ids": []string{blocked},
+				},
+				"sort": map[string]any{"field": "position", "direction": "asc"},
+			},
+			"group":     map[string]any{"kind": "none"},
+			"hierarchy": map[string]any{"enabled": false},
+			"page":      map[string]any{"limit": 10},
+		}),
+	)
+	if rowsRecorder.Code != http.StatusOK {
+		t.Fatalf("list relay-blocked rows: %d %s", rowsRecorder.Code, rowsRecorder.Body.String())
+	}
+	var response issueTableRowsResponse
+	if err := json.NewDecoder(rowsRecorder.Body).Decode(&response); err != nil {
+		t.Fatalf("decode relay-blocked rows: %v", err)
+	}
+	if response.Total != 1 || len(response.Rows) != 1 || response.Rows[0].Issue.ID != blocked {
+		t.Fatalf("relay_blocked_issue_ids rows = total %d rows %+v, want only %s (not %s)", response.Total, response.Rows, blocked, clear)
+	}
+}
+
 func TestIssueTableWorkingIssueProjectionMatchesTaskIssuesNotAssignees(t *testing.T) {
 	if testHandler == nil {
 		t.Skip("database not available")

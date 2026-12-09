@@ -62,6 +62,11 @@ export interface IssueFilters {
   // screen after they were read.
   unreadFilter?: boolean;
   unreadIssueIds?: ReadonlySet<string>;
+  // When `b2BlockedFilter` is true, only keep issues whose relay is waiting on
+  // a human B2 decision. Like unread, the surface supplies the id set from a
+  // projection so this module stays free of fetching.
+  b2BlockedFilter?: boolean;
+  relayBlockedIssueIds?: ReadonlySet<string>;
   // "Show sub-issues" display toggle. When explicitly `false`, hide issues
   // that have a parent so only top-level issues remain. Undefined / true keeps
   // the default behaviour of showing everything, so existing callers that omit
@@ -93,6 +98,8 @@ export interface IssueFilterState {
   idleOnly?: boolean;
   /** Only issues in `IssueFilterContext.unreadIssueIds`. */
   unreadOnly?: boolean;
+  /** Only issues in `IssueFilterContext.relayBlockedIssueIds`. */
+  b2BlockedOnly?: boolean;
   /** See IssueFilters.showSubIssues — only an explicit `false` hides. */
   showSubIssues?: boolean;
 }
@@ -105,6 +112,9 @@ export interface IssueFilterContext {
   /** See IssueFilters.unreadIssueIds. A missing set with `unreadOnly` on
    *  matches nothing. */
   unreadIssueIds?: ReadonlySet<string>;
+  /** See IssueFilters.relayBlockedIssueIds. A missing set with
+   *  `b2BlockedOnly` on matches nothing. */
+  relayBlockedIssueIds?: ReadonlySet<string>;
   /** Project id → its lifecycle status, from the workspace project list.
    *  Absent on surfaces that never load it, which makes the project-status
    *  filter a no-op there rather than blanking the surface. */
@@ -282,6 +292,7 @@ export function applyIssueFilters(
   // user opted into "only running" and there is nothing running.
   const applyWorkingOnly = workingOnly === true;
   const applyUnreadOnly = filters.unreadOnly === true;
+  const applyB2BlockedOnly = filters.b2BlockedOnly === true;
   const hideSubIssues = filters.showSubIssues === false;
 
   const relationFilters = filters.relationFilters ?? [];
@@ -303,6 +314,8 @@ export function applyIssueFilters(
     if (applyWorkingOnly && !issueIsWorking(issue.id, context))
       return false;
     if (applyUnreadOnly && context.unreadIssueIds?.has(issue.id) !== true)
+      return false;
+    if (applyB2BlockedOnly && context.relayBlockedIssueIds?.has(issue.id) !== true)
       return false;
 
     if (hideSubIssues && issue.parent_issue_id) return false;
@@ -537,12 +550,14 @@ export function filterIssues(issues: Issue[], filters: IssueFilters): Issue[] {
       workingOnly: filters.agentRunningFilter === true,
       idleOnly: filters.agentIdleFilter === true,
       unreadOnly: filters.unreadFilter === true,
+      b2BlockedOnly: filters.b2BlockedFilter === true,
       showSubIssues: filters.showSubIssues,
     },
     {
       runningIssueIds: filters.runningIssueIds,
       activeIssueIds: filters.activeIssueIds,
       unreadIssueIds: filters.unreadIssueIds,
+      relayBlockedIssueIds: filters.relayBlockedIssueIds,
       projectStatusById: filters.projectStatusById,
       relation: filters.relationContext,
       today: filters.today,

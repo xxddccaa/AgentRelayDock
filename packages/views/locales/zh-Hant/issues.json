@@ -49,6 +49,9 @@
   "unread_filter_error": {
     "title": "無法載入未讀任務"
   },
+  "relay_filter_error": {
+    "title": "無法載入協作板"
+  },
   "status_catalog_error": {
     "title": "狀態列表載入失敗",
     "hint": "載入狀態後才能顯示任務。",
@@ -168,6 +171,8 @@
     "agents_description": "分配給 AI 代理的任務"
   },
   "filters": {
+    "section_relay": "8+2 接力",
+    "b2_blocked": "B2 待拍板",
     "tooltip": "篩選",
     "active_section": "已啟用",
     "placeholder": "篩選...",
@@ -2079,6 +2084,28 @@
     "marker_unassigned": "未指派負責人，阻塞結束後不會自動開始。"
   },
   "relay": {
+    "board": {
+      "b2_blocked": "B2 · R{{round}}/{{total}}",
+      "b1_pending": "B1 總控 · R{{round}}/{{total}}",
+      "full_testing": "全量測試 · R{{round}}/{{total}}",
+      "approved": "8+2 已通過",
+      "active": "8+2 · R{{round}}/{{total}}",
+      "stage_round": "{{stage}} · R{{round}}/{{total}}"
+    },
+    "overview": {
+      "button": "接力總覽",
+      "b2_filter": "B2 待審批 ({{count}})",
+      "title": "接力與總控總覽",
+      "description": "在此工作區直接審批阻塞的接力，並審計總控的決策。",
+      "b2_section": "等待人類拍板 (B2)",
+      "b1_section": "總控 B1 決策與審計",
+      "all_section": "全部 8+2 接力",
+      "empty_b2": "暫無等待你拍板的 B2 決策。",
+      "empty_b1": "暫無總控決策記錄。",
+      "empty_all": "此工作區暫無接力任務。",
+      "no_blocked_reason": "未記錄原因",
+      "round_badge": "R{{round}}/{{total}}"
+    },
     "start_button": "啟動 8+2 接力",
     "configure_title": "配置 8+2 接力",
     "coder_label": "編碼 Agent",
