@@ -2186,7 +2186,7 @@
     "rollout_missing_hint": "La session précédente n'a pas pu être reprise, cette exécution a donc démarré sans son contexte.",
     "steer_label": "Message pour l'agent en cours d'exécution",
     "steer_placeholder": "Guider cette exécution...",
-    "steer_send": "Envoyer",
+    "steer_send": "Orienter",
     "steer_failed": "Impossible d'envoyer le message",
     "steer_turn_ended": "L'exécution s'est terminée avant la remise du message",
     "continue_session": "Continuer la session",

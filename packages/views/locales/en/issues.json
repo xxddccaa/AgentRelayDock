@@ -2186,7 +2186,7 @@
     "rollout_missing_hint": "The earlier session could not be resumed, so this run started without its context.",
     "steer_label": "Message for the running agent",
     "steer_placeholder": "Steer this run...",
-    "steer_send": "Send",
+    "steer_send": "Steer",
     "steer_failed": "Could not send the message",
     "steer_turn_ended": "The run ended before the message was delivered",
     "continue_session": "Continue session",

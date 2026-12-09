@@ -2092,7 +2092,7 @@
     "rollout_missing_hint": "无法恢复原会话，本次运行未带上之前的上下文。",
     "steer_label": "发给运行中智能体的消息",
     "steer_placeholder": "引导本次运行...",
-    "steer_send": "发送",
+    "steer_send": "插话",
     "steer_failed": "无法发送消息",
     "steer_turn_ended": "运行已结束，消息未送达",
     "continue_session": "续用会话",

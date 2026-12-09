@@ -215,7 +215,7 @@ describe("IssueRelayWorkbench", () => {
     vi.mocked(api.createTaskSupplement).mockResolvedValue({ id: "comment-1" } as Awaited<ReturnType<typeof api.createTaskSupplement>>);
     setup([task({ status: "running", agent_id: "mention-agent", supplement_capability: "task-supplement-v1", can_supplement: true })]);
     const input = await screen.findByRole("textbox", { name: "Message for the running agent" });
-    const send = screen.getByRole("button", { name: "Send" });
+    const send = screen.getByRole("button", { name: "Steer" });
     expect(send).toBeDisabled();
     await userEvent.type(input, "  use the v2 API  ");
     await userEvent.click(send);

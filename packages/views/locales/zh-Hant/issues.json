@@ -2092,7 +2092,7 @@
     "rollout_missing_hint": "無法恢復原工作階段，本次執行未帶上先前的上下文。",
     "steer_label": "傳給執行中 AI 代理的訊息",
     "steer_placeholder": "引導本次執行...",
-    "steer_send": "傳送",
+    "steer_send": "插話",
     "steer_failed": "無法傳送訊息",
     "steer_turn_ended": "執行已結束，訊息未送達",
     "continue_session": "續用工作階段",

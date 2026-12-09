@@ -2092,7 +2092,7 @@
     "rollout_missing_hint": "이전 세션을 재개할 수 없어 이 실행은 이전 컨텍스트 없이 시작되었습니다.",
     "steer_label": "실행 중인 에이전트에게 보낼 메시지",
     "steer_placeholder": "이 실행에 지시 추가...",
-    "steer_send": "보내기",
+    "steer_send": "지시",
     "steer_failed": "메시지를 보내지 못했습니다",
     "steer_turn_ended": "실행이 끝나 메시지가 전달되지 않았습니다",
     "continue_session": "세션 이어서 실행",

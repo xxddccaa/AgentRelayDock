@@ -2092,7 +2092,7 @@
     "rollout_missing_hint": "前のセッションを再開できなかったため、この実行は以前のコンテキストなしで開始されました。",
     "steer_label": "実行中のエージェントへのメッセージ",
     "steer_placeholder": "この実行に指示を追加...",
-    "steer_send": "送信",
+    "steer_send": "指示する",
     "steer_failed": "メッセージを送信できませんでした",
     "steer_turn_ended": "実行が終了したため、メッセージは届きませんでした",
     "continue_session": "セッションを継続",

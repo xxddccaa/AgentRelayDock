@@ -2186,7 +2186,7 @@
     "rollout_missing_hint": "Não foi possível retomar a sessão anterior, então esta execução começou sem o contexto dela.",
     "steer_label": "Mensagem para o agente em execução",
     "steer_placeholder": "Orientar esta execução...",
-    "steer_send": "Enviar",
+    "steer_send": "Dirigir",
     "steer_failed": "Não foi possível enviar a mensagem",
     "steer_turn_ended": "A execução terminou antes de a mensagem ser entregue",
     "continue_session": "Continuar sessão",

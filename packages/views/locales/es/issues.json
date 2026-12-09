@@ -2186,7 +2186,7 @@
     "rollout_missing_hint": "No se pudo reanudar la sesión anterior, así que esta ejecución empezó sin su contexto.",
     "steer_label": "Mensaje para el agente en ejecución",
     "steer_placeholder": "Guiar esta ejecución...",
-    "steer_send": "Enviar",
+    "steer_send": "Dirigir",
     "steer_failed": "No se pudo enviar el mensaje",
     "steer_turn_ended": "La ejecución terminó antes de entregar el mensaje",
     "continue_session": "Continuar sesión",
