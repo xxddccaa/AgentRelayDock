@@ -471,6 +471,18 @@ export interface AgentTask {
    * Older backends omit it — render conditionally.
    */
   branch_name?: string;
+  /** Set when the run belongs to a private project the caller cannot see; only identity, status and timing remain. */
+  restricted?: boolean;
+  /** Display-safe handle of the provider session this run executed in; never a filesystem path. */
+  session_id?: string;
+  /** How the run's session was started; absent when the backend cannot tell. */
+  session_mode?: "fresh" | "resumed";
+  /** Review-workflow step this run belongs to, when any. */
+  workflow_step?: string;
+  /** The prior session could not be resumed because its rollout was missing. */
+  session_rollout_missing?: boolean;
+  /** The session that was dropped when the prior one could not be resumed. */
+  retired_session_id?: string;
   /**
    * Resolved accountable-human provenance of this run (MUL-4302 §9): who it ran
    * "on behalf of", how that was resolved, and the evidence/lineage. Present on

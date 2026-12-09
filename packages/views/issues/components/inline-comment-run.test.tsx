@@ -99,6 +99,25 @@ describe("InlineCommentRun", () => {
     expect(row.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
+  it("opens a live run's steps on mount when asked, and lets the reader collapse them", async () => {
+    vi.mocked(api.listTaskMessages).mockResolvedValue(messages);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderWithI18n(<TooltipProvider><QueryClientProvider client={client}>
+      <InlineCommentRun run={{ task: task(), commentId: "comment", hasReply: false }} defaultExpanded />
+    </QueryClientProvider></TooltipProvider>);
+    const toggle = screen.getByRole("button", { name: /View activity/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect((await screen.findAllByText("pnpm test")).length).toBeGreaterThan(0);
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("keeps the steps closed by default", () => {
+    vi.mocked(api.listTaskMessages).mockResolvedValue(messages);
+    setup(task());
+    expect(screen.getByRole("button", { name: /View activity/ })).toHaveAttribute("aria-expanded", "false");
+  });
+
   it("offers no run-level message box: messages go through the thread composer", async () => {
     vi.mocked(api.listTaskMessages).mockResolvedValue(messages);
     setup(task({ supplement_capability: "task-supplement-v1", can_supplement: true }));

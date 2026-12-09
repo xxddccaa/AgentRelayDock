@@ -2287,6 +2287,22 @@ export class ApiClient {
     });
   }
 
+  /**
+   * Add a message to one exact running turn, whoever the issue is assigned to.
+   * `clientRequestId` makes a resend of the same draft idempotent.
+   */
+  async createTaskSupplement(issueId: string, taskId: string, content: string, clientRequestId: string): Promise<Comment> {
+    const raw = await this.fetch<unknown>(`/api/issues/${issueId}/tasks/${taskId}/supplements`, {
+      method: "POST",
+      body: JSON.stringify({ content, client_request_id: clientRequestId }),
+    });
+    const comment = parseWithFallback<Comment | null>(raw, CommentSchema, null, {
+      endpoint: "POST /api/issues/:id/tasks/:taskId/supplements",
+    });
+    if (!comment) throw new Error("Invalid task supplement response");
+    return comment;
+  }
+
   async previewCommentTriggers(issueId: string, content: string, parentId?: string, editingCommentId?: string): Promise<CommentTriggerPreview> {
     const raw = await this.fetch<unknown>(`/api/issues/${issueId}/comments/trigger-preview`, {
       method: "POST",
@@ -3675,6 +3691,19 @@ export class ApiClient {
       method: "POST",
       body: JSON.stringify(taskId ? { task_id: taskId } : {}),
     });
+  }
+
+  /** Rerun a specific run on its issue. `fresh` starts a new provider session instead of resuming the run's own. */
+  async rerunTask(taskId: string, options?: { fresh?: boolean }): Promise<AgentTask> {
+    const raw = await this.fetch<unknown>(`/api/tasks/${taskId}/rerun`, {
+      method: "POST",
+      body: JSON.stringify({ fresh: Boolean(options?.fresh) }),
+    });
+    const task = parseWithFallback<AgentTask | null>(raw, AgentTaskSchema, null, {
+      endpoint: "POST /api/tasks/:id/rerun",
+    });
+    if (!task) throw new Error("Invalid task rerun response");
+    return task;
   }
 
   async retrySourceContextQuickCreate(taskId: string): Promise<AgentTask> {

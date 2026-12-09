@@ -3,6 +3,8 @@ package handler
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -138,19 +140,19 @@ type AgentResponse struct {
 	// members infer another member's integration footprint. Redacted to
 	// `nil` + `composio_toolkit_allowlist_redacted=true` for non-owners,
 	// mirroring the existing mcp_config redaction contract.
-	ComposioToolkitAllowlist         []string               `json:"composio_toolkit_allowlist,omitempty"`
-	ComposioToolkitAllowlistRedacted bool                   `json:"composio_toolkit_allowlist_redacted,omitempty"`
+	ComposioToolkitAllowlist         []string `json:"composio_toolkit_allowlist,omitempty"`
+	ComposioToolkitAllowlistRedacted bool     `json:"composio_toolkit_allowlist_redacted,omitempty"`
 	// ToolDetailsVisibility is who can read the inputs and outputs of the
 	// agent's tool calls in its run logs: "everyone" who can see the run, or
 	// "restricted" to the agent's owner and workspace owners/admins.
-	ToolDetailsVisibility string              `json:"tool_details_visibility"`
-	OwnerID               *string             `json:"owner_id"`
-	Skills                           []AgentSkillSummary    `json:"skills"`
-	DisabledRuntimeSkills            []DisabledRuntimeSkill `json:"disabled_runtime_skills"`
-	CreatedAt                        string                 `json:"created_at"`
-	UpdatedAt                        string                 `json:"updated_at"`
-	ArchivedAt                       *string                `json:"archived_at"`
-	ArchivedBy                       *string                `json:"archived_by"`
+	ToolDetailsVisibility string                 `json:"tool_details_visibility"`
+	OwnerID               *string                `json:"owner_id"`
+	Skills                []AgentSkillSummary    `json:"skills"`
+	DisabledRuntimeSkills []DisabledRuntimeSkill `json:"disabled_runtime_skills"`
+	CreatedAt             string                 `json:"created_at"`
+	UpdatedAt             string                 `json:"updated_at"`
+	ArchivedAt            *string                `json:"archived_at"`
+	ArchivedBy            *string                `json:"archived_by"`
 }
 
 // runtimeConfigGatewayTokenMask is the placeholder the API substitutes for
@@ -509,6 +511,21 @@ type AgentTaskResponse struct {
 	// RelativeDurableWorkDir is the privacy-safe display form. The absolute
 	// value is retained for explicit clipboard actions only.
 	RelativeDurableWorkDir string `json:"relative_durable_work_dir,omitempty"`
+	// SessionID is a display-safe handle for the provider session this run
+	// executed in. Providers that key sessions by file path (Pi) are replaced by
+	// a stable hash token, see sanitizeSessionDisplayID.
+	SessionID string `json:"session_id,omitempty"`
+	// SessionMode is "fresh" or "resumed" when the continuity choice is known
+	// and absent otherwise. The stored force_fresh_session column is not it:
+	// every manual rerun pins that column true, resumed ones included.
+	SessionMode string `json:"session_mode,omitempty"`
+	// WorkflowStep is the review-workflow step this run belongs to, when any.
+	WorkflowStep string `json:"workflow_step,omitempty"`
+	// SessionRolloutMissing and RetiredSessionID report a prior session that
+	// could not be resumed, so a continuity gap is visible instead of silent.
+	SessionRolloutMissing bool   `json:"session_rollout_missing,omitempty"`
+	RetiredSessionID      string `json:"retired_session_id,omitempty"`
+
 	// BranchName is the git branch this run delivered its work on, set only by
 	// worktree-mode local_directory tasks. Unlike WorkDir it is safe to show
 	// verbatim: it is a ref inside the user's own repo, not a filesystem path.
@@ -906,6 +923,54 @@ func effectiveTaskSquadID(t db.AgentTaskQueue) pgtype.UUID {
 	return t.SquadID
 }
 
+// sanitizeSessionDisplayID keeps opaque provider session ids but never lets a
+// filesystem path (Pi/OMP key sessions by an absolute JSONL path) reach a
+// client, replacing it with a stable token so runs stay comparable.
+func sanitizeSessionDisplayID(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	windowsDrive := len(raw) >= 2 && raw[1] == ':' &&
+		((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z'))
+	if !strings.ContainsAny(raw, `/\`) && !windowsDrive {
+		return raw
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return "sess-" + hex.EncodeToString(sum[:6])
+}
+
+// taskSessionMode reports the continuity this run actually had, from evidence
+// of what happened rather than from why it was enqueued. It returns "" when the
+// evidence is insufficient, and callers must omit the field then: a wrong
+// "resumed" claims context the agent never had.
+func taskSessionMode(t db.AgentTaskQueue, receipt *contextReceipt) string {
+	// A retired session means a resume was attempted and failed. Only a
+	// different session recorded for this run proves the fresh fallback ran.
+	retired := t.RetiredSessionID.String
+	if t.RetiredSessionID.Valid && retired != "" {
+		if t.SessionID.Valid && t.SessionID.String != "" && t.SessionID.String != retired {
+			return "fresh"
+		}
+		return ""
+	}
+	// The daemon's receipt is authoritative once reported.
+	if receipt != nil {
+		if receipt.FreshRetry || !receipt.ResumedSession {
+			return "fresh"
+		}
+		return "resumed"
+	}
+	// Before execution there is no receipt. An explicit fresh rerun never
+	// attempts a resume, so it is known; nothing else is. An automatic retry
+	// inherits its parent's context, so its fresh_rerun flag is not evidence.
+	explicitFreshRerun := t.RerunOfTaskID.Valid && !t.RetryOfTaskID.Valid && service.IsFreshRerun(t)
+	explicitFreshStart := t.ForceFreshSession && !t.RerunOfTaskID.Valid && !t.RetryOfTaskID.Valid
+	if explicitFreshRerun || explicitFreshStart {
+		return "fresh"
+	}
+	return ""
+}
+
 func taskToResponse(t db.AgentTaskQueue, workspaceID string) AgentTaskResponse {
 	var cancellation struct {
 		TaskID string `json:"comment_change_cancelled_task_id"`
@@ -941,6 +1006,11 @@ func taskToResponse(t db.AgentTaskQueue, workspaceID string) AgentTaskResponse {
 		handoffNote = t.HandoffNote.String
 	}
 	return AgentTaskResponse{
+		SessionID:             sanitizeSessionDisplayID(t.SessionID.String),
+		SessionMode:           taskSessionMode(t, nil),
+		WorkflowStep:          t.WorkflowStep.String,
+		SessionRolloutMissing: t.SessionRolloutMissing,
+		RetiredSessionID:      sanitizeSessionDisplayID(t.RetiredSessionID.String),
 		// Task-scoped provenance must not transfer through copied retry context.
 		CancelledByCommentChange: t.Status == "cancelled" && cancellation.TaskID != "" && cancellation.TaskID == uuidToString(t.ID),
 		CancelledBy:              taskCancellationActorToResponse(t),
@@ -3300,6 +3370,7 @@ func (h *Handler) ListAgentTasks(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to list agent tasks")
 		return
 	}
+	h.hydrateTaskSessionModes(r.Context(), agent.WorkspaceID, tasks, resp)
 	h.hydrateTaskAttributions(r.Context(), attributionsOf(resp))
 	if includeUsage {
 		if err := h.hydrateAgentTaskUsage(r.Context(), agent.ID, taskIDs, resp); err != nil {

@@ -1,12 +1,16 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/multica-ai/multica/server/internal/dbreader"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
@@ -48,6 +52,67 @@ type contextReceiptSource struct {
 	Load            string `json:"load"`
 	VerifiedVersion string `json:"verified_version,omitempty"`
 	Parent          string `json:"parent,omitempty"`
+}
+
+// hydrateTaskSessionModes fills SessionMode from the daemon's own execution
+// evidence for each run, which is the only proof of what actually happened at
+// start: it is reported after the resume was gated to a reusable workdir and
+// replaced when a rejected resume falls back to a fresh session. Runs without a
+// receipt keep whatever taskSessionMode derived, or nothing at all.
+func (h *Handler) hydrateTaskSessionModes(ctx context.Context, workspaceID pgtype.UUID, tasks []db.AgentTaskQueue, resp []AgentTaskResponse) {
+	if len(tasks) == 0 || len(tasks) != len(resp) {
+		return
+	}
+	taskIDs := make([]pgtype.UUID, 0, len(tasks))
+	index := make(map[string][]int, len(tasks))
+	for i := range tasks {
+		// A restricted run's continuity is withheld by restrictedTaskResponse;
+		// remembering its index here would put it back.
+		if resp[i].Restricted {
+			continue
+		}
+		taskIDs = append(taskIDs, tasks[i].ID)
+		key := uuidToString(tasks[i].ID)
+		index[key] = append(index[key], i)
+	}
+	if len(taskIDs) == 0 {
+		return
+	}
+	// Run-history refetches carry this lookup, so it reads the replica when one
+	// is configured. A lagging replica only omits a just-finished run's receipt,
+	// leaving the derived mode rather than reporting the wrong one.
+	rows, err := dbreader.Read(ctx, h.ReadSelector, dbreader.BusinessTaskContextReceipt, dbreader.EventualConsistency,
+		func(ctx context.Context, q *db.Queries) ([]db.ListTaskContextReceiptsRow, error) {
+			return q.ListTaskContextReceipts(ctx, db.ListTaskContextReceiptsParams{
+				WorkspaceID: workspaceID,
+				TaskIds:     taskIDs,
+			})
+		})
+	if err != nil {
+		return // the mode is optional and must fail closed
+	}
+	for _, row := range rows {
+		receipt := parseTaskContextReceipt(row.Receipt)
+		if receipt == nil {
+			continue
+		}
+		for _, i := range index[uuidToString(row.TaskID)] {
+			resp[i].SessionMode = taskSessionMode(tasks[i], receipt)
+		}
+	}
+}
+
+// parseTaskContextReceipt decodes a stored receipt, returning nil for a body
+// this server cannot read so the run keeps its derived mode.
+func parseTaskContextReceipt(raw []byte) *contextReceipt {
+	if len(raw) == 0 {
+		return nil
+	}
+	var receipt contextReceipt
+	if json.Unmarshal(raw, &receipt) != nil {
+		return nil
+	}
+	return &receipt
 }
 
 func (c *contextReceipt) valid() bool {

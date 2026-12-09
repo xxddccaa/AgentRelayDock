@@ -1328,6 +1328,18 @@ export function useCancelIssueRun(issueId: string) {
   });
 }
 
+export function useCreateTaskSupplement(issueId: string) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ taskId, content, clientRequestId }: { taskId: string; content: string; clientRequestId: string }) =>
+      api.createTaskSupplement(issueId, taskId, content, clientRequestId),
+    onSettled: () => {
+      client.invalidateQueries({ queryKey: issueKeys.timeline(issueId) });
+      client.invalidateQueries({ queryKey: issueKeys.tasks(issueId) });
+    },
+  });
+}
+
 export function useRetryTaskSupplement(issueId: string) {
   const client = useQueryClient();
   return useMutation({
@@ -1337,6 +1349,16 @@ export function useRetryTaskSupplement(issueId: string) {
       client.invalidateQueries({ queryKey: issueKeys.timeline(issueId) });
       client.invalidateQueries({ queryKey: issueKeys.tasks(issueId) });
     },
+  });
+}
+
+/** Rerun a finished run; `fresh` starts a new provider session instead of resuming its own. */
+export function useRerunIssueRun(issueId: string) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ taskId, fresh }: { taskId: string; fresh: boolean }) =>
+      api.rerunTask(taskId, { fresh }),
+    onSuccess: () => client.invalidateQueries({ queryKey: issueKeys.tasks(issueId) }),
   });
 }
 

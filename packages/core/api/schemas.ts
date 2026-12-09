@@ -2552,6 +2552,12 @@ export const AgentTaskSchema = z.object({
   durable_work_dir: z.string().optional().catch(undefined),
   relative_durable_work_dir: z.string().optional().catch(undefined),
   branch_name: z.string().optional().catch(undefined),
+  restricted: z.boolean().optional().catch(undefined),
+  session_id: z.string().optional().catch(undefined),
+  session_mode: z.enum(["fresh", "resumed"]).optional().catch(undefined),
+  workflow_step: z.string().optional().catch(undefined),
+  session_rollout_missing: z.boolean().optional().catch(undefined),
+  retired_session_id: z.string().optional().catch(undefined),
   attribution: TaskAttributionSchema.optional(),
   // Per-run token usage. Same independent-degradation rule as the coverage
   // arrays above: usage is additive display metadata, so one malformed entry

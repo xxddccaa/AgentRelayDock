@@ -38,12 +38,54 @@ func (q *Queries) GetTaskContextReceipt(ctx context.Context, taskID pgtype.UUID)
 	return i, err
 }
 
+const listTaskContextReceipts = `-- name: ListTaskContextReceipts :many
+SELECT task_id, receipt
+FROM task_context_receipt
+WHERE workspace_id = $1
+  AND task_id = ANY($2::uuid[])
+`
+
+type ListTaskContextReceiptsParams struct {
+	WorkspaceID pgtype.UUID   `json:"workspace_id"`
+	TaskIds     []pgtype.UUID `json:"task_ids"`
+}
+
+type ListTaskContextReceiptsRow struct {
+	TaskID  pgtype.UUID `json:"task_id"`
+	Receipt []byte      `json:"receipt"`
+}
+
+// Batch read for run-history surfaces that report how a run actually started:
+// whether the provider resumed the prior session or the run fell back to a
+// fresh one. Absent rows mean the daemon has not reported yet.
+func (q *Queries) ListTaskContextReceipts(ctx context.Context, arg ListTaskContextReceiptsParams) ([]ListTaskContextReceiptsRow, error) {
+	rows, err := q.db.Query(ctx, listTaskContextReceipts, arg.WorkspaceID, arg.TaskIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListTaskContextReceiptsRow{}
+	for rows.Next() {
+		var i ListTaskContextReceiptsRow
+		if err := rows.Scan(&i.TaskID, &i.Receipt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const upsertTaskContextReceipt = `-- name: UpsertTaskContextReceipt :exec
 INSERT INTO task_context_receipt (task_id, workspace_id, issue_id, receipt)
 VALUES ($1, $2, $3, $4)
 ON CONFLICT (task_id) DO UPDATE
 SET receipt = EXCLUDED.receipt,
     updated_at = now()
+WHERE NOT COALESCE((task_context_receipt.receipt->>'fresh_retry')::boolean, false)
+   OR COALESCE((EXCLUDED.receipt->>'fresh_retry')::boolean, false)
 `
 
 type UpsertTaskContextReceiptParams struct {

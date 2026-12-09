@@ -194,3 +194,69 @@ func TestTaskContextReceipt_NormalizesEmptyLists(t *testing.T) {
 		t.Fatalf("receipt lists = mcp %s sources %s", raw.Receipt["mcp_servers"], raw.Receipt["sources"])
 	}
 }
+
+// storedReceiptFlags reads the persisted receipt directly, so a regression test
+// proves what was written rather than what a later reader derives from it.
+func storedReceiptFlags(t *testing.T, taskID string) (resumed, freshRetry bool) {
+	t.Helper()
+	var stored []byte
+	if err := testPool.QueryRow(context.Background(),
+		`SELECT receipt FROM task_context_receipt WHERE task_id = $1`, taskID,
+	).Scan(&stored); err != nil {
+		t.Fatalf("load stored receipt: %v", err)
+	}
+	var receipt struct {
+		ResumedSession bool `json:"resumed_session"`
+		FreshRetry     bool `json:"fresh_retry"`
+	}
+	if err := json.Unmarshal(stored, &receipt); err != nil {
+		t.Fatalf("decode stored receipt: %v", err)
+	}
+	return receipt.ResumedSession, receipt.FreshRetry
+}
+
+// A daemon that falls back to a fresh session re-reports, and that retry report
+// can reach the server before the initial report it replaces (a slow first
+// request, or a retried delivery). The late initial report must not roll the
+// receipt back to the resume the run abandoned.
+func TestTaskContextReceipt_LateInitialReportKeepsFreshRetry(t *testing.T) {
+	issueID, taskID := contextReceiptFixture(t, "late initial report")
+
+	reportContextReceipt(t, taskID, mockReceipt(false, true)).Want(http.StatusNoContent)
+	if _, freshRetry := storedReceiptFlags(t, taskID); !freshRetry {
+		t.Fatal("precondition: the fresh retry was not stored")
+	}
+
+	reportContextReceipt(t, taskID, mockReceipt(true, false)).Want(http.StatusNoContent)
+
+	resumed, freshRetry := storedReceiptFlags(t, taskID)
+	if !freshRetry || resumed {
+		t.Fatalf("stored receipt = resumed %t fresh_retry %t, want the fresh retry kept", resumed, freshRetry)
+	}
+	if n := dbfx.Count(t, `SELECT count(*) FROM task_context_receipt WHERE task_id = $1`, taskID); n != 1 {
+		t.Fatalf("rows after the out-of-order reports = %d, want 1", n)
+	}
+	if got := workbenchSessionMode(t, issueID, taskID); got != "fresh" {
+		t.Fatalf("session_mode = %q, want fresh", got)
+	}
+}
+
+// Delivery in the usual order still ends on the retry's evidence.
+func TestTaskContextReceipt_FreshRetryReplacesInitialReport(t *testing.T) {
+	issueID, taskID := contextReceiptFixture(t, "fresh retry replaces initial")
+
+	reportContextReceipt(t, taskID, mockReceipt(true, false)).Want(http.StatusNoContent)
+	if got := workbenchSessionMode(t, issueID, taskID); got != "resumed" {
+		t.Fatalf("session_mode after the initial report = %q, want resumed", got)
+	}
+
+	reportContextReceipt(t, taskID, mockReceipt(false, true)).Want(http.StatusNoContent)
+
+	resumed, freshRetry := storedReceiptFlags(t, taskID)
+	if !freshRetry || resumed {
+		t.Fatalf("stored receipt = resumed %t fresh_retry %t, want the fresh retry", resumed, freshRetry)
+	}
+	if got := workbenchSessionMode(t, issueID, taskID); got != "fresh" {
+		t.Fatalf("session_mode = %q, want fresh", got)
+	}
+}

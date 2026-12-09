@@ -834,6 +834,73 @@ describe("AgentTaskListSchema", () => {
   });
 });
 
+describe("AgentTaskSchema session continuity", () => {
+  const base = {
+    id: "task-1",
+    agent_id: "agent-1",
+    runtime_id: "runtime-1",
+    issue_id: "issue-1",
+    status: "completed",
+    priority: 0,
+    dispatched_at: null,
+    started_at: null,
+    completed_at: null,
+    result: null,
+    error: null,
+    created_at: "2026-06-12T06:39:00Z",
+  };
+
+  it("parses session continuity fields from newer backends", () => {
+    const parsed = AgentTaskListSchema.parse([
+      {
+        ...base,
+        session_id: "sess-abc",
+        session_mode: "resumed",
+        workflow_step: "review",
+        session_rollout_missing: true,
+        retired_session_id: "sess-old",
+        restricted: true,
+      },
+    ]);
+    expect(parsed[0]).toMatchObject({
+      restricted: true,
+      session_id: "sess-abc",
+      session_mode: "resumed",
+      workflow_step: "review",
+      session_rollout_missing: true,
+      retired_session_id: "sess-old",
+    });
+  });
+
+  it("leaves the fields undefined for older backends", () => {
+    const [parsed] = AgentTaskListSchema.parse([base]);
+    expect(parsed?.session_id).toBeUndefined();
+    expect(parsed?.session_mode).toBeUndefined();
+    expect(parsed?.workflow_step).toBeUndefined();
+    expect(parsed?.session_rollout_missing).toBeUndefined();
+    expect(parsed?.retired_session_id).toBeUndefined();
+  });
+
+  it("degrades malformed continuity fields without dropping the row", () => {
+    const parsed = AgentTaskListSchema.parse([
+      {
+        ...base,
+        session_id: 7,
+        session_mode: "sideways",
+        workflow_step: { step: "review" },
+        session_rollout_missing: "no",
+        retired_session_id: false,
+      },
+    ]);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]?.session_id).toBeUndefined();
+    expect(parsed[0]?.session_mode).toBeUndefined();
+    expect(parsed[0]?.workflow_step).toBeUndefined();
+    expect(parsed[0]?.session_rollout_missing).toBeUndefined();
+    expect(parsed[0]?.retired_session_id).toBeUndefined();
+  });
+});
+
 describe("ChatDraftRestoresResponseSchema", () => {
   it("parses a well-formed response with attachments", () => {
     const parsed = parseWithFallback(
