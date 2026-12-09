@@ -22,17 +22,13 @@ Run 已有 `session_id`、`work_dir`、`durable_work_dir`、`runtime_id`、`reti
 领取协议的 `prior_session_id` / `prior_work_dir` 是执行输入，不等于已实现 Issue 级共享工作目录绑定。
 热进程池是 Daemon 内存资源，数据库会话记录不能证明对应进程还活着。
 
-## 目标概念（未确定为新表）
+## 演进方案（P1 → P3，遵循无外键与并发索引规范）
 
-| 概念 | 必须表达的事实 | 复用 / 新增判断 |
+| 阶段 | 持久化与接口设计 | 复用 / 新增判断 |
 | --- | --- | --- |
-| 角色绑定 | 规划、编码、评审、管理分别对应原 Agent，包含提供方与配置范围 | 先查 Agent、workflow、squad 的现有表达能力 |
-| Issue 工作目录绑定 | 原目录、所属工作区、Issue、运行时位置与可恢复性 | 先核验现有 Run 记录能否表达稳定绑定 |
-| 角色会话绑定 | 某 Issue 下原 Agent 的提供方会话及连续性状态 | 先复用已有会话查找与 pin / 回报机制 |
-| 阶段执行 | 当前阶段、轮次、负责 Agent、对应 Run 与交接结果 | 先核验 workflow step 和 Run 元数据 |
-| 评审结果 | 待审变更身份、评审 Run、通过 / 待修改、可操作意见及验证证据 | 不把普通完成状态当评审通过；设计后决定持久化方式 |
-| 审批请求 | 提出方、动作范围、审批人、决议与执行结果 | 先盘点现有审批能力；不能复用语义不符的确认弹窗充数 |
-| 调度记录 | 自然语言需求对应的创建、配置或启动操作及结果 | 复用现有权限和审计链，不仅保存机器人回复 |
+| **P1（透明工作台）** | 不新增表迁移；`AgentTaskResponse` 补齐 `session_id`、`force_fresh_session`、`workflow_step`、`session_rollout_missing`、`retired_session_id` 与可选 `git_diff_summary`；复用 `POST /api/tasks/{taskId}/rerun`（`{ fresh }`）与 `task_supplement` | 零迁移复用 `agent_task_queue` 既有列 |
+| **P2（8+2 接力与 B1/B2 门禁）** | 新增 `issue_relay_run`（Issue 当前接力轮次 `round` 1..10、阶段 `coding/reviewing/b1_pending/b2_blocked/full_testing/approved/failed`、编码/评审/总控 Agent 绑定、当前评审会话 ID）与 `issue_relay_decision`（每轮 `A / B1 / B2 / D` 结构化结论、`B1` 总控代决依据、`B2` 人类拍板决议及目标测试状态） | 新增非外键表 + 并发索引 + `make sqlc`，应用层事务维护一致性 |
+| **P3（多任务总控看板）** | 复用 P2 表并在 Issue 列表/看板查询中投影接力状态与阻塞计数 | 只读投影，不建冗余状态源 |
 
 ## 数据约束
 
