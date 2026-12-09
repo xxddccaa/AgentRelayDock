@@ -1,0 +1,204 @@
+-- name: GetIssueRelayRunByIssue :one
+SELECT * FROM issue_relay_run WHERE issue_id = $1;
+
+-- name: GetIssueRelayRunByID :one
+SELECT * FROM issue_relay_run WHERE id = $1;
+
+-- name: UpsertStartIssueRelayRun :one
+-- (Re)starts the issue's single relay run at round 1 / coding. The stage guard
+-- makes a restart of a run that is still working a no-op (pgx.ErrNoRows) so two
+-- concurrent starts cannot both claim it.
+INSERT INTO issue_relay_run (
+    id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id,
+    stage, round, max_context_rounds, max_total_rounds,
+    focused_test_cmd, full_test_cmd, pending_handoff_note,
+    created_by_user_id
+) VALUES (
+    $1, $2, $3, $4, $5, $6,
+    'coding', 1, 8, 10,
+    $7, $8, $9,
+    $10
+)
+ON CONFLICT (issue_id) DO UPDATE SET
+    coder_agent_id = EXCLUDED.coder_agent_id,
+    reviewer_agent_id = EXCLUDED.reviewer_agent_id,
+    lead_agent_id = EXCLUDED.lead_agent_id,
+    stage = 'coding',
+    round = 1,
+    max_context_rounds = 8,
+    max_total_rounds = 10,
+    focused_test_cmd = EXCLUDED.focused_test_cmd,
+    full_test_cmd = EXCLUDED.full_test_cmd,
+    active_task_id = NULL,
+    last_processed_task_id = NULL,
+    pending_handoff_note = EXCLUDED.pending_handoff_note,
+    last_summary = NULL,
+    blocked_reason = NULL,
+    paused_from_stage = NULL,
+    revision = issue_relay_run.revision + 1,
+    created_by_user_id = EXCLUDED.created_by_user_id,
+    updated_at = now()
+WHERE issue_relay_run.stage IN ('approved', 'failed', 'b2_blocked', 'paused')
+RETURNING *;
+
+-- name: AdvanceIssueRelayRunWithRevision :one
+-- Compare-and-swap transition. Clears active_task_id on purpose: the caller
+-- enqueues the next task after winning the swap and binds it with
+-- SetIssueRelayRunActiveTask, so a replayed terminal callback loses the swap
+-- instead of dispatching twice.
+UPDATE issue_relay_run SET
+    stage = sqlc.arg('stage'),
+    round = sqlc.arg('round'),
+    max_total_rounds = COALESCE(sqlc.narg('max_total_rounds')::integer, max_total_rounds),
+    active_task_id = NULL,
+    last_processed_task_id = COALESCE(sqlc.narg('last_processed_task_id')::uuid, last_processed_task_id),
+    pending_handoff_note = sqlc.narg('pending_handoff_note')::text,
+    last_summary = COALESCE(sqlc.narg('last_summary')::text, last_summary),
+    blocked_reason = sqlc.narg('blocked_reason')::text,
+    paused_from_stage = NULL,
+    revision = revision + 1,
+    updated_at = now()
+WHERE id = sqlc.arg('id') AND revision = sqlc.arg('revision')
+RETURNING *;
+
+-- name: SetIssueRelayRunActiveTask :one
+-- Binds a freshly enqueued task to the stage that dispatched it. The stage and
+-- round guard rejects the bind when a pause or human decision moved the run on
+-- in between, so the caller can cancel the orphan task.
+UPDATE issue_relay_run SET
+    active_task_id = sqlc.arg('active_task_id'),
+    revision = revision + 1,
+    updated_at = now()
+WHERE id = sqlc.arg('id')
+  AND stage = sqlc.arg('stage')
+  AND round = sqlc.arg('round')
+  AND active_task_id IS NULL
+RETURNING *;
+
+-- name: RepointIssueRelayActiveTask :one
+-- Follows an automatic retry: the failed task's retry child continues the same
+-- relay step.
+UPDATE issue_relay_run SET
+    active_task_id = sqlc.arg('new_task_id'),
+    revision = revision + 1,
+    updated_at = now()
+WHERE id = sqlc.arg('id') AND active_task_id = sqlc.arg('old_task_id')
+RETURNING *;
+
+-- name: GetIssueRelayRetryChildTask :one
+SELECT id FROM agent_task_queue
+WHERE parent_task_id = $1 AND status <> 'cancelled'
+ORDER BY created_at DESC
+LIMIT 1;
+
+-- name: PauseIssueRelayRun :one
+UPDATE issue_relay_run SET
+    paused_from_stage = stage,
+    stage = 'paused',
+    revision = revision + 1,
+    updated_at = now()
+WHERE id = sqlc.arg('id')
+  AND revision = sqlc.arg('revision')
+  AND stage IN ('coding', 'reviewing', 'b1_pending', 'full_testing')
+RETURNING *;
+
+-- name: ResumeIssueRelayRun :one
+-- clear_active drops an active task the caller found already terminal so the
+-- stage's task can be dispatched again.
+UPDATE issue_relay_run SET
+    stage = COALESCE(paused_from_stage, 'coding'),
+    paused_from_stage = NULL,
+    active_task_id = CASE WHEN sqlc.arg('clear_active')::boolean THEN NULL ELSE active_task_id END,
+    revision = revision + 1,
+    updated_at = now()
+WHERE id = sqlc.arg('id')
+  AND revision = sqlc.arg('revision')
+  AND stage = 'paused'
+RETURNING *;
+
+-- name: ListIssueRelayDecisionsByRun :many
+SELECT * FROM issue_relay_decision
+WHERE relay_run_id = $1
+ORDER BY created_at DESC, id DESC;
+
+-- name: GetIssueRelayDecisionByID :one
+SELECT * FROM issue_relay_decision WHERE id = $1;
+
+-- name: CreateIssueRelayDecision :one
+INSERT INTO issue_relay_decision (
+    id, relay_run_id, workspace_id, issue_id, round, category, title,
+    context_summary, options_json, status
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7,
+    $8, $9, $10
+)
+RETURNING *;
+
+-- name: CreateResolvedIssueRelayDecision :one
+-- A decision settled at creation, such as a Lead Agent's B1 call.
+INSERT INTO issue_relay_decision (
+    id, relay_run_id, workspace_id, issue_id, round, category, title,
+    context_summary, options_json, status, decision_source, chosen_option,
+    resolution_note, resolved_by_actor_type, resolved_by_actor_id, resolved_at
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7,
+    $8, $9, 'resolved', $10, $11,
+    $12, $13, $14, now()
+)
+RETURNING *;
+
+-- name: ResolveIssueRelayDecision :one
+-- from_statuses is 'pending' for a first resolution and 'resolved' for a human
+-- override of an earlier call; anything else matches no row.
+UPDATE issue_relay_decision SET
+    status = sqlc.arg('status'),
+    decision_source = sqlc.arg('decision_source'),
+    chosen_option = sqlc.arg('chosen_option'),
+    resolution_note = sqlc.narg('resolution_note')::text,
+    resolved_by_actor_type = sqlc.narg('resolved_by_actor_type')::text,
+    resolved_by_actor_id = sqlc.narg('resolved_by_actor_id')::uuid,
+    resolved_at = now()
+WHERE id = sqlc.arg('id') AND status = ANY(sqlc.arg('from_statuses')::text[])
+RETURNING *;
+
+-- name: ResolvePendingIssueRelayDecisionsByRun :exec
+-- Settles every decision still waiting on a human when the run is restarted or
+-- decided another way.
+UPDATE issue_relay_decision SET
+    status = 'resolved',
+    decision_source = 'human',
+    resolution_note = sqlc.arg('resolution_note')::text,
+    resolved_by_actor_type = sqlc.narg('resolved_by_actor_type')::text,
+    resolved_by_actor_id = sqlc.narg('resolved_by_actor_id')::uuid,
+    resolved_at = now()
+WHERE relay_run_id = sqlc.arg('relay_run_id') AND status = 'pending';
+
+-- name: GetLatestPendingIssueRelayDecision :one
+SELECT * FROM issue_relay_decision
+WHERE relay_run_id = $1 AND status = 'pending'
+ORDER BY created_at DESC, id DESC
+LIMIT 1;
+
+-- name: SetIssueRelayIssueAgentAssignee :one
+-- Binds the issue to the relay's coder so its tasks belong to it. A member
+-- assignee is left alone. Updating the issue through its own UPDATE keeps the
+-- issue's revision and activity bookkeeping consistent with any other write.
+UPDATE issue SET
+    assignee_type = 'agent',
+    assignee_id = sqlc.arg('assignee_id'),
+    revision = revision + (CASE WHEN assignee_type = 'agent' AND assignee_id = sqlc.arg('assignee_id') THEN 0 ELSE 1 END),
+    updated_at = now()
+WHERE id = sqlc.arg('id') AND workspace_id = sqlc.arg('workspace_id')
+RETURNING *;
+
+-- name: ReopenIssueRelayStage :one
+-- Re-dispatches a blocked or failed run's current stage after a person chose
+-- to continue, without touching its round or its recorded reason.
+UPDATE issue_relay_run SET
+    active_task_id = CASE WHEN sqlc.arg('clear_active')::boolean THEN NULL ELSE active_task_id END,
+    revision = revision + 1,
+    updated_at = now()
+WHERE id = sqlc.arg('id')
+  AND revision = sqlc.arg('revision')
+  AND stage = ANY(sqlc.arg('stages')::text[])
+RETURNING *;

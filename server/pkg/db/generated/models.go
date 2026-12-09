@@ -1377,6 +1377,51 @@ type IssueReaction struct {
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 }
 
+type IssueRelayDecision struct {
+	ID                  pgtype.UUID        `json:"id"`
+	RelayRunID          pgtype.UUID        `json:"relay_run_id"`
+	WorkspaceID         pgtype.UUID        `json:"workspace_id"`
+	IssueID             pgtype.UUID        `json:"issue_id"`
+	Round               int32              `json:"round"`
+	Category            string             `json:"category"`
+	Title               string             `json:"title"`
+	ContextSummary      string             `json:"context_summary"`
+	OptionsJson         []byte             `json:"options_json"`
+	Status              string             `json:"status"`
+	DecisionSource      pgtype.Text        `json:"decision_source"`
+	ChosenOption        pgtype.Text        `json:"chosen_option"`
+	ResolutionNote      pgtype.Text        `json:"resolution_note"`
+	ResolvedByActorType pgtype.Text        `json:"resolved_by_actor_type"`
+	ResolvedByActorID   pgtype.UUID        `json:"resolved_by_actor_id"`
+	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+	ResolvedAt          pgtype.Timestamptz `json:"resolved_at"`
+}
+
+type IssueRelayRun struct {
+	ID                  pgtype.UUID        `json:"id"`
+	WorkspaceID         pgtype.UUID        `json:"workspace_id"`
+	IssueID             pgtype.UUID        `json:"issue_id"`
+	CoderAgentID        pgtype.UUID        `json:"coder_agent_id"`
+	ReviewerAgentID     pgtype.UUID        `json:"reviewer_agent_id"`
+	LeadAgentID         pgtype.UUID        `json:"lead_agent_id"`
+	Stage               string             `json:"stage"`
+	Round               int32              `json:"round"`
+	MaxContextRounds    int32              `json:"max_context_rounds"`
+	MaxTotalRounds      int32              `json:"max_total_rounds"`
+	FocusedTestCmd      pgtype.Text        `json:"focused_test_cmd"`
+	FullTestCmd         pgtype.Text        `json:"full_test_cmd"`
+	ActiveTaskID        pgtype.UUID        `json:"active_task_id"`
+	LastProcessedTaskID pgtype.UUID        `json:"last_processed_task_id"`
+	PendingHandoffNote  pgtype.Text        `json:"pending_handoff_note"`
+	LastSummary         pgtype.Text        `json:"last_summary"`
+	BlockedReason       pgtype.Text        `json:"blocked_reason"`
+	PausedFromStage     pgtype.Text        `json:"paused_from_stage"`
+	Revision            int32              `json:"revision"`
+	CreatedByUserID     pgtype.UUID        `json:"created_by_user_id"`
+	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
+}
+
 type IssueSourceContext struct {
 	ID               pgtype.UUID        `json:"id"`
 	WorkspaceID      pgtype.UUID        `json:"workspace_id"`

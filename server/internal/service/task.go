@@ -1330,6 +1330,15 @@ func (s *TaskService) EnqueueTaskForIssueWithHandoff(ctx context.Context, issue 
 	return s.enqueueIssueTask(ctx, issue, pgtype.UUID{}, false, handoffNote, actorUserID, pgtype.UUID{}, pgtype.Timestamptz{}, OriginDerived)
 }
 
+// EnqueueRelayTask queues one step of an 8+2 relay for agentID on the issue.
+// forceFreshSession drops the (agent, issue) resume pointer so the reviewer
+// restarts from a clean context at the round that resets it. It surfaces
+// ErrDuplicatePendingTask, ErrIssueInTriage and ErrProjectAccessDenied
+// unchanged so the caller can tell them from an infrastructure failure.
+func (s *TaskService) EnqueueRelayTask(ctx context.Context, issue db.Issue, agentID pgtype.UUID, forceFreshSession bool, handoffNote string, actorUserID pgtype.UUID) (db.AgentTaskQueue, error) {
+	return s.enqueueMentionTaskWithCommentPlan(ctx, issue, agentID, pgtype.UUID{}, nil, false, pgtype.UUID{}, forceFreshSession, handoffNote, actorUserID, pgtype.UUID{}, OriginDerived, false, false)
+}
+
 // enqueueIssueTask is the shared implementation behind EnqueueTaskForIssue
 // and the manual rerun path. forceFreshSession=true marks the task so the
 // daemon claim handler skips the (agent_id, issue_id) resume lookup — the

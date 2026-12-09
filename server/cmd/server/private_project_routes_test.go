@@ -54,6 +54,7 @@ var projectScopedRouteParams = map[string]privateRouteResolver{
 	"triggers/{triggerId}":             func(f *privateRouteFixture, _ string) string { return f.autopilotTrigger() },
 	"deliveries/{deliveryId}":          func(f *privateRouteFixture, _ string) string { return f.webhookDelivery() },
 	"inbox/{id}":                       func(f *privateRouteFixture, caller string) string { return f.inboxItem(caller) },
+	"decisions/{decisionId}":           func(f *privateRouteFixture, _ string) string { return f.relayDecision() },
 	// The inbox is where a member route names an issue as {issueId}; the
 	// caller has a notification about it, so marking it read has an effect.
 	"issues/{issueId}": func(f *privateRouteFixture, caller string) string { f.inboxItem(caller); return f.issue() },
@@ -79,6 +80,7 @@ var routeParamsOutsideProjects = map[string]outsideProjectParam{
 	"share-links/{linkId}":           {why: "a workspace join link"},
 	"tokens/{id}":                    {why: "the caller's own access token"},
 	"checkout-sessions/{sessionId}":  {why: "a billing checkout"},
+	"users/{id}":                     {why: "a user account"},
 	"themes/{themeId}":               {why: "a theme store entry"},
 	"screenshots/{mode}":             {why: "a theme screenshot variant"},
 	"avatars/{sig}":                  {why: "a signed avatar URL"},
@@ -292,6 +294,23 @@ func (f *privateRouteFixture) pullRequest() string {
 		f.fx.InsertNoID(f.t, "issue_pull_request", dbfx.Cols{"issue_id": issueID, "pull_request_id": prID},
 			"issue_id = $1 AND pull_request_id = $2", issueID, prID)
 		return prID
+	})
+}
+
+// relayDecision is a pending B2 on the private issue's relay, which the
+// member's override and a workspace admin outside the project can both reach by
+// id if the handler forgets the issue's visibility.
+func (f *privateRouteFixture) relayDecision() string {
+	return f.once("relayDecision", func() string {
+		runID := f.fx.Insert(f.t, "issue_relay_run", dbfx.Cols{
+			"id": uuid.NewString(), "workspace_id": f.fx.WorkspaceID, "issue_id": f.issue(),
+			"coder_agent_id": f.shared.agentID, "reviewer_agent_id": f.shared.agentID,
+			"stage": "b2_blocked", "round": 3, "created_by_user_id": f.shared.insiderID,
+		})
+		return f.fx.Insert(f.t, "issue_relay_decision", dbfx.Cols{
+			"id": uuid.NewString(), "relay_run_id": runID, "workspace_id": f.fx.WorkspaceID, "issue_id": f.issue(),
+			"round": 3, "category": "b2", "title": "Probe red line", "status": "pending",
+		})
 	})
 }
 

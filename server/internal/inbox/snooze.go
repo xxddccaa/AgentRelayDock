@@ -28,6 +28,7 @@ var wakingTypes = map[string]bool{
 	"mentioned":            true,
 	"issue_assigned":       true,
 	"task_failed":          true,
+	"relay_b2_blocked":     true,
 	"app_action_requested": true,
 	"app_action_reminder":  true,
 	"children_done":        true,
