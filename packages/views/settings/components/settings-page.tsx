@@ -28,6 +28,7 @@ import { prefersReducedMotion } from "@multica/core/appearance";
 import { useCurrentWorkspace, useWorkspacePaths } from "@multica/core/paths";
 import { useFeatureEnabled } from "@multica/core/config";
 import { useCurrentMember } from "@multica/core/permissions";
+import { useAuthStore } from "@multica/core/auth";
 import {
   BILLING_WORKSPACE_SUBSCRIPTIONS_FLAG,
   PLUGINS_V1_FLAG,
@@ -43,6 +44,7 @@ import { AppearanceTab } from "./appearance-tab";
 import { TokensTab } from "./tokens-tab";
 import { WorkspaceTab } from "./workspace-tab";
 import { MembersTab } from "./members-tab";
+import { UserApprovalsTab } from "./user-approvals-tab";
 import { CodeTab } from "./code-tab";
 import { ChannelsTab } from "./channels-tab";
 import { NotificationsTab } from "./notifications-tab";
@@ -128,6 +130,7 @@ export function SettingsPage({ extraDeviceTabs = [] }: SettingsPageProps = {}) {
   const { t } = useT("settings");
   const workspace = useCurrentWorkspace();
   const workspaceName = workspace?.name ?? t(($) => $.page.workspace_fallback);
+  const isAdmin = useAuthStore((s) => s.user?.is_admin === true);
   const { role, isLoading: roleLoading } = useCurrentMember(workspace?.id ?? "");
   const isMember = role === "member";
   // A guest (MUL-9420) has personal settings only.
@@ -204,6 +207,13 @@ export function SettingsPage({ extraDeviceTabs = [] }: SettingsPageProps = {}) {
             entry("members", t(($) => $.page.tabs.members), Users, <MembersTab />, {
               adminOnly: true,
             }),
+            ...(isAdmin
+              ? [
+                  entry("approvals", t(($) => $.approvals.tab), Users, <UserApprovalsTab />, {
+                    adminOnly: true,
+                  }),
+                ]
+              : []),
             ...(billingEnabled
               ? [
                   entry(

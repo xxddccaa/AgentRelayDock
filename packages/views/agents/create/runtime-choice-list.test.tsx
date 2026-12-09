@@ -91,7 +91,7 @@ const unconnectedQoder: QoderConnection = {
 function mount(overrides: Partial<RuntimeChoiceListProps> = {}) {
   const props: RuntimeChoiceListProps = {
     local: groups.local,
-    localAvailable: true,
+
     localStarting: false,
     remotes: groups.remotes,
     hiddenRemoteCount: 0,

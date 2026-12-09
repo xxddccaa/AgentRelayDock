@@ -1,9 +1,9 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg">
-  <img alt="Multica" src="docs/assets/logo-light.svg" width="160">
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/logo-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../assets/logo-light.svg">
+  <img alt="Multica" src="../assets/logo-light.svg" width="160">
 </picture>
 
 # 愿景
@@ -90,4 +90,4 @@ Multica 不是要造一家脱离人类控制、自己运转的"无人公司"。�
 ## 我们走到哪一步了
 
 这份文档写的是 Multica 正在构建的未来，不是功能清单。今天真正能用的是什么，见
-[README](README.zh.md)——那里列出的每一项都已经上线，并链接到对应的文档。
+[README](../readme/README.zh.md)——那里列出的每一项都已经上线，并链接到对应的文档。

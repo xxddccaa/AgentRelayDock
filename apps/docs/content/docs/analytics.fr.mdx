@@ -105,6 +105,8 @@ Les tarifs personnalisés sont stockés uniquement dans le navigateur ou l'appli
 
 Les tarifs personnalisés ne s'appliquent qu'aux modèles absents de la table : ils ne remplacent pas un tarif intégré, ni un coût que l'outil de codage IA a communiqué lui-même. Après l'enregistrement, Statistiques, la consommation des runtimes et les boîtes de dialogue Exécutions des tâches sont recalculées avec les nouveaux tarifs sur cet appareil.
 
+Un agent de gestion autorisé peut utiliser `runtime_model_pricing_set` pour enregistrer un tarif d’estimation et son URL source pour le modèle exact d’un runtime. Ce tarif s’applique dans la page de consommation à tous les membres qui y ont accès, même pour les modèles dont le tarif est intégré. Les coûts communiqués par le fournisseur restent prioritaires.
+
 ## Coût d'une tâche
 
 Le **Journal d'exécution** de la barre latérale de chaque tâche affiche dans son en-tête ce que la tâche a dépensé. Cliquez sur **Ouvrir la chronologie** pour ouvrir la boîte de dialogue **Exécutions** :

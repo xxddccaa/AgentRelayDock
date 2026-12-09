@@ -18,9 +18,9 @@ readiness; timings are illustrative samples, not performance thresholds.
 Run against a local production Web build (no API server or account needed):
 
 ```bash
-PLAYWRIGHT_BASE_URL=http://localhost:3000 pnpm exec playwright test --config=playwright.perf.config.ts chat-session-lists.spec.ts
+PLAYWRIGHT_BASE_URL=http://localhost:3000 pnpm exec playwright test --config=e2e/perf/playwright.perf.config.ts chat-session-lists.spec.ts
 # Measure the original full-list implementation with the same fixture:
-CHAT_LIST_BASELINE=1 PLAYWRIGHT_BASE_URL=http://localhost:3001 pnpm exec playwright test --config=playwright.perf.config.ts chat-session-lists.spec.ts
+CHAT_LIST_BASELINE=1 PLAYWRIGHT_BASE_URL=http://localhost:3001 pnpm exec playwright test --config=e2e/perf/playwright.perf.config.ts chat-session-lists.spec.ts
 ```
 
 `scripts/perf-compare.mjs` remains scoped to the comment-typing scenario below;
@@ -42,7 +42,7 @@ Build with a same-origin API URL so all requests reach the synthetic boundary:
 ```bash
 NEXT_PUBLIC_API_URL='' pnpm --filter @multica/web build
 NEXT_PUBLIC_API_URL='' pnpm --filter @multica/web exec next start --port 3000
-PLAYWRIGHT_BASE_URL=http://localhost:3000 pnpm exec playwright test --config=playwright.perf.config.ts agent-recent-work.spec.ts
+PLAYWRIGHT_BASE_URL=http://localhost:3000 pnpm exec playwright test --config=e2e/perf/playwright.perf.config.ts agent-recent-work.spec.ts
 ```
 
 For a comparison, run the same test against an unmodified main production
@@ -66,7 +66,7 @@ behaviour is not exercised here.
 Against a frontend you already have running:
 
 ```bash
-pnpm exec playwright test --config=playwright.perf.config.ts
+pnpm exec playwright test --config=e2e/perf/playwright.perf.config.ts
 # PLAYWRIGHT_BASE_URL defaults to http://localhost:3000
 # PERF_REPORT_PATH=<file> also writes the JSON report
 ```
@@ -95,7 +95,7 @@ and fetched bytes. This frame measurement is not INP. It shares the report path 
 runs when selected:
 
 ```bash
-PERF_SCENARIO=image-thread pnpm exec playwright test --config=playwright.perf.config.ts image-heavy-thread.spec.ts
+PERF_SCENARIO=image-thread pnpm exec playwright test --config=e2e/perf/playwright.perf.config.ts image-heavy-thread.spec.ts
 node scripts/perf-compare.mjs --base origin/main --head HEAD --out perf-report --scenario image-thread
 ```
 
@@ -115,7 +115,7 @@ Use a separate output directory per mode/position.
 The floating-chat lifetime regression runs against the same production build:
 
 ```bash
-pnpm exec playwright test --config=playwright.perf.config.ts floating-chat-lifetime.spec.ts
+pnpm exec playwright test --config=e2e/perf/playwright.perf.config.ts floating-chat-lifetime.spec.ts
 ```
 
 It checks that closing removes the message list, keeps the real composer and
@@ -141,7 +141,7 @@ Run the **same spec from the head checkout** against each server:
 PERF_SCENARIO=issue-history PERF_REPEATS=5 \
   PLAYWRIGHT_BASE_URL=http://localhost:<production-web-port> \
   PERF_REPORT_PATH=<absolute-report-path> \
-  make env-exec ARGS="-- pnpm exec playwright test --config=playwright.perf.config.ts issue-history.spec.ts"
+  make env-exec ARGS="-- pnpm exec playwright test --config=e2e/perf/playwright.perf.config.ts issue-history.spec.ts"
 ```
 
 Each scenario gets one warmup and five fresh-browser-context samples. The
@@ -200,7 +200,7 @@ build served with `REMOTE_API_URL`). Then:
 PERF_SCENARIO=huge-comment PERF_REPEATS=3 \
   PLAYWRIGHT_BASE_URL=http://localhost:<production-web-port> \
   PERF_REPORT_PATH=<absolute-report-path> \
-  make env-exec ARGS="-- pnpm exec playwright test --config=playwright.perf.config.ts huge-comment.spec.ts"
+  make env-exec ARGS="-- pnpm exec playwright test --config=e2e/perf/playwright.perf.config.ts huge-comment.spec.ts"
 ```
 
 `PERF_DATASET` (comma-separated names) and `PERF_ENTRY=direct|inbox` narrow
@@ -245,7 +245,7 @@ make up C=api ARGS="--ephemeral"
 NEXT_PUBLIC_API_URL='' NEXT_PUBLIC_WS_URL='' pnpm --filter @multica/web build
 (cd apps/web && REMOTE_API_URL=http://localhost:<api-port> pnpm exec next start --port 3000) &
 PERF_SCENARIO=core-paths PERF_REPORT_PATH=$PWD/perf/main.json \
-  make env-exec ARGS="-- pnpm exec playwright test --config=playwright.perf.config.ts core-paths.spec.ts"
+  make env-exec ARGS="-- pnpm exec playwright test --config=e2e/perf/playwright.perf.config.ts core-paths.spec.ts"
 node scripts/perf-core-report.mjs main=perf/main.json [other=perf/other.json ...]
 ```
 
@@ -299,7 +299,7 @@ make up C=api ARGS="--ephemeral"
   pnpm exec electron-vite build && rm -rf .perf-builds/head && cp -R out .perf-builds/head)
 PERF_SCENARIO=desktop PERF_REPORT_PATH=$PWD/perf/desktop.json \
   PERF_DESKTOP_TARGETS=main=apps/desktop/.perf-builds/main,head=apps/desktop/.perf-builds/head \
-  make env-exec ARGS="-- pnpm exec playwright test --config=playwright.perf.config.ts desktop-tabs.spec.ts"
+  make env-exec ARGS="-- pnpm exec playwright test --config=e2e/perf/playwright.perf.config.ts desktop-tabs.spec.ts"
 ```
 
 `PERF_SCENARIO=desktop-tabs` or `desktop-inbox` runs one scenario. Rounds
@@ -384,7 +384,7 @@ a heap snapshot at each checkpoint, to diff two counts in DevTools.
 
 ```bash
 PERF_SCENARIO=inbox-heap PLAYWRIGHT_BASE_URL=http://localhost:3000 \
-  make env-exec ARGS="-- pnpm exec playwright test --config=playwright.perf.config.ts inbox-heap.spec.ts"
+  make env-exec ARGS="-- pnpm exec playwright test --config=e2e/perf/playwright.perf.config.ts inbox-heap.spec.ts"
 ```
 
 MUL-9634 found this way that every editor's Markdown tokenizers stayed on the
@@ -419,7 +419,7 @@ PERF_SCENARIO=inbox-jump PERF_REPEATS=6 \
   PERF_MANIFEST=<absolute-path>/inbox-jump-manifest.json \
   PERF_TARGETS="main=http://localhost:3101,head=http://localhost:3102" \
   PERF_REPORT_PATH=<absolute-report-path> \
-  make env-exec ARGS="-- pnpm exec playwright test --config=playwright.perf.config.ts inbox-jump.spec.ts"
+  make env-exec ARGS="-- pnpm exec playwright test --config=e2e/perf/playwright.perf.config.ts inbox-jump.spec.ts"
 ```
 
 Rounds alternate between the `PERF_TARGETS` builds, after one warmup round.

@@ -137,6 +137,6 @@ function pickModelEntry(
   // its own default role model, then clamps the level to what that model
   // supports. Previewing any entry here would offer a level the real model may
   // silently lower. (MUL-7412)
-  if (provider === "codex" || provider === "omp") return undefined;
+  if (provider === "codex" || provider === "omp" || provider === "xdcode") return undefined;
   return models.find((m) => m.default) ?? models[0];
 }

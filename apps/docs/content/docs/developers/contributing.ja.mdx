@@ -86,6 +86,8 @@ make build            # server、CLI、migrate バイナリをビルド
 
 ### フロントエンド
 
+管理対象の Web はデフォルトで本番ビルドを使用し、コンパイル完了後にポートの待ち受けを開始します。ページへのアクセスでコンパイルや開発用ホット更新は発生せず、ビルド失敗時に開発サーバーへ切り替わることもありません。明示的なフロントエンドのデバッグ時のみ `make up C=web WEB_MODE=development` を使用してください。通常の利用では、ソース変更後に `make down C=web`、続いて `make up C=web` を実行して反映します。
+
 ```bash
 pnpm install
 pnpm dev:web

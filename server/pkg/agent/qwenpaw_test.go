@@ -576,7 +576,7 @@ done
 // end. config.go reads it and daemon.go forwards it as ExecOptions.ExtraArgs,
 // but the backend used to consume CustomArgs only, so the variable was read,
 // plumbed, and then silently dropped. ExtraArgs must land before CustomArgs,
-// matching the precedence documented in CLI_AND_DAEMON.md.
+// matching the precedence documented in docs/cli/CLI_AND_DAEMON.md.
 func TestQwenpawExtraArgsReachTheCommandLine(t *testing.T) {
 	t.Parallel()
 

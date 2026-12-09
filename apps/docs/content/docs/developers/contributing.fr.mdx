@@ -94,6 +94,8 @@ temporaires sont nettoyés au mieux lors du `make up` suivant l'expiration de le
 
 ### Frontend
 
+Le composant Web géré utilise par défaut un build de production : la compilation se termine avant l'écoute du port, et les visites ne déclenchent ni compilation ni mises à jour à chaud de développement. Un échec du build ne lance pas de serveur de développement. Utilisez `make up C=web WEB_MODE=development` uniquement pour un débogage frontend explicitement demandé ; en utilisation normale, publiez les changements de source avec `make down C=web`, puis `make up C=web`.
+
 ```bash
 pnpm install
 pnpm dev:web

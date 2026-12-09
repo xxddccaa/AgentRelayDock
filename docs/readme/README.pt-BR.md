@@ -1,10 +1,10 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/logo-light.svg">
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.gif">
-  <img alt="Multica" src="docs/assets/logo-light.gif" width="240">
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="../assets/logo-dark.svg">
+  <source media="(prefers-reduced-motion: reduce)" srcset="../assets/logo-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/logo-dark.gif">
+  <img alt="Multica" src="../assets/logo-light.gif" width="240">
 </picture>
 
 **Agentes que aparecem no quadro.**
@@ -34,14 +34,14 @@ auto-hospedado, funciona com as CLIs de agentes que você já usa e não prende 
   </a>
 </p>
 
-[Site](https://multica.ai) · [Docs](https://multica.ai/docs/pt-BR) · [Início rápido](https://multica.ai/docs/pt-BR/cloud-quickstart) · [Download](https://multica.ai/download) · [Visão](VISION.md) · [Auto-hospedagem](SELF_HOSTING.md) · [Discord](https://discord.gg/W8gYBn226t) · [X](https://x.com/MulticaAI)
+[Site](https://multica.ai) · [Docs](https://multica.ai/docs/pt-BR) · [Início rápido](https://multica.ai/docs/pt-BR/cloud-quickstart) · [Download](https://multica.ai/download) · [Visão](../product/VISION.md) · [Auto-hospedagem](../self-hosting/SELF_HOSTING.md) · [Discord](https://discord.gg/W8gYBn226t) · [X](https://x.com/MulticaAI)
 
-[English](README.md) | [简体中文](README.zh.md) | [日本語](README.ja.md) | **Português (Brasil)**
+[English](../../README.md) | [简体中文](README.zh.md) | [日本語](README.ja.md) | **Português (Brasil)**
 
 </div>
 
 <p align="center">
-  <img src="apps/docs/public/images/docs/workspace-overview.webp" alt="Um quadro do Multica onde agentes e colegas humanos movem tarefas entre as colunas" width="100%">
+  <img src="../../apps/docs/public/images/docs/workspace-overview.webp" alt="Um quadro do Multica onde agentes e colegas humanos movem tarefas entre as colunas" width="100%">
 </p>
 
 <p align="center">
@@ -97,7 +97,7 @@ Como ele se compara: [Linear e Jira](https://multica.ai/docs/pt-BR/compare/linea
 *Claude Code, Codex, Cursor, Kimi — você não escolhe um. Você contrata todos.*
 
 <p align="center">
-  <img src="docs/assets/readme/team.webp" alt="Página de um agente no Multica: Builder está online trabalhando em uma tarefa, ao lado de suas execuções recentes, runtime e taxa de sucesso" width="100%">
+  <img src="../assets/readme/team.webp" alt="Página de um agente no Multica: Builder está online trabalhando em uma tarefa, ao lado de suas execuções recentes, runtime e taxa de sucesso" width="100%">
 </p>
 
 - **[As CLIs de agentes que você já usa](#clis-de-agentes-suportadas-31) →** Claude Code, Codex, Cursor, Copilot, Kimi, OpenCode e mais.
@@ -111,7 +111,7 @@ Como ele se compara: [Linear e Jira](https://multica.ai/docs/pt-BR/compare/linea
 *Começa como três frases soltas em uma tarefa. Termina como um pull request.*
 
 <p align="center">
-  <img src="docs/assets/readme/issue.webp" alt="Uma tarefa atribuída a um agente: Frontend abriu um pull request, pediu revisão ao agente Reviewer e moveu a tarefa para Em revisão" width="100%">
+  <img src="../assets/readme/issue.webp" alt="Uma tarefa atribuída a um agente: Frontend abriu um pull request, pediu revisão ao agente Reviewer e moveu a tarefa para Em revisão" width="100%">
 </p>
 
 - **[Atribua uma tarefa](https://multica.ai/docs/pt-BR/assigning-issues) →** Escolha um agente como responsável do mesmo jeito que escolheria um colega — ele toca o trabalho a partir daí.
@@ -124,7 +124,7 @@ Como ele se compara: [Linear e Jira](https://multica.ai/docs/pt-BR/compare/linea
 *Qual agente mexeu nisso? O que ele executou? Quanto custou? Abra a execução.*
 
 <p align="center">
-  <img src="docs/assets/readme/run.webp" alt="Transcrição de uma execução ao vivo: cada chamada de ferramenta e comando com horário registrado, e a saída de um teste que falhou aberta" width="100%">
+  <img src="../assets/readme/run.webp" alt="Transcrição de uma execução ao vivo: cada chamada de ferramenta e comando com horário registrado, e a saída de um teste que falhou aberta" width="100%">
 </p>
 
 - **[Log de execução](https://multica.ai/docs/pt-BR/tasks) →** Revise cada chamada de ferramenta, comando e erro com horário registrado.
@@ -138,7 +138,7 @@ Como ele se compara: [Linear e Jira](https://multica.ai/docs/pt-BR/compare/linea
 
 *Suas máquinas, seu servidor Git, suas regras — com uma trilha de auditoria que inclui os robôs.*
 
-- **[Auto-hospede tudo](SELF_HOSTING.md) →** Docker Compose ou Helm, na sua própria infraestrutura.
+- **[Auto-hospede tudo](../self-hosting/SELF_HOSTING.md) →** Docker Compose ou Helm, na sua própria infraestrutura.
 - **[Seu servidor Git](https://multica.ai/docs/pt-BR/vcs-integration) →** GitHub, GitLab, Gitea ou Forgejo — incluindo instâncias auto-hospedadas.
 - **[Espaços de trabalho](https://multica.ai/docs/pt-BR/workspaces) →** Separe agentes, tarefas e configurações por equipe.
 - **[Funções](https://multica.ai/docs/pt-BR/members-roles) e [escopos de acesso](https://multica.ai/docs/pt-BR/agents#permissions-and-access) →** Dê a convidados acesso a projetos selecionados, gerencie funções do espaço de trabalho e escolha quem pode executar cada agente.
@@ -184,12 +184,12 @@ No Windows, defina `$env:MULTICA_MODE="with-server"` e execute o instalador em P
 `irm https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.ps1 | iex`.
 
 Isso baixa as imagens oficiais do GHCR e requer Docker. Consulte o
-[Guia de Auto-hospedagem](SELF_HOSTING.md); se a tag selecionada no GHCR ainda não tiver sido
+[Guia de Auto-hospedagem](../self-hosting/SELF_HOSTING.md); se a tag selecionada no GHCR ainda não tiver sido
 publicada, use `make selfhost-build` a partir de um clone do repositório.
 
 Um servidor auto-hospedado envia uma vez por dia um resumo anônimo no nível da implantação: a versão
 da release e contagens agrupadas em faixas, sem nomes, conteúdo nem IDs. Defina `DO_NOT_TRACK=1` no
-servidor de API para desativar — [veja o que é coletado](SELF_HOSTING.md#anonymous-deployment-telemetry).
+servidor de API para desativar — [veja o que é coletado](../self-hosting/SELF_HOSTING.md#anonymous-deployment-telemetry).
 
 </details>
 
@@ -259,8 +259,8 @@ autenticar: [Instale um runtime de agente](https://multica.ai/docs/pt-BR/install
 | Enviar trabalho para um agente | [Acionando agentes](https://multica.ai/docs/pt-BR/triggering-agents) · [Atribuindo tarefas](https://multica.ai/docs/pt-BR/assigning-issues) · [Menções](https://multica.ai/docs/pt-BR/mentioning-agents) |
 | Conectar minhas máquinas | [Daemon e runtimes](https://multica.ai/docs/pt-BR/daemon-runtimes) · [Instale um runtime de agente](https://multica.ai/docs/pt-BR/install-agent-runtime) |
 | Conectar Git e ferramentas de chat | [GitHub](https://multica.ai/docs/pt-BR/github-integration) · [Git auto-hospedado](https://multica.ai/docs/pt-BR/vcs-integration) · [Canais](https://multica.ai/docs/pt-BR/channels) |
-| Rodar na minha própria infraestrutura | [Auto-hospedagem](SELF_HOSTING.md) · [Modelo de segurança](https://multica.ai/docs/pt-BR/security-model) · [Variáveis de ambiente](https://multica.ai/docs/pt-BR/environment-variables) |
-| Automatizar com scripts | [Referência da CLI](https://multica.ai/docs/pt-BR/cli) · [Guia da CLI e daemon](CLI_AND_DAEMON.md) · [Tokens de API](https://multica.ai/docs/pt-BR/auth-tokens) |
+| Rodar na minha própria infraestrutura | [Auto-hospedagem](../self-hosting/SELF_HOSTING.md) · [Modelo de segurança](https://multica.ai/docs/pt-BR/security-model) · [Variáveis de ambiente](https://multica.ai/docs/pt-BR/environment-variables) |
+| Automatizar com scripts | [Referência da CLI](https://multica.ai/docs/pt-BR/cli) · [Guia da CLI e daemon](../cli/CLI_AND_DAEMON.md) · [Tokens de API](https://multica.ai/docs/pt-BR/auth-tokens) |
 | Operar o Multica pelo Codex, Claude Code ou Cursor | [Skill da CLI do Multica](https://github.com/multica-ai/multica-cli) |
 | Comparar o Multica com outras ferramentas | [Linear e Jira](https://multica.ai/docs/pt-BR/compare/linear-jira) · [OpenHands, Devin e Factory](https://multica.ai/docs/pt-BR/compare/openhands-devin-factory) · [Gerenciadores de worktrees](https://multica.ai/docs/pt-BR/compare/worktree-managers) |
 | Descobrir por que um agente travou | [Execuções](https://multica.ai/docs/pt-BR/tasks) · [Solução de problemas](https://multica.ai/docs/pt-BR/troubleshooting) |
@@ -310,7 +310,7 @@ A documentação está disponível em [Português (Brasil)](https://multica.ai/d
 
 ## Desenvolvimento
 
-Contribuidores: comece pelo [Guia de Contribuição](CONTRIBUTING.md).
+Contribuidores: comece pelo [Guia de Contribuição](../../CONTRIBUTING.md).
 
 **Pré-requisitos:** [Node.js](https://nodejs.org/) 22, [pnpm](https://pnpm.io/) 10.28.2, [Go](https://go.dev/) 1.26.9, [Docker](https://www.docker.com/)
 
@@ -322,9 +322,9 @@ O `make dev` detecta automaticamente seu ambiente (checkout principal ou worktre
 de variáveis de ambiente, instala as dependências, configura o banco de dados, executa as migrações
 e inicia todos os serviços.
 
-Consulte [CONTRIBUTING.md](CONTRIBUTING.md) para ver o fluxo completo, suporte a worktrees, testes e
-solução de problemas. O cliente iOS fica em [`apps/mobile/`](apps/mobile/) — o
-[README](apps/mobile/README.md) explica como compilá-lo para o seu próprio dispositivo.
+Consulte [CONTRIBUTING.md](../../CONTRIBUTING.md) para ver o fluxo completo, suporte a worktrees, testes e
+solução de problemas. O cliente iOS fica em [`apps/mobile/`](../../apps/mobile/) — o
+[README](../../apps/mobile/README.md) explica como compilá-lo para o seu próprio dispositivo.
 
 Publicamos novas versões na maioria dos dias úteis, então a `main` avança rápido — faça pull com
 frequência.
@@ -342,12 +342,12 @@ troca de contexto por vez. Acreditamos que os agentes tornam o compartilhamento 
 novamente — só que agora os usuários multiplexando o sistema são tanto humanos quanto máquinas. Uma
 equipe pequena não deveria parecer pequena.
 
-O argumento completo e para onde achamos que isso vai: **[VISION.md](VISION.md)**.
+O argumento completo e para onde achamos que isso vai: **[VISION.md](../product/VISION.md)**.
 
 ---
 
 ## Licença
 
-[Multica License](LICENSE) — o texto completo da Apache License 2.0 mais condições adicionais que
+[Multica License](../../LICENSE) — o texto completo da Apache License 2.0 mais condições adicionais que
 cobrem serviços hospedados, incorporação comercial e uso da marca. Auto-hospede, modifique e construa
-sobre ele; os termos exatos estão em [LICENSE](LICENSE) e os avisos de atribuição em [NOTICE](NOTICE).
+sobre ele; os termos exatos estão em [LICENSE](../../LICENSE) e os avisos de atribuição em [NOTICE](../../NOTICE).

@@ -4,7 +4,7 @@
  * The `Location` is deliberately relative. `Response.redirect()` only accepts
  * an absolute URL, which forces resolving against `request.url` — and on a
  * self-hosted deployment that carries the server's own listen address, not the
- * public origin. `Dockerfile.web` sets `HOSTNAME=0.0.0.0` / `PORT=3000`, and a
+ * public origin. `docker/Dockerfile.web` sets `HOSTNAME=0.0.0.0` / `PORT=3000`, and a
  * plain `next start` defaults to the same, so the redirect came back as
  * `http://0.0.0.0:3000/favicon.svg`: unreachable for every client, and a leak
  * of the internal bind address. A relative `Location` is valid per RFC 7231

@@ -26,9 +26,9 @@ import {
 } from "@multica/views/layout";
 import { SearchCommand } from "@multica/views/search";
 import { FloatingChat } from "@multica/views/chat";
-import { StarPrompt } from "@multica/views/star-prompt";
+
 import { WorkspaceTrialNotices } from "@multica/views/billing";
-import { WhatsNewDeck } from "@multica/views/whats-new";
+
 import { WorkspaceSlugProvider, useCurrentWorkspace } from "@multica/core/paths";
 import { workspaceListOptions } from "@multica/core/workspace";
 import {
@@ -334,8 +334,7 @@ export function DesktopShell() {
                     {slug && <WorkspaceTrialNotices />}
                     <TabContent />
                     {slug && <FloatingChat />}
-                    {slug && <StarPrompt />}
-                    {slug && <WhatsNewDeck />}
+
                   </MainCanvas>
                   {slug && <AppBottomBar />}
                 </div>

@@ -1055,6 +1055,7 @@ export interface AppConfigResponse {
   // (MUL-3254). Older servers omit the field; treat that as false.
   cdn_signed?: boolean;
   allow_signup: boolean;
+  needs_setup?: boolean;
   google_client_id?: string;
   /** Whether this deployment explicitly opts in to RFC 1918 IPv4 CLI callbacks
    * (self-host LAN only; off by default so only loopback callbacks are allowed). */
@@ -1370,6 +1371,7 @@ export const AppConfigSchema = z.object({
   attachment_public_url: OptionalStringSchema,
   cdn_signed: BooleanWithDefaultSchema(false),
   allow_signup: BooleanWithDefaultSchema(true),
+  needs_setup: BooleanWithDefaultSchema(false).optional(),
   google_client_id: OptionalStringSchema,
   allow_private_cli_callback: BooleanWithDefaultSchema(false).optional(),
   posthog_key: OptionalStringSchema,
@@ -1395,6 +1397,7 @@ export const EMPTY_APP_CONFIG: AppConfigResponse = {
   attachment_public_url: "",
   cdn_signed: false,
   allow_signup: true,
+  needs_setup: false,
   google_client_id: "",
   allow_private_cli_callback: false,
   daemon_server_url: "",
@@ -2326,7 +2329,16 @@ export const DashboardFailureBySquadListSchema = z.array(
 // schemas above: numbers default to 0, strings to "", `.loose()` passes
 // unknown fields.
 
+const RuntimeModelPricingSchema = z.object({
+  input: z.number().nonnegative(),
+  output: z.number().nonnegative(),
+  cache_read: z.number().nonnegative(),
+  cache_write: z.number().nonnegative(),
+  source_url: z.string(),
+}).optional().catch(undefined);
+
 const RuntimeUsageSchema = z.object({
+  model_pricing: RuntimeModelPricingSchema,
   runtime_id: z.string().default(""),
   date: z.string().default(""),
   provider: z.string().default(""),
@@ -2341,6 +2353,7 @@ const RuntimeUsageSchema = z.object({
 export const RuntimeUsageListSchema = z.array(RuntimeUsageSchema);
 
 const RuntimeUsageByAgentSchema = z.object({
+  model_pricing: RuntimeModelPricingSchema,
   agent_id: z.string().default(""),
   provider: z.string().default(""),
   model: z.string().default(""),
@@ -2355,6 +2368,7 @@ const RuntimeUsageByAgentSchema = z.object({
 export const RuntimeUsageByAgentListSchema = z.array(RuntimeUsageByAgentSchema);
 
 const RuntimeUsageByHourSchema = z.object({
+  model_pricing: RuntimeModelPricingSchema,
   hour: z.number().default(0),
   model: z.string().default(""),
   input_tokens: z.number().default(0),
@@ -3313,6 +3327,9 @@ export const UserSchema = z.object({
   star_prompt_shown_count: z.number().int().nonnegative().optional().catch(undefined),
   star_prompt_last_shown_at: z.string().nullable().optional().catch(undefined),
   star_prompt_starred_at: z.string().nullable().optional().catch(undefined),
+  username: z.string().nullable().optional(),
+  is_admin: BooleanWithDefaultSchema(false).optional(),
+  approval_status: z.enum(["active", "pending", "rejected"]).optional().catch("active"),
   created_at: z.string().default(""),
   updated_at: z.string().default(""),
 }).loose();

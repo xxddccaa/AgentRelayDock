@@ -711,6 +711,21 @@ export interface LoginResponse {
   user: User;
 }
 
+export interface RegisterResponse {
+  status: "active" | "pending";
+  token?: string;
+  user: User;
+  message?: string;
+}
+
+export interface PendingApprovalUser {
+  id: string;
+  name: string;
+  username?: string | null;
+  approval_status: string;
+  created_at: string;
+}
+
 /** Response header carrying the plan's enforced dashboard history limit. */
 export const DASHBOARD_HISTORY_LIMIT_HEADER = "X-Dashboard-History-Limit-Days";
 
@@ -1471,6 +1486,42 @@ export class ApiClient {
     return this.fetch("/auth/verify-code", {
       method: "POST",
       body: JSON.stringify({ email, code }),
+    });
+  }
+
+  async passwordLogin(username: string, password: string): Promise<LoginResponse> {
+    return this.fetch("/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    });
+  }
+
+  async register(username: string, password: string): Promise<RegisterResponse> {
+    return this.fetch("/auth/register", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    });
+  }
+
+  async listPendingUsers(): Promise<PendingApprovalUser[]> {
+    return this.fetch("/api/admin/pending-users");
+  }
+
+  async approveUser(id: string): Promise<User> {
+    const raw = await this.fetch<unknown>(`/api/admin/users/${id}/approve`, {
+      method: "POST",
+    });
+    return parseWithFallback(raw, UserSchema, EMPTY_USER, {
+      endpoint: `POST /api/admin/users/${id}/approve`,
+    });
+  }
+
+  async rejectUser(id: string): Promise<User> {
+    const raw = await this.fetch<unknown>(`/api/admin/users/${id}/reject`, {
+      method: "POST",
+    });
+    return parseWithFallback(raw, UserSchema, EMPTY_USER, {
+      endpoint: `POST /api/admin/users/${id}/reject`,
     });
   }
 

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState, type ReactNode } from "react";
-import { ArrowRight, Download, Loader2 } from "@multica/ui/icons";
+import { ArrowRight, Loader2 } from "@multica/ui/icons";
 import { Button } from "@multica/ui/components/ui/button";
 import {
   Dialog,
@@ -10,7 +10,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@multica/ui/components/ui/dialog";
-import { cn } from "@multica/ui/lib/utils";
+
 import type { AgentRuntime } from "@multica/core/types";
 import {
   runtimeDisplayLabel,
@@ -28,34 +28,6 @@ import { countRuntimeMachines } from "../../runtimes/components/runtime-machines
 import { useRuntimePicker } from "../components/use-runtime-picker";
 import { useT } from "../../i18n";
 
-/**
- * Step 3 on **web**. The user is in a browser and hasn't downloaded
- * the desktop app yet, so we can't scan their machine for runtimes.
- * This screen is a fan-out: three clearly clickable cards, each with
- * an explicit right-side button that says what clicking does:
- *
- *   1. **Download desktop** — primary card, black bg, "Download" pill.
- *      Opens the installer in a new tab; the user finishes onboarding
- *      inside the desktop app.
- *   2. **Install the CLI** — alt card, "Show steps" pill → opens a
- *      dialog containing the real install instructions + live runtime
- *      probe. When a runtime appears and the user selects it, the
- *      dialog's "Connect & continue" button fires `onNext(runtime)`
- *      and advances the flow.
- *   3. **Cloud computer** — alt card, "Coming soon" badge. Not yet
- *      available; rendered as a static, non-actionable preview.
- *
- * Footer is simplified — no Continue button, since the CLI dialog
- * owns that advancement itself. Only Skip remains.
- */
-
-type DialogState = "cli" | null;
-
-// Single canonical download destination — the /download page owns
-// OS + arch detection, the All-Platforms matrix, release-note links,
-// and the CLI / Cloud alternates. Kept in sync with landing-hero.tsx
-// and landing footer nav, both of which target the same path.
-const DOWNLOAD_PAGE_URL = "/download";
 
 export function StepPlatformFork({
   wsId,
@@ -74,32 +46,20 @@ export function StepPlatformFork({
 }) {
   const { t } = useT("onboarding");
 
-  const [dialog, setDialog] = useState<DialogState>(null);
+  const [dialogOpen, setDialogOpen] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [skipping, setSkipping] = useState(false);
   const [model, setModel] = useState("");
 
   const picker = useRuntimePicker(wsId, wsSlug);
 
-  const pickDesktop = () => {
-    // No post-click state. `noopener` makes window.open return null by spec
-    // whether it opened or was blocked, so this cannot know which happened —
-    // and the copy it used to flip to ("Opened in a new tab.") was a claim we
-    // had no way to stand behind. The card states the intent up front
-    // instead, which is true either way.
-    window.open(DOWNLOAD_PAGE_URL, "_blank", "noopener,noreferrer");
-  };
-
-  const handleOpenCli = () => {
-    setDialog("cli");
-  };
 
   const handleCliConnect = async () => {
     if (!picker.selected || connecting) return;
     setConnecting(true);
     try {
       await onNext(picker.selected, model || undefined);
-      setDialog(null);
+      setDialogOpen(false);
     } finally {
       setConnecting(false);
     }
@@ -128,22 +88,16 @@ export function StepPlatformFork({
           description={t(($) => $.step_platform.lede)}
         />
 
-        <div className="flex flex-col gap-2">
-          <ForkPrimary onClick={pickDesktop} />
-
-          <ForkAlt
-            title={t(($) => $.step_platform.cli_title)}
-            subtitle={t(($) => $.step_platform.cli_subtitle)}
-            actionLabel={t(($) => $.step_platform.cli_action)}
-            onAction={handleOpenCli}
-          />
-
-          <ForkAlt
-            title={t(($) => $.step_platform.cloud_title)}
-            subtitle={t(($) => $.step_platform.cloud_subtitle)}
-            actionLabel={t(($) => $.step_platform.cloud_action)}
-            disabled
-          />
+        <div className="flex items-center justify-between gap-4 rounded-lg border bg-card px-5 py-4">
+          <div className="min-w-0">
+            <div className="text-body font-medium text-foreground">{t(($) => $.step_platform.cli_title)}</div>
+            <div className="mt-1 text-caption leading-[1.5] text-muted-foreground">
+              {t(($) => $.step_platform.cli_subtitle)}
+            </div>
+          </div>
+          <Button variant="outline" size="sm" className="shrink-0" onClick={() => setDialogOpen(true)}>
+            {t(($) => $.step_platform.cli_action)}
+          </Button>
         </div>
 
       </div>
@@ -165,8 +119,8 @@ export function StepPlatformFork({
 
     <CliInstallDialog
       workspaceSlug={wsSlug}
-      open={dialog === "cli"}
-      onClose={() => setDialog(null)}
+      open={dialogOpen}
+      onClose={() => setDialogOpen(false)}
       onConnect={handleCliConnect}
       runtimes={picker.runtimes}
       choice={{ runtimeId: picker.selectedId ?? "", model }}
@@ -188,88 +142,6 @@ export function StepPlatformFork({
   );
 }
 
-// Fork cards
-
-function ForkPrimary({ onClick }: { onClick: () => void }) {
-  const { t } = useT("onboarding");
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={cn(
-        "group flex items-center justify-between gap-4 rounded-xl bg-foreground px-6 py-5 text-left text-background transition-transform",
-        "hover:-translate-y-0.5",
-      )}
-    >
-      <div className="min-w-0">
-        <div className="flex items-center gap-2 text-title font-medium tracking-tight">
-          <Download className="h-4 w-4" aria-hidden />
-          {t(($) => $.step_platform.download_title)}
-        </div>
-        <div className="mt-1 text-label text-background/60">
-          {t(($) => $.step_platform.download_subtitle)}
-        </div>
-      </div>
-      <span
-        aria-hidden
-        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-background/10 px-4 py-2 text-label font-medium transition-colors group-hover:bg-background/20"
-      >
-        {t(($) => $.step_platform.download_button)}
-        <ArrowRight className="h-3.5 w-3.5" />
-      </span>
-    </button>
-  );
-}
-
-/**
- * Alt card with a right-side action. When `disabled`, the action
- * renders as a static badge (used for "Coming soon" paths that aren't
- * yet wired up); otherwise it's an outline button that fires
- * `onAction` and typically opens a dialog.
- */
-function ForkAlt({
-  title,
-  subtitle,
-  actionLabel,
-  onAction,
-  disabled = false,
-}: {
-  title: string;
-  subtitle: ReactNode;
-  actionLabel: ReactNode;
-  onAction?: () => void;
-  disabled?: boolean;
-}) {
-  return (
-    <div
-      className={cn(
-        "flex items-center justify-between gap-4 rounded-lg border bg-card px-5 py-4",
-        disabled && "opacity-70",
-      )}
-    >
-      <div className="min-w-0">
-        <div className="text-body font-medium text-foreground">{title}</div>
-        <div className="mt-1 text-caption leading-[1.5] text-muted-foreground">
-          {subtitle}
-        </div>
-      </div>
-      {disabled ? (
-        <span className="shrink-0 rounded-full border bg-muted px-3 py-1 text-caption font-medium text-muted-foreground">
-          {actionLabel}
-        </span>
-      ) : (
-        <Button
-          variant="outline"
-          size="sm"
-          className="shrink-0"
-          onClick={onAction}
-        >
-          {actionLabel}
-        </Button>
-      )}
-    </div>
-  );
-}
 
 // CLI install dialog
 
@@ -395,9 +267,7 @@ function formatElapsed(seconds: number) {
  *   2. Progressively reveal troubleshooting hints as elapsed time
  *      crosses thresholds — so a user who stalls mid-setup gets
  *      useful guidance without being dogpiled at t=0.
- *   3. At the 90s+ "stalled" tier, point the user at alternate paths
- *      (Skip / Cloud waitlist) — parallels desktop's EmptyView, which
- *      already exposes the same two exits when no runtime registers.
+
  *
  * Elapsed-time counter only ticks while the dialog is open so reopen
  * after closing resets the staging.
@@ -425,9 +295,7 @@ function CliWaitingStatus({ dialogOpen }: { dialogOpen: boolean }) {
   //   ~2s daemon boot → immediate WS register. So under 15s means
   //   "still normal", 15–45s means "probably stuck on browser auth",
   //   45–90s means "probably an error in the terminal", 90s+ means
-  //   "nothing's coming through, suggest alt paths" (the stalled tier
-  //   parallels desktop StepRuntimeConnect's EmptyView — by that point
-  //   it's worth pointing the user at Skip or Cloud waitlist).
+  //   "nothing's coming through, suggest skipping setup".
   const stage: "normal" | "midway" | "slow" | "stalled" =
     elapsed < 15
       ? "normal"
@@ -480,13 +348,7 @@ function CliWaitingStatus({ dialogOpen }: { dialogOpen: boolean }) {
             {t(($) => $.step_platform.stage_slow_suffix)}
           </>
         )}
-        {stage === "stalled" && (
-          <>
-            {t(($) => $.step_platform.stage_stalled_prefix)}
-            <span className="font-medium text-foreground">{t(($) => $.step_platform.stage_stalled_term)}</span>
-            {t(($) => $.step_platform.stage_stalled_suffix)}
-          </>
-        )}
+        {stage === "stalled" && t(($) => $.step_platform.hint_default)}
       </p>
     </div>
   );

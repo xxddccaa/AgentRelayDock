@@ -906,7 +906,7 @@ export function isModelPriced(model: string, provider?: string): boolean {
 export function collectUnmappedModels(rows: readonly Priceable[]): string[] {
   const set = new Set<string>();
   for (const r of rows) {
-    if (!r.model || isModelPriced(r.model, r.provider)) continue;
+    if (!r.model || resolveUsagePricing(r)) continue;
     const uncosted = uncostedTokens(r);
     const needsEstimate =
       uncosted.input > 0 ||
@@ -935,6 +935,7 @@ export type Priceable = Pick<
   | "cache_read_tokens"
   | "cache_write_tokens"
 > & {
+  model_pricing?: RuntimeUsage["model_pricing"];
   provider?: string;
   cost_usd_ticks?: number;
   credits_micros?: number;
@@ -943,6 +944,19 @@ export type Priceable = Pick<
   uncosted_cache_read_tokens?: number;
   uncosted_cache_write_tokens?: number;
 };
+
+function resolveUsagePricing(usage: Priceable) {
+  const override = usage.model_pricing;
+  if (override) {
+    return {
+      input: override.input,
+      output: override.output,
+      cacheRead: override.cache_read,
+      cacheWrite: override.cache_write,
+    };
+  }
+  return resolvePricing(usage.model, usage.provider);
+}
 
 // Providers report cost in ticks of 1e-10 USD (xAI's unit), which keeps
 // sub-cent turn costs exact as integers all the way from the agent to here.
@@ -999,7 +1013,7 @@ function uncostedTokens(usage: Priceable): {
 // authoritative half is not a guess.
 export function estimateCost(usage: Priceable): number {
   const authoritative = (usage.cost_usd_ticks ?? 0) / COST_USD_TICKS_PER_USD;
-  const pricing = resolvePricing(usage.model, usage.provider);
+  const pricing = resolveUsagePricing(usage);
   if (!pricing) return authoritative;
   const uncosted = uncostedTokens(usage);
   return (
@@ -1026,7 +1040,7 @@ export interface CostBreakdown {
 // this way keeps the stacked chart summing to the headline figure instead of
 // silently under-drawing every Grok row.
 export function estimateCostBreakdown(usage: Priceable): CostBreakdown {
-  const pricing = resolvePricing(usage.model, usage.provider);
+  const pricing = resolveUsagePricing(usage);
   if (!pricing) {
     // No rates to split by, but the provider may still have priced the turn
     // itself. Returning zeros here would make the stacked chart disagree with
@@ -1153,7 +1167,7 @@ export function summarizeTaskUsageAcross(
 // minus what they actually cost at the discounted cache-hit rate. This is a
 // reconstruction of "money the cache saved you", not real-world spend.
 export function estimateCacheSavings(usage: Priceable): number {
-  const pricing = resolvePricing(usage.model, usage.provider);
+  const pricing = resolveUsagePricing(usage);
   if (!pricing) return 0;
   const wouldHaveCost = (usage.cache_read_tokens * pricing.input) / 1_000_000;
   const actualCost = (usage.cache_read_tokens * pricing.cacheRead) / 1_000_000;

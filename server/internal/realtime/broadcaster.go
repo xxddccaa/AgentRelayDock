@@ -29,7 +29,7 @@ const (
 	// events.Bus by whichever replica served the daemon's completion callback,
 	// which is a load-balancer decision. Off-lease, the reply used to be
 	// dropped (GH #7215, #6890, and the single-replica exception in
-	// SELF_HOSTING.md).
+	// docs/self-hosting/SELF_HOSTING.md).
 	//
 	// The scope id is the installation id, so this is the same shape as
 	// ScopeDaemonRuntime: the thing that must act lives on one specific

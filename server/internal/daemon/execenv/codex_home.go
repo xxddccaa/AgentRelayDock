@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
+
+	"github.com/multica-ai/multica/server/pkg/agent"
 )
 
 // Files to symlink from the shared ~/.codex/ into the per-task CODEX_HOME.
@@ -46,6 +48,7 @@ var codexModelsCacheConfigFiles = []string{
 // CodexHomeOptions carries optional inputs for prepareCodexHomeWithOpts that
 // affect the generated per-task config.toml.
 type CodexHomeOptions struct {
+	Provider string
 	// CodexVersion is the detected Codex CLI version (e.g. "0.121.0"). Empty
 	// means unknown; on macOS, unknown is treated as "probably broken" so the
 	// daemon falls back to danger-full-access for network access. See
@@ -197,6 +200,13 @@ func classifyPerTaskWindowsSandbox(configFile string, configSyncErr error, share
 // daemon-managed sandbox block picked by codexSandboxPolicyFor.
 func prepareCodexHomeWithOpts(codexHome string, opts CodexHomeOptions, logger *slog.Logger) error {
 	sharedHome := resolveSharedCodexHome()
+	if opts.Provider == "xdcode" {
+		userHome, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		sharedHome = agent.XdcodeUserHome(userHome)
+	}
 	freshHome := false
 	if _, err := os.Lstat(codexHome); os.IsNotExist(err) {
 		freshHome = true
@@ -214,7 +224,13 @@ func prepareCodexHomeWithOpts(codexHome string, opts CodexHomeOptions, logger *s
 	}
 
 	// Symlink shared files (auth).
-	for _, name := range codexSymlinkedFiles {
+	authFiles := codexSymlinkedFiles
+	copyFiles := codexCopiedFiles
+	if opts.Provider == "xdcode" {
+		authFiles = nil
+		copyFiles = append(append([]string{}, copyFiles...), ".credentials.json", "auth.json")
+	}
+	for _, name := range authFiles {
 		src := filepath.Join(sharedHome, name)
 		dst := filepath.Join(codexHome, name)
 		if err := ensureSymlink(src, dst); err != nil {
@@ -233,13 +249,16 @@ func prepareCodexHomeWithOpts(codexHome string, opts CodexHomeOptions, logger *s
 	// untrustworthy, so the sandbox decision must fail closed rather than read a
 	// stale or absent copy as "unconfigured" and loosen (MUL-4957).
 	var configSyncErr error
-	for _, name := range codexCopiedFiles {
+	for _, name := range copyFiles {
 		src := filepath.Join(sharedHome, name)
 		dst := filepath.Join(codexHome, name)
 		if err := syncCopiedFile(src, dst); err != nil {
 			logger.Warn("execenv: codex-home sync failed", "file", name, "error", err)
 			if name == "config.toml" {
 				configSyncErr = err
+			}
+			if opts.Provider == "xdcode" && configSyncErr != nil {
+				return fmt.Errorf("copy xdcode config: %w", configSyncErr)
 			}
 		}
 	}
@@ -582,7 +601,11 @@ func dirStat(dir string) (newest time.Time, size int64) {
 func prepareCodexSessionsDir(codexHome, sharedHome string, opts CodexHomeOptions, logger *slog.Logger) error {
 	dst := filepath.Join(codexHome, "sessions")
 	sharedSessions := filepath.Join(sharedHome, "sessions")
-	storeDir := codexSessionStoreDir(sharedHome, opts.SessionStoreKey)
+	storeHome := sharedHome
+	if opts.Provider == "xdcode" {
+		storeHome = resolveSharedCodexHome()
+	}
+	storeDir := codexSessionStoreDir(storeHome, opts.SessionStoreKey)
 
 	// local_directory tasks have no reusable envRoot, so their history can only
 	// persist across task IDs in the per-issue store. The daemon still verifies

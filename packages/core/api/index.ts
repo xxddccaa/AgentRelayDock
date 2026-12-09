@@ -16,6 +16,8 @@ export type {
   SessionEndReason,
   ClientRuntimeSnapshot,
   ClientUsageRequest,
+  RegisterResponse,
+  PendingApprovalUser,
 } from "./client";
 export { parseWithFallback, setSchemaLogger } from "./schema";
 export type { ParseOptions } from "./schema";

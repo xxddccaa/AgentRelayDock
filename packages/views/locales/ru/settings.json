@@ -2360,5 +2360,16 @@
     "cancel": "Отмена",
     "toast_joined": "Вы присоединились к {{title}}",
     "toast_failed": "Не удалось присоединиться к проекту."
+  },
+  "approvals": {
+    "tab": "Approvals",
+    "title": "Registration approvals",
+    "description": "New accounts require admin approval before signing in.",
+    "loading": "Loading...",
+    "empty": "No pending registrations",
+    "approve": "Approve",
+    "reject": "Reject",
+    "approve_failed": "Failed to approve user",
+    "reject_failed": "Failed to reject user"
   }
 }

@@ -16,6 +16,7 @@ import {
   initAnalytics,
 } from "../analytics";
 import { configStore } from "../config";
+import { BILLING_WORKSPACE_SUBSCRIPTIONS_FLAG } from "../feature-flags/keys";
 import { normalizeCommandURL } from "../runtimes/commands";
 import { workspaceListOptions } from "../workspace/queries";
 import { createLogger } from "../logger";
@@ -77,6 +78,7 @@ export function AuthInitializer({
         }
         configStore.getState().setAuthConfig({
           allowSignup: cfg.allow_signup,
+          needsSetup: cfg.needs_setup === true,
           googleClientId: cfg.google_client_id,
           // Explicit self-host opt-in; absent/false keeps CLI callbacks loopback-only.
           allowPrivateCliCallback: cfg.allow_private_cli_callback === true,
@@ -98,7 +100,10 @@ export function AuthInitializer({
           daemonAppUrl: cfg.daemon_app_url,
           daemonSetupTarget,
         });
-        configStore.getState().setFeatureFlags(cfg.feature_flags);
+        configStore.getState().setFeatureFlags({
+          ...cfg.feature_flags,
+          [BILLING_WORKSPACE_SUBSCRIPTIONS_FLAG]: false,
+        });
         configStore.getState().setServerVersion(cfg.server_version);
         // Absent on every server that predates the worktree save gate, which
         // is exactly when the client must not offer the mode (#7113).

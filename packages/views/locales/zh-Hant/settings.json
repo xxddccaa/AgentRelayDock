@@ -2294,5 +2294,16 @@
     "cancel": "取消",
     "toast_joined": "已加入 {{title}}",
     "toast_failed": "加入專案失敗。"
+  },
+  "approvals": {
+    "tab": "註冊審核",
+    "title": "註冊審核",
+    "description": "新使用者提交註冊後需管理員核准才能登入。",
+    "loading": "載入中...",
+    "empty": "暫無待審核註冊",
+    "approve": "核准",
+    "reject": "拒絕",
+    "approve_failed": "核准失敗",
+    "reject_failed": "拒絕失敗"
   }
 }

@@ -1311,7 +1311,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 				// conditionally rather than gated on a replica-count signal: the
 				// server has no reliable count here, and REDIS_URL means "Redis
 				// configured" (it also gates rate limiting), not "more than one
-				// replica". See wecom/outbound.go and SELF_HOSTING.md.
+				// replica". See wecom/outbound.go and docs/self-hosting/SELF_HOSTING.md.
 				if opts.WecomRelayOutbound != nil {
 					slog.Info("wecom integration: cross-replica outbound routing enabled — agent replies and inbox pushes produced on a replica that does not hold the bot's WebSocket lease are forwarded to the lease holder over the realtime relay. A reply produced while NO replica holds a live connection (every one mid-reconnect) is still lost; see wecom/relay_outbound.go.")
 				} else {
@@ -1750,6 +1750,8 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	siteStarSpinRL := middleware.RateLimit(rdb, envPositiveInt("RATE_LIMIT_SITE_STAR_SPIN", 40), time.Minute, trustedProxies)
 	r.With(authRL).Post("/auth/send-code", h.SendCode)
 	r.With(authVerifyRL).Post("/auth/verify-code", h.VerifyCode)
+	r.With(authVerifyRL).Post("/auth/login", h.PasswordLogin)
+	r.With(authRL).Post("/auth/register", h.Register)
 	r.With(authRL).Post("/auth/google", h.GoogleLogin)
 	r.Post("/auth/logout", h.Logout)
 
@@ -1931,6 +1933,10 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		r.With(handler.RequireHumanActor).Get("/api/me/deletion/preflight", h.GetAccountDeletionPreflight)
 		r.With(handler.RequireHumanActor).Post("/api/me/deletion/code", h.SendAccountDeletionCode)
 		r.With(handler.RequireHumanActor).Post("/api/me/deletion", h.DeleteAccount)
+
+		r.With(handler.RequireHumanActor).Get("/api/admin/pending-users", h.ListPendingUsers)
+		r.With(handler.RequireHumanActor).Post("/api/admin/users/{id}/approve", h.ApproveUser)
+		r.With(handler.RequireHumanActor).Post("/api/admin/users/{id}/reject", h.RejectUser)
 		// Credential minting is human-only (MUL-8154): an agent task token
 		// (mat_) authenticates as its owner, so
 		// without this guard a prompt-injected agent could trade its scoped,
@@ -2343,6 +2349,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 
 			// Assignee frequency
 			r.Get("/api/assignee-frequency", h.GetAssigneeFrequency)
+			r.With(middleware.RequireWorkspaceRole(queries, "owner", "admin")).HandleFunc("/api/management/mcp", h.AgentManagementMCP)
 
 			// Local search index sync for Web/Desktop (MUL-7754). Human clients
 			// only: agents search through /api/issues/search.
@@ -2705,6 +2712,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 				r.Route("/{id}", func(r chi.Router) {
 					r.Get("/", h.GetAgent)
 					r.Put("/", h.UpdateAgent)
+					r.With(handler.RequireHumanActor).Put("/management", h.SetAgentManagement)
 					r.Get("/apps", h.ListAgentApps)
 					r.With(handler.RequireHumanActor).Put("/apps", h.UpdateAgentApps)
 					r.Post("/archive", h.ArchiveAgent)

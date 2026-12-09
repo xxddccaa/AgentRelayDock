@@ -136,6 +136,17 @@ afterEach(() => {
 });
 
 describe("AuthInitializer recovery", () => {
+  it("suppresses subscription UI while honoring unrelated server flags", async () => {
+    renderInitializer({ api: makeApiWithConfigResponse({
+      feature_flags: { billing_workspace_subscriptions: true, workspace_guests: true },
+    }) });
+
+    await waitFor(() => expect(configStore.getState().featureFlags).toEqual({
+      billing_workspace_subscriptions: false,
+      workspace_guests: true,
+    }));
+  });
+
   it("keeps self-host commands available when an older API omits the target", async () => {
     renderInitializer({ api: makeApiWithConfigResponse({
       daemon_server_url: " https://api.example.com/// ",

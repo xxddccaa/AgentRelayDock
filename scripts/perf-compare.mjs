@@ -309,7 +309,7 @@ async function measure(ref, label) {
       // context, and writes one report covering all of them (PERF_REPEATS).
       // --repeat-each on top would multiply the rounds, not set them.
       const repeat = scenario.core ? [] : [`--repeat-each=${process.env.PERF_REPEATS ?? "1"}`];
-      run("pnpm", ["exec", "playwright", "test", "--config=playwright.perf.config.ts",
+      run("pnpm", ["exec", "playwright", "test", "--config=e2e/perf/playwright.perf.config.ts",
         ...repeat, ...(scenario.spec ? [scenario.spec] : [])], {
         cwd: repoRoot,
         env: {

@@ -86,6 +86,8 @@ make build            # 建構 server、CLI 和 migrate 二進位檔
 
 ### 前端
 
+受管理的 Web 預設使用正式版建構：編譯完成後才監聽連接埠，開啟頁面不觸發編譯或開發熱更新；建構失敗不會啟動開發伺服器。只有明確除錯前端時才執行 `make up C=web WEB_MODE=development`；正常使用時，更新原始碼後執行 `make down C=web`，再執行 `make up C=web` 發布。
+
 ```bash
 pnpm install
 pnpm dev:web

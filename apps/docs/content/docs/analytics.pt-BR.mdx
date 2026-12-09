@@ -105,6 +105,8 @@ Preços personalizados são armazenados apenas no navegador ou no aplicativo des
 
 Preços personalizados se aplicam somente a modelos ausentes na tabela de preços; eles não sobrescrevem tarifas integradas e nunca substituem um custo reportado pela própria ferramenta de código com IA. Após salvar, Análises, uso de runtimes e diálogos de Execuções das tarefas neste dispositivo recalculam com as novas tarifas.
 
+Um agente de gerenciamento autorizado pode usar `runtime_model_pricing_set` para salvar uma tarifa estimada e a URL da fonte para o ID exato de um modelo do runtime. A página de uso aplica essa tarifa a todos que podem consultá-la, inclusive para modelos com tarifa integrada. Os custos reportados pelo provedor têm prioridade.
+
 ## Custo por tarefa [#issue-cost]
 
 O **Log de execução** na barra lateral de cada tarefa mostra no cabeçalho quanto a tarefa já gastou. Clique em **Abrir linha do tempo** para abrir o diálogo **Execuções**:

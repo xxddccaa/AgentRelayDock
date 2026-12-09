@@ -2294,5 +2294,16 @@
     "cancel": "取消",
     "toast_joined": "已加入 {{title}}",
     "toast_failed": "加入项目失败。"
+  },
+  "approvals": {
+    "tab": "注册审批",
+    "title": "注册审批",
+    "description": "新用户提交注册后需管理员通过才能登录。",
+    "loading": "加载中...",
+    "empty": "暂无待审批注册",
+    "approve": "通过",
+    "reject": "拒绝",
+    "approve_failed": "审批通过失败",
+    "reject_failed": "拒绝申请失败"
   }
 }

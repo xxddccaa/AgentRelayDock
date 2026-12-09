@@ -33,9 +33,9 @@ back for review. Self-hostable, works with the agent CLIs you already use, no lo
   </a>
 </p>
 
-[Website](https://multica.ai) · [Docs](https://multica.ai/docs) · [Quickstart](https://multica.ai/docs/cloud-quickstart) · [Download](https://multica.ai/download) · [Vision](VISION.md) · [Self-Hosting](SELF_HOSTING.md) · [Discord](https://discord.gg/W8gYBn226t) · [X](https://x.com/MulticaAI)
+[Website](https://multica.ai) · [Docs](https://multica.ai/docs) · [Quickstart](https://multica.ai/docs/cloud-quickstart) · [Download](https://multica.ai/download) · [Vision](docs/product/VISION.md) · [Self-Hosting](docs/self-hosting/SELF_HOSTING.md) · [Discord](https://discord.gg/W8gYBn226t) · [X](https://x.com/MulticaAI)
 
-**English | [简体中文](README.zh.md) | [日本語](README.ja.md) | [Português (Brasil)](README.pt-BR.md)**
+**English | [简体中文](docs/readme/README.zh.md) | [日本語](docs/readme/README.ja.md) | [Português (Brasil)](docs/readme/README.pt-BR.md)**
 
 </div>
 
@@ -133,7 +133,7 @@ How it compares: [Linear and Jira](https://multica.ai/docs/compare/linear-jira) 
 
 *Your machines, your Git host, your rules — with an audit trail that includes the robots.*
 
-- **[Self-host everything](SELF_HOSTING.md) →** Docker Compose or Helm, on your own infrastructure.
+- **[Self-host everything](docs/self-hosting/SELF_HOSTING.md) →** Docker Compose or Helm, on your own infrastructure.
 - **[Your Git host](https://multica.ai/docs/vcs-integration) →** GitHub, GitLab, Gitea, or Forgejo — self-hosted included.
 - **[Workspaces](https://multica.ai/docs/workspaces) →** Separate agents, issues, and settings per team.
 - **[Roles](https://multica.ai/docs/members-roles) and [access scopes](https://multica.ai/docs/agents#permissions-and-access) →** Give guests access to selected projects, manage workspace roles, and choose who can run each agent.
@@ -179,12 +179,12 @@ On Windows, set `$env:MULTICA_MODE="with-server"`, then run the PowerShell insta
 `irm https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.ps1 | iex`.
 
 This pulls the official images from GHCR and requires Docker. See the
-[Self-Hosting Guide](SELF_HOSTING.md); if the selected GHCR tag has not been published yet,
+[Self-Hosting Guide](docs/self-hosting/SELF_HOSTING.md); if the selected GHCR tag has not been published yet,
 fall back to `make selfhost-build` from a checkout.
 
 A self-hosted server sends one anonymous, deployment-level snapshot a day: the release version
 plus bucketed counts, with no names, content, or IDs. Set `DO_NOT_TRACK=1` on the API server to
-turn it off — [what's collected](SELF_HOSTING.md#anonymous-deployment-telemetry).
+turn it off — [what's collected](docs/self-hosting/SELF_HOSTING.md#anonymous-deployment-telemetry).
 
 </details>
 
@@ -251,8 +251,8 @@ How they differ — models, MCP, session resume, steering, and skills — is in
 | Get work to an agent | [Triggering agents](https://multica.ai/docs/triggering-agents) · [Assigning issues](https://multica.ai/docs/assigning-issues) · [Mentions](https://multica.ai/docs/mentioning-agents) |
 | Connect my machines | [Daemon and runtimes](https://multica.ai/docs/daemon-runtimes) · [Install an agent runtime](https://multica.ai/docs/install-agent-runtime) |
 | Connect Git and chat tools | [GitHub](https://multica.ai/docs/github-integration) · [Self-hosted Git](https://multica.ai/docs/vcs-integration) · [Channels](https://multica.ai/docs/channels) |
-| Run it on my own infrastructure | [Self-hosting](SELF_HOSTING.md) · [Security model](https://multica.ai/docs/security-model) · [Environment variables](https://multica.ai/docs/environment-variables) |
-| Script it | [CLI reference](https://multica.ai/docs/cli) · [CLI and daemon guide](CLI_AND_DAEMON.md) · [Auth tokens](https://multica.ai/docs/auth-tokens) |
+| Run it on my own infrastructure | [Self-hosting](docs/self-hosting/SELF_HOSTING.md) · [Security model](https://multica.ai/docs/security-model) · [Environment variables](https://multica.ai/docs/environment-variables) |
+| Script it | [CLI reference](https://multica.ai/docs/cli) · [CLI and daemon guide](docs/cli/CLI_AND_DAEMON.md) · [Auth tokens](https://multica.ai/docs/auth-tokens) |
 | Drive Multica from Codex, Claude Code, or Cursor | [Multica CLI skill](https://github.com/multica-ai/multica-cli) |
 | Compare Multica with other tools | [Linear and Jira](https://multica.ai/docs/compare/linear-jira) · [OpenHands, Devin, Factory](https://multica.ai/docs/compare/openhands-devin-factory) · [Worktree managers](https://multica.ai/docs/compare/worktree-managers) |
 | Work out why an agent is stuck | [Runs](https://multica.ai/docs/tasks) · [Troubleshooting](https://multica.ai/docs/troubleshooting) |
@@ -330,7 +330,7 @@ Software teams have been single-threaded ever since: one engineer, one task, one
 at a time. We think agents make time-sharing relevant again, except the users multiplexing the
 system are now both humans and machines. A small team shouldn't feel small.
 
-The longer argument, and where we think this goes: **[VISION.md](VISION.md)**.
+The longer argument, and where we think this goes: **[VISION.md](docs/product/VISION.md)**.
 
 ---
 

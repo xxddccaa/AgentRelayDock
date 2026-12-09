@@ -94,6 +94,9 @@ type UserResponse struct {
 	StarPromptShownCount  int32   `json:"star_prompt_shown_count"`
 	StarPromptLastShownAt *string `json:"star_prompt_last_shown_at"`
 	StarPromptStarredAt   *string `json:"star_prompt_starred_at"`
+	Username              *string `json:"username,omitempty"`
+	IsAdmin               bool    `json:"is_admin"`
+	ApprovalStatus        string  `json:"approval_status"`
 	CreatedAt             string  `json:"created_at"`
 	UpdatedAt             string  `json:"updated_at"`
 }
@@ -126,6 +129,9 @@ func (h *Handler) userToResponse(u db.User) UserResponse {
 		StarPromptShownCount:    u.StarPromptShownCount,
 		StarPromptLastShownAt:   timestampToPtr(u.StarPromptLastShownAt),
 		StarPromptStarredAt:     timestampToPtr(u.StarPromptStarredAt),
+		Username:                textToPtr(u.Username),
+		IsAdmin:                 u.IsAdmin,
+		ApprovalStatus:          u.ApprovalStatus,
 		CreatedAt:               timestampToString(u.CreatedAt),
 		UpdatedAt:               timestampToString(u.UpdatedAt),
 	}
@@ -209,6 +215,9 @@ func isSixDigitCode(code string) bool {
 func (h *Handler) issueJWT(user db.User) (string, error) {
 	if user.DeletedAt.Valid {
 		return "", auth.ErrAccountDeleted
+	}
+	if user.ApprovalStatus != "" && user.ApprovalStatus != "active" {
+		return "", ErrAccountNotApproved
 	}
 	if auth.IsTemporarilyDisabledUser(uuidToString(user.ID), user.Email) {
 		return "", auth.ErrTemporarilyDisabledUser

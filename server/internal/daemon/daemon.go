@@ -138,7 +138,7 @@ var pendingWorkHintMinInterval = time.Second
 // sandbox config is known, one workdir is reused across tasks whose policies
 // can differ, and task-local metadata is correct under either policy.
 func repoCheckoutModeFor(provider, goos string) string {
-	if provider != "codex" {
+	if !agent.UsesCodexProtocol(provider) {
 		return ""
 	}
 	switch goos {
@@ -7277,7 +7277,7 @@ func gateResumeToReachableSession(task *Task, taskCtx *execenv.TaskContextForEnv
 		reachable = piSessionResumable(task.PriorSessionID, refusesMissingSessionCwd)
 	} else if provider == "hermes" || provider == "antigravity" {
 		reachable = sessionHomeReachable
-	} else if provider == "codex" && codexWorktreeResumeEligible {
+	} else if agent.UsesCodexProtocol(provider) && codexWorktreeResumeEligible {
 		reachable = sessionHomeReachable
 	} else if transcriptMigrated {
 		reachable = sessionHomeReachable
@@ -7593,7 +7593,7 @@ func shouldReusePriorWorkdir(task Task, localAssignment *localDirectoryAssignmen
 // (PriorSessionResumed) instead of pretending the conversation continues.
 // No-op for non-Codex providers or when there is nothing to resume.
 func gateCodexResumeToRolloutPresence(task *Task, taskCtx *execenv.TaskContextForEnv, provider, codexHome string, taskLog *slog.Logger) {
-	if provider != "codex" || task.PriorSessionID == "" || codexHome == "" {
+	if !agent.UsesCodexProtocol(provider) || task.PriorSessionID == "" || codexHome == "" {
 		return
 	}
 	if execenv.CodexResumeRolloutPresent(codexHome, task.PriorSessionID) {
@@ -8502,6 +8502,9 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	agentName = task.Agent.Name
 	skills = task.Agent.Skills
 	instructions = task.Agent.Instructions
+	if task.ManagementEnabled {
+		instructions += "\n\nUse the multica-management tools for workspace operations. If the runtime does not expose MCP tools, use `multica management list` and `multica management call <tool> '<JSON arguments>'`. Only report operations acknowledged by the server. Report review and approval decisions only with attribution to their authors."
+	}
 
 	// Prepare isolated execution environment.
 	// Repos are passed as metadata only — the agent checks them out on demand
@@ -8564,7 +8567,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// cross-process lock for the complete task lifetime. Take it before the env
 	// root claim so shutdown releases that claim first; the next task can then
 	// safely reuse the prior environment after it acquires this lock.
-	if provider == "codex" {
+	if agent.UsesCodexProtocol(provider) {
 		if store := execenv.CodexSessionStorePath(d.cfg.Profile, taskCtx); store != "" {
 			// Mark before waiting so the session-store GC cannot remove the store
 			// between this task being queued behind its predecessor and mounting it.
@@ -8635,8 +8638,8 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// is empty and it keeps the existing cached-version fallback — its binary is
 	// the profile's own command, which the daemon never pins or version-detects.
 	// Non-codex providers carry the value through without consuming it.
-	codexVersion := d.agentVersion("codex")
-	if provider == "codex" && resolvedVersion != "" {
+	codexVersion := d.agentVersion(provider)
+	if agent.UsesCodexProtocol(provider) && resolvedVersion != "" {
 		codexVersion = resolvedVersion
 	}
 	openclawBin := ""
@@ -8672,6 +8675,21 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	}
 	if remoteMCPBrokers != nil {
 		defer remoteMCPBrokers.Close()
+	}
+	if task.ManagementEnabled && providerSupportsRemoteMCPBroker(provider) {
+		managementToken, tokenErr := taskScopedAuthToken(task)
+		if tokenErr != nil {
+			return TaskResult{}, tokenErr
+		}
+		managementConfig, broker, brokerErr := startManagementMCP(d.cfg.ServerBaseURL, managementToken)
+		if brokerErr != nil {
+			return TaskResult{}, fmt.Errorf("prepare management MCP: %w", brokerErr)
+		}
+		defer broker.Close()
+		remoteMCPConfig, brokerErr = mergeTaskRemoteMCPConfig(remoteMCPConfig, managementConfig)
+		if brokerErr != nil {
+			return TaskResult{}, fmt.Errorf("merge management MCP: %w", brokerErr)
+		}
 	}
 	for _, diagnostic := range remoteMCPDiagnostics {
 		taskLog.Warn("Remote MCP degraded", "reason", diagnostic)
@@ -8755,7 +8773,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// that never lands in config.toml — even when it arrives shell-quoted —
 	// instead of silently downgrading a user's isolation opt-in (MUL-4957).
 	var codexSandboxArgs []string
-	if provider == "codex" {
+	if agent.UsesCodexProtocol(provider) {
 		// profileFixedArgs still belongs in this reconstruction even though it
 		// no longer travels via ExtraArgs: it is a launch prefix now, so it is
 		// still on codex's argv, and a `-c windows.sandbox=...` written there
@@ -9253,7 +9271,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		&task, &taskCtx, provider, env.WorkDir,
 		sessionHomeReachable(provider, env, envReused),
 		providerRefusesMissingSessionCwd(provider, !usesCustomProfileCommand) && !piResumeRelocation,
-		provider == "codex" && codexWorktreeResumeEligible(env, execenv.CodexSessionStorePath(d.cfg.Profile, taskCtx)),
+		agent.UsesCodexProtocol(provider) && codexWorktreeResumeEligible(env, execenv.CodexSessionStorePath(d.cfg.Profile, taskCtx)),
 		transcriptMigrated,
 		taskLog,
 	)
@@ -9396,6 +9414,10 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		agentCustomEnv = task.Agent.CustomEnv
 	}
 	layerCustomEnvAndHermesHome(agentEnv, agentCustomEnv, env.HermesHome, d.logger)
+	if provider == "xdcode" {
+		agentEnv["XDCODE_HOME"] = env.CodexHome
+		agentEnv["CODEX_HOME"] = env.CodexHome
+	}
 	// In the user's repository, keep the runtime brief's rule files out of
 	// the agent's own `git add -A`. After custom env, which may carry its own
 	// GIT_CONFIG_* entries.
@@ -9420,6 +9442,9 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		agentEnv["DSH_TELEMETRY_DISABLED"] = "1"
 	}
 	taskWarmPool := selectTaskWarmPool(d.warmPool, usesCustomProfileCommand, env.LocalWorktree != nil)
+	if provider == "xdcode" {
+		taskWarmPool = nil
+	}
 	codexShellEnv := agentEnv
 	if provider == "codex" && taskWarmPool != nil {
 		// Ensure Codex's managed shell_environment_policy allowlist permits
@@ -11912,7 +11937,7 @@ func selectTaskWarmPool(pool *agent.WarmSessionPool, usesCustomProfileCommand, w
 // Failure is fatal: launching with an unowned or malformed policy could either
 // drop the task-scoped token again or expose inherited daemon credentials.
 func configureCodexTaskShellEnvironment(provider, codexHome string, inherited []string, agentEnv, agentCustomEnv map[string]string, logger *slog.Logger) error {
-	if provider != "codex" {
+	if !agent.UsesCodexProtocol(provider) {
 		return nil
 	}
 	if strings.TrimSpace(codexHome) == "" {

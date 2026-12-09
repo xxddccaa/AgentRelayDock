@@ -1,0 +1,352 @@
+package handler
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
+)
+
+func (h *Handler) SetAgentManagement(w http.ResponseWriter, r *http.Request) {
+	if isMachineCredentialActor(r) {
+		writeError(w, http.StatusForbidden, humanActorOnlyMessage)
+		return
+	}
+	workspaceID := h.resolveWorkspaceID(r)
+	if _, ok := h.requireWorkspaceRole(w, r, workspaceID, "workspace not found", "owner", "admin"); !ok {
+		return
+	}
+	agentID, ok := parseUUIDOrBadRequest(w, chi.URLParam(r, "id"), "agent id")
+	if !ok {
+		return
+	}
+	var request struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Enabled == nil {
+		writeError(w, http.StatusBadRequest, "enabled must be a boolean")
+		return
+	}
+	updated, err := h.Queries.SetAgentManagementEnabled(r.Context(), db.SetAgentManagementEnabledParams{
+		ID: agentID, WorkspaceID: parseUUID(workspaceID), Enabled: *request.Enabled,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not update agent management access")
+		return
+	}
+	if updated == 0 {
+		writeError(w, http.StatusNotFound, "agent not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, request)
+}
+
+type managementTool struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+	properties  map[string]string
+	required    []string
+}
+
+func newManagementTool(name, description string, properties map[string]string, required ...string) managementTool {
+	schema := map[string]any{"type": "object", "additionalProperties": false}
+	fields := map[string]any{}
+	for field, kind := range properties {
+		fields[field] = map[string]string{"type": kind}
+	}
+	schema["properties"] = fields
+	if len(required) != 0 {
+		schema["required"] = required
+	}
+	return managementTool{name, description, schema, properties, required}
+}
+
+var managementTools = []managementTool{
+	newManagementTool("project_list", "List projects you can see in the current workspace.", map[string]string{"limit": "integer", "offset": "integer"}),
+	newManagementTool("issue_create", "Create an issue with the project's default status.", map[string]string{"title": "string", "description": "string", "project_id": "string"}, "title"),
+	newManagementTool("issue_list", "List visible issues. Filter by project UUID or status.", map[string]string{"project_id": "string", "status": "string", "limit": "integer", "offset": "integer"}),
+	newManagementTool("issue_assign", "Assign an issue without starting a run. Use a UUID for the assignee and a type of agent, member, or squad.", map[string]string{"issue_id": "string", "assignee_id": "string", "assignee_type": "string"}, "issue_id", "assignee_id", "assignee_type"),
+	newManagementTool("comment_post", "Post a comment as this agent. Existing issue mention and notification rules apply.", map[string]string{"issue_id": "string", "content": "string"}, "issue_id", "content"),
+	newManagementTool("agent_list", "List available agents and their runtime IDs.", nil),
+	newManagementTool("agent_create", "Create a workspace agent on an existing runtime UUID.", map[string]string{"name": "string", "description": "string", "instructions": "string", "runtime_id": "string"}, "name", "runtime_id"),
+	newManagementTool("agent_update", "Update an agent's name, description, instructions, or runtime UUID.", map[string]string{"agent_id": "string", "name": "string", "description": "string", "instructions": "string", "runtime_id": "string"}, "agent_id"),
+	newManagementTool("squad_bind_roles", "Bind one agent to a role in an existing squad. Call separately for each agent.", map[string]string{"squad_id": "string", "agent_id": "string", "role": "string"}, "squad_id", "agent_id", "role"),
+	newManagementTool("run_trigger", "Start a run for the issue's current agent or squad assignee.", map[string]string{"issue_id": "string"}, "issue_id"),
+	newManagementTool("run_status", "Read the status of a run for an issue using the Run UUID.", map[string]string{"issue_id": "string", "run_id": "string"}, "issue_id", "run_id"),
+	newManagementTool("run_cancel", "Cancel a run for an issue using the Run UUID.", map[string]string{"issue_id": "string", "run_id": "string"}, "issue_id", "run_id"),
+	newManagementTool("runtime_list", "List workspace runtimes and their UUIDs.", nil),
+	newManagementTool("runtime_model_pricing_list", "Read saved USD-per-million-token model estimates and their sources for a runtime.", map[string]string{"runtime_id": "string"}, "runtime_id"),
+	newManagementTool("runtime_model_pricing_set", "Save estimate rates for the exact model ID reported by a runtime. Use USD per million tokens. Verify rates for the actual gateway against the source before writing. Supply zero only when the source confirms no charge, or use the input rate for cache writes when the source bills them as input. This affects the runtime's usage estimates.", map[string]string{
+		"runtime_id": "string", "model": "string", "input": "number", "output": "number", "cache_read": "number", "cache_write": "number", "source_url": "string",
+	}, "runtime_id", "model", "input", "output", "cache_read", "cache_write", "source_url"),
+	newManagementTool("runtime_model_pricing_remove", "Clear a runtime model's estimate override and restore the default estimate.", map[string]string{"runtime_id": "string", "model": "string"}, "runtime_id", "model"),
+}
+
+func (tool managementTool) validArguments(args map[string]json.RawMessage) bool {
+	for field, value := range args {
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return false
+		}
+		switch tool.properties[field] {
+		case "string":
+			var text string
+			if json.Unmarshal(value, &text) != nil {
+				return false
+			}
+		case "integer":
+			var number int32
+			if json.Unmarshal(value, &number) != nil || number < 0 {
+				return false
+			}
+		case "number":
+			var number float64
+			if json.Unmarshal(value, &number) != nil || number < 0 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	for _, field := range tool.required {
+		if _, found := args[field]; !found || (tool.properties[field] == "string" && managementString(args, field) == "") {
+			return false
+		}
+	}
+	return true
+}
+
+func managementString(args map[string]json.RawMessage, field string) string {
+	var value string
+	_ = json.Unmarshal(args[field], &value)
+	return value
+}
+
+type managementRPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func (h *Handler) AgentManagementMCP(w http.ResponseWriter, r *http.Request) {
+	if !isMachineCredentialActor(r) {
+		writeError(w, http.StatusForbidden, "a management agent run token is required")
+		return
+	}
+	workspaceID := h.resolveWorkspaceID(r)
+	if _, ok := h.requireWorkspaceRole(w, r, workspaceID, "workspace not found", "owner", "admin"); !ok {
+		return
+	}
+	agent, err := h.Queries.GetAgentInWorkspace(r.Context(), db.GetAgentInWorkspaceParams{
+		ID: parseUUID(r.Header.Get("X-Agent-ID")), WorkspaceID: parseUUID(workspaceID),
+	})
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusServiceUnavailable, "agent management access unavailable")
+		return
+	}
+	if err != nil || !agent.ManagementEnabled || agent.ArchivedAt.Valid {
+		writeError(w, http.StatusForbidden, "management access is disabled for this agent")
+		return
+	}
+	if r.Header.Get("Origin") != "" {
+		writeError(w, http.StatusForbidden, "browser origins are not allowed")
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	var request struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Method  string          `json:"method"`
+		Params  json.RawMessage `json:"params"`
+	}
+	response := struct {
+		JSONRPC string              `json:"jsonrpc"`
+		ID      json.RawMessage     `json:"id"`
+		Result  any                 `json:"result,omitempty"`
+		Error   *managementRPCError `json:"error,omitempty"`
+	}{JSONRPC: "2.0", ID: json.RawMessage("null")}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err := decoder.Decode(&request); err != nil || decoder.Decode(new(any)) != io.EOF {
+		response.Error = &managementRPCError{-32700, "invalid JSON"}
+	} else if request.JSONRPC != "2.0" || request.Method == "" {
+		response.Error = &managementRPCError{-32600, "invalid request"}
+	} else if len(request.ID) == 0 {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	} else {
+		response.ID = request.ID
+		response.Result, response.Error = h.dispatchManagementRPC(r, request.Method, request.Params)
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+func (h *Handler) dispatchManagementRPC(r *http.Request, method string, params json.RawMessage) (any, *managementRPCError) {
+	switch method {
+	case "initialize":
+		var request struct {
+			Version string `json:"protocolVersion"`
+		}
+		if json.Unmarshal(params, &request) != nil || request.Version == "" {
+			return nil, &managementRPCError{-32602, "protocolVersion is required"}
+		}
+		switch request.Version {
+		case "2025-03-26", "2025-06-18", "2025-11-25":
+		default:
+			request.Version = "2025-03-26"
+		}
+		return map[string]any{
+			"protocolVersion": request.Version,
+			"capabilities":    map[string]any{"tools": map[string]any{}},
+			"serverInfo":      map[string]string{"name": "multica-management", "version": "1"},
+		}, nil
+	case "ping":
+		return map[string]any{}, nil
+	case "tools/list":
+		return map[string]any{"tools": managementTools}, nil
+	case "tools/call":
+		var call struct {
+			Name string                     `json:"name"`
+			Args map[string]json.RawMessage `json:"arguments"`
+		}
+		if json.Unmarshal(params, &call) != nil {
+			return nil, &managementRPCError{-32602, "invalid tool call"}
+		}
+		for _, tool := range managementTools {
+			if tool.Name == call.Name {
+				if !tool.validArguments(call.Args) {
+					return nil, &managementRPCError{-32602, "arguments do not match the tool schema"}
+				}
+				return h.callManagementTool(r, call.Name, call.Args), nil
+			}
+		}
+		return nil, &managementRPCError{-32602, "unknown management tool"}
+	default:
+		return nil, &managementRPCError{-32601, "method not found"}
+	}
+}
+
+type managementToolResponse struct {
+	headers http.Header
+	body    bytes.Buffer
+	status  int
+}
+
+func (w *managementToolResponse) Header() http.Header            { return w.headers }
+func (w *managementToolResponse) WriteHeader(status int)         { w.status = status }
+func (w *managementToolResponse) Write(data []byte) (int, error) { return w.body.Write(data) }
+
+func (h *Handler) callManagementTool(r *http.Request, name string, args map[string]json.RawMessage) any {
+	request := r.Clone(r.Context())
+	params := chi.NewRouteContext()
+	request = request.WithContext(context.WithValue(request.Context(), chi.RouteCtxKey, params))
+	query := url.Values{}
+	body := make(map[string]json.RawMessage, len(args))
+	for key, value := range args {
+		switch key {
+		case "issue_id", "squad_id", "agent_id":
+			if key == "agent_id" && name == "squad_bind_roles" {
+				body["member_id"] = value
+			} else {
+				params.URLParams.Add("id", managementString(args, key))
+			}
+		case "run_id":
+			params.URLParams.Add("taskId", managementString(args, key))
+		default:
+			body[key] = value
+		}
+	}
+	if name == "project_list" || name == "issue_list" {
+		for key, value := range body {
+			if key == "limit" || key == "offset" {
+				query.Set(key, string(value))
+			} else {
+				query.Set(key, managementString(body, key))
+			}
+		}
+	}
+	if name == "issue_assign" {
+		body["suppress_run"] = json.RawMessage("true")
+	}
+	if name == "squad_bind_roles" {
+		params.URLParams.Add("workspaceId", h.resolveWorkspaceID(r))
+		body["member_type"] = json.RawMessage(`"agent"`)
+	}
+	request.URL.RawQuery = query.Encode()
+	payload, _ := json.Marshal(body)
+	resetManagementBody(request, payload)
+	result := &managementToolResponse{headers: make(http.Header), status: http.StatusOK}
+	switch name {
+	case "project_list":
+		h.ListProjects(result, request)
+	case "issue_create":
+		h.CreateIssue(result, request)
+	case "issue_list":
+		h.ListIssues(result, request)
+	case "issue_assign":
+		h.UpdateIssue(result, request)
+	case "comment_post":
+		h.CreateComment(result, request)
+	case "agent_list":
+		h.ListAgents(result, request)
+	case "agent_create":
+		h.CreateAgent(result, request)
+	case "agent_update":
+		h.UpdateAgent(result, request)
+	case "squad_bind_roles":
+		h.AddSquadMember(result, request)
+		if result.status == http.StatusConflict {
+			resetManagementBody(request, payload)
+			result = &managementToolResponse{headers: make(http.Header), status: http.StatusOK}
+			h.UpdateSquadMemberRole(result, request)
+		}
+	case "run_trigger":
+		h.RerunIssue(result, request)
+	case "run_status":
+		h.managementRunStatus(result, request)
+	case "run_cancel":
+		if _, ok := parseUUIDOrBadRequest(result, chi.URLParam(request, "taskId"), "run id"); ok {
+			h.CancelTask(result, request)
+		}
+	case "runtime_list":
+		h.ListAgentRuntimes(result, request)
+	case "runtime_model_pricing_list", "runtime_model_pricing_set", "runtime_model_pricing_remove":
+		h.manageRuntimeModelPricing(result, request, name, args)
+	}
+	return map[string]any{
+		"content": []map[string]string{{"type": "text", "text": result.body.String()}},
+		"isError": result.status >= 400,
+	}
+}
+
+func resetManagementBody(r *http.Request, payload []byte) {
+	r.Body = io.NopCloser(bytes.NewReader(payload))
+	r.ContentLength = int64(len(payload))
+}
+
+func (h *Handler) managementRunStatus(w http.ResponseWriter, r *http.Request) {
+	issue, ok := h.loadIssueForUser(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	taskID, ok := parseUUIDOrBadRequest(w, chi.URLParam(r, "taskId"), "run id")
+	if !ok {
+		return
+	}
+	task, err := h.Queries.GetAgentTaskInWorkspace(r.Context(), db.GetAgentTaskInWorkspaceParams{ID: taskID, WorkspaceID: issue.WorkspaceID})
+	if err != nil || task.IssueID != issue.ID {
+		writeError(w, http.StatusNotFound, "run not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"id": uuidToString(task.ID), "status": task.Status})
+}

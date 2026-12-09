@@ -116,7 +116,7 @@ describe("LoginPage", () => {
       authStateRef.state.user = user;
       render(<LoginPage />, { wrapper: createWrapper() });
       expect(screen.getByText("CLI authorization incomplete")).toBeInTheDocument();
-      expect(screen.queryByLabelText("Email")).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("Username")).not.toBeInTheDocument();
       expect(mockIssueCliToken).not.toHaveBeenCalled();
       expect(mockPush).not.toHaveBeenCalled();
       expect(mockReplace).not.toHaveBeenCalled();
@@ -162,7 +162,7 @@ describe("LoginPage", () => {
     });
     render(<LoginPage />, { wrapper: createWrapper() });
     expect(screen.queryByText("CLI authorization incomplete")).not.toBeInTheDocument();
-    expect(screen.getByLabelText("Email")).toBeInTheDocument();
+    expect(screen.getByLabelText("Username")).toBeInTheDocument();
   });
 
   it("forwards desktop_nonce in the multica:// deep link when already signed in", async () => {

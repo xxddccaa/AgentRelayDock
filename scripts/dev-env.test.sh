@@ -10,6 +10,7 @@ root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 
+unset ENV_FILE DESKTOP_ENV_FILE MULTICA_DEV_EMAIL MULTICA_DEV_WORKSPACE_NAME MULTICA_DEV_WORKSPACE_SLUG WEB_MODE
 export MULTICA_DEV_HOME="$tmp_dir/dev"
 export MULTICA_DEV_WORKSPACES_PARENT="$tmp_dir/workspaces-parent"
 export MULTICA_DEV_DESKTOP_APP_DATA="$tmp_dir/app-data"
@@ -227,6 +228,8 @@ assert_start_web() {
     source "$root_dir/scripts/dev-env.sh"
     STATE_DIR="$tmp_dir/start-web-$case_name"
     mkdir -p "$STATE_DIR"
+    WEB_MODE=development
+    printf '%s\n' development > "$STATE_DIR/web.mode"
     FRONTEND_PORT=13000
     ENV_FILE=.env.example
     local events="$STATE_DIR/events" probes="$STATE_DIR/probes" clock="$STATE_DIR/clock"
@@ -263,6 +266,69 @@ assert_start_web() {
     require_contains "$out" "$expected_output"
     [ "$(cat "$events")" = "$expected_events" ] \
       || fail "$case_name events = $(cat "$events"), want $expected_events"
+  )
+}
+
+assert_web_startup_mode() {
+  local case_name=$1 requested_mode=$2 recorded_mode=$3 build_status=$4
+  local expected_status=$5 expected_events=$6 expected_mode=$7
+  (
+    source "$root_dir/scripts/dev-env.sh"
+    STATE_DIR="$tmp_dir/web-mode-$case_name"
+    LOG_DIR="$STATE_DIR/logs"
+    mkdir -p "$LOG_DIR"
+    FRONTEND_PORT=13000
+    ENV_FILE="$tmp_dir/selected.env"
+    WEB_MODE="$requested_mode"
+    local events="$STATE_DIR/events" status=0
+    : > "$events"
+    : > "$STATE_DIR/listener"
+    if [ "$recorded_mode" != none ]; then
+      if [ "$recorded_mode" != unrecorded ]; then
+        printf '%s\n' "$recorded_mode" > "$STATE_DIR/web.mode"
+      fi
+      printf '200' > "$STATE_DIR/listener"
+    fi
+
+    component_pid() { printf '100'; }
+    port_listener_pid() { cat "$STATE_DIR/listener"; }
+    process_group_id() { [ "$1" = 200 ] && printf '100' || printf '%s' "$1"; }
+    process_parent_id() { printf '1'; }
+    curl() { return 0; }
+    sleep() { :; }
+    make() {
+      case " $* " in
+        *" web-build "*) printf 'build web\n' >> "$events" ;;
+        *) fail "unexpected web build command: $*" ;;
+      esac
+      [ -z "$(cat "$STATE_DIR/listener")" ] || fail "build started while web was listening"
+      return "$build_status"
+    }
+    stop_component() {
+      printf 'stop %s\n' "$1" >> "$events"
+      : > "$STATE_DIR/listener"
+    }
+    launch_detached() {
+      local component=$1
+      shift
+      case " $* " in
+        *" web-start "*) printf 'launch web-start\n' >> "$events" ;;
+        *" web-dev "*) printf 'launch web-dev\n' >> "$events" ;;
+        *) fail "unexpected web launch command: $*" ;;
+      esac
+      printf '100\n' > "$(pid_file "$component")"
+      printf '200' > "$STATE_DIR/listener"
+    }
+
+    ( start_web ) > "$out" 2>&1 || status=$?
+    [ "$status" = "$expected_status" ] \
+      || { cat "$out" >&2; fail "$case_name exited $status, want $expected_status"; }
+    [ "$(cat "$events")" = "$expected_events" ] \
+      || fail "$case_name events = $(cat "$events"), want $expected_events"
+    local actual_mode
+    actual_mode="$(cat "$STATE_DIR/web.mode" 2>/dev/null || printf none)"
+    [ "$actual_mode" = "$expected_mode" ] \
+      || fail "$case_name mode = $actual_mode, want $expected_mode"
   )
 }
 
@@ -678,6 +744,15 @@ assert_start_web hung 200 never 0 "did not answer within 300s; restarting it" $'
 assert_start_web foreign 999 0 1 "Port 13000 is busy: pid 999" ""
 assert_start_web foreign-silent 999 never 1 "Port 13000 is busy: pid 999" ""
 
+assert_web_startup_mode default "" none 0 0 $'build web\nlaunch web-start' production
+assert_web_startup_mode reuse "" production 0 0 "" production
+assert_web_startup_mode replace-dev "" development 0 0 $'stop web\nbuild web\nlaunch web-start' production
+assert_web_startup_mode replace-legacy "" unrecorded 0 0 $'stop web\nbuild web\nlaunch web-start' production
+assert_web_startup_mode explicit-dev development none 0 0 "launch web-dev" development
+assert_web_startup_mode replace-prod development production 0 0 $'stop web\nlaunch web-dev' development
+assert_web_startup_mode invalid staging none 0 1 "" none
+assert_web_startup_mode failed-build "" none 1 1 "build web" none
+
 # `go run` compiles the api once, so `make up` restarts an api of the current
 # commit when server/ has uncommitted changes it was not compiled from, and
 # keeps it when nothing changed.
@@ -728,7 +803,7 @@ old_commit=0123456789abcdef0123456789abcdef01234567
 old_short="$(git -C "$root_dir" rev-parse --short "$old_commit")"
 daemon_fake="$tmp_dir/daemon-fake"
 mkdir -p "$daemon_fake/server/bin" "$daemon_fake/go-bin"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$daemon_fake/go-bin/go"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "$FAKE_DAEMON/build-args"\n' > "$daemon_fake/go-bin/go"
 chmod +x "$daemon_fake/go-bin/go"
 cat > "$daemon_fake/server/bin/multica" <<'EOF'
 #!/usr/bin/env bash
@@ -748,7 +823,7 @@ chmod +x "$daemon_fake/server/bin/multica"
 # expected record afterwards.
 assert_start_daemon() (
   local case_name=$1 running_commit=$2 recorded=$3 start_commit=$4
-  local expected_status=$5 expected=$6 expected_record=$7 status=0 bin_hash
+  local expected_status=$5 expected=$6 expected_record=$7 status=0 bin_hash build_version
   export FAKE_DAEMON="$tmp_dir/daemon-$case_name"
   mkdir -p "$FAKE_DAEMON"
   printf '{"status":"running","pid":5001,"cli_commit":"%s","active_task_count":1}' \
@@ -769,6 +844,8 @@ assert_start_daemon() (
   (start_daemon) > "$out" 2>&1 || status=$?
   [ "$status" = "$expected_status" ] || { sed 's/^/  /' "$out" >&2; fail "$case_name: start_daemon exited $status, want $expected_status"; }
   require_contains "$out" "$expected"
+  build_version="$(git -C "$root_dir" describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || printf 'dev')"
+  require_contains "$FAKE_DAEMON/build-args" "main.version=$build_version "
   case "$expected_record" in
     restarted) [ "$(cat "$(daemon_build_file)")" = "5002 $bin_hash" ] \
       || fail "$case_name: recorded build is '$(cat "$(daemon_build_file)" 2>/dev/null)', want the restarted daemon" ;;
@@ -1310,6 +1387,34 @@ require_contains "$out" "Cancelled."
   unset -f rm
   [ "$(cat "$LOCK_DIR/pid" 2>/dev/null)" = "$PPID" ] || fail "release_lock removed the next holder's lock"
   command rm -rf "$LOCK_DIR"
+)
+
+(
+  source "$root_dir/scripts/dev-env.sh"
+  REPO_ROOT="$tmp_dir/external-env-project"
+  external_env="$tmp_dir/external-config/development.env"
+  mkdir -p "$REPO_ROOT/scripts" "$(dirname "$external_env")"
+  cp "$root_dir/scripts/local-env.sh" "$REPO_ROOT/scripts/local-env.sh"
+  printf 'PORT=18081\nFRONTEND_PORT=13001\nPOSTGRES_DB=external_test\nDATABASE_URL=postgres://test:test@localhost:55432/external_test?sslmode=disable\n' > "$external_env"
+  ENV_FILE="$external_env"
+  [ "$(detect_env_file)" = "$external_env" ] || fail "explicit external ENV_FILE was ignored"
+  ensure_dev_code "$ENV_FILE"
+  load_env_file "$ENV_FILE"
+  [ "$MULTICA_DEV_VERIFICATION_CODE" = "$DEV_CODE_DEFAULT" ] || fail "external env was not loaded"
+  rewrite_env_ports "$ENV_FILE" 2 18082 13002 external_test_2
+  load_env_file "$ENV_FILE"
+  verify_env_ports "$ENV_FILE" 18082 13002 external_test_2
+  LOCAL_UPLOAD_BASE_URL=http://localhost:8080
+  GOOGLE_REDIRECT_URI=http://localhost:3000/auth/callback
+  sync_slot_urls "$ENV_FILE" 18082 13002
+  require_contains "$external_env" 'LOCAL_UPLOAD_BASE_URL=http://localhost:18082'
+  require_contains "$external_env" 'GOOGLE_REDIRECT_URI=http://localhost:13002/auth/callback'
+  [ ! -f "$REPO_ROOT/.env" ] || fail "external env wrote a checkout-local .env"
+  unset ENV_FILE
+  printf 'PORT=18083\n' > "$REPO_ROOT/.env.worktree"
+  [ "$(detect_env_file)" = .env.worktree ] || fail "default worktree env detection changed"
+  load_env_file .env.worktree
+  [ "$PORT" = 18083 ] || fail "relative env loading changed"
 )
 
 echo "✓ dev-env.sh registry behaviour verified"

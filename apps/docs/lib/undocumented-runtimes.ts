@@ -1,5 +1,6 @@
 export type RuntimeExemption = {
   reason: string;
+  documentedEnv?: boolean;
   // A key in server/internal/featureflags/keys.go that defaults to off.
   // AGENTS.md keeps features behind such a flag out of the public docs.
   flag?: string;
@@ -10,6 +11,10 @@ export type RuntimeExemption = {
 // variable coverage test and left out of the published tool count. Remove an
 // entry once the runtime is documented in every locale.
 export const undocumentedRuntimes: Record<string, RuntimeExemption> = {
+  xdcode: {
+    reason: "AgentRelayDock documents its local xdcode integration in its local-development spec.",
+    documentedEnv: true,
+  },
   museapp: {
     reason:
       "Muse app remote receptionist (#9155). Whether it is publicly documented awaits a product decision.",

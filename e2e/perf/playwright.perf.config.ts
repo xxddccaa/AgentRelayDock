@@ -9,7 +9,7 @@ import { defineConfig } from "@playwright/test";
  * never picks it up by accident.
  */
 export default defineConfig({
-  testDir: "./e2e/perf",
+  testDir: ".",
   timeout: 180_000,
   workers: 1,
   retries: 0,

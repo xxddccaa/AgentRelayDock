@@ -109,6 +109,24 @@ describe("isSelfHealingRuntime", () => {
 });
 
 describe("estimateCost", () => {
+  it("uses the runtime override for uncosted tokens even for a known model", () => {
+    const usage = {
+      ...zeroUsage,
+      provider: "codex",
+      model: "deepseek-v4.1-flash",
+      input_tokens: 2_000_000,
+      uncosted_input_tokens: 1_000_000,
+      uncosted_output_tokens: 1_000_000,
+      uncosted_cache_read_tokens: 1_000_000,
+      cost_usd_ticks: 10_000_000_000,
+    };
+    const model_pricing = { input: 0.5, output: 2, cache_read: 0, cache_write: 0.5, source_url: "https://example.com/pricing" };
+    expect(estimateCost(usage)).toBeCloseTo(2.506);
+    expect(estimateCost({ ...usage, model_pricing })).toBe(3.5);
+    expect(estimateCostBreakdown({ ...usage, model_pricing }).cacheRead).toBe(0);
+    expect(collectUnmappedModels([{ ...usage, model: "custom-model", model_pricing }])).toEqual([]);
+  });
+
   it("prices the canonical Anthropic Sonnet 4.6 SKU", () => {
     const cost = estimateCost({
       ...zeroUsage,

@@ -160,7 +160,7 @@ async function main() {
     for (const scenario of scenarios) {
       const report = join(outDir, `${scenario}.json`);
       log(`running ${scenario}`);
-      const code = await run("pnpm", ["exec", "playwright", "test", "--config=playwright.perf.config.ts", SPECS[scenario]], {
+      const code = await run("pnpm", ["exec", "playwright", "test", "--config=e2e/perf/playwright.perf.config.ts", SPECS[scenario]], {
         cwd: repoRoot,
         env: {
           ...env,

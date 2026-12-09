@@ -105,6 +105,8 @@ Custom prices are stored only in the browser or desktop app on this device. They
 
 Custom prices apply only to models missing from the price table; they cannot override a built-in rate, and they never replace a cost the AI coding tool reported itself. After you save, Analytics, runtime usage, and issue Runs dialogs on this device recalculate with the new rates.
 
+An authorized management agent can also save an estimate rate and a source URL for an exact model ID through `runtime_model_pricing_set`. The runtime's usage page uses that rate for everyone who can view it, including for models with built-in rates. Costs reported by the provider take precedence.
+
 ## Issue cost
 
 The **Execution log** in each issue's sidebar shows what the issue has spent in its header. Click **Open timeline** to open the **Runs** dialog:

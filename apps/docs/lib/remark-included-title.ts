@@ -7,7 +7,7 @@ type SourceNode = Parameters<typeof replaceSource>[1];
 
 /**
  * A Markdown file embedded with `<include>` (such as the repository's
- * `SELF_HOSTING_AI.md`) keeps its own H1 for readers on GitHub. On a docs
+ * `docs/self-hosting/SELF_HOSTING_AI.md`) keeps its own H1 for readers on GitHub. On a docs
  * page the frontmatter title is the H1, so the included one is dropped from
  * both the HTML and the exported Markdown.
  */

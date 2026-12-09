@@ -1419,7 +1419,7 @@ func (r *RelayOutbound) outcomeGrace() time.Duration {
 // counts nothing; the replica that does deliver counts the delivery. So when
 // NO replica holds the socket — all of them mid-reconnect — the reply is lost
 // with every party behaving properly and no counter moving. That is the window
-// SELF_HOSTING.md describes and that nothing could previously size.
+// docs/self-hosting/SELF_HOSTING.md describes and that nothing could previously size.
 //
 // The claim key is what makes it observable after the fact. It is taken by
 // whoever delivers, under that replica's token; released — compare-and-delete

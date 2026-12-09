@@ -823,7 +823,7 @@ var errUnverifiedCatalog = errors.New("model discovery could not verify the capa
 // into "pass the level through".
 func ThinkingRequiresExplicitModel(providerType string) bool {
 	switch providerType {
-	case "codex", "omp":
+	case "codex", "omp", "xdcode":
 		return true
 	}
 	return false
@@ -841,7 +841,7 @@ func ThinkingRequiresExplicitModel(providerType string) bool {
 // impossible before MUL-7412 — so it is strict from the start and the invalid
 // combination never reaches storage.
 func ThinkingLevelRejectedWithoutModel(providerType string) bool {
-	return providerType == "omp"
+	return providerType == "omp" || providerType == "xdcode"
 }
 
 // ValidateServiceTier reports whether value is advertised by the current
@@ -1002,8 +1002,9 @@ var thinkingDynamicCatalogProviders = map[string]bool{
 	"kimi":     true,
 	// Kiro's model command options advertise per-model effortLevels. Its
 	// native effort command applies the override to fresh and loaded sessions.
-	"kiro":  true,
-	"zcode": true,
+	"kiro":   true,
+	"xdcode": true,
+	"zcode":  true,
 }
 
 // acpCatalogThinkingProviders are the ACP runtimes that discover their effort

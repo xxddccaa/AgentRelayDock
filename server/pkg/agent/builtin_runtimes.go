@@ -97,6 +97,24 @@ var BuiltinRuntimes = []BuiltinRuntime{
 		ProviderLabel:     "omp",
 		ModelDiscovery:    discoverOmpModels,
 	},
+	{
+		ID:                "xdcode",
+		ProtocolFamily:    "codex",
+		DefaultCommand:    "xdcode",
+		EnvPrefix:         "MULTICA_XDCODE",
+		DisplayName:       "xdcode",
+		SkillsDir:         ".agents/skills",
+		UserSkillsDir:     ".xdcode/skills",
+		LaunchHeader:      "xdcode app-server",
+		DefaultExecutable: "xdcode",
+		ProviderLabel:     "xdcode",
+		ModelDiscovery:    discoverXdcodeModels,
+	},
+}
+
+func UsesCodexProtocol(provider string) bool {
+	family, ok := RuntimeProtocolFamily(provider)
+	return ok && family == "codex"
 }
 
 // BuiltinRuntimeByID returns the descriptor for the given runtime identity,
@@ -142,6 +160,10 @@ type backendOverrideApplicator interface {
 func (b *piBackend) applyBuiltinRuntimeOverrides(desc BuiltinRuntime) {
 	b.defaultExecutable = desc.DefaultExecutable
 	b.providerLabel = desc.ProviderLabel
+}
+
+func (b *codexBackend) applyBuiltinRuntimeOverrides(desc BuiltinRuntime) {
+	b.runtime = desc
 }
 
 // ResolveBackend is the single production entry point the daemon uses to

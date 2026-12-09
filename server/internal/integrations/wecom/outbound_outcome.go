@@ -36,7 +36,7 @@ const (
 	// multi-replica deployment cannot be told apart from the lease simply
 	// being held elsewhere. With one: the reply WAS routed to every replica
 	// and none of them held a connection either, which is the residual window
-	// SELF_HOSTING.md describes — recorded once, by the replica that routed
+	// docs/self-hosting/SELF_HOSTING.md describes — recorded once, by the replica that routed
 	// it, from the claim nobody took (RelayOutbound.watchOutcomes).
 	dropNoConnection dropReason = "no_live_connection"
 

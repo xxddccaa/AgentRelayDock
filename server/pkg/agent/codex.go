@@ -381,7 +381,8 @@ func (o *codexFirstItemWaitObservation) snapshot() (time.Duration, string, strin
 // codexBackend implements Backend by spawning `codex app-server --listen stdio://`
 // and communicating via JSON-RPC 2.0 over stdin/stdout.
 type codexBackend struct {
-	cfg Config
+	cfg     Config
+	runtime BuiltinRuntime
 }
 
 func buildCodexArgs(opts ExecOptions, logger *slog.Logger) []string {
@@ -1085,6 +1086,9 @@ func (b *codexBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts ExecOptions, attempt int) (*Session, error) {
 	execPath := b.cfg.ExecutablePath
 	if execPath == "" {
+		execPath = b.runtime.DefaultExecutable
+	}
+	if execPath == "" {
 		execPath = "codex"
 	}
 	if _, err := exec.LookPath(execPath); err != nil {
@@ -1109,6 +1113,22 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	// Writing through config.toml at 0o600 keeps the secret values out of argv
 	// entirely.
 	codexHome := strings.TrimSpace(b.cfg.Env["CODEX_HOME"])
+	var xdcodeModel *xdcodeCatalogModel
+	var xdcodeEffort string
+	if b.runtime.ID == "xdcode" {
+		if codexHome == "" || b.cfg.Env["XDCODE_HOME"] != codexHome {
+			cancel()
+			return nil, fmt.Errorf("xdcode requires an isolated task home")
+		}
+		var err error
+		xdcodeModel, err = resolveXdcodeModel(runCtx, b.cfg.commandAt(execPath), codexHome, opts.Model)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		xdcodeEffort = opts.ThinkingLevel
+		opts.Model, opts.ThinkingLevel = "", ""
+	}
 	if codexHome != "" {
 		if err := ensureCodexMcpConfig(filepath.Join(codexHome, "config.toml"), opts.McpConfig, b.cfg.Logger); err != nil {
 			// Fail closed when we can't materialise the managed config.
@@ -1472,6 +1492,12 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		// Whether that notice asks the agent to tell the USER is the caller's
 		// call, not ours: it depends on whether this surface's conversation is
 		// still readable, which this package cannot see (MUL-5722).
+		if xdcodeModel != nil {
+			if _, err := c.request(runCtx, "thread/settings/update", xdcodeModel.threadSettings(threadID, xdcodeEffort)); err != nil {
+				resCh <- Result{Status: "failed", Error: fmt.Sprintf("xdcode model selection failed: %v", err), DurationMs: time.Since(startTime).Milliseconds()}
+				return
+			}
+		}
 		turnPrompt := b.skillTurnPrompt(runCtx, c, prompt, opts)
 		turnParams := map[string]any{
 			"threadId": threadID,
@@ -2631,7 +2657,7 @@ func (e *codexHandshakeTimeoutError) Unwrap() error {
 
 func isCodexHandshakeRPC(method string) bool {
 	switch method {
-	case "initialize", "thread/start", "thread/resume", "thread/name/set", "turn/start":
+	case "initialize", "thread/start", "thread/resume", "thread/name/set", "thread/settings/update", "turn/start":
 		return true
 	default:
 		return false

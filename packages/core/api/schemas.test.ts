@@ -1408,6 +1408,19 @@ describe("dashboard + runtime usage schema drift", () => {
     ]);
     expect((parsed[0] as Record<string, unknown>).region).toBe("us-east");
   });
+
+  it("preserves usage when an optional model price is missing or malformed", () => {
+    const pricing = { input: 0.5, output: 2, cache_read: 0, cache_write: 0.5, source_url: "https://example.com/pricing" };
+    for (const schema of [RuntimeUsageListSchema, RuntimeUsageByAgentListSchema, RuntimeUsageByHourListSchema]) {
+      const rows = schema.parse([
+        { input_tokens: 15, model_pricing: pricing },
+        { input_tokens: 25, model_pricing: { ...pricing, input: -1 } },
+        { input_tokens: 35 },
+      ]);
+      expect(rows.map((row) => row.input_tokens)).toEqual([15, 25, 35]);
+      expect(rows.map((row) => row.model_pricing)).toEqual([pricing, undefined, undefined]);
+    }
+  });
 });
 
 // A server that never heard of worktree mode also never sends this flag, and

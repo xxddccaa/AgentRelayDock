@@ -285,6 +285,8 @@ func loadRuntimeMcpServerConfigs(provider, cliVersion string) (map[string]any, b
 			codexHome = filepath.Join(home, ".codex")
 		}
 		path, key, format = filepath.Join(codexHome, "config.toml"), "mcp_servers", "toml"
+	case "xdcode":
+		path, key, format = filepath.Join(agent.XdcodeUserHome(home), "config.toml"), "mcp_servers", "toml"
 	case "cursor":
 		path, key, format = filepath.Join(home, ".cursor", "mcp.json"), "mcpServers", "json"
 	case "opencode":
@@ -338,7 +340,7 @@ func loadRuntimeMcpServerConfigs(provider, cliVersion string) (map[string]any, b
 
 func normalizeRuntimeMcpEntry(provider string, value any) any {
 	entry, ok := value.(map[string]any)
-	if !ok || provider != "codex" {
+	if !ok || !agent.UsesCodexProtocol(provider) {
 		return value
 	}
 	// Multica's canonical remote shape calls these `headers`; Codex stores
@@ -420,6 +422,8 @@ func listRuntimeLocalMcpServers(provider, cliVersion string) ([]runtimeLocalMcpS
 			codexHome = filepath.Join(home, ".codex")
 		}
 		path, key, source, format = filepath.Join(codexHome, "config.toml"), "mcp_servers", "User config", "toml"
+	case "xdcode":
+		path, key, source, format = filepath.Join(agent.XdcodeUserHome(home), "config.toml"), "mcp_servers", "User config", "toml"
 	case "cursor":
 		path, key, source, format = filepath.Join(home, ".cursor", "mcp.json"), "mcpServers", "User config", "json"
 	case "opencode":

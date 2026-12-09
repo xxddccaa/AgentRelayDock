@@ -358,6 +358,13 @@ make destroy                 # stop, then drop the database and free the slot
 make gc                      # collect expired environments or ones whose checkout is gone
 ```
 
+The managed web component defaults to a production build: compilation finishes
+before it starts listening, and browser visits do not trigger compilation or
+development hot updates. A failed build does not start a development server.
+For explicitly requested frontend debugging, use
+`make up C=web WEB_MODE=development`. For normal use, publish source changes with
+`make down C=web` followed by `make up C=web`.
+
 Components are `api` (Go backend), `collab` (live doc co-editing), `web`
 (Next.js), `daemon` (agent daemon) and `desktop` (Electron). Selecting any of
 them implies `api`. `collab` gets its own port and a secret generated for the
@@ -379,7 +386,8 @@ Three properties are worth knowing because the old flow lacked them:
   can prove the process answering is the one it just started rather than a
   leftover on the same port.
 - **`down` and `destroy` differ deliberately.** `down` stops processes and
-  keeps the database, profile and slot, so the next `make up` is seconds.
+  keeps the database, profile and slot; the next `make up` rebuilds the web
+  component before serving requests.
   `destroy` consumes the database, profile, daemon task workspaces, Desktop
   userData and slot. If any deletion fails, it keeps the manifest and exits
   non-zero so cleanup can be retried instead of losing the deletion recipe.
@@ -747,7 +755,7 @@ leaves the other running; stopping the last one, or the last one's app going
 away, runs `make destroy`. A component started with a plain `make up` counts
 as in use too, and an environment that existed before `multica env start` is
 left in place, with its own owner and TTL. See
-[Local Environments](CLI_AND_DAEMON.md#local-environments) for the file format.
+[Local Environments](docs/cli/CLI_AND_DAEMON.md#local-environments) for the file format.
 
 ### Web with realistic content
 

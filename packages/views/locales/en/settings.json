@@ -2316,5 +2316,16 @@
     "cancel": "Cancel",
     "toast_joined": "You joined {{title}}",
     "toast_failed": "Could not join the project."
+  },
+  "approvals": {
+    "tab": "Approvals",
+    "title": "Registration approvals",
+    "description": "New accounts require admin approval before signing in.",
+    "loading": "Loading...",
+    "empty": "No pending registrations",
+    "approve": "Approve",
+    "reject": "Reject",
+    "approve_failed": "Failed to approve user",
+    "reject_failed": "Failed to reject user"
   }
 }

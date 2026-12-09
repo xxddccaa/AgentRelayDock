@@ -1,5 +1,6 @@
 import { createStore } from "zustand/vanilla";
 import { useStore } from "zustand";
+
 import type { DaemonConfigStatus, DaemonSetupTarget } from "../runtimes/commands";
 
 export type AppConfigLoadStatus = "idle" | "loading" | "ready" | "error";
@@ -13,6 +14,7 @@ interface ConfigState {
   // storage URL on that domain as a loadable media source (MUL-3254).
   cdnSigned: boolean;
   allowSignup: boolean;
+  needsSetup: boolean;
   googleClientId: string;
   // Explicit self-host opt-in for RFC 1918 IPv4 CLI callback hosts. Defaults
   // to false so only loopback hosts (localhost, 127.0.0.1, [::1]) are accepted.
@@ -63,6 +65,7 @@ interface ConfigState {
   setAttachmentPublicUrl: (url?: string) => void;
   setAuthConfig: (config: {
     allowSignup: boolean;
+    needsSetup?: boolean;
     googleClientId?: string;
     allowPrivateCliCallback?: boolean;
     workspaceCreationDisabled?: boolean;
@@ -90,6 +93,7 @@ export const configStore = createStore<ConfigState>((set) => ({
   attachmentPublicUrl: "",
   cdnSigned: false,
   allowSignup: true,
+  needsSetup: false,
   googleClientId: "",
   allowPrivateCliCallback: false,
   daemonServerUrl: "",
@@ -111,6 +115,7 @@ export const configStore = createStore<ConfigState>((set) => ({
   setAttachmentPublicUrl: (url = "") => set({ attachmentPublicUrl: url }),
   setAuthConfig: ({
     allowSignup,
+    needsSetup = false,
     googleClientId = "",
     allowPrivateCliCallback = false,
     workspaceCreationDisabled = false,
@@ -118,6 +123,7 @@ export const configStore = createStore<ConfigState>((set) => ({
   }) =>
     set({
       allowSignup,
+      needsSetup,
       googleClientId,
       allowPrivateCliCallback,
       workspaceCreationDisabled,

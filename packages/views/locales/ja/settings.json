@@ -2294,5 +2294,16 @@
     "cancel": "キャンセル",
     "toast_joined": "{{title}} に参加しました",
     "toast_failed": "プロジェクトに参加できませんでした。"
+  },
+  "approvals": {
+    "tab": "Approvals",
+    "title": "Registration approvals",
+    "description": "New accounts require admin approval before signing in.",
+    "loading": "Loading...",
+    "empty": "No pending registrations",
+    "approve": "Approve",
+    "reject": "Reject",
+    "approve_failed": "Failed to approve user",
+    "reject_failed": "Failed to reject user"
   }
 }

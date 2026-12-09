@@ -86,6 +86,8 @@ make build            # server, CLI, migrate binary 빌드
 
 ### 프런트엔드
 
+관리되는 Web은 기본적으로 프로덕션 빌드를 사용하며, 컴파일을 마친 뒤 포트를 엽니다. 페이지 방문은 컴파일이나 개발용 핫 업데이트를 유발하지 않으며, 빌드가 실패해도 개발 서버로 전환하지 않습니다. 명시적으로 프런트엔드를 디버깅할 때만 `make up C=web WEB_MODE=development`를 사용하세요. 일반 사용에서는 소스를 변경한 뒤 `make down C=web`, 이어서 `make up C=web`을 실행하여 반영합니다.
+
 ```bash
 pnpm install
 pnpm dev:web

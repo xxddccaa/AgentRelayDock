@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useRef, type ReactNode } from "react";
 import { act, fireEvent, render as rtlRender, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,7 +7,7 @@ import { configStore } from "@multica/core/config";
 import { Command, Globe, Terminal } from "@multica/ui/icons";
 import type { User } from "@multica/core/types";
 import enLayout from "../locales/en/layout.json";
-import { HelpLauncher } from "../layout/help-launcher";
+import { useWhatsNewMenuPanel, WhatsNewMenuPanel } from "./whats-new-menu-panel";
 import type { WhatsNewRelease } from "./releases";
 
 const mocks = vi.hoisted(() => ({
@@ -116,16 +116,25 @@ function signIn(user: Partial<User>) {
   authStore.setState({ user: { id: "u-1", created_at: "2026-01-15T08:00:00Z", ...user } });
 }
 
-function openHelpMenu() {
-  fireEvent.click(screen.getByRole("button", { name: "Help" }));
-  act(() => {
-    vi.runAllTimers();
-  });
-  return screen.getByRole("menuitem", { name: /What's new/ });
+function ReleaseHistoryFixture() {
+  const anchor = useRef<HTMLButtonElement>(null);
+  const panel = useWhatsNewMenuPanel();
+  return (
+    <>
+      <button ref={anchor} onClick={panel.show}>
+        Release history {panel.newestUnread && `v${panel.newestUnread}`}
+      </button>
+      <WhatsNewMenuPanel panel={panel} anchor={anchor} />
+    </>
+  );
 }
 
-function openFromHelpMenu() {
-  fireEvent.click(openHelpMenu());
+function historyTrigger() {
+  return screen.getByRole("button", { name: /Release history/ });
+}
+
+function openHistory() {
+  fireEvent.click(historyTrigger());
   act(() => {
     vi.runAllTimers();
   });
@@ -148,8 +157,7 @@ function render(ui: ReactNode) {
 
 beforeEach(() => {
   qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  // The Help menu asks GitHub for the star count when it opens.
-  vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new Error("offline"))));
+
   vi.useFakeTimers();
   i18nState.language = "en";
   mocks.markWhatsNewSeen.mockImplementation(async (version: string) => {
@@ -160,7 +168,7 @@ beforeEach(() => {
 
 afterEach(() => {
   qc.clear();
-  vi.unstubAllGlobals();
+
   vi.useRealTimers();
   vi.clearAllMocks();
   authStore.setState({ user: null });
@@ -168,10 +176,10 @@ afterEach(() => {
   useSearchStore.getState().setOpen(false);
 });
 
-describe("What's new from the Help menu", () => {
+describe("What's new release history", () => {
   it("opens nothing until the user asks", () => {
     signIn({ whats_new_seen_version: "0.1.0" });
-    render(<HelpLauncher />);
+    render(<ReleaseHistoryFixture />);
     act(() => {
       vi.runAllTimers();
     });
@@ -182,9 +190,9 @@ describe("What's new from the Help menu", () => {
 
   it("marks only unread releases as new and records the newest as seen", () => {
     signIn({ whats_new_seen_version: "0.2.0" });
-    render(<HelpLauncher />);
+    render(<ReleaseHistoryFixture />);
 
-    openFromHelpMenu();
+    openHistory();
     expect(screen.getByRole("heading", { name: "What's new" })).toBeInTheDocument();
     expect(mocks.markWhatsNewSeen).toHaveBeenCalledWith("0.3.0");
     expect(release("0.3.0")).toHaveTextContent("New");
@@ -197,45 +205,39 @@ describe("What's new from the Help menu", () => {
 
   it("tags the menu entry with the newest unread version until the panel is opened", () => {
     signIn({ whats_new_seen_version: "0.1.0" });
-    render(<HelpLauncher />);
+    render(<ReleaseHistoryFixture />);
 
-    expect(openHelpMenu()).toHaveTextContent("v0.3.0");
-    fireEvent.click(screen.getByRole("menuitem", { name: /What's new/ }));
-    act(() => {
-      vi.runAllTimers();
-    });
+    expect(historyTrigger()).toHaveTextContent("v0.3.0");
+    openHistory();
     closePanel();
 
-    expect(openHelpMenu()).not.toHaveTextContent("v0.3.0");
+    expect(historyTrigger()).not.toHaveTextContent("v0.3.0");
   });
 
   it("shows the server version next to the changelog link when it is known", () => {
     configStore.getState().setServerVersion("v0.3.0");
     signIn({ whats_new_seen_version: "0.3.0" });
-    render(<HelpLauncher />);
+    render(<ReleaseHistoryFixture />);
 
-    openFromHelpMenu();
+    openHistory();
     expect(screen.getByText("Server version v0.3.0", { selector: "[data-slot=whats-new-panel] span" })).toBeInTheDocument();
   });
 
   it("marks nothing as new once everything is read", () => {
     signIn({ whats_new_seen_version: "0.3.0" });
-    render(<HelpLauncher />);
+    render(<ReleaseHistoryFixture />);
 
-    expect(openHelpMenu()).not.toHaveTextContent("v0.3.0");
-    fireEvent.click(screen.getByRole("menuitem", { name: /What's new/ }));
-    act(() => {
-      vi.runAllTimers();
-    });
+    expect(historyTrigger()).not.toHaveTextContent("v0.3.0");
+    openHistory();
     expect(release("0.3.0")).not.toHaveTextContent("New");
     expect(mocks.markWhatsNewSeen).not.toHaveBeenCalled();
   });
 
   it("counts only releases after signup before the first dismissal", () => {
     signIn({ whats_new_seen_version: null, created_at: "2026-02-10T08:00:00Z" });
-    render(<HelpLauncher />);
+    render(<ReleaseHistoryFixture />);
 
-    openFromHelpMenu();
+    openHistory();
     expect(release("0.3.0")).toHaveTextContent("New");
     expect(release("0.2.0")).not.toHaveTextContent("New");
   });
@@ -243,18 +245,18 @@ describe("What's new from the Help menu", () => {
   it("does not announce releases newer than the connected server", () => {
     configStore.getState().setServerVersion("v0.2.0");
     signIn({ whats_new_seen_version: "0.1.0" });
-    render(<HelpLauncher />);
+    render(<ReleaseHistoryFixture />);
 
-    openFromHelpMenu();
+    openHistory();
     expect(screen.queryByText("Palette title")).not.toBeInTheDocument();
     expect(mocks.markWhatsNewSeen).toHaveBeenCalledWith("0.2.0");
   });
 
   it("records nothing against a server that cannot store dismissals", () => {
     signIn({});
-    render(<HelpLauncher />);
+    render(<ReleaseHistoryFixture />);
 
-    openFromHelpMenu();
+    openHistory();
     expect(screen.getByRole("heading", { name: "What's new" })).toBeInTheDocument();
     expect(release("0.3.0")).not.toHaveTextContent("New");
     expect(mocks.markWhatsNewSeen).not.toHaveBeenCalled();
@@ -262,13 +264,13 @@ describe("What's new from the Help menu", () => {
 
   it("runs a highlight's action and closes the panel", () => {
     signIn({ whats_new_seen_version: "0.3.0" });
-    render(<HelpLauncher />);
+    render(<ReleaseHistoryFixture />);
 
-    openFromHelpMenu();
+    openHistory();
     fireEvent.click(screen.getByRole("button", { name: /Open/ }));
     expect(mocks.push).toHaveBeenCalledWith("/acme/runtimes");
 
-    openFromHelpMenu();
+    openHistory();
     fireEvent.click(screen.getByRole("button", { name: /Try it/ }));
     expect(useSearchStore.getState().open).toBe(true);
   });
@@ -276,9 +278,9 @@ describe("What's new from the Help menu", () => {
   it("falls back to English copy for a locale without a translation", () => {
     i18nState.language = "fr";
     signIn({ whats_new_seen_version: "0.1.0" });
-    render(<HelpLauncher />);
+    render(<ReleaseHistoryFixture />);
 
-    openFromHelpMenu();
+    openHistory();
     expect(screen.getByRole("heading", { name: "Palette title" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "Titre langue" })).toBeInTheDocument();
   });
@@ -286,13 +288,13 @@ describe("What's new from the Help menu", () => {
   it("retries recording the dismissal on the next open when it fails", async () => {
     signIn({ whats_new_seen_version: "0.1.0" });
     mocks.markWhatsNewSeen.mockRejectedValueOnce(new Error("offline"));
-    render(<HelpLauncher />);
+    render(<ReleaseHistoryFixture />);
 
-    openFromHelpMenu();
+    openHistory();
     await act(async () => {});
     closePanel();
 
-    openFromHelpMenu();
+    openHistory();
     expect(mocks.markWhatsNewSeen).toHaveBeenCalledTimes(2);
   });
 });

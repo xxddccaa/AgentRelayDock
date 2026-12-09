@@ -351,7 +351,7 @@ func TestRelay_AReplyNoReplicaCouldSendIsCountedOnce(t *testing.T) {
 	}
 
 	// Neither replica holds the socket: both are mid-reconnect, which is the
-	// residual window SELF_HOSTING.md describes.
+	// residual window docs/self-hosting/SELF_HOSTING.md describes.
 	a := newRelayReplicaWith(t, pool, turn.instID, false, relay, dedupe, cfg)
 	b := newRelayReplicaWith(t, pool, turn.instID, false, relay, dedupe, cfg)
 

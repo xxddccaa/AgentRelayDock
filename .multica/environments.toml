@@ -1,6 +1,6 @@
 # Environments an agent can start for an issue with `multica env start <name>`.
 # The daemon supervises them, lists them in the issue sidebar and stops them at
-# their TTL. Format: CLI_AND_DAEMON.md → Local Environments.
+# their TTL. Format: docs/cli/CLI_AND_DAEMON.md → Local Environments.
 #
 # Both are this checkout's `make up` environment (scripts/dev-env.sh), which
 # keeps owning the ports, database and CLI profile, and they share one API and

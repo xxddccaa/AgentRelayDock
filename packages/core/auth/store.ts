@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import type { User, StorageAdapter } from "../types";
 import { identify as identifyAnalytics, resetAnalytics } from "../analytics";
-import type { ApiClient, SessionEndReason } from "../api/client";
+import type { ApiClient, RegisterResponse, SessionEndReason } from "../api/client";
 import { setCurrentWorkspace } from "../platform/workspace-storage";
 
 export interface AuthStoreOptions {
@@ -48,6 +48,8 @@ export interface AuthState {
   retryAuthentication: () => void;
   sendCode: (email: string) => Promise<void>;
   verifyCode: (email: string, code: string) => Promise<User>;
+  passwordLogin: (username: string, password: string) => Promise<User>;
+  register: (username: string, password: string) => Promise<RegisterResponse>;
   loginWithGoogle: (code: string, redirectUri: string) => Promise<User>;
   loginWithToken: (token: string) => Promise<User>;
   logout: () => void;
@@ -91,6 +93,32 @@ export function createAuthStore(options: AuthStoreOptions) {
       identifyAnalytics(user.id, { email: user.email, name: user.name });
       set({ user, isLoading: false, status: "authenticated", expired: false, accessNotAllowed: false });
       return user;
+    },
+
+    passwordLogin: async (username: string, password: string) => {
+      const { token, user } = await api.passwordLogin(username, password);
+      if (!cookieAuth) {
+        storage.setItem("multica_token", token);
+        api.setToken(token);
+      }
+      onLogin?.();
+      identifyAnalytics(user.id, { email: user.email, name: user.name });
+      set({ user, isLoading: false, status: "authenticated", expired: false, accessNotAllowed: false });
+      return user;
+    },
+
+    register: async (username: string, password: string) => {
+      const res = await api.register(username, password);
+      if (res.status === "active" && res.token) {
+        if (!cookieAuth) {
+          storage.setItem("multica_token", res.token);
+          api.setToken(res.token);
+        }
+        onLogin?.();
+        identifyAnalytics(res.user.id, { email: res.user.email, name: res.user.name });
+        set({ user: res.user, isLoading: false, status: "authenticated", expired: false, accessNotAllowed: false });
+      }
+      return res;
     },
 
     loginWithGoogle: async (code: string, redirectUri: string) => {

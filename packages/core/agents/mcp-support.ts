@@ -10,6 +10,7 @@ const MCP_SUPPORTED_PROVIDERS = new Set([
   "codebuddy",
   "codearts",
   "codex",
+  "xdcode",
   "cursor",
   "grok",
   "hermes",

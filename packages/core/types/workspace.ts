@@ -95,6 +95,9 @@ export interface User {
   star_prompt_shown_count?: number;
   star_prompt_last_shown_at?: string | null;
   star_prompt_starred_at?: string | null;
+  username?: string | null;
+  is_admin?: boolean;
+  approval_status?: "active" | "pending" | "rejected";
   created_at: string;
   updated_at: string;
 }

@@ -413,7 +413,9 @@ allocate_offset() {
 # ---------------------------------------------------------------- env file ---
 
 detect_env_file() {
-  if [ -f "$REPO_ROOT/.env" ]; then
+  if [ -n "${ENV_FILE:-}" ]; then
+    printf '%s' "$ENV_FILE"
+  elif [ -f "$REPO_ROOT/.env" ]; then
     printf '.env'
   elif [ -f "$REPO_ROOT/.env.worktree" ]; then
     printf '.env.worktree'
@@ -424,11 +426,18 @@ detect_env_file() {
   fi
 }
 
+env_file_path() {
+  case "$1" in
+    /*) printf '%s' "$1" ;;
+    *) printf '%s/%s' "${2:-$REPO_ROOT}" "$1" ;;
+  esac
+}
+
 load_env_file() {
   local root="${2:-$REPO_ROOT}"
   set -a
   # shellcheck disable=SC1090
-  . "$root/$1"
+  . "$(env_file_path "$1" "$root")"
   set +a
   # shellcheck disable=SC1091
   . "$root/scripts/local-env.sh"
@@ -439,7 +448,8 @@ load_env_file() {
 # once. Setting it here removes the start → edit → restart detour, and is what
 # makes `up` able to log itself in without a human reading a log for a code.
 ensure_dev_code() {
-  local file="$REPO_ROOT/$1" tmp
+  local file tmp
+  file="$(env_file_path "$1")"
   if grep -qE '^MULTICA_DEV_VERIFICATION_CODE=[0-9]{6}$' "$file"; then
     return 0
   fi
@@ -469,7 +479,8 @@ set_env_value() {
 # its own defaults for all of these (PORT=8080, POSTGRES_DB=multica, ...), and
 # sourcing a file without the key leaves those in force.
 rewrite_env_ports() {
-  local file="$REPO_ROOT/$1" offset=$2 backend=$3 frontend=$4 db=$5 database_url base_url
+  local file offset=$2 backend=$3 frontend=$4 db=$5 database_url base_url
+  file="$(env_file_path "$1")"
   base_url="${DATABASE_URL:-postgres://${POSTGRES_USER:-multica}:${POSTGRES_PASSWORD:-multica}@localhost:${POSTGRES_PORT:-5432}/postgres?sslmode=disable}"
   database_url="$(database_url_with_name "$base_url" "$db")" \
     || die "DATABASE_URL is not a valid PostgreSQL URL: $base_url"
@@ -502,7 +513,7 @@ sync_local_url() {
   local pattern="^http://(localhost|127\\.0\\.0\\.1)(:[0-9]+)?${suffix}\$"
   [ "$current" != "$value" ] || return 0
   [ -z "$current" ] || [[ "$current" =~ $pattern ]] || return 0
-  set_env_value "$REPO_ROOT/$file" "$key" "$value"
+  set_env_value "$(env_file_path "$file")" "$key" "$value"
   export "$key=$value"
 }
 
@@ -922,9 +933,17 @@ wait_for_owned_web() {
 }
 
 start_web() {
-  local waited=0 listener
+  local waited=0 listener mode="${WEB_MODE:-production}" target mode_file="$STATE_DIR/web.mode"
+  case "$mode" in
+    production) target=web-start ;;
+    development) target=web-dev ;;
+    *) die "Unknown WEB_MODE '$mode'; use production or development." ;;
+  esac
   if listener_belongs_to_component web "$FRONTEND_PORT"; then
-    if wait_for_owned_web; then
+    if [ "$(cat "$mode_file" 2>/dev/null || true)" != "$mode" ]; then
+      info "web switching to $mode; stopping the previous server before startup."
+      stop_component web
+    elif wait_for_owned_web; then
       listener="$(record_component_listener web "$FRONTEND_PORT" || true)"
       if [ -n "$listener" ]; then
         ok "web already running on :$FRONTEND_PORT (pid $listener)"
@@ -939,7 +958,14 @@ start_web() {
     die "Port $FRONTEND_PORT is busy: $(describe_port_owner "$FRONTEND_PORT"). Run 'make down' here first."
   fi
 
-  launch_detached web make -C "$REPO_ROOT" -s web-dev ENV_FILE="$ENV_FILE"
+  if [ "$mode" = production ]; then
+    info "web building production assets before serving requests, log: $(log_file web-build)"
+    if ! make -C "$REPO_ROOT" -s web-build ENV_FILE="$ENV_FILE" > "$(log_file web-build)" 2>&1; then
+      tail -20 "$(log_file web-build)" | sed 's/^/    /' >&2
+      die "Web production build failed; no development server was started. Log: $(log_file web-build)"
+    fi
+  fi
+  launch_detached web make -C "$REPO_ROOT" -s "$target" ENV_FILE="$ENV_FILE"
   info "web launching (pid $(cat "$(pid_file web)")), log: $(log_file web)"
 
   while [ "$waited" -lt 300 ]; do
@@ -949,7 +975,8 @@ start_web() {
         stop_component web
         die "Web on :$FRONTEND_PORT is not descended from the process this environment launched."
       fi
-      ok "web serving http://localhost:$FRONTEND_PORT (pid ${listener:-?})"
+      printf '%s\n' "$mode" > "$mode_file"
+      ok "web serving http://localhost:$FRONTEND_PORT ($mode, pid ${listener:-?})"
       return 0
     fi
     component_pid web >/dev/null || { tail -20 "$(log_file web)" | sed 's/^/    /' >&2; die "web exited during startup. Log: $(log_file web)"; }
@@ -1177,7 +1204,7 @@ daemon_stale_reason() {
 # identity and pointed at that environment's API — exactly how CLEAN_ENV and
 # the profile written above launch it (server/cmd/multica/dev_env_profile.go).
 start_daemon() {
-  local status state pid build_commit bin_hash reason active
+  local status state pid build_version build_commit bin_hash reason active
 
   # Built, never `go run`: the daemon records its own executable path at startup
   # and re-execs it as the execution-environment helper for every task. Under
@@ -1185,8 +1212,9 @@ start_daemon() {
   # daemon registers, heartbeats, and then fails every task with
   # "fork/exec .../go-build.../exe/multica: no such file or directory".
   info "Building $MULTICA_BIN (a go run daemon would fail every task later)."
+  build_version="$(git -C "$REPO_ROOT" describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || printf 'dev')"
   build_commit="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || printf 'unknown')"
-  (cd "$REPO_ROOT/server" && go build -ldflags "-X main.buildCommit=$build_commit" -o bin/multica ./cmd/multica) || die "Failed to build the multica CLI."
+  (cd "$REPO_ROOT/server" && go build -ldflags "-X main.version=$build_version -X main.buildCommit=$build_commit" -o bin/multica ./cmd/multica) || die "Failed to build the multica CLI."
   bin_hash="$(file_sha256 "$MULTICA_BIN")"
 
   status="$(daemon_status_json)"
@@ -1693,7 +1721,7 @@ ${C_GREEN}✓ Environment ready.${C_OFF}
   Environment ${NAME}$( [ "${TTL_HOURS:-0}" != 0 ] && printf ' (expires %s)' "$EXPIRES_AT" )
 
   Inspect     make status
-  Stop        make down            (keeps the database, restarts in seconds)
+  Stop        make down            (keeps the database; web builds before serving)
   Delete      make destroy         (drops the database and frees the slot)
 EOF
 }
@@ -1824,11 +1852,14 @@ cmd_up() {
 
   step "Environment"
   ENV_FILE="$(detect_env_file)"
-  if [ ! -f "$REPO_ROOT/$ENV_FILE" ]; then
+  local env_path
+  env_path="$(env_file_path "$ENV_FILE")"
+  if [ ! -f "$env_path" ]; then
     if [ "$ENV_FILE" = .env.worktree ]; then
       bash "$REPO_ROOT/scripts/init-worktree-env.sh" "$ENV_FILE" >/dev/null
     else
-      cp "$REPO_ROOT/.env.example" "$REPO_ROOT/$ENV_FILE"
+      mkdir -p "$(dirname "$env_path")"
+      cp "$REPO_ROOT/.env.example" "$env_path"
     fi
     info "Created $ENV_FILE"
   fi
@@ -1891,7 +1922,7 @@ cmd_up() {
     COLLAB_PORT="$(collab_port_for_offset "$offset")"
     DESKTOP_APP_SUFFIX="$NAME"
     DESKTOP_USER_DATA_DIR="$(desktop_user_data_dir "$DESKTOP_APP_SUFFIX")"
-    DESKTOP_ENV_FILE="$REPO_ROOT/apps/desktop/.env.development.local"
+    DESKTOP_ENV_FILE="${DESKTOP_ENV_FILE:-$REPO_ROOT/apps/desktop/.env.development.local}"
     DESKTOP_CDP_PORT=""
     [ ! -f "$(manifest_of "$NAME")" ] || die "Environment '$NAME' already exists for a different directory."
     mkdir -p "$(env_dir "$NAME")/logs"
@@ -1992,7 +2023,7 @@ cmd_down() {
     stop_component "$comp"
   done
   if [ "$requested" = "$ALL_COMPONENTS" ]; then
-    printf '\n%s✓ %s stopped.%s Database, profile and slot kept — `make up` restarts in seconds.\n' "$C_GREEN" "$NAME" "$C_OFF"
+    printf '\n%s✓ %s stopped.%s Database, profile and slot kept — `make up` builds web before serving.\n' "$C_GREEN" "$NAME" "$C_OFF"
   else
     printf '\n%s✓ %s: stopped %s.%s Other components were left as they were — `make status` shows them.\n' "$C_GREEN" "$NAME" "$requested" "$C_OFF"
   fi

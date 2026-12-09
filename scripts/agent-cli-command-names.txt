@@ -27,5 +27,6 @@ qwenpaw
 droid
 reasonix
 traecli
+xdcode
 zeroclaw
 zcode

@@ -18,18 +18,18 @@ _features
 /.dockerignore
 /.goreleaser.yml
 /Dockerfile
-/Dockerfile.web
 /Makefile
 /*.md
-# apps/docs embeds this file with <include> (content/docs/self-hosting-ai.mdx).
-!/SELF_HOSTING_AI.md
 /docker-compose*.yml
 /playwright.config.ts
 /skills-lock.json
 
 /.github/
 /docker/
-/docs/
+/docs/*
+!/docs/self-hosting
+/docs/self-hosting/*
+!/docs/self-hosting/SELF_HOSTING_AI.md
 /e2e/
 /server/
 /apps/*

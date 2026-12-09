@@ -117,7 +117,9 @@ vi.mock("@multica/views/chat", () => ({
 vi.mock("@multica/views/star-prompt", () => ({
   StarPrompt: () => <div data-testid="star-prompt" />,
 }));
-vi.mock("@multica/views/whats-new", () => ({ WhatsNewDeck: () => null }));
+vi.mock("@multica/views/whats-new", () => ({
+  WhatsNewDeck: () => <div data-testid="whats-new-deck" />,
+}));
 vi.mock("@multica/views/billing", () => ({ WorkspaceTrialNotices: () => null }));
 
 vi.mock("./tab-bar", () => ({ TabBar: () => null }));
@@ -171,7 +173,8 @@ describe("DesktopShell workspace gating", () => {
     expect(queryByTestId("global-shortcuts")).not.toBeNull();
     expect(queryByTestId("modal-registry")).not.toBeNull();
     expect(queryByTestId("floating-chat")).not.toBeNull();
-    expect(queryByTestId("star-prompt")).not.toBeNull();
+    expect(queryByTestId("star-prompt")).toBeNull();
+    expect(queryByTestId("whats-new-deck")).toBeNull();
     expect(queryByRole("status", { name: /loading workspace/i })).toBeNull();
   });
 

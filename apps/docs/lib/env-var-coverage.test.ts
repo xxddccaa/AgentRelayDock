@@ -23,10 +23,9 @@ const sources = {
 } as const;
 
 const undocumentedPrefixes: Record<string, RuntimeExemption> = Object.fromEntries(
-  Object.entries(undocumentedRuntimes).map(([id, exemption]) => [
-    `MULTICA_${id.toUpperCase()}`,
-    exemption,
-  ]),
+  Object.entries(undocumentedRuntimes)
+    .filter(([, exemption]) => !exemption.documentedEnv)
+    .map(([id, exemption]) => [`MULTICA_${id.toUpperCase()}`, exemption]),
 );
 
 type Variable = { name: string; source: string };

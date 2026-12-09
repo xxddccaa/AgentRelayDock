@@ -13,7 +13,7 @@ describe("GET /favicon.ico", () => {
   it("keeps the location relative so it survives a reverse proxy", () => {
     // Regression: the route used to build the location from `request.url`,
     // which on a self-hosted deployment is the server's listen address
-    // (`HOSTNAME=0.0.0.0` / `PORT=3000` in Dockerfile.web) rather than the
+    // (`HOSTNAME=0.0.0.0` / `PORT=3000` in docker/Dockerfile.web) rather than the
     // origin the client used. That shipped `http://0.0.0.0:3000/favicon.svg`
     // to every browser — a dead link, and the internal bind address leaked.
     const location = GET().headers.get("location") ?? "";

@@ -8,7 +8,7 @@ import { defineConfig } from "@playwright/test";
  * by the main `make check` pipeline.
  */
 export default defineConfig({
-  testDir: "./e2e",
+  testDir: ".",
   testMatch: /iframe-scroll-bridge\.spec\.ts/,
   timeout: 60000,
   workers: 1,

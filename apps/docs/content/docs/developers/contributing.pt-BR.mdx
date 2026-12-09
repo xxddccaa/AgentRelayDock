@@ -86,6 +86,8 @@ make build            # Compila os binários do servidor, da CLI e do migrate
 
 ### Frontend
 
+O componente Web gerenciado usa um build de produção por padrão: a compilação termina antes de abrir a porta, e as visitas não acionam compilação nem atualizações a quente de desenvolvimento. Uma falha no build não inicia um servidor de desenvolvimento. Use `make up C=web WEB_MODE=development` apenas para depuração explícita do frontend; no uso normal, publique alterações no código com `make down C=web`, seguido de `make up C=web`.
+
 ```bash
 pnpm install
 pnpm dev:web

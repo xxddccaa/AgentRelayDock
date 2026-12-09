@@ -78,7 +78,7 @@ linux:
   #
   # `multica-desktop` (not `multica`) so the deb/rpm/AppImage package never
   # installs this Electron binary as `/usr/bin/multica`. The Go CLI is a
-  # separate artifact (see CLI_INSTALL.md) that agents and scripts expect
+  # separate artifact (see docs/cli/CLI_INSTALL.md) that agents and scripts expect
   # to find at `multica` on PATH; when both packages are installed on the
   # same box, a plain electron-builder default collides the two under one
   # name. Whichever installs later — or wins the PATH lookup order — silently

@@ -265,6 +265,20 @@ describe("proxy runtime upstream rewrites", () => {
 });
 
 describe("proxy root and locale handling", () => {
+  it.each(["/download", "/zh/download", "/contact-sales", "/pricing", "/homepage", "/llms.txt", "/sitemap.xml"])(
+    "does not serve the marketing URL %s on a self-hosted instance",
+    (pathname) => {
+      expect(unstable_doesMiddlewareMatch({ config, url: pathname })).toBe(true);
+      expect(proxy(makeRequest(pathname)).status).toBe(404);
+    },
+  );
+
+  it("remembers the locale when redirecting a localized root to login", () => {
+    const res = proxy(makeRequest("/zh"));
+    expect(res.headers.get("location")).toBe("https://app.multica.test/login");
+    expect(res.cookies.get("multica-locale")?.value).toBe("zh-Hans");
+  });
+
   it("redirects logged-in root visits to the last workspace", () => {
     const res = proxy(
       makeRequest("/", {
@@ -301,10 +315,10 @@ describe("proxy marketing-site language URLs", () => {
     ["/ko/usecases/auto-data-analysis", "/usecases/auto-data-analysis", "ko"],
     ["/ja/about?ref=x", "/about?ref=x", "ja"],
   ])("serves %s as %s in its language", (path, page, locale) => {
-    const res = proxy(makeRequest(path, { "multica-locale": "en" }));
+    const res = proxy(makeRequest(path, { "multica-locale": "en" }, "www.multica.ai"));
 
     expect(res.headers.get("location")).toBeNull();
-    expect(res.headers.get("x-middleware-rewrite")).toBe(`https://app.multica.test${page}`);
+    expect(res.headers.get("x-middleware-rewrite")).toBe(`https://www.multica.ai${page}`);
     expect(localeOf(res)).toBe(locale);
   });
 
@@ -317,7 +331,7 @@ describe("proxy marketing-site language URLs", () => {
   });
 
   it("keeps locales without a translated site on the English URL", () => {
-    const res = proxy(makeRequest("/about", { "multica-locale": "fr" }));
+    const res = proxy(makeRequest("/about", { "multica-locale": "fr" }, "www.multica.ai"));
 
     expect(res.headers.get("location")).toBeNull();
     expect(localeOf(res)).toBe("fr");

@@ -99,8 +99,6 @@ const CRAWLER_FILES: Readonly<Record<string, AiVisitFormat>> = {
 // Host header decides; a spoofed one can only add a log line.
 function recordAiVisit(req: NextRequest, response: NextResponse, event?: NextFetchEvent) {
   const { pathname } = req.nextUrl;
-  const host = req.headers.get("host")?.replace(/:\d+$/, "") ?? req.nextUrl.hostname;
-  if (!isOfficialMarketingHost(host)) return;
   const format = CRAWLER_FILES[pathname] ?? (isLandingPath(stripLandingLocale(pathname)) ? "html" : null);
   if (!format) return;
   reportAiVisit(
@@ -129,12 +127,24 @@ export function proxy(req: NextRequest, event?: NextFetchEvent) {
     return NextResponse.rewrite(url);
   }
 
-  const response = CRAWLER_FILES[pathname] ? NextResponse.next() : routeRequest(req);
-  recordAiVisit(req, response, event);
+  const host = req.headers.get("host")?.replace(/:\d+$/, "") ?? req.nextUrl.hostname;
+  const marketingHost = isOfficialMarketingHost(host);
+  if (!marketingHost) {
+    if (pathname === "/robots.txt") {
+      return new NextResponse("User-agent: *\nDisallow: /\n", {
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
+    if (pathname === "/llms.txt" || pathname === "/sitemap.xml") {
+      return new NextResponse(null, { status: 404 });
+    }
+  }
+  const response = CRAWLER_FILES[pathname] ? NextResponse.next() : routeRequest(req, marketingHost);
+  if (marketingHost) recordAiVisit(req, response, event);
   return response;
 }
 
-function routeRequest(req: NextRequest): NextResponse {
+function routeRequest(req: NextRequest, marketingHost: boolean): NextResponse {
   const { pathname } = req.nextUrl;
   const hasSession = req.cookies.has("multica_logged_in");
   const lastSlug = req.cookies.get("last_workspace_slug")?.value;
@@ -171,24 +181,32 @@ function routeRequest(req: NextRequest): NextResponse {
     return NextResponse.redirect(url);
   }
 
-  // --- Root path: redirect logged-in users to their last workspace ---
-  // The official cloud host also serves the public marketing site. Visiting
-  // https://multica.ai/ must remain a public-site navigation even when a local
-  // desktop/runtime session has fresh auth cookies; explicit app routes such
-  // as /acme/issues and legacy /issues still route to the workspace app.
-  if (
-    pathname === "/" &&
-    hasSession &&
-    lastSlug &&
-    !isOfficialMarketingHost(req.nextUrl.hostname)
-  ) {
-    const url = req.nextUrl.clone();
-    url.pathname = `/${lastSlug}/issues`;
-    return NextResponse.redirect(url);
+  if (marketingHost) {
+    return routeLandingLocale(req, hasSession, lastSlug) ?? nextWithLocale(req);
   }
 
-  const landing = routeLandingLocale(req, hasSession, lastSlug);
-  if (landing) return landing;
+  // Redirect root and locale-prefixed root paths (e.g. /zh) straight to /login
+  // instead of serving a public marketing/landing page.
+  const prefixed = splitLandingLocale(pathname);
+  if (pathname === "/" || (prefixed && prefixed.path === "/")) {
+    if (prefixed && hasSession && lastSlug === pathname.slice(1)) {
+      return nextWithLocale(req);
+    }
+    if (hasSession && lastSlug) {
+      const url = req.nextUrl.clone();
+      url.pathname = `/${lastSlug}/issues`;
+      return NextResponse.redirect(url);
+    }
+    const url = req.nextUrl.clone();
+    url.pathname = "/login";
+    const res = NextResponse.redirect(url);
+    if (prefixed) {
+      res.cookies.set(LOCALE_COOKIE, prefixed.locale, { path: "/", sameSite: "lax" });
+    }
+    return res;
+  }
+
+  if (prefixed || isLandingPath(pathname)) return new NextResponse(null, { status: 404 });
 
   // --- Default: forward locale header to RSC, no redirect/rewrite ---
   // Covers logged-out root path, /login, /:slug/*, and everything else.
@@ -210,6 +228,7 @@ export const config = {
     "/ws",
     "/collab",
     "/llms.txt",
+    "/sitemap.xml",
     "/robots.txt",
     "/((?!api|v1|_next/static|_next/image|favicon.ico|.*\\.).*)",
   ],

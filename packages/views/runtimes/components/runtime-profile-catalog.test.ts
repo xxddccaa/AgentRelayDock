@@ -73,6 +73,7 @@ describe("runtimeTypeLabel", () => {
   // target is called: every surface reads the label from here.
   it("names a target whose product name differs from its stored id", () => {
     expect(runtimeTypeLabel("omp")).toBe("Oh-My-Pi");
+    expect(runtimeTypeLabel("xdcode")).toBe("xdcode");
   });
 
   it("passes through ids that are their own label", () => {

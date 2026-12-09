@@ -157,6 +157,7 @@ export type RuntimeProtocolFamily =
 export const RUNTIME_PROFILE_RUNTIME_TYPES = [
   ...RUNTIME_PROFILE_PROTOCOL_FAMILIES,
   "omp",
+  "xdcode",
 ] as const;
 export type RuntimeProfileType = (typeof RUNTIME_PROFILE_RUNTIME_TYPES)[number];
 
@@ -1089,7 +1090,16 @@ export interface IssueUsageSummary {
 // there means "estimate from the full token counts", which is not the same as
 // a real 0 ("nothing left to estimate"). See estimateCost in
 // packages/views/runtimes/utils.ts.
+export interface RuntimeModelPricing {
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write: number;
+  source_url: string;
+}
+
 export interface RuntimeUsage {
+  model_pricing?: RuntimeModelPricing;
   runtime_id: string;
   date: string;
   provider: string;
@@ -1146,6 +1156,7 @@ export interface RuntimeRateLimitsResponse {
 // model ids that collide across providers) — the client groups these rows by
 // agent_id and sums cost per agent across models.
 export interface RuntimeUsageByAgent {
+  model_pricing?: RuntimeModelPricing;
   agent_id: string;
   provider: string;
   model: string;
@@ -1165,6 +1176,7 @@ export interface RuntimeUsageByAgent {
 // zero activity are omitted by the server; the client fills the gap to
 // render a continuous axis. Model preserved for client-side cost math.
 export interface RuntimeUsageByHour {
+  model_pricing?: RuntimeModelPricing;
   hour: number;
   model: string;
   input_tokens: number;

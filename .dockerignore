@@ -35,7 +35,7 @@ coverage
 /docs/
 *.md
 
-# Dockerfile.web and Dockerfile.collab need their workspaces and root
+# docker/Dockerfile.web and docker/Dockerfile.collab need their workspaces and root
 # dependency patch inputs. Default-exclude other app files so they do not
 # enter the build context.
 /apps/*

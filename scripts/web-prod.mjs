@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Serve this environment's web app from a production build, on the
- * environment's own web port, then put the dev server back (MUL-9796).
+ * environment's own web port, then restore managed web (MUL-9796).
  *
  *   make web-prod                                             # serve until Ctrl-C
  *   make web-prod ARGS="-- node scripts/web-nav-timing.mjs"   # serve, run, restore
@@ -18,8 +18,8 @@
  * them to this environment's API (REMOTE_API_URL). It is served on the
  * environment's web port, not a free one, because the API accepts realtime
  * WebSockets only from FRONTEND_ORIGIN; on any other port /ws is refused
- * with 403. So the dev web server is stopped for the duration and started
- * again afterwards, also on Ctrl-C and when the command fails.
+ * with 403. The managed web server is stopped for the duration and restored
+ * through `make up` afterwards, also on Ctrl-C and when the command fails.
  *
  * With a command after `--`, the command runs once the server answers, with
  * WEB_PROD_URL set to it, and its exit code becomes this script's. Without
@@ -92,11 +92,7 @@ function listenerPid(port) {
 
 async function build(track) {
   log("building apps/web for production (same-origin API)");
-  // REMOTE_API_URL is a runtime setting: at build time it breaks
-  // prerendering. Empty rather than unset, so next.config.ts's dotenv
-  // does not read it back from the root .env.
-  const buildEnv = { ...env, NEXT_PUBLIC_API_URL: "", NEXT_PUBLIC_WS_URL: "", REMOTE_API_URL: "", NEXT_TELEMETRY_DISABLED: "1" };
-  const builder = spawn("pnpm", ["--filter", "@multica/web", "build"], { cwd: repoRoot, env: buildEnv, stdio: "inherit" });
+  const builder = spawn("make", ["-s", "web-build"], { cwd: repoRoot, env, stdio: "inherit" });
   track(builder);
   const code = await new Promise((done) => {
     builder.on("error", () => done(127));
@@ -137,9 +133,9 @@ async function main() {
         for (let i = 0; i < 40 && listenerPid(webPort); i++) await sleep(250);
       }
       if (stoppedDev) {
-        log("starting the dev web server again");
+        log("starting the managed web server again");
         if (!devEnvRun("up", "--components", "web")) {
-          console.error("[web-prod] the dev web server did not come back; run `make up C=web`.");
+          console.error("[web-prod] the managed web server did not come back; run `make up C=web`.");
           process.exitCode = 1;
         }
       }
@@ -160,15 +156,17 @@ async function main() {
   }
 
   try {
-    if (!skipBuild) await build((builder) => { child = builder; });
     if (interrupted) return;
     if (webState !== "stopped") {
-      log("stopping the dev web server");
+      log("stopping the managed web server");
       stoppedDev = true;
-      if (!devEnvRun("down", "--components", "web")) throw new Error("could not stop the dev web server");
+      if (!devEnvRun("down", "--components", "web")) throw new Error("could not stop the managed web server");
     }
     for (let i = 0; i < 40 && listenerPid(webPort); i++) await sleep(250);
     if (listenerPid(webPort)) throw new Error(`port ${webPort} is still in use`);
+
+    if (!skipBuild) await build((builder) => { child = builder; });
+    if (interrupted) return;
 
     const serverLog = join(before.logs, "web-prod.log");
     const out = openSync(serverLog, "w");
@@ -197,7 +195,7 @@ async function main() {
     log(`production build on ${webUrl} (pid ${server.pid}, log ${serverLog})`);
 
     if (command.length === 0) {
-      log("Ctrl-C stops it and starts the dev web server again");
+      log("Ctrl-C stops it and starts the managed web server again");
       await new Promise((done) => {
         wakeHold = done;
         server.on("exit", done);

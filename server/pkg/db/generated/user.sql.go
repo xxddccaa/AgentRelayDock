@@ -11,6 +11,15 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const acquireFirstAdminLock = `-- name: AcquireFirstAdminLock :exec
+SELECT pg_advisory_xact_lock(781001)
+`
+
+func (q *Queries) AcquireFirstAdminLock(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, acquireFirstAdminLock)
+	return err
+}
+
 const advanceWhatsNewSeenVersion = `-- name: AdvanceWhatsNewSeenVersion :one
 UPDATE "user" SET
     whats_new_seen_version = $1::text,
@@ -20,7 +29,7 @@ WHERE id = $2
     whats_new_seen_version IS NULL
     OR string_to_array(whats_new_seen_version, '.')::int[] < string_to_array($1::text, '.')::int[]
   )
-RETURNING id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at
+RETURNING id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at, username, password_hash, is_admin, approval_status
 `
 
 type AdvanceWhatsNewSeenVersionParams struct {
@@ -56,6 +65,10 @@ func (q *Queries) AdvanceWhatsNewSeenVersion(ctx context.Context, arg AdvanceWha
 		&i.StarPromptLastShownAt,
 		&i.StarPromptStarredAt,
 		&i.DeletedAt,
+		&i.Username,
+		&i.PasswordHash,
+		&i.IsAdmin,
+		&i.ApprovalStatus,
 	)
 	return i, err
 }
@@ -69,7 +82,7 @@ WHERE id = $1
   AND star_prompt_shown_count < $2::int
   AND created_at <= $3::timestamptz
   AND (star_prompt_last_shown_at IS NULL OR star_prompt_last_shown_at <= $4::timestamptz)
-RETURNING id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at
+RETURNING id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at, username, password_hash, is_admin, approval_status
 `
 
 type ClaimStarPromptShowingParams struct {
@@ -111,6 +124,88 @@ func (q *Queries) ClaimStarPromptShowing(ctx context.Context, arg ClaimStarPromp
 		&i.StarPromptLastShownAt,
 		&i.StarPromptStarredAt,
 		&i.DeletedAt,
+		&i.Username,
+		&i.PasswordHash,
+		&i.IsAdmin,
+		&i.ApprovalStatus,
+	)
+	return i, err
+}
+
+const countLiveAdmins = `-- name: CountLiveAdmins :one
+SELECT COUNT(*) FROM "user"
+WHERE is_admin = TRUE
+  AND deleted_at IS NULL
+`
+
+func (q *Queries) CountLiveAdmins(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, countLiveAdmins)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countLiveUsers = `-- name: CountLiveUsers :one
+SELECT COUNT(*) FROM "user"
+WHERE deleted_at IS NULL
+`
+
+func (q *Queries) CountLiveUsers(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, countLiveUsers)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const createLocalUser = `-- name: CreateLocalUser :one
+INSERT INTO "user" (name, email, username, password_hash, is_admin, approval_status)
+VALUES ($1, $2, $3, $4, $5, $6)
+RETURNING id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at, username, password_hash, is_admin, approval_status
+`
+
+type CreateLocalUserParams struct {
+	Name           string      `json:"name"`
+	Email          string      `json:"email"`
+	Username       pgtype.Text `json:"username"`
+	PasswordHash   pgtype.Text `json:"password_hash"`
+	IsAdmin        bool        `json:"is_admin"`
+	ApprovalStatus string      `json:"approval_status"`
+}
+
+func (q *Queries) CreateLocalUser(ctx context.Context, arg CreateLocalUserParams) (User, error) {
+	row := q.db.QueryRow(ctx, createLocalUser,
+		arg.Name,
+		arg.Email,
+		arg.Username,
+		arg.PasswordHash,
+		arg.IsAdmin,
+		arg.ApprovalStatus,
+	)
+	var i User
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Email,
+		&i.AvatarUrl,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.OnboardedAt,
+		&i.OnboardingQuestionnaire,
+		&i.CloudWaitlistEmail,
+		&i.CloudWaitlistReason,
+		&i.StarterContentState,
+		&i.Language,
+		&i.ProfileDescription,
+		&i.Timezone,
+		&i.WhatsNewSeenVersion,
+		&i.StarPromptShownCount,
+		&i.StarPromptLastShownAt,
+		&i.StarPromptStarredAt,
+		&i.DeletedAt,
+		&i.Username,
+		&i.PasswordHash,
+		&i.IsAdmin,
+		&i.ApprovalStatus,
 	)
 	return i, err
 }
@@ -118,7 +213,7 @@ func (q *Queries) ClaimStarPromptShowing(ctx context.Context, arg ClaimStarPromp
 const createUser = `-- name: CreateUser :one
 INSERT INTO "user" (name, email, avatar_url)
 VALUES ($1, $2, $3)
-RETURNING id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at
+RETURNING id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at, username, password_hash, is_admin, approval_status
 `
 
 type CreateUserParams struct {
@@ -150,12 +245,16 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (User, e
 		&i.StarPromptLastShownAt,
 		&i.StarPromptStarredAt,
 		&i.DeletedAt,
+		&i.Username,
+		&i.PasswordHash,
+		&i.IsAdmin,
+		&i.ApprovalStatus,
 	)
 	return i, err
 }
 
 const getUser = `-- name: GetUser :one
-SELECT id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at FROM "user"
+SELECT id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at, username, password_hash, is_admin, approval_status FROM "user"
 WHERE id = $1
 `
 
@@ -182,12 +281,16 @@ func (q *Queries) GetUser(ctx context.Context, id pgtype.UUID) (User, error) {
 		&i.StarPromptLastShownAt,
 		&i.StarPromptStarredAt,
 		&i.DeletedAt,
+		&i.Username,
+		&i.PasswordHash,
+		&i.IsAdmin,
+		&i.ApprovalStatus,
 	)
 	return i, err
 }
 
 const getUserByEmail = `-- name: GetUserByEmail :one
-SELECT id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at FROM "user"
+SELECT id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at, username, password_hash, is_admin, approval_status FROM "user"
 WHERE email = $1
 `
 
@@ -214,6 +317,48 @@ func (q *Queries) GetUserByEmail(ctx context.Context, email string) (User, error
 		&i.StarPromptLastShownAt,
 		&i.StarPromptStarredAt,
 		&i.DeletedAt,
+		&i.Username,
+		&i.PasswordHash,
+		&i.IsAdmin,
+		&i.ApprovalStatus,
+	)
+	return i, err
+}
+
+const getUserByUsername = `-- name: GetUserByUsername :one
+SELECT id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at, username, password_hash, is_admin, approval_status FROM "user"
+WHERE LOWER(username) = LOWER($1)
+  AND deleted_at IS NULL
+LIMIT 1
+`
+
+func (q *Queries) GetUserByUsername(ctx context.Context, lower string) (User, error) {
+	row := q.db.QueryRow(ctx, getUserByUsername, lower)
+	var i User
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Email,
+		&i.AvatarUrl,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.OnboardedAt,
+		&i.OnboardingQuestionnaire,
+		&i.CloudWaitlistEmail,
+		&i.CloudWaitlistReason,
+		&i.StarterContentState,
+		&i.Language,
+		&i.ProfileDescription,
+		&i.Timezone,
+		&i.WhatsNewSeenVersion,
+		&i.StarPromptShownCount,
+		&i.StarPromptLastShownAt,
+		&i.StarPromptStarredAt,
+		&i.DeletedAt,
+		&i.Username,
+		&i.PasswordHash,
+		&i.IsAdmin,
+		&i.ApprovalStatus,
 	)
 	return i, err
 }
@@ -280,7 +425,7 @@ WHERE id = $1
   -- A tombstone takes no personal data, even from a request that was
   -- already in flight when the account was deleted.
   AND deleted_at IS NULL
-RETURNING id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at
+RETURNING id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at, username, password_hash, is_admin, approval_status
 `
 
 type JoinCloudWaitlistParams struct {
@@ -315,12 +460,62 @@ func (q *Queries) JoinCloudWaitlist(ctx context.Context, arg JoinCloudWaitlistPa
 		&i.StarPromptLastShownAt,
 		&i.StarPromptStarredAt,
 		&i.DeletedAt,
+		&i.Username,
+		&i.PasswordHash,
+		&i.IsAdmin,
+		&i.ApprovalStatus,
 	)
 	return i, err
 }
 
+const listPendingApprovalUsers = `-- name: ListPendingApprovalUsers :many
+SELECT id, name, email, username, is_admin, approval_status, created_at
+FROM "user"
+WHERE deleted_at IS NULL
+  AND approval_status = 'pending'
+ORDER BY created_at ASC
+`
+
+type ListPendingApprovalUsersRow struct {
+	ID             pgtype.UUID        `json:"id"`
+	Name           string             `json:"name"`
+	Email          string             `json:"email"`
+	Username       pgtype.Text        `json:"username"`
+	IsAdmin        bool               `json:"is_admin"`
+	ApprovalStatus string             `json:"approval_status"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) ListPendingApprovalUsers(ctx context.Context) ([]ListPendingApprovalUsersRow, error) {
+	rows, err := q.db.Query(ctx, listPendingApprovalUsers)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListPendingApprovalUsersRow{}
+	for rows.Next() {
+		var i ListPendingApprovalUsersRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.Email,
+			&i.Username,
+			&i.IsAdmin,
+			&i.ApprovalStatus,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockUserForDeletion = `-- name: LockUserForDeletion :one
-SELECT id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at FROM "user"
+SELECT id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at, username, password_hash, is_admin, approval_status FROM "user"
 WHERE id = $1
 FOR UPDATE
 `
@@ -349,6 +544,10 @@ func (q *Queries) LockUserForDeletion(ctx context.Context, id pgtype.UUID) (User
 		&i.StarPromptLastShownAt,
 		&i.StarPromptStarredAt,
 		&i.DeletedAt,
+		&i.Username,
+		&i.PasswordHash,
+		&i.IsAdmin,
+		&i.ApprovalStatus,
 	)
 	return i, err
 }
@@ -357,7 +556,7 @@ const markStarPromptStarred = `-- name: MarkStarPromptStarred :one
 UPDATE "user" SET
     star_prompt_starred_at = COALESCE(star_prompt_starred_at, now())
 WHERE id = $1
-RETURNING id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at
+RETURNING id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at, username, password_hash, is_admin, approval_status
 `
 
 // Keeps the first click time; repeating the call is a no-op.
@@ -384,6 +583,10 @@ func (q *Queries) MarkStarPromptStarred(ctx context.Context, id pgtype.UUID) (Us
 		&i.StarPromptLastShownAt,
 		&i.StarPromptStarredAt,
 		&i.DeletedAt,
+		&i.Username,
+		&i.PasswordHash,
+		&i.IsAdmin,
+		&i.ApprovalStatus,
 	)
 	return i, err
 }
@@ -393,7 +596,7 @@ UPDATE "user" SET
     onboarded_at = COALESCE(onboarded_at, now()),
     updated_at = now()
 WHERE id = $1
-RETURNING id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at
+RETURNING id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at, username, password_hash, is_admin, approval_status
 `
 
 func (q *Queries) MarkUserOnboarded(ctx context.Context, id pgtype.UUID) (User, error) {
@@ -419,6 +622,10 @@ func (q *Queries) MarkUserOnboarded(ctx context.Context, id pgtype.UUID) (User, 
 		&i.StarPromptLastShownAt,
 		&i.StarPromptStarredAt,
 		&i.DeletedAt,
+		&i.Username,
+		&i.PasswordHash,
+		&i.IsAdmin,
+		&i.ApprovalStatus,
 	)
 	return i, err
 }
@@ -431,7 +638,7 @@ WHERE id = $2
   -- A tombstone takes no personal data, even from a request that was
   -- already in flight when the account was deleted.
   AND deleted_at IS NULL
-RETURNING id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at
+RETURNING id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at, username, password_hash, is_admin, approval_status
 `
 
 type PatchUserOnboardingParams struct {
@@ -466,6 +673,10 @@ func (q *Queries) PatchUserOnboarding(ctx context.Context, arg PatchUserOnboardi
 		&i.StarPromptLastShownAt,
 		&i.StarPromptStarredAt,
 		&i.DeletedAt,
+		&i.Username,
+		&i.PasswordHash,
+		&i.IsAdmin,
+		&i.ApprovalStatus,
 	)
 	return i, err
 }
@@ -475,6 +686,9 @@ UPDATE "user" SET
     deleted_at = now(),
     name = '',
     email = 'deleted-' || id::text || '@deleted.invalid',
+    username = NULL,
+    password_hash = NULL,
+    is_admin = FALSE,
     avatar_url = NULL,
     profile_description = '',
     onboarding_questionnaire = '{}'::jsonb,
@@ -487,7 +701,7 @@ UPDATE "user" SET
     updated_at = now()
 WHERE id = $1
   AND deleted_at IS NULL
-RETURNING id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at
+RETURNING id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at, username, password_hash, is_admin, approval_status
 `
 
 // Turns a live account into a tombstone: the id stays so authored content
@@ -516,6 +730,10 @@ func (q *Queries) TombstoneUser(ctx context.Context, id pgtype.UUID) (User, erro
 		&i.StarPromptLastShownAt,
 		&i.StarPromptStarredAt,
 		&i.DeletedAt,
+		&i.Username,
+		&i.PasswordHash,
+		&i.IsAdmin,
+		&i.ApprovalStatus,
 	)
 	return i, err
 }
@@ -536,7 +754,7 @@ WHERE id = $1
   -- A tombstone takes no personal data, even from a request that was
   -- already in flight when the account was deleted.
   AND deleted_at IS NULL
-RETURNING id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at
+RETURNING id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at, username, password_hash, is_admin, approval_status
 `
 
 type UpdateUserParams struct {
@@ -590,6 +808,56 @@ func (q *Queries) UpdateUser(ctx context.Context, arg UpdateUserParams) (User, e
 		&i.StarPromptLastShownAt,
 		&i.StarPromptStarredAt,
 		&i.DeletedAt,
+		&i.Username,
+		&i.PasswordHash,
+		&i.IsAdmin,
+		&i.ApprovalStatus,
+	)
+	return i, err
+}
+
+const updateUserApprovalStatus = `-- name: UpdateUserApprovalStatus :one
+UPDATE "user" SET
+    approval_status = $2,
+    updated_at = now()
+WHERE id = $1
+  AND deleted_at IS NULL
+  AND is_admin = FALSE
+RETURNING id, name, email, avatar_url, created_at, updated_at, onboarded_at, onboarding_questionnaire, cloud_waitlist_email, cloud_waitlist_reason, starter_content_state, language, profile_description, timezone, whats_new_seen_version, star_prompt_shown_count, star_prompt_last_shown_at, star_prompt_starred_at, deleted_at, username, password_hash, is_admin, approval_status
+`
+
+type UpdateUserApprovalStatusParams struct {
+	ID             pgtype.UUID `json:"id"`
+	ApprovalStatus string      `json:"approval_status"`
+}
+
+func (q *Queries) UpdateUserApprovalStatus(ctx context.Context, arg UpdateUserApprovalStatusParams) (User, error) {
+	row := q.db.QueryRow(ctx, updateUserApprovalStatus, arg.ID, arg.ApprovalStatus)
+	var i User
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Email,
+		&i.AvatarUrl,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.OnboardedAt,
+		&i.OnboardingQuestionnaire,
+		&i.CloudWaitlistEmail,
+		&i.CloudWaitlistReason,
+		&i.StarterContentState,
+		&i.Language,
+		&i.ProfileDescription,
+		&i.Timezone,
+		&i.WhatsNewSeenVersion,
+		&i.StarPromptShownCount,
+		&i.StarPromptLastShownAt,
+		&i.StarPromptStarredAt,
+		&i.DeletedAt,
+		&i.Username,
+		&i.PasswordHash,
+		&i.IsAdmin,
+		&i.ApprovalStatus,
 	)
 	return i, err
 }

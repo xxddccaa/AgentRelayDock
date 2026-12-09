@@ -21,6 +21,16 @@ ORDER BY created_at ASC;
 SELECT * FROM agent_runtime
 WHERE id = $1;
 
+-- name: SetRuntimeModelPricing :execrows
+UPDATE agent_runtime
+SET model_pricing = jsonb_set(model_pricing, ARRAY[sqlc.arg('model')::text], sqlc.arg('pricing')::jsonb)
+WHERE id = sqlc.arg('runtime_id') AND workspace_id = sqlc.arg('workspace_id');
+
+-- name: RemoveRuntimeModelPricing :execrows
+UPDATE agent_runtime
+SET model_pricing = model_pricing - sqlc.arg('model')::text
+WHERE id = sqlc.arg('runtime_id') AND workspace_id = sqlc.arg('workspace_id');
+
 -- name: GetAgentRuntimes :many
 -- Batch variant of GetAgentRuntime (MUL-4257): loads every runtime in the
 -- input set in one round trip so the machine-level batch claim handler can

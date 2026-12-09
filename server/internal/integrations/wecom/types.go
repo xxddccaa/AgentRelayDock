@@ -5,7 +5,7 @@
 // Only the lease-holding replica can write. Redis Stream relay routes completions
 // from other replicas; without relay, a WeCom backend requires a single replica.
 // No live connection means delivery can still be lost. Per-chat quotas bound
-// outbound waits and retries. See SELF_HOSTING.md for deployment requirements.
+// outbound waits and retries. See docs/self-hosting/SELF_HOSTING.md for deployment requirements.
 //
 // Files are delivered after the agent exits, so failures are reported to the chat
 // rather than the producing run. Community ownership and support boundaries live

@@ -77,6 +77,7 @@ type Agent struct {
 	// AES-256-GCM sealed mcp_config JSON (agentsecret v1). Authoritative when non-NULL; mcp_config then holds NULL.
 	McpConfigSealed       []byte `json:"mcp_config_sealed"`
 	ToolDetailsVisibility string `json:"tool_details_visibility"`
+	ManagementEnabled     bool   `json:"management_enabled"`
 }
 
 type AgentApp struct {
@@ -135,6 +136,7 @@ type AgentRuntime struct {
 	CustomName         pgtype.Text        `json:"custom_name"`
 	SharedWith         []pgtype.UUID      `json:"shared_with"`
 	MaxConcurrentTasks pgtype.Int4        `json:"max_concurrent_tasks"`
+	ModelPricing       []byte             `json:"model_pricing"`
 }
 
 type AgentSkill struct {
@@ -2217,6 +2219,10 @@ type User struct {
 	StarPromptLastShownAt pgtype.Timestamptz `json:"star_prompt_last_shown_at"`
 	StarPromptStarredAt   pgtype.Timestamptz `json:"star_prompt_starred_at"`
 	DeletedAt             pgtype.Timestamptz `json:"deleted_at"`
+	Username              pgtype.Text        `json:"username"`
+	PasswordHash          pgtype.Text        `json:"password_hash"`
+	IsAdmin               bool               `json:"is_admin"`
+	ApprovalStatus        string             `json:"approval_status"`
 }
 
 type UserComposioConnection struct {

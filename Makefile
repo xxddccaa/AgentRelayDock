@@ -1,4 +1,4 @@
-.PHONY: help makehelp dev server daemon cli multica build test migrate-up migrate-down sqlc seed clean setup start stop check worktree-env setup-main start-main stop-main check-main setup-worktree start-worktree stop-worktree check-worktree remove-worktree db-up db-down db-drop db-reset selfhost selfhost-start selfhost-build selfhost-build-start selfhost-stop up down status list destroy gc env-exec web-prod api-dev web-dev collab-dev desktop-dev
+.PHONY: help makehelp dev server daemon cli multica build test migrate-up migrate-down sqlc seed clean setup start stop check worktree-env setup-main start-main stop-main check-main setup-worktree start-worktree stop-worktree check-worktree remove-worktree db-up db-down db-drop db-reset selfhost selfhost-start selfhost-build selfhost-build-start selfhost-stop up down status list destroy gc env-exec web-prod api-dev web-dev web-build web-start collab-dev desktop-dev
 
 MAIN_ENV_FILE ?= .env
 WORKTREE_ENV_FILE ?= .env.worktree
@@ -174,7 +174,7 @@ selfhost-stop: ## Stop the self-hosted Docker Compose stack
 #   make up ARGS=--ephemeral    agent-owned, expires, collected by `make gc`
 #   make down C=daemon          stop only the daemon; everything else keeps running
 
-up: ## Start this checkout's environment (C=api,collab,web,daemon,desktop; default api,collab,web)
+up: ## Start this checkout's environment with prebuilt web (C=api,collab,web,daemon,desktop; WEB_MODE=development opts into HMR)
 	@bash scripts/dev-env.sh up $(if $(C),--components $(C)) $(ARGS)
 
 down: ## Stop this environment's processes, keeping its database and profile (C=daemon,...; default all)
@@ -196,7 +196,7 @@ gc: ## Collect environments whose directory is gone or whose TTL expired
 env-exec: ## Run a command with this environment's variables (ARGS="-- pnpm dev:desktop")
 	@bash scripts/dev-env.sh exec $(ARGS)
 
-web-prod: ## Serve this environment's web port from a production build, then restore dev (ARGS="-- <command>")
+web-prod: ## Serve a temporary production build, then restore managed web (ARGS="-- <command>")
 	@bash scripts/dev-env.sh exec -- node scripts/web-prod.mjs $(ARGS)
 
 # Single-component entry points. No database preflight: `up` has already proven
@@ -209,6 +209,12 @@ api-dev: ## Run only the Go backend for the current env file
 
 web-dev: ## Run only the Next.js dev server for the current env file
 	pnpm dev:web
+
+web-build: ## Build production web assets before serving browser requests
+	NODE_ENV=production NEXT_PUBLIC_API_URL= NEXT_PUBLIC_WS_URL= REMOTE_API_URL= NEXT_TELEMETRY_DISABLED=1 pnpm --filter @multica/web build --webpack
+
+web-start: ## Serve already built web assets without development compilation
+	NODE_ENV=production NEXT_PUBLIC_API_URL= NEXT_PUBLIC_WS_URL= REMOTE_API_URL="$(or $(REMOTE_API_URL),$(NEXT_PUBLIC_API_URL),http://localhost:$(PORT))" pnpm --filter @multica/web start --port "$(FRONTEND_PORT)"
 
 collab-dev: ## Run only the live doc co-editing service (needs COLLAB_SECRET, MULTICA_API_URL = the api's COLLAB_CALLBACK_ADDR)
 	pnpm dev:collab

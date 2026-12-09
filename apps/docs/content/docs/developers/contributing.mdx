@@ -94,6 +94,8 @@ environments are collected best-effort on the next `make up` after their TTL.
 
 ### Frontend
 
+The managed web component uses a production build by default: it finishes compiling before listening, and browser visits do not trigger compilation or development hot updates. A failed build does not start a development server. Use `make up C=web WEB_MODE=development` only for explicitly requested frontend debugging; for normal use, publish source changes with `make down C=web` followed by `make up C=web`.
+
 ```bash
 pnpm install
 pnpm dev:web

@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 // Vercel uploads the repository filtered by the root .vercelignore, which
 // drops most root files and other workspaces. A docs page that embeds a file
 // with `<include>` builds locally but fails every Vercel deployment when that
-// file is filtered out, as SELF_HOSTING_AI.md was (MUL-9943). .vercelignore is
+// file is filtered out, as docs/self-hosting/SELF_HOSTING_AI.md was (MUL-9943). .vercelignore is
 // listed in the "docs" group of .github/ci-paths.json so editing it runs this.
 
 const repoRoot = path.resolve(__dirname, "../../..");
@@ -52,7 +52,7 @@ describe("Vercel upload", () => {
   const includes = includedFiles();
 
   it("finds the pages that embed repository files", () => {
-    expect(includes.map(({ target }) => target)).toContain("SELF_HOSTING_AI.md");
+    expect(includes.map(({ target }) => target)).toContain("docs/self-hosting/SELF_HOSTING_AI.md");
   });
 
   it("keeps every file a docs page embeds with <include>", () => {

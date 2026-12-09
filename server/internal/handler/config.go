@@ -28,6 +28,7 @@ type AppConfig struct {
 	// deployments do not need to rebuild the frontend image when operators
 	// toggle signup or wire Google OAuth.
 	AllowSignup    bool   `json:"allow_signup"`
+	NeedsSetup     bool   `json:"needs_setup"`
 	GoogleClientID string `json:"google_client_id,omitempty"`
 	// AllowPrivateCliCallback mirrors ALLOW_PRIVATE_CLI_CALLBACK so self-hosted
 	// deployments on a private LAN can explicitly opt in to RFC 1918 IPv4 CLI
@@ -147,6 +148,11 @@ func (h *Handler) GetConfig(w http.ResponseWriter, r *http.Request) {
 		GoogleClientID:                     os.Getenv("GOOGLE_CLIENT_ID"),
 		AllowPrivateCliCallback:            os.Getenv("ALLOW_PRIVATE_CLI_CALLBACK") == "true",
 		WorkspaceCreationDisabled:          os.Getenv("DISABLE_WORKSPACE_CREATION") == "true",
+	}
+	if h.Queries != nil {
+		if count, err := h.Queries.CountLiveAdmins(r.Context()); err == nil && count == 0 {
+			config.NeedsSetup = true
+		}
 	}
 	if h.Storage != nil {
 		config.CdnDomain = h.Storage.CdnDomain()

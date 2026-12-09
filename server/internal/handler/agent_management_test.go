@@ -1,0 +1,274 @@
+package handler
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/auth"
+	"github.com/multica-ai/multica/server/internal/middleware"
+	"github.com/multica-ai/multica/server/internal/testutil"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
+)
+
+type managementTestResponse struct {
+	Error  *managementRPCError `json:"error"`
+	Result struct {
+		Tools   []managementTool        `json:"tools"`
+		IsError bool                    `json:"isError"`
+		Content []struct{ Text string } `json:"content"`
+	} `json:"result"`
+}
+
+func TestManagementRunPermissionsAndToolCalls(t *testing.T) {
+	manager := createHandlerTestAgent(t, "Management test agent", nil)
+	worker := createHandlerTestAgent(t, "Management test worker", nil)
+	privateWorkspace := dbfx.Workspace(t, "Management foreign workspace", "management-foreign")
+	privateIssue := dbfx.Issue(t, "Management foreign issue", testutil.Cols{"workspace_id": privateWorkspace})
+	project := dbfx.Project(t, "Management test project")
+	issue := dbfx.Issue(t, "Management test task", testutil.Cols{"project_id": project})
+	squad := dbfx.Squad(t, "Management test squad", manager)
+	managerToken := managementTaskToken(t, manager, issue, testUserID)
+	workerToken := managementTaskToken(t, worker, issue, testUserID)
+	outsider := dbfx.User(t, "Management test member", "manager-member@example.test")
+	dbfx.Member(t, testWorkspaceID, outsider, "member")
+	memberToken := managementTaskToken(t, manager, issue, outsider)
+
+	router := chi.NewRouter()
+	router.Use(middleware.Auth(testHandler.Queries, nil, nil))
+	router.Use(middleware.RequireWorkspaceRole(testHandler.Queries, "owner", "admin"))
+	router.HandleFunc("/api/management/mcp", testHandler.AgentManagementMCP)
+	router.With(RequireHumanActor).Put("/api/agents/{id}/management", testHandler.SetAgentManagement)
+	request := func(token, method string, params any) *http.Request {
+		req := newRequest(http.MethodPost, "/api/management/mcp", map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+		req.Header.Set("Authorization", "Bearer "+token)
+		return req
+	}
+	setManagement := func(enabled bool) *http.Request {
+		return testutil.WithURLParams(newRequest(http.MethodPut, "/api/agents/"+manager+"/management", map[string]bool{"enabled": enabled}), "id", manager)
+	}
+	testutil.Call(t, router.ServeHTTP, request(managerToken, "tools/list", nil)).Want(http.StatusForbidden)
+	grant := setManagement(true)
+	grant.Header.Set("Authorization", "Bearer "+workerToken)
+	testutil.Call(t, router.ServeHTTP, grant).Want(http.StatusForbidden)
+	testutil.Call(t, testHandler.SetAgentManagement, setManagement(true)).Want(http.StatusOK)
+	workerRequest := request(workerToken, "tools/list", nil)
+	workerRequest.Header.Set("X-Agent-ID", manager)
+	testutil.Call(t, router.ServeHTTP, workerRequest).Want(http.StatusForbidden)
+	testutil.Call(t, router.ServeHTTP, request(memberToken, "tools/list", nil)).Want(http.StatusForbidden)
+	wrongWorkspace := request(managerToken, "tools/list", nil)
+	wrongWorkspace.Header.Set("X-Workspace-ID", privateWorkspace)
+	testutil.Call(t, router.ServeHTTP, wrongWorkspace).Want(http.StatusForbidden)
+	var listed managementTestResponse
+	testutil.Call(t, router.ServeHTTP, request(managerToken, "tools/list", nil)).Want(http.StatusOK).JSON(&listed)
+	if len(listed.Result.Tools) != 16 {
+		t.Fatalf("got %d management tools, want 16", len(listed.Result.Tools))
+	}
+
+	call := func(tool string, args map[string]string) managementTestResponse {
+		t.Helper()
+		var result managementTestResponse
+		testutil.Call(t, router.ServeHTTP, request(managerToken, "tools/call", map[string]any{"name": tool, "arguments": args})).Want(http.StatusOK).JSON(&result)
+		return result
+	}
+	success := func(tool string, args map[string]string) string {
+		t.Helper()
+		result := call(tool, args)
+		if result.Error != nil || result.Result.IsError || len(result.Result.Content) != 1 {
+			t.Fatalf("%s failed: %+v", tool, result)
+		}
+		return result.Result.Content[0].Text
+	}
+	if got := success("project_list", nil); !strings.Contains(got, project) {
+		t.Fatalf("expected project in %s", got)
+	}
+	if got := success("issue_list", map[string]string{"project_id": project}); !strings.Contains(got, issue) || strings.Contains(got, privateIssue) {
+		t.Fatalf("unexpected issue list %s", got)
+	}
+	if result := call("issue_assign", map[string]string{"issue_id": privateIssue, "assignee_type": "agent", "assignee_id": worker}); !result.Result.IsError {
+		t.Fatal("management must not assign an issue in another workspace")
+	}
+	for _, tool := range []string{"review_approve", "approval_grant", "set_agent_management"} {
+		if result := call(tool, nil); result.Error == nil {
+			t.Fatalf("management tool %s must not exist", tool)
+		}
+	}
+	if result := call("issue_create", map[string]string{"title": "Management test create", "status": "approved"}); result.Error == nil {
+		t.Fatal("issue creation must not set an approval status")
+	}
+	if result := call("agent_update", map[string]string{"agent_id": manager, "instructions": "Overwrite management agent"}); !result.Result.IsError {
+		t.Fatal("management agent configuration changes must be human-only")
+	}
+	created := success("issue_create", map[string]string{"title": "Created by management test", "project_id": project})
+	var createdIssue struct{ ID string }
+	if err := json.Unmarshal([]byte(created), &createdIssue); err != nil || createdIssue.ID == "" {
+		t.Fatalf("invalid created issue %s", created)
+	}
+	dbfx.Cleanup(t, `DELETE FROM issue WHERE id = $1`, createdIssue.ID)
+	dbfx.Cleanup(t, `DELETE FROM comment WHERE issue_id = $1`, createdIssue.ID)
+	dbfx.Cleanup(t, `DELETE FROM agent_task_queue WHERE issue_id = $1`, createdIssue.ID)
+	workerReply := success("agent_create", map[string]string{"name": "Created management worker", "runtime_id": handlerTestRuntimeID(t)})
+	var createdWorker struct{ ID string }
+	if err := json.Unmarshal([]byte(workerReply), &createdWorker); err != nil || createdWorker.ID == "" {
+		t.Fatalf("invalid created agent %s", workerReply)
+	}
+	dbfx.Cleanup(t, `DELETE FROM agent WHERE id = $1`, createdWorker.ID)
+	dbfx.Cleanup(t, `DELETE FROM squad_member WHERE squad_id = $1 AND member_id = $2`, squad, createdWorker.ID)
+	if got := success("agent_update", map[string]string{"agent_id": createdWorker.ID, "description": "Updated by management test"}); !strings.Contains(got, "Updated by management test") {
+		t.Fatalf("agent update was not stored: %s", got)
+	}
+	success("squad_bind_roles", map[string]string{"squad_id": squad, "agent_id": createdWorker.ID, "role": "implementation"})
+	success("squad_bind_roles", map[string]string{"squad_id": squad, "agent_id": createdWorker.ID, "role": "planning"})
+	success("issue_assign", map[string]string{"issue_id": createdIssue.ID, "assignee_type": "agent", "assignee_id": worker})
+	if got := success("comment_post", map[string]string{"issue_id": createdIssue.ID, "content": "Management test comment"}); !strings.Contains(got, manager) {
+		t.Fatalf("comment must be attributed to the manager: %s", got)
+	}
+	runReply := success("run_trigger", map[string]string{"issue_id": createdIssue.ID})
+	var run struct{ ID string }
+	if err := json.Unmarshal([]byte(runReply), &run); err != nil || run.ID == "" {
+		t.Fatalf("invalid run %s", runReply)
+	}
+	runArgs := map[string]string{"issue_id": createdIssue.ID, "run_id": run.ID}
+	success("run_status", runArgs)
+	success("run_cancel", runArgs)
+	if got := success("run_status", runArgs); !strings.Contains(got, `"cancelled"`) {
+		t.Fatalf("expected a cancelled run, got %s", got)
+	}
+	testutil.Call(t, testHandler.SetAgentManagement, setManagement(false)).Want(http.StatusOK)
+	testutil.Call(t, router.ServeHTTP, request(managerToken, "tools/list", nil)).Want(http.StatusForbidden)
+}
+
+func TestManagementRuntimeModelPricing(t *testing.T) {
+	manager := createHandlerTestAgent(t, "Pricing management agent", nil)
+	worker := createHandlerTestAgent(t, "Pricing worker", nil)
+	issue := dbfx.Issue(t, "Pricing management issue")
+	runtime := dbfx.Runtime(t, "Pricing runtime")
+	otherRuntime := dbfx.Runtime(t, "Other pricing runtime")
+	foreignWorkspace := dbfx.Workspace(t, "Foreign pricing workspace", "foreign-pricing")
+	foreignRuntime := dbfx.Runtime(t, "Foreign pricing runtime", testutil.Cols{"workspace_id": foreignWorkspace})
+	privateOwner := dbfx.User(t, "Pricing private owner", "pricing-private-owner@example.test")
+	privateRuntime := dbfx.Runtime(t, "Private pricing runtime", testutil.Cols{"owner_id": privateOwner})
+	managerToken := managementTaskToken(t, manager, issue, testUserID)
+	workerToken := managementTaskToken(t, worker, issue, testUserID)
+	grant := testutil.WithURLParams(newRequest(http.MethodPut, "/api/agents/"+manager+"/management", map[string]bool{"enabled": true}), "id", manager)
+	testutil.Call(t, testHandler.SetAgentManagement, grant).Want(http.StatusOK)
+
+	router := chi.NewRouter()
+	router.Use(middleware.Auth(testHandler.Queries, nil, nil))
+	router.Use(middleware.RequireWorkspaceRole(testHandler.Queries, "owner", "admin"))
+	router.Post("/api/management/mcp", testHandler.AgentManagementMCP)
+	request := func(token, tool string, args any) *http.Request {
+		request := newRequest(http.MethodPost, "/api/management/mcp", map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": tool, "arguments": args},
+		})
+		request.Header.Set("Authorization", "Bearer "+token)
+		return request
+	}
+	call := func(tool string, args any) managementTestResponse {
+		t.Helper()
+		var result managementTestResponse
+		testutil.Call(t, router.ServeHTTP, request(managerToken, tool, args)).Want(http.StatusOK).JSON(&result)
+		return result
+	}
+	success := func(tool string, args any) string {
+		t.Helper()
+		result := call(tool, args)
+		if result.Error != nil || result.Result.IsError || len(result.Result.Content) != 1 {
+			t.Fatalf("%s failed: %+v", tool, result)
+		}
+		return result.Result.Content[0].Text
+	}
+	const setTool = "runtime_model_pricing_set"
+	const listTool = "runtime_model_pricing_list"
+	const removeTool = "runtime_model_pricing_remove"
+	const model = "deepseek-v4.1-flash"
+	pricing := runtimeModelPricing{Input: 0.5, Output: 2, CacheRead: 0, CacheWrite: 0.5, SourceURL: "https://example.com/pricing"}
+	args := map[string]any{"runtime_id": runtime, "model": model, "input": pricing.Input, "output": pricing.Output, "cache_read": pricing.CacheRead, "cache_write": pricing.CacheWrite, "source_url": pricing.SourceURL}
+	testutil.Call(t, router.ServeHTTP, request(workerToken, setTool, args)).Want(http.StatusForbidden)
+	if got := success("runtime_list", nil); !strings.Contains(got, runtime) || strings.Contains(got, foreignRuntime) {
+		t.Fatalf("expected workspace runtime in list, got %s", got)
+	}
+	for _, inaccessible := range []string{foreignRuntime, privateRuntime} {
+		args["runtime_id"] = inaccessible
+		if result := call(setTool, args); !result.Result.IsError {
+			t.Fatalf("accepted write to inaccessible runtime %s", inaccessible)
+		}
+	}
+	args["runtime_id"] = runtime
+	for _, invalid := range []any{nil, "0.5", -1} {
+		args["input"] = invalid
+		if result := call(setTool, args); result.Error == nil {
+			t.Fatalf("accepted invalid input rate %v", invalid)
+		}
+	}
+	delete(args, "input")
+	if result := call(setTool, args); result.Error == nil {
+		t.Fatal("accepted a missing rate")
+	}
+	args["input"] = pricing.Input
+	args["source_url"] = "file:///pricing"
+	if result := call(setTool, args); !result.Result.IsError {
+		t.Fatal("accepted a non-web source")
+	}
+	args["source_url"] = pricing.SourceURL
+	success(setTool, args)
+	var stored map[string]runtimeModelPricing
+	if err := json.Unmarshal([]byte(success(listTool, map[string]string{"runtime_id": runtime})), &stored); err != nil || stored[model] != pricing {
+		t.Fatalf("expected saved rates and source, got %+v (%v)", stored, err)
+	}
+	if got := success(listTool, map[string]string{"runtime_id": otherRuntime}); strings.TrimSpace(got) != "{}" {
+		t.Fatalf("pricing changed for another runtime: %s", got)
+	}
+
+	task := dbfx.Task(t, worker, testutil.Cols{"runtime_id": runtime, "status": "completed", "issue_id": issue})
+	dbfx.Insert(t, "task_usage", testutil.Cols{"task_id": task, "provider": "codex", "model": model, "input_tokens": 1000000})
+	dbfx.InsertNoID(t, "task_usage_hourly", testutil.Cols{
+		"bucket_hour": testutil.Raw("date_trunc('hour', now())"), "workspace_id": testWorkspaceID,
+		"runtime_id": runtime, "agent_id": worker, "provider": "codex", "model": model, "input_tokens": 1000000,
+	}, "runtime_id = $1", runtime)
+	for _, endpoint := range []struct {
+		path    string
+		handler http.HandlerFunc
+	}{
+		{"/usage", testHandler.GetRuntimeUsage},
+		{"/usage/by-agent", testHandler.GetRuntimeUsageByAgent},
+		{"/usage/by-hour", testHandler.GetRuntimeUsageByHour},
+	} {
+		req := testutil.WithURLParams(newRequest(http.MethodGet, "/api/runtimes/"+runtime+endpoint.path, nil), "runtimeId", runtime)
+		var rows []struct {
+			Model   string               `json:"model"`
+			Pricing *runtimeModelPricing `json:"model_pricing"`
+		}
+		testutil.Call(t, endpoint.handler, req).Want(http.StatusOK).JSON(&rows)
+		if len(rows) != 1 || rows[0].Model != model || rows[0].Pricing == nil || *rows[0].Pricing != pricing {
+			t.Fatalf("%s did not attach the saved model price: %+v", endpoint.path, rows)
+		}
+	}
+	success(removeTool, map[string]string{"runtime_id": runtime, "model": model})
+	if got := success(listTool, map[string]string{"runtime_id": runtime}); strings.TrimSpace(got) != "{}" {
+		t.Fatalf("price was not removed: %s", got)
+	}
+}
+
+func managementTaskToken(t *testing.T, agent, issue, originator string) string {
+	t.Helper()
+	task := dbfx.Task(t, agent, testutil.Cols{
+		"runtime_id": handlerTestRuntimeID(t), "status": "running", "issue_id": issue,
+		"originator_user_id": originator, "accountable_user_id": originator,
+	})
+	token := "mat_management_test_" + task
+	_, err := testHandler.Queries.CreateTaskToken(context.Background(), db.CreateTaskTokenParams{
+		TokenHash: auth.HashToken(token), TaskID: parseUUID(task), AgentID: parseUUID(agent), UserID: parseUUID(testUserID),
+		WorkspaceID: parseUUID(testWorkspaceID), ExpiresAt: pgtype.Timestamptz{Time: time.Now().Add(time.Hour), Valid: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = testHandler.Queries.DeleteTaskTokensByTask(context.Background(), parseUUID(task)) })
+	return token
+}

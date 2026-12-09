@@ -1,8 +1,23 @@
-# Repository Instructions
+# AgentRelayDock Agent Instructions
 
-This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
+AgentRelayDock is an independent public project built on Multica. Preserve its Issue, project, and human-agent collaboration capabilities while adding persistent agent execution, reviewed development workflows, a management agent, and Android control.
 
-Multica is a task management platform where people and agents collaborate on issues. These instructions apply to all coding agents working in this repository.
+These instructions apply to all coding agents working in this repository. Multica remains the source foundation, not the delivery destination; do not maintain or push changes to the historical fork as part of this project.
+
+## Agent Forge Entry
+
+- At session start, read `.agent-forge/STATE.md` and `.agent-forge/constitution.md` when present, then only the affected specs and active change. If local state is absent, ask for it before continuing a planned milestone; do not invent progress.
+- `.agent-forge/specs/architecture.md` describes observed architecture and proposed boundaries; `.agent-forge/specs/roadmap.md` defines milestone order and acceptance gates. Proposed additions are not implemented or approved merely because they appear in a spec.
+- Read only relevant `Status: Active` decisions. Skip `.agent-forge/changes/archive/` and superseded decisions during routine reading and searches.
+- Use `aforge-5-change` for existing-code work: L0 is a narrow regression fix; L1 is a scoped increment with an active change; L2 requires `aforge-2-grill` and `aforge-3-architect` approval before implementation.
+- Preserve Agent identities and Issue working directories across follow-up Runs. Users may explicitly continue a selected conversation or start a new one; a new Run alone is not permission to replace the Agent, conversation, or checkout.
+- Roles and runtimes are independent. The initial workflow template is agy planning → Claude implementation → Codex review → revision → approval → report to the planner, but each role binds an Agent and may use any suitable runtime. Record actual handoffs and review evidence; documentation alone does not automate them.
+- Track `.agent-forge/` with the project. Keep credentials, local process state, and private deployment data out of these public specifications.
+- Keep toolchains, dependency payloads, caches, logs, databases, and credentials outside the checkout. Use `$HOME/.local/share/agentrelaydock/` for this project's local runtime; checkout-local links and lightweight tool indexes are allowed, not committed runtime payloads.
+- Work on one user-selected task at a time. Native persistent execution is the agreed first runtime direction; zellij integration remains a later evaluation, and the Android App is deferred.
+- Do not invoke other agent CLIs, spawn agents, commit, create branches, or push solely because a milestone describes them; follow the current user's authorization and applicable tool rules.
+- Deliver to the AgentRelayDock project remote. Resolve that remote before applying inherited Git instructions; historical fork and Multica remotes are reference sources only.
+- Keep the repository-specific rules below; do not replace them with a generic scaffold. `CLAUDE.md` imports this file rather than maintaining a second rule set.
 
 ## Scope and Reading Order
 
@@ -34,6 +49,7 @@ Multica is a task management platform where people and agents collaborate on iss
 Use `Makefile`, workspace `package.json` files, and `pnpm-workspace.yaml` for current commands and versions. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup and worktree operations.
 
 - Use the checkout's managed environment: `make up`, `make status`, `make down`. `make down` preserves data; `make destroy` removes the environment and its data.
+- User-facing and acceptance web endpoints must serve a completed production build. Browser visits must not trigger source compilation or development hot updates. `make up` defaults to production; use `WEB_MODE=development` only for explicitly requested frontend debugging, never as an automatic fallback after a failed build.
 - Worktrees share PostgreSQL but have isolated databases/ports. Use the environment scripts and `.env.worktree`; do not copy the main checkout's `.env` or manually create a database through an assumed PostgreSQL instance.
 - Regenerate sqlc with `make sqlc` after SQL changes.
 - Run the narrowest useful checks while iterating, then broaden when risk warrants it. Report what actually ran and any skipped checks.
@@ -79,8 +95,8 @@ Installed desktop clients may talk to newer backends. Preserve response compatib
 - Do not add foreign keys, cascading deletes, or cascading updates. Validate relationships and clean up dependents in application code, using a transaction when the operation must be atomic.
 - Every migration-created index, including indexes on new tables, uses `CREATE [UNIQUE] INDEX CONCURRENTLY`. Each concurrent index build gets its own single-statement migration file; the runner executes files outside an explicit transaction.
 - Register every concurrent index build in `server/cmd/migrate/main.go` so an interrupted build's INVALID index is dropped before retry: up-direction builds in `concurrentIndexCleanups`, down-direction rebuilds in `concurrentDownIndexCleanups` (version → index name).
-- Before pushing a migration, rebase onto the latest `origin/main`, number it as the current highest prefix plus one, and run `go test ./cmd/migrate ./internal/migrations` from `server/`.
-- A PR's green CI covers only the main it ran against; main can take the same number later without a textual conflict. Right before merging a PR that adds migrations, run `git fetch origin main` and `node scripts/check-migration-numbers.mjs --head <PR head>`. A failing check, or a failing `Migration numbers vs latest main` status on the PR, means renumber first, never merge as is.
+- Before pushing a migration, resolve the AgentRelayDock project remote, rebase onto its latest `main`, number it as the current highest prefix plus one, and run `go test ./cmd/migrate ./internal/migrations` from `server/`.
+- A PR's green CI covers only the main it ran against; main can take the same number later without a textual conflict. Right before merging a PR that adds migrations, run `git fetch <project-remote> main` and `node scripts/check-migration-numbers.mjs --base <project-remote>/main --head <PR head>`, where `<project-remote>` points to AgentRelayDock, not the historical fork. A failing check, or a failing `Migration numbers vs latest main` status on the PR, means renumber first, never merge as is.
 - Conditionally skipped migrations are still recorded in `schema_migrations`. Later DDL touching conditional objects must be idempotent (`IF EXISTS` / `IF NOT EXISTS`); document recovery if the missing object would break runtime behavior.
 
 ## Row Lock Order

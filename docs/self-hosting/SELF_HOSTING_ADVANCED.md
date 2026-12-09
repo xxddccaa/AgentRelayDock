@@ -385,7 +385,7 @@ docker compose -f docker-compose.selfhost.yml exec backend ./agent_secrets statu
 key or any value is encrypted, the backend refuses to start without the KMS
 configuration. To go back to a release older than this feature, run
 `./agent_secrets decrypt` first. Adding keys, rotation and rollback are
-described in [docs/agent-secret-encryption.md](docs/agent-secret-encryption.md).
+described in [docs/agent-secret-encryption.md](../agent-secret-encryption.md).
 
 ### WeCom frame tracing
 
@@ -825,7 +825,7 @@ HTTP requests (issues, comments, file uploads) work on LAN out of the box — th
    docker compose -f docker-compose.selfhost.yml -f docker-compose.selfhost.build.yml up -d --build
    ```
 
-   `NEXT_PUBLIC_WS_URL` is a build-time variable (see `Dockerfile.web`), so setting it only in `environment:` on the pre-built image has no effect — you must use the `selfhost.build.yml` override that rebuilds the image.
+   `NEXT_PUBLIC_WS_URL` is a build-time variable (see `docker/Dockerfile.web`), so setting it only in `environment:` on the pre-built image has no effect — you must use the `selfhost.build.yml` override that rebuilds the image.
 
 **Also required: allowlist the browser origin.** The two options above fix the WebSocket *upgrade proxying*, but a second, independent setting gates the connection: the backend validates the WebSocket `Origin` header against an allowlist that defaults to `localhost` only. When you open Multica from any other origin — a LAN IP **or a public domain behind a reverse proxy** — set `CORS_ALLOWED_ORIGINS` (or `FRONTEND_ORIGIN`) on the backend to that exact origin and restart, exactly as shown under [LAN / Non-localhost Access](#lan--non-localhost-access) above. Otherwise the upgrade is refused with `403`: the backend logs `websocket: request origin not allowed by Upgrader.CheckOrigin` and the browser console loops `disconnected, reconnecting in 3s`, while HTTP requests (and manual page refreshes) keep working because they are same-origin to the page. The single value covers both HTTP CORS and the WebSocket origin check.
 

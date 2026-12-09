@@ -16,7 +16,7 @@ services:
     image: multica-web:dev
     build:
       context: .
-      dockerfile: Dockerfile.web
+      dockerfile: docker/Dockerfile.web
       args:
         NEXT_PUBLIC_APP_VERSION: dev
 
@@ -24,4 +24,4 @@ services:
     image: multica-collab:dev
     build:
       context: .
-      dockerfile: Dockerfile.collab
+      dockerfile: docker/Dockerfile.collab

@@ -1,8 +1,7 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { Check, Download, Laptop, Server, SquareTerminal } from "@multica/ui/icons";
-import { buttonVariants } from "@multica/ui/components/ui/button";
+import { Check, Laptop, Server, SquareTerminal } from "@multica/ui/icons";
 import { cn } from "@multica/ui/lib/utils";
 import { providerDisplayName } from "@multica/core/runtimes";
 import {
@@ -60,17 +59,7 @@ export function RuntimesIntro({
         t(($) => $.page.columns.status),
       ]}
       action={action}
-      secondaryAction={
-        <a
-          href="/download"
-          target="_blank"
-          rel="noreferrer"
-          className={buttonVariants({ variant: "outline" })}
-        >
-          <Download aria-hidden="true" />
-          {t(($) => $.page.rows.download_desktop)}
-        </a>
-      }
+
     >
       <FeatureIntroCarousel label={t(($) => $.intro.title)} slides={slides} />
     </FeatureIntro>

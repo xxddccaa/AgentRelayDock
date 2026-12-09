@@ -140,6 +140,9 @@ UPDATE "user" SET
     deleted_at = now(),
     name = '',
     email = 'deleted-' || id::text || '@deleted.invalid',
+    username = NULL,
+    password_hash = NULL,
+    is_admin = FALSE,
     avatar_url = NULL,
     profile_description = '',
     onboarding_questionnaire = '{}'::jsonb,
@@ -152,4 +155,43 @@ UPDATE "user" SET
     updated_at = now()
 WHERE id = $1
   AND deleted_at IS NULL
+RETURNING *;
+
+-- name: GetUserByUsername :one
+SELECT * FROM "user"
+WHERE LOWER(username) = LOWER($1)
+  AND deleted_at IS NULL
+LIMIT 1;
+
+-- name: CountLiveUsers :one
+SELECT COUNT(*) FROM "user"
+WHERE deleted_at IS NULL;
+
+-- name: CountLiveAdmins :one
+SELECT COUNT(*) FROM "user"
+WHERE is_admin = TRUE
+  AND deleted_at IS NULL;
+
+-- name: AcquireFirstAdminLock :exec
+SELECT pg_advisory_xact_lock(781001);
+
+-- name: CreateLocalUser :one
+INSERT INTO "user" (name, email, username, password_hash, is_admin, approval_status)
+VALUES ($1, $2, $3, $4, $5, $6)
+RETURNING *;
+
+-- name: ListPendingApprovalUsers :many
+SELECT id, name, email, username, is_admin, approval_status, created_at
+FROM "user"
+WHERE deleted_at IS NULL
+  AND approval_status = 'pending'
+ORDER BY created_at ASC;
+
+-- name: UpdateUserApprovalStatus :one
+UPDATE "user" SET
+    approval_status = $2,
+    updated_at = now()
+WHERE id = $1
+  AND deleted_at IS NULL
+  AND is_admin = FALSE
 RETURNING *;

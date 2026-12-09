@@ -191,6 +191,31 @@ describe("AgentExecutionOverrides", () => {
     );
   });
 
+  it("offers xdcode catalog levels only after a model is selected", async () => {
+    const runtime = { ...ONLINE_RUNTIME, provider: "xdcode" } as RuntimeDevice;
+    const model: RuntimeModel = {
+      id: "custom-model",
+      label: "Custom model",
+      thinking: {
+        supported_levels: [{ value: "custom-level", label: "custom-level" }],
+        default_level: "custom-level",
+      },
+    };
+    mockInitiateListModels.mockResolvedValue(listResult([model]));
+    mockGetListModelsResult.mockResolvedValue(listResult([model]));
+    const { onChange } = renderOverrides({
+      runtime,
+      draft: { ...baseDraft, model: model.id },
+    });
+
+    await screen.findByText("Thinking");
+    fireEvent.click(screen.getByRole("button", { name: /thinking/i }));
+    fireEvent.click(await screen.findByText("custom-level"));
+    expect(onChange).toHaveBeenCalledWith(
+      expect.objectContaining({ model: model.id, thinkingLevel: "custom-level" }),
+    );
+  });
+
   it("hides both fields when the model advertises neither capability", async () => {
     mockInitiateListModels.mockResolvedValue(listResult([PLAIN_MODEL]));
     mockGetListModelsResult.mockResolvedValue(listResult([PLAIN_MODEL]));
@@ -221,8 +246,11 @@ describe("AgentExecutionOverrides", () => {
     expect(screen.queryByText("Thinking")).toBeNull();
   });
 
-  it("fails closed for an empty model that follows the runtime default", async () => {
-    renderOverrides({ draft: { ...baseDraft, model: "" } });
+  it.each(["codex", "xdcode"] as const)("hides thinking for %s when the model follows the runtime default", async (provider) => {
+    renderOverrides({
+      runtime: { ...ONLINE_RUNTIME, provider },
+      draft: { ...baseDraft, model: "" },
+    });
 
     await waitFor(() => expect(mockInitiateListModels).toHaveBeenCalled());
     expect(screen.queryByText("Speed")).toBeNull();

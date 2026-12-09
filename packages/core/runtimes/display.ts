@@ -52,6 +52,7 @@ const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   muse: "Muse Code",
   museapp: "Muse app",
   omp: "Oh-My-Pi",
+  xdcode: "xdcode",
   zeroclaw: "ZeroClaw",
   zcode: "ZCode",
 };
