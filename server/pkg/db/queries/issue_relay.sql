@@ -189,12 +189,17 @@ UPDATE issue SET
     revision = revision + (CASE WHEN assignee_type = 'agent' AND assignee_id = sqlc.arg('assignee_id') THEN 0 ELSE 1 END),
     updated_at = now()
 WHERE id = sqlc.arg('id') AND workspace_id = sqlc.arg('workspace_id')
+  AND assignee_type IS DISTINCT FROM 'member'
 RETURNING *;
 
 -- name: ReopenIssueRelayStage :one
--- Re-dispatches a blocked or failed run's current stage after a person chose
--- to continue, without touching its round or its recorded reason.
+-- Re-dispatches a blocked or failed run's work stage after a person chose to
+-- continue. Restores the target stage and clears the block; the round is left
+-- alone so the resumed task continues the same round.
 UPDATE issue_relay_run SET
+    stage = sqlc.arg('stage'),
+    blocked_reason = NULL,
+    paused_from_stage = NULL,
     active_task_id = CASE WHEN sqlc.arg('clear_active')::boolean THEN NULL ELSE active_task_id END,
     revision = revision + 1,
     updated_at = now()

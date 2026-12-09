@@ -109,6 +109,70 @@ func TestParseReviewOutputTextWinsOverJSON(t *testing.T) {
 	}
 }
 
+// A text verdict and a JSON item block are two halves of one review. Reading
+// only one of them let "VERDICT: APPROVE" approve a review whose blocking
+// items arrived in the fenced JSON.
+func TestParseReviewOutputMergesTextVerdictWithJSONItems(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			"approve text with A item in json",
+			"VERDICT: APPROVE\n```json\n{\"items\":[{\"category\":\"A\",\"text\":\"fix the nil check\"}]}\n```",
+			VerdictRevise,
+		},
+		{
+			"approve text with B1 item in json",
+			"VERDICT: APPROVE\n```json\n{\"items\":[{\"category\":\"B1\",\"text\":\"pick a cache\"}]}\n```",
+			VerdictRevise,
+		},
+		{
+			"approve text with B2 item in json",
+			"VERDICT: APPROVE\n```json\n{\"items\":[{\"category\":\"B2\",\"text\":\"change the contract\"}]}\n```",
+			VerdictBlocked,
+		},
+		{
+			"approve text and approve json with B2 item",
+			"VERDICT: APPROVE\n```json\n{\"verdict\":\"APPROVE\",\"items\":[{\"category\":\"B2\",\"text\":\"change the contract\"}]}\n```",
+			VerdictBlocked,
+		},
+		{
+			"json revise outranks approve text",
+			"VERDICT: APPROVE\n```json\n{\"verdict\":\"REVISE\",\"items\":[]}\n```",
+			VerdictRevise,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseReviewOutput(tc.raw)
+			if got.Verdict == VerdictApprove {
+				t.Fatalf("merged verdict = %q; blocking items in one half must not approve", got.Verdict)
+			}
+			if got.Verdict != tc.want {
+				t.Fatalf("verdict = %q, want %q", got.Verdict, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseReviewOutputMergesItemsFromTextAndJSON(t *testing.T) {
+	raw := "VERDICT: REVISE\n[A] from text\n```json\n" +
+		"{\"items\":[{\"category\":\"A\",\"text\":\"from text\",\"option_a\":\"x\"},{\"category\":\"B1\",\"text\":\"from json\"}]}" +
+		"\n```"
+	got := ParseReviewOutput(raw)
+	if len(got.Items) != 2 {
+		t.Fatalf("items = %+v, want the shared A item deduplicated and both distinct findings kept", got.Items)
+	}
+	if len(got.ItemsOf(CategoryA)) != 1 || len(got.ItemsOf(CategoryB1)) != 1 {
+		t.Fatalf("items = %+v", got.Items)
+	}
+	if got.ItemsOf(CategoryA)[0].OptionA != "x" {
+		t.Fatalf("deduplicated A item lost its option: %+v", got.ItemsOf(CategoryA)[0])
+	}
+}
+
 func TestParseReviewOutputMalformedJSONIsUnknown(t *testing.T) {
 	for _, raw := range []string{"{not json", "```json\n{\"verdict\": \n```", `{"verdict":"MAYBE"}`, `{"items":"x"}`} {
 		if got := ParseReviewOutput(raw); got.Verdict != VerdictUnknown {

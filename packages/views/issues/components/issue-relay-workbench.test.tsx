@@ -486,7 +486,7 @@ describe("8+2 relay", () => {
   });
 
   it("shows the round, fresh round-9 review, and pause/resume controls", async () => {
-    const paused: IssueRelayState = { run: relayRun({ stage: "paused", round: 9 }), decisions: [] };
+    const paused: IssueRelayState = { run: relayRun({ stage: "paused", round: 9, can_resume: true }), decisions: [] };
     vi.mocked(api.pauseIssueRelay).mockImplementation(async () => {
       vi.mocked(api.getIssueRelay).mockResolvedValue(paused);
       return paused;
@@ -504,6 +504,37 @@ describe("8+2 relay", () => {
     await waitFor(() => expect(api.pauseIssueRelay).toHaveBeenCalledWith("issue-1"));
     await userEvent.click(await screen.findByRole("button", { name: "Resume" }));
     await waitFor(() => expect(api.resumeIssueRelay).toHaveBeenCalledWith("issue-1"));
+  });
+
+  it("does not show the fresh-review pill while coding in round 9", async () => {
+    setup([], { relay: { run: relayRun({ stage: "coding", round: 9 }), decisions: [] } });
+    expect(await screen.findByTestId("relay-round-badge")).toHaveTextContent("R9/10 (8+2)");
+    expect(screen.queryByText("Round 9 clean full-diff review")).not.toBeInTheDocument();
+  });
+
+  it("resumes a blocked run with no pending B2 decision", async () => {
+    vi.mocked(api.resumeIssueRelay).mockResolvedValue({ run: relayRun({ stage: "coding" }), decisions: [] });
+    setup([], { relay: { run: relayRun({ stage: "b2_blocked", can_resume: true }), decisions: [] } });
+
+    await userEvent.click(await screen.findByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(api.resumeIssueRelay).toHaveBeenCalledWith("issue-1"));
+  });
+
+  it("resumes a failed run", async () => {
+    vi.mocked(api.resumeIssueRelay).mockResolvedValue({ run: relayRun({ stage: "coding" }), decisions: [] });
+    setup([], { relay: { run: relayRun({ stage: "failed", can_resume: true }), decisions: [] } });
+
+    await userEvent.click(await screen.findByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(api.resumeIssueRelay).toHaveBeenCalledWith("issue-1"));
+  });
+
+  it("leaves a pending B2 decision to its card instead of offering a second resume", async () => {
+    setup([], {
+      relay: { run: relayRun({ stage: "b2_blocked", can_resume: true }), decisions: [decision()] },
+    });
+
+    expect(await screen.findByTestId("relay-b2-card")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Resume" })).not.toBeInTheDocument();
   });
 
   it("submits a B2 redline decision with the picked option and note", async () => {
@@ -570,5 +601,32 @@ describe("8+2 relay", () => {
       resolution_note: "Use the new contract",
       override: true,
     }));
+  });
+
+  it("labels a B1 still waiting on the lead as pending instead of decided", async () => {
+    setup([], {
+      relay: {
+        run: relayRun({ stage: "b1_pending" }),
+        decisions: [decision({ category: "b1", status: "pending", decision_source: null, chosen_option: null })],
+      },
+    });
+
+    const log = await screen.findByTestId("relay-b1-log");
+    expect(within(log).getByText("Lead deciding")).toBeInTheDocument();
+    expect(within(log).queryByText("Decided by Lead")).not.toBeInTheDocument();
+    expect(within(log).queryByRole("button", { name: "Override" })).not.toBeInTheDocument();
+  });
+
+  it("hides the Override action in stages the decision endpoint rejects", async () => {
+    setup([], {
+      relay: {
+        run: relayRun({ stage: "reviewing" }),
+        decisions: [decision({ category: "b1", status: "resolved", decision_source: "lead_agent", chosen_option: "A" })],
+      },
+    });
+
+    const log = await screen.findByTestId("relay-b1-log");
+    expect(within(log).getByText("Decided by Lead")).toBeInTheDocument();
+    expect(within(log).queryByRole("button", { name: "Override" })).not.toBeInTheDocument();
   });
 });

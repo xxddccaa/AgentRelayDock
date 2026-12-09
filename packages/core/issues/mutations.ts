@@ -1388,6 +1388,13 @@ function useIssueRelayWrite<TVars>(
       void client.invalidateQueries({ queryKey: issueKeys.relay(issueId) });
       void client.invalidateQueries({ queryKey: issueKeys.tasks(issueId) });
     },
+    // A failed or interrupted write can still have changed server state (for
+    // example a decision committed before a later dispatch failed), so drop
+    // both caches instead of leaving a stale B2 card or task list behind.
+    onError: () => {
+      void client.invalidateQueries({ queryKey: issueKeys.relay(issueId) });
+      void client.invalidateQueries({ queryKey: issueKeys.tasks(issueId) });
+    },
   });
 }
 

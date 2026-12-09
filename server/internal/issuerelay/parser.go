@@ -95,12 +95,50 @@ func verdictRank(v string) int {
 // [B1] or [B2] marker anywhere in the output.
 func ParseReviewOutput(raw string) ReviewResult {
 	result := parseReviewText(raw)
-	if result.Verdict == VerdictUnknown && len(result.Items) == 0 {
-		if fromJSON, ok := parseReviewJSON(raw); ok {
-			result = fromJSON
-		}
+	if fromJSON, ok := parseReviewJSON(raw); ok {
+		result = mergeReviewResults(result, fromJSON)
 	}
 	return reconcileReview(result)
+}
+
+// mergeReviewResults combines the text and JSON passes. An output may state its
+// verdict as a marker and its items as a JSON block, so ignoring either half
+// could approve a review that carries a blocking item; the stricter verdict
+// wins. Exact repeated (category, text) pairs collapse into one item, while
+// distinct findings are kept.
+func mergeReviewResults(text, fromJSON ReviewResult) ReviewResult {
+	merged := ReviewResult{Verdict: text.Verdict}
+	if verdictRank(fromJSON.Verdict) > verdictRank(merged.Verdict) {
+		merged.Verdict = fromJSON.Verdict
+	}
+	seen := make(map[[2]string]int, len(text.Items)+len(fromJSON.Items))
+	add := func(items []ReviewItem) {
+		for _, it := range items {
+			key := [2]string{it.Category, it.Text}
+			if idx, ok := seen[key]; ok {
+				merged.Items[idx] = mergeReviewItem(merged.Items[idx], it)
+				continue
+			}
+			seen[key] = len(merged.Items)
+			merged.Items = append(merged.Items, it)
+		}
+	}
+	add(text.Items)
+	add(fromJSON.Items)
+	return merged
+}
+
+func mergeReviewItem(base, extra ReviewItem) ReviewItem {
+	if base.OptionA == "" {
+		base.OptionA = extra.OptionA
+	}
+	if base.OptionB == "" {
+		base.OptionB = extra.OptionB
+	}
+	if base.Recommended == "" {
+		base.Recommended = extra.Recommended
+	}
+	return base
 }
 
 func parseReviewText(raw string) ReviewResult {

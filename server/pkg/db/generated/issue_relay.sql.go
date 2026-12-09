@@ -451,26 +451,32 @@ func (q *Queries) PauseIssueRelayRun(ctx context.Context, arg PauseIssueRelayRun
 
 const reopenIssueRelayStage = `-- name: ReopenIssueRelayStage :one
 UPDATE issue_relay_run SET
-    active_task_id = CASE WHEN $1::boolean THEN NULL ELSE active_task_id END,
+    stage = $1,
+    blocked_reason = NULL,
+    paused_from_stage = NULL,
+    active_task_id = CASE WHEN $2::boolean THEN NULL ELSE active_task_id END,
     revision = revision + 1,
     updated_at = now()
-WHERE id = $2
-  AND revision = $3
-  AND stage = ANY($4::text[])
+WHERE id = $3
+  AND revision = $4
+  AND stage = ANY($5::text[])
 RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at
 `
 
 type ReopenIssueRelayStageParams struct {
+	Stage       string      `json:"stage"`
 	ClearActive bool        `json:"clear_active"`
 	ID          pgtype.UUID `json:"id"`
 	Revision    int32       `json:"revision"`
 	Stages      []string    `json:"stages"`
 }
 
-// Re-dispatches a blocked or failed run's current stage after a person chose
-// to continue, without touching its round or its recorded reason.
+// Re-dispatches a blocked or failed run's work stage after a person chose to
+// continue. Restores the target stage and clears the block; the round is left
+// alone so the resumed task continues the same round.
 func (q *Queries) ReopenIssueRelayStage(ctx context.Context, arg ReopenIssueRelayStageParams) (IssueRelayRun, error) {
 	row := q.db.QueryRow(ctx, reopenIssueRelayStage,
+		arg.Stage,
 		arg.ClearActive,
 		arg.ID,
 		arg.Revision,
@@ -699,6 +705,7 @@ UPDATE issue SET
     revision = revision + (CASE WHEN assignee_type = 'agent' AND assignee_id = $1 THEN 0 ELSE 1 END),
     updated_at = now()
 WHERE id = $2 AND workspace_id = $3
+  AND assignee_type IS DISTINCT FROM 'member'
 RETURNING id, workspace_id, title, description, status, priority, assignee_type, assignee_id, creator_type, creator_id, parent_issue_id, acceptance_criteria, context_refs, position, due_date, created_at, updated_at, number, project_id, origin_type, origin_id, first_executed_at, start_date, metadata, stage, properties, revision, last_activity_at, triage_state, duplicate_of_issue_id, requester_user_id, description_revision
 `
 

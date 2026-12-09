@@ -186,9 +186,14 @@ export function IssueRelayPanel({ issueId, run, decisions, agents, marker }: {
   const { t } = useT("issues");
   const stageLabel = useStageLabel();
   const [reconfiguring, setReconfiguring] = useState(false);
-  const fresh = run.force_fresh_session || run.round === run.max_context_rounds + 1;
+  // The server only sets this while the run is actually in the round-9 review;
+  // deriving it from the round alone would show the pill during coding too.
+  const fresh = run.force_fresh_session;
   const pendingB2 = decisions.filter((d) => d.category === "b2" && d.status === "pending");
   const b1 = decisions.filter((d) => d.category === "b1");
+  // A decision can only be resolved from stages the decision endpoint accepts;
+  // showing Override anywhere else offers a guaranteed 409.
+  const canResolveDecisions = ["coding", "b1_pending", "b2_blocked", "failed"].includes(run.stage);
 
   return (
     <section
@@ -216,7 +221,8 @@ export function IssueRelayPanel({ issueId, run, decisions, agents, marker }: {
           <RelayAgent label={t(($) => $.relay.reviewer_label)} agentId={run.reviewer_agent_id} />
           {run.lead_agent_id && <RelayAgent label={t(($) => $.relay.lead_label)} agentId={run.lead_agent_id} />}
         </div>
-        <RelayActions issueId={issueId} run={run} onReconfigure={() => setReconfiguring((v) => !v)} />
+        <RelayActions issueId={issueId} run={run} hasPendingB2={pendingB2.length > 0}
+          onReconfigure={() => setReconfiguring((v) => !v)} />
       </div>
 
       {(run.blocked_reason || run.last_summary) && (
@@ -246,7 +252,7 @@ export function IssueRelayPanel({ issueId, run, decisions, agents, marker }: {
       {pendingB2.map((decision) => (
         <B2DecisionCard key={decision.id} issueId={issueId} decision={decision} />
       ))}
-      {b1.length > 0 && <B1DecisionLog issueId={issueId} decisions={b1} />}
+      {b1.length > 0 && <B1DecisionLog issueId={issueId} decisions={b1} canOverride={canResolveDecisions} />}
     </section>
   );
 }
@@ -262,9 +268,11 @@ function RelayAgent({ label, agentId }: { label: string; agentId: string }) {
   );
 }
 
-function RelayActions({ issueId, run, onReconfigure }: {
+function RelayActions({ issueId, run, hasPendingB2, onReconfigure }: {
   issueId: string;
   run: RelayRun;
+  /** A pending B2 owns the resume action; its card renders Approve & Resume. */
+  hasPendingB2: boolean;
   onReconfigure: () => void;
 }) {
   const { t } = useT("issues");
@@ -282,7 +290,7 @@ function RelayActions({ issueId, run, onReconfigure }: {
           {t(($) => $.relay.pause_button)}
         </Button>
       )}
-      {run.stage === "paused" && (
+      {run.can_resume && !hasPendingB2 && (
         <Button type="button" size="xs" variant="outline" disabled={busy}
           onClick={() => { resume.mutateAsync().then(undefined, fail); }}>
           {resume.isPending ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : <Play />}
@@ -377,7 +385,11 @@ function B2DecisionCard({ issueId, decision }: { issueId: string; decision: Rela
   );
 }
 
-function B1DecisionLog({ issueId, decisions }: { issueId: string; decisions: RelayDecision[] }) {
+function B1DecisionLog({ issueId, decisions, canOverride }: {
+  issueId: string;
+  decisions: RelayDecision[];
+  canOverride: boolean;
+}) {
   const { t } = useT("issues");
   return (
     <div className="min-w-0 space-y-1.5 border-t pt-2" data-testid="relay-b1-log">
@@ -385,18 +397,24 @@ function B1DecisionLog({ issueId, decisions }: { issueId: string; decisions: Rel
         <ListChecks aria-hidden className="size-4" />{t(($) => $.relay.b1_title)}
       </div>
       {decisions.map((decision) => (
-        <B1DecisionRow key={decision.id} issueId={issueId} decision={decision} />
+        <B1DecisionRow key={decision.id} issueId={issueId} decision={decision} canOverride={canOverride} />
       ))}
     </div>
   );
 }
 
-function B1DecisionRow({ issueId, decision }: { issueId: string; decision: RelayDecision }) {
+function B1DecisionRow({ issueId, decision, canOverride }: {
+  issueId: string;
+  decision: RelayDecision;
+  /** Only stages the decision endpoint accepts can carry a working Override. */
+  canOverride: boolean;
+}) {
   const { t } = useT("issues");
   const resolve = useResolveIssueRelayDecision(issueId);
   const [overriding, setOverriding] = useState(false);
   const [choice, setChoice] = useState("");
   const [note, setNote] = useState("");
+  const pending = decision.status === "pending";
   const chosenNumber = decision.options.find((option) => option.id === decision.chosen_option);
   const chosenLabel = chosenNumber ? optionText(chosenNumber) : decision.chosen_option;
   const source = decision.decision_source === "human"
@@ -419,13 +437,19 @@ function B1DecisionRow({ issueId, decision }: { issueId: string; decision: Relay
     <div className="min-w-0 rounded-md border bg-background/60 px-2.5 py-2 text-caption" data-relay-b1-row>
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
         <span className="min-w-0 break-words font-medium">{decision.title}</span>
-        <span className="shrink-0 rounded-full border px-1.5 py-0.5 text-caption text-muted-foreground">{source}</span>
+        {pending ? (
+          <span data-relay-b1-pending className="shrink-0 rounded-full border border-info/40 bg-info/10 px-1.5 py-0.5 text-caption text-info">
+            {t(($) => $.relay.stages.b1_pending)}
+          </span>
+        ) : (
+          <span className="shrink-0 rounded-full border px-1.5 py-0.5 text-caption text-muted-foreground">{source}</span>
+        )}
         {decision.status === "overridden" && (
           <span className="shrink-0 rounded-full border px-1.5 py-0.5 text-caption text-muted-foreground">
             {t(($) => $.relay.overridden_badge)}
           </span>
         )}
-        {decision.status === "resolved" && (
+        {decision.status === "resolved" && canOverride && (
           <Button type="button" size="xs" variant="ghost" className="ml-auto"
             onClick={() => setOverriding((v) => !v)}>
             {t(($) => $.relay.override_button)}
@@ -443,7 +467,7 @@ function B1DecisionRow({ issueId, decision }: { issueId: string; decision: Relay
       {decision.resolution_note && (
         <p className="mt-1 break-words text-muted-foreground">{decision.resolution_note}</p>
       )}
-      {overriding && (
+      {overriding && canOverride && (
         <div className="mt-2 space-y-2 border-t pt-2" data-relay-b1-override>
           <DecisionOptionPicker decision={decision} choice={choice} onChoice={setChoice} note={note} onNote={setNote} />
           <Button type="button" size="xs" disabled={!chosen || resolve.isPending} onClick={submitOverride}>
