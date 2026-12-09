@@ -23,6 +23,8 @@
 
 1. 编码 Agent 完成后，评审 Agent 查看同一待审变更；修改仍用原 Agent 和原目录，会话按用户选择。
 2. 用户可显式选择继续指定会话或新开，不重复创建 Agent；新会话不等于新目录。
+- P1 已落地透明工作台控制（`IssueRelayWorkbench`）：展示当前 / 历史 Run 状态、`workflow_step`、脱敏后的 `session_id`（路径型 Session ID 以 `sess-<hash6>` 脱敏）、基于 Daemon `task_context_receipt` 真相表的 `session_mode`（`fresh` / `resumed`）、工作目录相对路径与分支、`Steer` 实时插话、停止运行、`Continue` 与 `Fresh session` 重跑，且对 `restricted: true` 私有项目严格省略执行敏感字段。
+
 3. 原生常驻协议优先，先做流程控制，不做完整终端界面；zellij 创建 / 绑定和监测列入后续评估，必要时再决定定制。
 4. 不按 Run 创建新 checkout / worktree；既有环境清理策略不得误删仍供后续阶段使用的代码目录。
 5. 会话或目录不可恢复时明确阻断并报告，重新创建须授权；保留已有安全检查，不为了续跑绕过隔离规则。

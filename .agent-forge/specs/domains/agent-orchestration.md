@@ -60,6 +60,16 @@ Daemon 给支持该配置的提供方挂载 `multica-management` MCP。提供方
 - 手机可查看完整评审意见，处理审批并继续推进同一 Issue。
 - 流程与回归检查覆盖真实 mutation / API 边界；默认不执行用户安装的真实 Agent CLI。
 
+## 8+2 接力与 B1/B2 门禁（P2 实现方案）
+
+- Issue 级持久状态机 `issue_relay_run` 跟踪：编码（`coding`）↔ 评审（`reviewing`，1..8 轮优先复用评审会话；第 9 轮强制 `force_fresh_session=true` 全量 Diff 清场重审；第 10 轮终审；超出 10 轮仍未过则转 `b2_blocked`）。
+- 评审结论分级：
+  - `A`（可直接修改）：自动携带修改说明回派原编码 Agent，轮次 +1（进入下一轮评审上下文）。
+  - `B1`（模块内工程取舍，如测试替身、内部命名、拆小 helper）：若已配置 `lead_agent_id`，进入 `b1_pending` 并唤醒 Lead Agent 对照 `.agent-forge` 规格代决后写回 `issue_relay_decision` 并继续编码；未配置 `lead_agent_id` 时安全退化为 `b2_blocked`。人类可在时间线一键 `Override` 覆盖任何 `B1` 决定。
+  - `B2`（人类红线：改 DDL/迁移、改公开 API/跨模块契约、跨仓/外部不可逆操作、产品需求歧义、10 轮或全量测试耗尽）：立即暂停接力（`b2_blocked`），投递 `relay_b2_blocked` Inbox 通知并广播 `issue_relay:updated`，在 Issue 工作台展示 Option A / Option B / Custom 审批卡，经人类审批后再继续派发。
+  - `APPROVE` 后门禁：先进入 `full_testing` 阶段派发编码（或验证）执行全量测试与构建检查；全量 `PASS` 才落入 `approved`；`FAIL` 且发生代码改动则返回 `8+2` 闭环重审（若已无剩余轮次则 `b2_blocked`）。
+- 防重放与并发安全：通过 `issue_relay_run.revision` CAS 更新 + 任务终态事件幂等去重（`last_processed_task_id`），同一完成事件重放不会重复派发。
+
 ## 设计前需确认
 
 角色与运行时分离、规划师按计划推进和日常管理授权范围已确认。后续研发接力的暂停、终止与返工轮次上限仍需具体设计。
