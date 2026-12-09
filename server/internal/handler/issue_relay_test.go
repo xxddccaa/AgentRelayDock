@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 
 	"github.com/multica-ai/multica/server/internal/issuerelay"
 	"github.com/multica-ai/multica/server/internal/testutil"
@@ -689,19 +690,23 @@ func TestIssueRelayStartRejectsTheSameCoderAndReviewer(t *testing.T) {
 }
 
 // A human owner stays assigned: the relay dispatches to its own coder, but
-// replacing the member would stop the blocked notice from reaching them.
+// replacing the member would stop the blocked notice from reaching them. The
+// assignee is deliberately not the member who starts the relay, so the notice
+// can only come from the preserved assignment.
 func TestIssueRelayStartPreservesAMemberAssigneeAndNotifiesThem(t *testing.T) {
 	if testHandler == nil || testPool == nil {
 		t.Skip("database not available")
 	}
 	f := newRelayFixture(t)
-	dbfx.Exec(t, `UPDATE issue SET assignee_type = 'member', assignee_id = $2 WHERE id = $1`, f.issueID, testUserID)
+	assigneeID := dbfx.User(t, "Relay Assignee", "relay-assignee-"+uuid.NewString()[:8]+"@example.test")
+	dbfx.Member(t, testWorkspaceID, assigneeID, "member")
+	dbfx.Exec(t, `UPDATE issue SET assignee_type = 'member', assignee_id = $2 WHERE id = $1`, f.issueID, assigneeID)
 
 	started := f.start(t, false, "")
-	var assigneeType, assigneeID string
-	dbfx.QueryRow(t, `SELECT assignee_type, assignee_id::text FROM issue WHERE id = $1`, f.issueID).Scan(&assigneeType, &assigneeID)
-	if assigneeType != "member" || assigneeID != testUserID {
-		t.Fatalf("assignee = %s/%s, want the member %s", assigneeType, assigneeID, testUserID)
+	var assigneeType, assignee string
+	dbfx.QueryRow(t, `SELECT assignee_type, assignee_id::text FROM issue WHERE id = $1`, f.issueID).Scan(&assigneeType, &assignee)
+	if assigneeType != "member" || assignee != assigneeID {
+		t.Fatalf("assignee = %s/%s, want the member %s", assigneeType, assignee, assigneeID)
 	}
 
 	completeRelayTask(t, *started.Run.ActiveTaskID, "implemented")
@@ -714,7 +719,7 @@ func TestIssueRelayStartPreservesAMemberAssigneeAndNotifiesThem(t *testing.T) {
 	var notified int
 	dbfx.QueryRow(t,
 		`SELECT count(*) FROM inbox_item WHERE issue_id = $1 AND type = 'relay_b2_blocked' AND recipient_id = $2`,
-		f.issueID, testUserID).Scan(&notified)
+		f.issueID, assigneeID).Scan(&notified)
 	if notified != 1 {
 		t.Fatalf("member assignee received %d relay_b2_blocked notices, want 1", notified)
 	}
@@ -797,6 +802,147 @@ func TestIssueRelayResumeOpensAFailedRun(t *testing.T) {
 	}
 	if !run.ActiveTaskID.Valid || f.liveTasks(t) != 1 {
 		t.Fatalf("resume did not dispatch exactly one live task: %+v", f.tasks(t))
+	}
+}
+
+// failRelayTask leaves the failed stage's pending decision for a person. The
+// tests below settle it out of band so resume can reopen the work stage.
+func settlePendingRelayDecisions(t *testing.T, runID any) {
+	t.Helper()
+	dbfx.Exec(t, `UPDATE issue_relay_decision SET status = 'resolved', resolved_at = now()
+		WHERE relay_run_id = $1 AND status = 'pending'`, runID)
+}
+
+func resumeRelay(t *testing.T, issueID string) *httptest.ResponseRecorder {
+	t.Helper()
+	w := httptest.NewRecorder()
+	testHandler.ResumeIssueRelay(w, relayURLParam("POST", nil, map[string]string{"id": issueID}))
+	return w
+}
+
+// A full-test failure blocks the run, but reopening it must dispatch the
+// full-test note again: dispatching a coding note would silently drop the
+// acceptance run the reviewer asked for.
+func TestIssueRelayResumeAfterFullTestFailureKeepsFullTestNote(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, false, "make check")
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID), "VERDICT: APPROVE")
+
+	fullTest := f.latestTaskFor(t, f.coderID)
+	if !strings.Contains(fullTest.HandoffNote.String, "FULL_TEST") {
+		t.Fatalf("full-test handoff = %q", fullTest.HandoffNote.String)
+	}
+	failRelayTask(t, uuidToString(fullTest.ID), "full test crashed")
+	blocked := f.run(t)
+	if blocked.Stage != issuerelay.StageB2Blocked {
+		t.Fatalf("stage = %s, want b2_blocked", blocked.Stage)
+	}
+	settlePendingRelayDecisions(t, blocked.ID)
+
+	w := resumeRelay(t, f.issueID)
+	if w.Code != http.StatusOK {
+		t.Fatalf("resume: %d %s", w.Code, w.Body.String())
+	}
+	run := f.run(t)
+	if run.Stage != issuerelay.StageFullTesting {
+		t.Fatalf("resumed stage = %s, want full_testing", run.Stage)
+	}
+	resumed := f.latestTaskFor(t, f.coderID)
+	if uuidToString(resumed.ID) == uuidToString(fullTest.ID) {
+		t.Fatal("resume must dispatch a new task, not reuse the failed one")
+	}
+	note := resumed.HandoffNote.String
+	if !strings.Contains(note, "Full test") || !strings.Contains(note, "make check") {
+		t.Fatalf("resumed full-test handoff = %q", note)
+	}
+	if strings.Contains(note, "— Coding") {
+		t.Fatalf("resumed full testing with a coding note: %q", note)
+	}
+}
+
+// A lead failure blocks the run; reopening must ask the lead the same B1
+// question, not hand the coder a coding round.
+func TestIssueRelayResumeAfterLeadFailureKeepsLeadNote(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, true, "")
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID),
+		"VERDICT: REVISE\n[B1] cache the lookup?\nOption A: in-memory map\nOption B: no cache\nRecommended: B")
+
+	leadTask := f.latestTaskFor(t, f.leadID)
+	failRelayTask(t, uuidToString(leadTask.ID), "lead agent crashed")
+	blocked := f.run(t)
+	if blocked.Stage != issuerelay.StageB2Blocked {
+		t.Fatalf("stage = %s, want b2_blocked", blocked.Stage)
+	}
+	settlePendingRelayDecisions(t, blocked.ID)
+
+	w := resumeRelay(t, f.issueID)
+	if w.Code != http.StatusOK {
+		t.Fatalf("resume: %d %s", w.Code, w.Body.String())
+	}
+	run := f.run(t)
+	if run.Stage != issuerelay.StageB1Pending {
+		t.Fatalf("resumed stage = %s, want b1_pending", run.Stage)
+	}
+	if n := f.taskCountFor(t, f.leadID); n != 2 {
+		t.Fatalf("lead tasks = %d, want the original and the resumed one", n)
+	}
+	note := f.latestTaskFor(t, f.leadID).HandoffNote.String
+	if !strings.Contains(note, "B1 decision") || !strings.Contains(note, "LEAD_DECISION") {
+		t.Fatalf("resumed lead handoff = %q", note)
+	}
+	if strings.Contains(note, "— Coding") {
+		t.Fatalf("resumed b1_pending with a coding note: %q", note)
+	}
+}
+
+// A transition can commit while binding its task fails, leaving a working
+// stage with no active task. That run must offer Resume and redispatch its own
+// stage instead of requiring Pause first.
+func TestIssueRelayResumeRedispatchesAWorkingStageWithNoTask(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, false, "make check")
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID), "VERDICT: APPROVE")
+
+	fullTest := f.latestTaskFor(t, f.coderID)
+	dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'cancelled', completed_at = now() WHERE id = $1`, fullTest.ID)
+	dbfx.Exec(t, `UPDATE issue_relay_run SET active_task_id = NULL WHERE issue_id = $1`, f.issueID)
+
+	w := httptest.NewRecorder()
+	testHandler.GetIssueRelay(w, relayURLParam("GET", nil, map[string]string{"id": f.issueID}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("get relay: %d %s", w.Code, w.Body.String())
+	}
+	var view relayCallResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &view); err != nil {
+		t.Fatalf("decode relay: %v", err)
+	}
+	if !view.Run.CanResume {
+		t.Fatalf("a working stage without a task must be resumable: %+v", view.Run)
+	}
+
+	w = resumeRelay(t, f.issueID)
+	if w.Code != http.StatusOK {
+		t.Fatalf("resume: %d %s", w.Code, w.Body.String())
+	}
+	run := f.run(t)
+	if run.Stage != issuerelay.StageFullTesting || !run.ActiveTaskID.Valid {
+		t.Fatalf("resumed run = %+v", run)
+	}
+	if note := f.latestTaskFor(t, f.coderID).HandoffNote.String; !strings.Contains(note, "Full test") {
+		t.Fatalf("resumed full-test handoff = %q", note)
 	}
 }
 

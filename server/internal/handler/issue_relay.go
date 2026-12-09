@@ -99,7 +99,7 @@ func relayRunResponse(run db.IssueRelayRun, decisions []db.IssueRelayDecision) R
 		CreatedAt:         timestampToString(run.CreatedAt),
 		UpdatedAt:         timestampToString(run.UpdatedAt),
 		ForceFreshSession: run.Stage == issuerelay.StageReviewing && issuerelay.FreshForReview(int(run.Round), int(run.MaxContextRounds)),
-		CanResume:         run.Stage == issuerelay.StagePaused || run.Stage == issuerelay.StageB2Blocked || run.Stage == issuerelay.StageFailed,
+		CanResume:         relayCanResume(run),
 		Decisions:         make([]RelayDecisionResponse, 0, len(decisions)),
 	}
 	for _, d := range decisions {
@@ -122,6 +122,27 @@ func relayRunResponse(run db.IssueRelayRun, decisions []db.IssueRelayDecision) R
 		})
 	}
 	return out
+}
+
+// relayCanResume reports whether Resume has work to do: a paused, blocked or
+// failed run, or a working stage left without a task after a dispatch failed
+// between committing the transition and binding the new task.
+func relayCanResume(run db.IssueRelayRun) bool {
+	switch run.Stage {
+	case issuerelay.StagePaused, issuerelay.StageB2Blocked, issuerelay.StageFailed:
+		return true
+	}
+	return relayStageWorking(run.Stage) && !run.ActiveTaskID.Valid
+}
+
+// relayStageWorking reports whether the stage has an agent that can be
+// dispatched to work it.
+func relayStageWorking(stage string) bool {
+	switch stage {
+	case issuerelay.StageCoding, issuerelay.StageReviewing, issuerelay.StageB1Pending, issuerelay.StageFullTesting:
+		return true
+	}
+	return false
 }
 
 // respondRelay writes the run and its decisions as {run, decisions}.
@@ -370,7 +391,25 @@ func (h *Handler) ResumeIssueRelay(w http.ResponseWriter, r *http.Request) {
 	case issuerelay.StageFailed:
 		h.reopenRelayStage(w, r, issue, run, actorUserID)
 	default:
-		writeError(w, http.StatusConflict, "the relay is not paused or blocked")
+		if !relayStageWorking(run.Stage) || run.ActiveTaskID.Valid {
+			writeError(w, http.StatusConflict, "the relay is not paused or blocked")
+			return
+		}
+		// The transition committed but binding its task did not, so no terminal
+		// callback will move the run. Dispatch the same stage again with the
+		// note it should have carried.
+		role, fresh := issuerelay.ResumeStage(run.Stage, int(run.Round), int(run.MaxContextRounds))
+		if role == issuerelay.RoleNone {
+			writeError(w, http.StatusConflict, "the relay is not paused or blocked")
+			return
+		}
+		dispatched, dispatchErr := h.dispatchRelayStage(r.Context(), issue, run, role, fresh, h.relayStageResumeNote(r.Context(), run, role), actorUserID)
+		if dispatchErr != nil && !errors.Is(dispatchErr, errRelayRunMoved) {
+			h.writeRelayDispatchError(w, r, issue, dispatched, dispatchErr)
+			return
+		}
+		h.publishRelayUpdated(r.Context(), issue, dispatched)
+		h.respondRelay(r.Context(), w, http.StatusOK, dispatched)
 	}
 }
 
@@ -395,12 +434,12 @@ func (h *Handler) resumePausedRelay(w http.ResponseWriter, r *http.Request, issu
 		if fresh {
 			// A pause that lands between rounds leaves no note; rebuild the one
 			// the stage would have carried.
-			resumed, err = h.dispatchRelayStage(r.Context(), issue, resumed, role, fresh, relayResumeNote(resumed, role), actorUserID)
+			resumed, err = h.dispatchRelayStage(r.Context(), issue, resumed, role, fresh, h.relayStageResumeNote(r.Context(), resumed, role), actorUserID)
 			if err != nil && !errors.Is(err, errRelayRunMoved) {
 				h.writeRelayDispatchError(w, r, issue, resumed, err)
 				return
 			}
-		} else if note := relayResumeNote(resumed, role); note != "" {
+		} else if note := h.relayStageResumeNote(r.Context(), resumed, role); note != "" {
 			resumed, err = h.dispatchRelayStage(r.Context(), issue, resumed, role, false, note, actorUserID)
 			if err != nil && !errors.Is(err, errRelayRunMoved) {
 				h.writeRelayDispatchError(w, r, issue, resumed, err)
@@ -436,7 +475,7 @@ func (h *Handler) reopenRelayStage(w http.ResponseWriter, r *http.Request, issue
 	role, fresh := issuerelay.ResumeStage(reopened.Stage, int(reopened.Round), int(reopened.MaxContextRounds))
 	live := reopened.ActiveTaskID.Valid && !clearActive && h.relayTaskLive(r.Context(), reopened.ActiveTaskID)
 	if role != issuerelay.RoleNone && !live {
-		dispatched, dispatchErr := h.dispatchRelayStage(r.Context(), issue, reopened, role, fresh, relayResumeNote(reopened, role), actorUserID)
+		dispatched, dispatchErr := h.dispatchRelayStage(r.Context(), issue, reopened, role, fresh, h.relayStageResumeNote(r.Context(), reopened, role), actorUserID)
 		if dispatchErr != nil && !errors.Is(dispatchErr, errRelayRunMoved) {
 			h.writeRelayDispatchError(w, r, issue, reopened, dispatchErr)
 			return
@@ -466,7 +505,7 @@ func (h *Handler) relayResumeTarget(ctx context.Context, run db.IssueRelayRun) s
 			case sameUUID(task.AgentID, run.LeadAgentID):
 				return issuerelay.StageB1Pending
 			case sameUUID(task.AgentID, run.CoderAgentID):
-				if strings.Contains(task.HandoffNote.String, "— Full test") {
+				if relayNoteMentionsFullTest(task.HandoffNote.String) {
 					return issuerelay.StageFullTesting
 				}
 				return issuerelay.StageCoding
@@ -758,18 +797,67 @@ func relayAgentForRole(run db.IssueRelayRun, role string) pgtype.UUID {
 	return run.CoderAgentID
 }
 
-// relayResumeNote rebuilds the handoff a stage carries after a pause.
-func relayResumeNote(run db.IssueRelayRun, role string) string {
+// relayStageResumeNote rebuilds the handoff a stage carries when it is
+// dispatched again. A working run already holds the note for the task it was
+// waiting on; a blocked transition clears it, so the stage is reconstructed
+// from the task that produced it. Full testing and B1 must never silently
+// resume as an ordinary coding round.
+func (h *Handler) relayStageResumeNote(ctx context.Context, run db.IssueRelayRun, role string) string {
+	if note := textToPtrValue(run.PendingHandoffNote); note != "" {
+		return note
+	}
+	lastTask, lastTaskOK := h.relayLastTask(ctx, run.LastProcessedTaskID)
+	switch run.Stage {
+	case issuerelay.StageFullTesting:
+		if lastTaskOK && sameUUID(lastTask.AgentID, run.CoderAgentID) && relayNoteMentionsFullTest(lastTask.HandoffNote.String) {
+			return lastTask.HandoffNote.String
+		}
+		return issuerelay.FullTestNote(int(run.Round), int(run.MaxTotalRounds), textToPtrValue(run.FullTestCmd))
+	case issuerelay.StageB1Pending:
+		if decision, err := h.Queries.GetLatestPendingIssueRelayDecision(ctx, run.ID); err == nil {
+			return issuerelay.LeadNote(int(run.Round), int(run.MaxTotalRounds), decision.Title, decision.ContextSummary)
+		}
+		if lastTaskOK && sameUUID(lastTask.AgentID, run.LeadAgentID) && strings.TrimSpace(lastTask.HandoffNote.String) != "" {
+			return lastTask.HandoffNote.String
+		}
+		return issuerelay.LeadNote(int(run.Round), int(run.MaxTotalRounds), "Relay resumed after a pause.", "")
+	case issuerelay.StageReviewing:
+		if lastTaskOK && sameUUID(lastTask.AgentID, run.ReviewerAgentID) && strings.TrimSpace(lastTask.HandoffNote.String) != "" {
+			return lastTask.HandoffNote.String
+		}
+		return issuerelay.ReviewNote(int(run.Round), int(run.MaxTotalRounds), int(run.MaxContextRounds), textToPtrValue(run.LastSummary))
+	case issuerelay.StageCoding:
+		if lastTaskOK && sameUUID(lastTask.AgentID, run.CoderAgentID) &&
+			!relayNoteMentionsFullTest(lastTask.HandoffNote.String) && strings.TrimSpace(lastTask.HandoffNote.String) != "" {
+			return lastTask.HandoffNote.String
+		}
+		return issuerelay.CodingNote(int(run.Round), int(run.MaxTotalRounds), textToPtrValue(run.FocusedTestCmd), "Relay resumed", "Continue from the issue's current state.")
+	}
 	switch role {
 	case issuerelay.RoleReviewer:
 		return issuerelay.ReviewNote(int(run.Round), int(run.MaxTotalRounds), int(run.MaxContextRounds), "Relay resumed after a pause.")
 	case issuerelay.RoleLead:
-		return issuerelay.LeadNote(int(run.Round), int(run.MaxTotalRounds), "Relay resumed after a pause.", textToPtrValue(run.PendingHandoffNote))
-	}
-	if note := textToPtrValue(run.PendingHandoffNote); note != "" {
-		return note
+		return issuerelay.LeadNote(int(run.Round), int(run.MaxTotalRounds), "Relay resumed after a pause.", "")
 	}
 	return issuerelay.CodingNote(int(run.Round), int(run.MaxTotalRounds), textToPtrValue(run.FocusedTestCmd), "Relay resumed", "Continue from the issue's current state.")
+}
+
+// relayLastTask loads the task a stage was dispatched from, if it still exists.
+func (h *Handler) relayLastTask(ctx context.Context, taskID pgtype.UUID) (db.AgentTaskQueue, bool) {
+	if !taskID.Valid {
+		return db.AgentTaskQueue{}, false
+	}
+	task, err := h.Queries.GetAgentTask(ctx, taskID)
+	if err != nil {
+		return db.AgentTaskQueue{}, false
+	}
+	return task, true
+}
+
+// relayNoteMentionsFullTest recognizes the full-test handoff, whose note
+// carries the FULL_TEST protocol line the reviewer-approved run must answer.
+func relayNoteMentionsFullTest(note string) bool {
+	return strings.Contains(note, "— Full test") || strings.Contains(note, "FULL_TEST")
 }
 
 // relayOptionLabel finds the chosen option's label on a decision.

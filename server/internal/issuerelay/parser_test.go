@@ -55,7 +55,8 @@ func TestParseReviewOutputItems(t *testing.T) {
 - Recommended: Option A (spec says so)
 [D] naming nit - matches existing code`
 	got := ParseReviewOutput(raw)
-	if got.Verdict != VerdictRevise || len(got.Items) != 4 {
+	// A [B2] item is a human red line, so even a REVISE verdict blocks.
+	if got.Verdict != VerdictBlocked || len(got.Items) != 4 {
 		t.Fatalf("got %+v", got)
 	}
 	b1 := got.ItemsOf(CategoryB1)[0]
@@ -170,6 +171,43 @@ func TestParseReviewOutputMergesItemsFromTextAndJSON(t *testing.T) {
 	}
 	if got.ItemsOf(CategoryA)[0].OptionA != "x" {
 		t.Fatalf("deduplicated A item lost its option: %+v", got.ItemsOf(CategoryA)[0])
+	}
+}
+
+func TestParseReviewOutputMergesEveryFencedJSONBlock(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			"approve block then B2 block",
+			"```json\n{\"verdict\":\"APPROVE\"}\n```\n\n```json\n{\"items\":[{\"category\":\"B2\",\"text\":\"contract\"}]}\n```",
+			VerdictBlocked,
+		},
+		{
+			"approve block then B1 block",
+			"```json\n{\"verdict\":\"APPROVE\"}\n```\n```json\n{\"items\":[{\"category\":\"B1\",\"text\":\"pick a cache\"}]}\n```",
+			VerdictRevise,
+		},
+		{
+			"approve block then A block",
+			"```json\n{\"verdict\":\"APPROVE\"}\n```\n```json\n{\"items\":[{\"category\":\"A\",\"text\":\"add the nil check\"}]}\n```",
+			VerdictRevise,
+		},
+		{
+			"revise text with B2 item",
+			"VERDICT: REVISE\n[B2] change the API contract",
+			VerdictBlocked,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseReviewOutput(tc.raw)
+			if got.Verdict != tc.want {
+				t.Fatalf("verdict = %q, want %q; every half of the review must be read", got.Verdict, tc.want)
+			}
+		})
 	}
 }
 

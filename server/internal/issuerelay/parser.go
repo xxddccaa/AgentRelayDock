@@ -204,6 +204,12 @@ func parseReviewJSON(raw string) (ReviewResult, bool) {
 	if trimmed := strings.TrimSpace(raw); strings.HasPrefix(trimmed, "{") {
 		candidates = append(candidates, trimmed)
 	}
+	// Every fenced block is one half of the reviewer's answer: a verdict in one
+	// block and the blocking items in another must not let the first block
+	// approve the run, so merge all valid candidates rather than returning the
+	// first one.
+	merged := ReviewResult{Verdict: VerdictUnknown}
+	found := false
 	for _, candidate := range candidates {
 		var payload reviewJSON
 		if err := json.Unmarshal([]byte(candidate), &payload); err != nil {
@@ -236,23 +242,29 @@ func parseReviewJSON(raw string) (ReviewResult, bool) {
 				Recommended: strings.ToUpper(strings.TrimSpace(it.Recommended)),
 			})
 		}
-		return result, true
+		merged = mergeReviewResults(merged, result)
+		found = true
 	}
-	return ReviewResult{}, false
+	return merged, found
 }
 
-// reconcileReview applies the fail-safe rules: blocking markers override an
-// APPROVE, and a missing verdict with blocking items still stops the run.
+// reconcileReview applies the fail-safe rules: a [B2] item is a human red line
+// and always blocks, whatever verdict the text stated; other blocking markers
+// override an APPROVE; and a missing verdict with blocking items still stops
+// the run.
 func reconcileReview(r ReviewResult) ReviewResult {
 	hasB2 := len(r.ItemsOf(CategoryB2)) > 0
-	hasBlocking := hasB2 || len(r.ItemsOf(CategoryB1)) > 0 || len(r.ItemsOf(CategoryA)) > 0
+	if hasB2 {
+		if r.Verdict == VerdictApprove {
+			r.Downgraded = true
+		}
+		r.Verdict = VerdictBlocked
+		return r
+	}
+	hasBlocking := len(r.ItemsOf(CategoryB1)) > 0 || len(r.ItemsOf(CategoryA)) > 0
 	switch {
-	case r.Verdict == VerdictApprove && hasB2:
-		r.Verdict, r.Downgraded = VerdictBlocked, true
 	case r.Verdict == VerdictApprove && hasBlocking:
 		r.Verdict, r.Downgraded = VerdictRevise, true
-	case r.Verdict == VerdictUnknown && hasB2:
-		r.Verdict = VerdictBlocked
 	case r.Verdict == VerdictUnknown && hasBlocking:
 		r.Verdict = VerdictRevise
 	}
