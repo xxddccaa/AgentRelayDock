@@ -439,7 +439,7 @@ export function RelayOverviewDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[85vh] flex-col sm:max-w-2xl">
+      <DialogContent className="flex max-h-[85%] flex-col sm:max-w-2xl">
         <DialogHeader className="shrink-0 gap-1">
           <DialogTitle>{t(($) => $.relay.overview.title)}</DialogTitle>
           <DialogDescription>{t(($) => $.relay.overview.description)}</DialogDescription>
