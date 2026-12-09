@@ -2188,6 +2188,7 @@
     "steer_placeholder": "Steer this run...",
     "steer_send": "Send",
     "steer_failed": "Could not send the message",
+    "steer_turn_ended": "The run ended before the message was delivered",
     "continue_session": "Continue session",
     "continue_session_hint": "Rerun and resume this run's session",
     "fresh_session": "Fresh session",

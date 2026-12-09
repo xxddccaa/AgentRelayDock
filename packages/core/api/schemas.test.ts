@@ -855,7 +855,7 @@ describe("AgentTaskSchema session continuity", () => {
       {
         ...base,
         session_id: "sess-abc",
-        force_fresh_session: true,
+        session_mode: "resumed",
         workflow_step: "review",
         session_rollout_missing: true,
         retired_session_id: "sess-old",
@@ -865,7 +865,7 @@ describe("AgentTaskSchema session continuity", () => {
     expect(parsed[0]).toMatchObject({
       restricted: true,
       session_id: "sess-abc",
-      force_fresh_session: true,
+      session_mode: "resumed",
       workflow_step: "review",
       session_rollout_missing: true,
       retired_session_id: "sess-old",
@@ -875,7 +875,7 @@ describe("AgentTaskSchema session continuity", () => {
   it("leaves the fields undefined for older backends", () => {
     const [parsed] = AgentTaskListSchema.parse([base]);
     expect(parsed?.session_id).toBeUndefined();
-    expect(parsed?.force_fresh_session).toBeUndefined();
+    expect(parsed?.session_mode).toBeUndefined();
     expect(parsed?.workflow_step).toBeUndefined();
     expect(parsed?.session_rollout_missing).toBeUndefined();
     expect(parsed?.retired_session_id).toBeUndefined();
@@ -886,7 +886,7 @@ describe("AgentTaskSchema session continuity", () => {
       {
         ...base,
         session_id: 7,
-        force_fresh_session: "yes",
+        session_mode: "sideways",
         workflow_step: { step: "review" },
         session_rollout_missing: "no",
         retired_session_id: false,
@@ -894,7 +894,7 @@ describe("AgentTaskSchema session continuity", () => {
     ]);
     expect(parsed).toHaveLength(1);
     expect(parsed[0]?.session_id).toBeUndefined();
-    expect(parsed[0]?.force_fresh_session).toBeUndefined();
+    expect(parsed[0]?.session_mode).toBeUndefined();
     expect(parsed[0]?.workflow_step).toBeUndefined();
     expect(parsed[0]?.session_rollout_missing).toBeUndefined();
     expect(parsed[0]?.retired_session_id).toBeUndefined();

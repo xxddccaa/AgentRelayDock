@@ -3,6 +3,8 @@ package handler
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -509,13 +511,14 @@ type AgentTaskResponse struct {
 	// RelativeDurableWorkDir is the privacy-safe display form. The absolute
 	// value is retained for explicit clipboard actions only.
 	RelativeDurableWorkDir string `json:"relative_durable_work_dir,omitempty"`
-	// SessionID is the provider session this run executed in. It is an opaque
-	// provider handle, not a filesystem path, so the UI can show and copy it to
-	// let a person compare continuity across runs.
+	// SessionID is a display-safe handle for the provider session this run
+	// executed in. Providers that key sessions by file path (Pi) are replaced by
+	// a stable hash token, see sanitizeSessionDisplayID.
 	SessionID string `json:"session_id,omitempty"`
-	// ForceFreshSession marks a run the user explicitly started without resuming
-	// the prior provider session.
-	ForceFreshSession bool `json:"force_fresh_session,omitempty"`
+	// SessionMode is "fresh" or "resumed" when the continuity choice is known
+	// and absent otherwise. The stored force_fresh_session column is not it:
+	// every manual rerun pins that column true, resumed ones included.
+	SessionMode string `json:"session_mode,omitempty"`
 	// WorkflowStep is the review-workflow step this run belongs to, when any.
 	WorkflowStep string `json:"workflow_step,omitempty"`
 	// SessionRolloutMissing and RetiredSessionID report a prior session that
@@ -920,6 +923,38 @@ func effectiveTaskSquadID(t db.AgentTaskQueue) pgtype.UUID {
 	return t.SquadID
 }
 
+// sanitizeSessionDisplayID keeps opaque provider session ids but never lets a
+// filesystem path (Pi/OMP key sessions by an absolute JSONL path) reach a
+// client, replacing it with a stable token so runs stay comparable.
+func sanitizeSessionDisplayID(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	windowsDrive := len(raw) >= 2 && raw[1] == ':' &&
+		((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z'))
+	if !strings.ContainsAny(raw, `/\`) && !windowsDrive {
+		return raw
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return "sess-" + hex.EncodeToString(sum[:6])
+}
+
+// taskSessionMode reports the continuity the run was started with, or "" when
+// it cannot be told (cold start or a task predating the signal).
+func taskSessionMode(t db.AgentTaskQueue) string {
+	switch {
+	case t.RerunOfTaskID.Valid:
+		if service.IsFreshRerun(t) {
+			return "fresh"
+		}
+		return "resumed"
+	case t.SessionRolloutMissing || t.ForceFreshSession:
+		return "fresh"
+	default:
+		return ""
+	}
+}
+
 func taskToResponse(t db.AgentTaskQueue, workspaceID string) AgentTaskResponse {
 	var cancellation struct {
 		TaskID string `json:"comment_change_cancelled_task_id"`
@@ -955,11 +990,11 @@ func taskToResponse(t db.AgentTaskQueue, workspaceID string) AgentTaskResponse {
 		handoffNote = t.HandoffNote.String
 	}
 	return AgentTaskResponse{
-		SessionID:             t.SessionID.String,
-		ForceFreshSession:     t.ForceFreshSession,
+		SessionID:             sanitizeSessionDisplayID(t.SessionID.String),
+		SessionMode:           taskSessionMode(t),
 		WorkflowStep:          t.WorkflowStep.String,
 		SessionRolloutMissing: t.SessionRolloutMissing,
-		RetiredSessionID:      t.RetiredSessionID.String,
+		RetiredSessionID:      sanitizeSessionDisplayID(t.RetiredSessionID.String),
 		// Task-scoped provenance must not transfer through copied retry context.
 		CancelledByCommentChange: t.Status == "cancelled" && cancellation.TaskID != "" && cancellation.TaskID == uuidToString(t.ID),
 		CancelledBy:              taskCancellationActorToResponse(t),

@@ -2094,6 +2094,7 @@
     "steer_placeholder": "이 실행에 지시 추가...",
     "steer_send": "보내기",
     "steer_failed": "메시지를 보내지 못했습니다",
+    "steer_turn_ended": "실행이 끝나 메시지가 전달되지 않았습니다",
     "continue_session": "세션 이어서 실행",
     "continue_session_hint": "이 실행의 세션을 재개하여 다시 실행",
     "fresh_session": "새 세션으로 실행",

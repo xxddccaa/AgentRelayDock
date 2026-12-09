@@ -1921,6 +1921,38 @@ describe("ApiClient", () => {
     });
   });
 
+  describe("createTaskSupplement", () => {
+    const comment = {
+      id: "comment-1", issue_id: "issue-1", author_type: "member", author_id: "user-1",
+      content: "use the v2 API", type: "comment", parent_id: null,
+      created_at: "2026-12-09T00:00:00Z", updated_at: "2026-12-09T00:00:00Z",
+    };
+
+    it("posts the message and the client request id to the exact run", async () => {
+      const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(comment), {
+        status: 201, headers: { "Content-Type": "application/json" },
+      }));
+      vi.stubGlobal("fetch", fetchMock);
+
+      const result = await new ApiClient("https://api.example.test")
+        .createTaskSupplement("issue-1", "task-1", "use the v2 API", "req-1");
+
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(url).toBe("https://api.example.test/api/issues/issue-1/tasks/task-1/supplements");
+      expect(init.method).toBe("POST");
+      expect(JSON.parse(String(init.body))).toEqual({ content: "use the v2 API", client_request_id: "req-1" });
+      expect(result.id).toBe("comment-1");
+    });
+
+    it("rejects a malformed supplement response", async () => {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({ nope: true }), {
+        status: 201, headers: { "Content-Type": "application/json" },
+      })));
+      await expect(new ApiClient("https://api.example.test").createTaskSupplement("issue-1", "task-1", "x", "req-1"))
+        .rejects.toThrow("Invalid task supplement response");
+    });
+  });
+
   describe("rerunTask", () => {
     const rerunResponse = {
       id: "task-2",
@@ -1935,7 +1967,7 @@ describe("ApiClient", () => {
       result: null,
       error: null,
       created_at: "2026-06-12T06:39:00Z",
-      force_fresh_session: true,
+      session_mode: "fresh",
     };
 
     function stubRerun(body: unknown) {

@@ -2188,6 +2188,7 @@
     "steer_placeholder": "Orientar esta execução...",
     "steer_send": "Enviar",
     "steer_failed": "Não foi possível enviar a mensagem",
+    "steer_turn_ended": "A execução terminou antes de a mensagem ser entregue",
     "continue_session": "Continuar sessão",
     "continue_session_hint": "Executar de novo retomando a sessão desta execução",
     "fresh_session": "Sessão nova",

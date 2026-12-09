@@ -2554,7 +2554,7 @@ export const AgentTaskSchema = z.object({
   branch_name: z.string().optional().catch(undefined),
   restricted: z.boolean().optional().catch(undefined),
   session_id: z.string().optional().catch(undefined),
-  force_fresh_session: z.boolean().optional().catch(undefined),
+  session_mode: z.enum(["fresh", "resumed"]).optional().catch(undefined),
   workflow_step: z.string().optional().catch(undefined),
   session_rollout_missing: z.boolean().optional().catch(undefined),
   retired_session_id: z.string().optional().catch(undefined),

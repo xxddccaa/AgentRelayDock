@@ -473,10 +473,10 @@ export interface AgentTask {
   branch_name?: string;
   /** Set when the run belongs to a private project the caller cannot see; only identity, status and timing remain. */
   restricted?: boolean;
-  /** Provider session this run executed in; an opaque handle, safe to display. */
+  /** Display-safe handle of the provider session this run executed in; never a filesystem path. */
   session_id?: string;
-  /** True when the user explicitly started this run without resuming the prior session. */
-  force_fresh_session?: boolean;
+  /** How the run's session was started; absent when the backend cannot tell. */
+  session_mode?: "fresh" | "resumed";
   /** Review-workflow step this run belongs to, when any. */
   workflow_step?: string;
   /** The prior session could not be resumed because its rollout was missing. */

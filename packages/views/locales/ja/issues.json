@@ -2094,6 +2094,7 @@
     "steer_placeholder": "この実行に指示を追加...",
     "steer_send": "送信",
     "steer_failed": "メッセージを送信できませんでした",
+    "steer_turn_ended": "実行が終了したため、メッセージは届きませんでした",
     "continue_session": "セッションを継続",
     "continue_session_hint": "この実行のセッションを再開して再実行",
     "fresh_session": "新規セッション",

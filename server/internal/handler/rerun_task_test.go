@@ -40,9 +40,19 @@ func TestRerunTaskByUserContinuity(t *testing.T) {
 			})
 			req := withURLParam(newRequest(http.MethodPost, "/api/tasks/"+sourceID+"/rerun", map[string]any{"fresh": fresh}), "taskId", sourceID)
 			var result struct {
-				ID string `json:"id"`
+				ID          string `json:"id"`
+				SessionMode string `json:"session_mode"`
 			}
 			testutil.Call(t, testHandler.RerunTaskByUser, withChatTestWorkspaceCtx(t, req)).Want(http.StatusAccepted).JSON(&result)
+			// force_fresh_session is pinned true for every manual rerun, so the
+			// response must report the mode from the fresh_rerun context flag.
+			wantMode := "resumed"
+			if fresh {
+				wantMode = "fresh"
+			}
+			if result.SessionMode != wantMode {
+				t.Fatalf("session_mode = %q, want %q", result.SessionMode, wantMode)
+			}
 			row, err := testHandler.Queries.GetAgentTask(t.Context(), parseUUID(result.ID))
 			if err != nil {
 				t.Fatal(err)

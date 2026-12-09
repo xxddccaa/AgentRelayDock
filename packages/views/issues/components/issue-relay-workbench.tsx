@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
@@ -14,9 +14,10 @@ import {
   Sparkles,
   Square,
 } from "@multica/ui/icons";
-import { dispatchReasonCode } from "@multica/core/api";
+import { dispatchReasonCode, errorCode } from "@multica/core/api";
+import { createSafeId } from "@multica/core/utils";
 import { issueTasksOptions } from "@multica/core/issues/queries";
-import { useCancelIssueRun, useCreateComment, useRerunIssueRun } from "@multica/core/issues/mutations";
+import { useCancelIssueRun, useCreateTaskSupplement, useRerunIssueRun } from "@multica/core/issues/mutations";
 import { isSteerableTask } from "@multica/core/issues/run-steering";
 import { useActorName } from "@multica/core/workspace/hooks";
 import type { AgentTask } from "@multica/core/types";
@@ -158,10 +159,12 @@ function SessionContinuity({ task }: { task: AgentTask }) {
           </IconButton>
         </span>
       )}
-      <span className="flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-caption" data-workbench-continuity>
-        <Sparkles aria-hidden className="size-3" />
-        {task.force_fresh_session ? t(($) => $.relay_workbench.session_fresh) : t(($) => $.relay_workbench.session_resumed)}
-      </span>
+      {(task.session_mode === "fresh" || task.session_mode === "resumed") && (
+        <span className="flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-caption" data-workbench-continuity>
+          <Sparkles aria-hidden className="size-3" />
+          {task.session_mode === "fresh" ? t(($) => $.relay_workbench.session_fresh) : t(($) => $.relay_workbench.session_resumed)}
+        </span>
+      )}
       {task.session_rollout_missing && (
         <Tooltip>
           <TooltipTrigger render={<span tabIndex={0}
@@ -192,9 +195,11 @@ function StopControl({ issueId, task }: { issueId: string; task: AgentTask }) {
         open={confirm}
         onOpenChange={setConfirm}
         showRunningNote={task.status !== "queued"}
-        onConfirm={() => cancel.mutate(task.id, {
-          onError: () => toast.error(t(($) => $.execution_log.cancel_failed)),
-        })}
+        onConfirm={() => {
+          // The caller can unmount before the request settles, which would drop
+          // a per-call mutate onError, so the toast hangs off the promise.
+          cancel.mutateAsync(task.id).then(undefined, () => toast.error(t(($) => $.execution_log.cancel_failed)));
+        }}
       />
     </>
   );
@@ -236,15 +241,24 @@ function RerunControls({ issueId, task }: { issueId: string; task: AgentTask }) 
 function SteerInput({ issueId, task }: { issueId: string; task: AgentTask }) {
   const { t } = useT("issues");
   const [text, setText] = useState("");
-  const createComment = useCreateComment(issueId);
-  const sending = createComment.isPending;
+  // One id per draft keeps a resend after a lost response idempotent; editing
+  // the text starts a new draft so a changed message is never swallowed.
+  const requestId = useRef<string | null>(null);
+  const supplement = useCreateTaskSupplement(issueId);
+  const sending = supplement.isPending;
   const content = text.trim();
 
   const send = () => {
     if (!content || sending) return;
-    createComment.mutateAsync({ content, type: "comment", steerTaskIds: [task.id] }).then(
-      () => setText(""),
-      () => toast.error(t(($) => $.relay_workbench.steer_failed)),
+    requestId.current ??= createSafeId();
+    supplement.mutateAsync({ taskId: task.id, content, clientRequestId: requestId.current }).then(
+      () => {
+        requestId.current = null;
+        setText("");
+      },
+      (error: unknown) => toast.error(errorCode(error) === "task_supplement_turn_ended"
+        ? t(($) => $.relay_workbench.steer_turn_ended)
+        : t(($) => $.relay_workbench.steer_failed)),
     );
   };
 
@@ -253,7 +267,7 @@ function SteerInput({ issueId, task }: { issueId: string; task: AgentTask }) {
       onSubmit={(event) => { event.preventDefault(); send(); }}>
       <Input
         value={text}
-        onChange={(event) => setText(event.target.value)}
+        onChange={(event) => { requestId.current = null; setText(event.target.value); }}
         // Enter confirms an IME candidate; it must not submit mid-composition.
         onKeyDown={(event) => { if (event.key === "Enter" && event.nativeEvent.isComposing) event.preventDefault(); }}
         aria-label={t(($) => $.relay_workbench.steer_label)}

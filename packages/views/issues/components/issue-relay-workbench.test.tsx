@@ -15,12 +15,14 @@ const { toast, dispatchReasonCodeMock } = vi.hoisted(() => ({
 }));
 
 vi.mock("sonner", () => ({ toast }));
+const errorCodeMock = vi.hoisted(() => vi.fn());
 vi.mock("@multica/core/api", () => ({
   api: {
-    listTasksByIssue: vi.fn(), cancelTask: vi.fn(), rerunTask: vi.fn(), createComment: vi.fn(),
-    listTaskMessages: vi.fn(),
+    listTasksByIssue: vi.fn(), cancelTask: vi.fn(), rerunTask: vi.fn(),
+    createTaskSupplement: vi.fn(), listTaskMessages: vi.fn(),
   },
   dispatchReasonCode: dispatchReasonCodeMock,
+  errorCode: errorCodeMock,
 }));
 vi.mock("@multica/core/hooks", () => ({ useWorkspaceId: () => "workspace" }));
 vi.mock("@multica/core/workspace/hooks", () => ({ useActorName: () => ({ getActorName: () => "Coder" }) }));
@@ -51,6 +53,7 @@ const workbench = () => screen.findByRole("region", { name: "Run workbench" });
 
 beforeEach(() => {
   dispatchReasonCodeMock.mockReturnValue(undefined);
+  errorCodeMock.mockReturnValue(undefined);
 });
 afterEach(() => {
   cleanup();
@@ -87,7 +90,7 @@ describe("IssueRelayWorkbench", () => {
     setup([task({
       status: "completed", workflow_step: "review", relative_work_dir: "ws/task-1",
       relative_durable_work_dir: "projects/app", branch_name: "agent/j/abc12345",
-      session_id: "0123456789abcdef", force_fresh_session: false,
+      session_id: "0123456789abcdef", session_mode: "resumed",
     })]);
     const bench = within(await workbench());
     expect(bench.getByText("Coder")).toBeInTheDocument();
@@ -108,12 +111,27 @@ describe("IssueRelayWorkbench", () => {
     expect(bench.innerHTML).not.toContain("/home/alice");
   });
 
-  it("marks a forced fresh session and flags a missing rollout", async () => {
-    setup([task({ force_fresh_session: true, session_rollout_missing: true, retired_session_id: "old-session" })]);
+  it("marks a fresh session and flags a missing rollout", async () => {
+    setup([task({ session_mode: "fresh", session_rollout_missing: true, retired_session_id: "old-session" })]);
     const bench = within(await workbench());
     expect(bench.getByText("Fresh")).toBeInTheDocument();
     expect(bench.getByText("Earlier session lost")).toBeInTheDocument();
     expect(bench.queryByLabelText("Copy session ID")).not.toBeInTheDocument();
+  });
+
+  it("shows a resumed run as resumed instead of trusting a pinned force-fresh column", async () => {
+    setup([task({ status: "completed", session_id: "abc123456789", session_mode: "resumed" })]);
+    const bench = within(await workbench());
+    expect(bench.getByText("Resumed")).toBeInTheDocument();
+    expect(bench.queryByText("Fresh")).not.toBeInTheDocument();
+  });
+
+  it("omits the continuity badge when the backend cannot name the mode", async () => {
+    setup([task({ session_id: "abc123456789" })]);
+    const bench = await workbench();
+    expect(within(bench).queryByText("Resumed")).not.toBeInTheDocument();
+    expect(within(bench).queryByText("Fresh")).not.toBeInTheDocument();
+    expect(bench.querySelector("[data-workbench-continuity]")).toBeNull();
   });
 
   it("copies the full session id", async () => {
@@ -174,32 +192,73 @@ describe("IssueRelayWorkbench", () => {
     await waitFor(() => expect(api.cancelTask).toHaveBeenCalledWith("issue-1", "task-1"));
   });
 
+  it("still reports a failed stop after the workbench unmounts", async () => {
+    let reject!: (error: Error) => void;
+    vi.mocked(api.cancelTask).mockReturnValue(new Promise((_, fail) => { reject = fail; }));
+    const { container } = setup([task({ status: "running" })]);
+    await userEvent.click(await screen.findByRole("button", { name: "Stop" }));
+    await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Stop run" }));
+    await waitFor(() => expect(api.cancelTask).toHaveBeenCalled());
+    cleanup();
+    expect(container.querySelector("[data-relay-workbench]")).toBeNull();
+    reject(new Error("boom"));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Failed to cancel run"));
+  });
+
   it("can stop a queued run", async () => {
     setup([task({ status: "queued" })]);
     expect(await screen.findByRole("button", { name: "Stop" })).toBeInTheDocument();
   });
 
-  it("steers a running turn from the workbench with the run id", async () => {
-    vi.mocked(api.createComment).mockResolvedValue({ id: "comment-1" } as Awaited<ReturnType<typeof api.createComment>>);
-    setup([task({ status: "running", supplement_capability: "task-supplement-v1", can_supplement: true })]);
+  it("steers the running run itself, not the issue's current assignee", async () => {
+    vi.mocked(api.createTaskSupplement).mockResolvedValue({ id: "comment-1" } as Awaited<ReturnType<typeof api.createTaskSupplement>>);
+    setup([task({ status: "running", agent_id: "mention-agent", supplement_capability: "task-supplement-v1", can_supplement: true })]);
     const input = await screen.findByRole("textbox", { name: "Message for the running agent" });
     const send = screen.getByRole("button", { name: "Send" });
     expect(send).toBeDisabled();
     await userEvent.type(input, "  use the v2 API  ");
     await userEvent.click(send);
-    await waitFor(() => expect(api.createComment).toHaveBeenCalledWith(
-      "issue-1", "use the v2 API", "comment", undefined, undefined, undefined, ["task-1"],
-    ));
+    await waitFor(() => expect(api.createTaskSupplement).toHaveBeenCalledTimes(1));
+    const [issueId, taskId, content, requestId] = vi.mocked(api.createTaskSupplement).mock.calls[0]!;
+    expect([issueId, taskId, content]).toEqual(["issue-1", "task-1", "use the v2 API"]);
+    expect(requestId).toMatch(/^[0-9a-f-]{36}$/);
     await waitFor(() => expect(input).toHaveValue(""));
   });
 
-  it("keeps the draft and reports a failed steer", async () => {
-    vi.mocked(api.createComment).mockRejectedValue(new Error("boom"));
+  it("steers a run on an unassigned issue", async () => {
+    vi.mocked(api.createTaskSupplement).mockResolvedValue({ id: "comment-1" } as Awaited<ReturnType<typeof api.createTaskSupplement>>);
+    setup([task({ status: "running", supplement_capability: "task-supplement-v1", can_supplement: true })]);
+    await userEvent.type(await screen.findByRole("textbox", { name: "Message for the running agent" }), "take the other file{enter}");
+    await waitFor(() => expect(api.createTaskSupplement).toHaveBeenCalledWith(
+      "issue-1", "task-1", "take the other file", expect.any(String),
+    ));
+  });
+
+  it("reuses one client request id when the same draft is resent", async () => {
+    vi.mocked(api.createTaskSupplement)
+      .mockRejectedValueOnce(new Error("network"))
+      .mockResolvedValueOnce({ id: "comment-1" } as Awaited<ReturnType<typeof api.createTaskSupplement>>);
     setup([task({ status: "running", supplement_capability: "task-supplement-v1", can_supplement: true })]);
     const input = await screen.findByRole("textbox", { name: "Message for the running agent" });
     await userEvent.type(input, "hold on{enter}");
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Could not send the message"));
     expect(input).toHaveValue("hold on");
+    await userEvent.type(input, "{enter}");
+    await waitFor(() => expect(api.createTaskSupplement).toHaveBeenCalledTimes(2));
+    const first = vi.mocked(api.createTaskSupplement).mock.calls[0]![3];
+    const second = vi.mocked(api.createTaskSupplement).mock.calls[1]![3];
+    expect(second).toBe(first);
+  });
+
+  it("explains that the run ended and keeps the draft", async () => {
+    const ended = new Error("conflict");
+    vi.mocked(api.createTaskSupplement).mockRejectedValue(ended);
+    errorCodeMock.mockImplementation((error: unknown) => (error === ended ? "task_supplement_turn_ended" : undefined));
+    setup([task({ status: "running", supplement_capability: "task-supplement-v1", can_supplement: true })]);
+    const input = await screen.findByRole("textbox", { name: "Message for the running agent" });
+    await userEvent.type(input, "too late{enter}");
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("The run ended before the message was delivered"));
+    expect(input).toHaveValue("too late");
   });
 
   it("hides the steer input when the run cannot take extra input", async () => {

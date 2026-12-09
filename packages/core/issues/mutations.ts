@@ -1328,6 +1328,18 @@ export function useCancelIssueRun(issueId: string) {
   });
 }
 
+export function useCreateTaskSupplement(issueId: string) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: ({ taskId, content, clientRequestId }: { taskId: string; content: string; clientRequestId: string }) =>
+      api.createTaskSupplement(issueId, taskId, content, clientRequestId),
+    onSettled: () => {
+      client.invalidateQueries({ queryKey: issueKeys.timeline(issueId) });
+      client.invalidateQueries({ queryKey: issueKeys.tasks(issueId) });
+    },
+  });
+}
+
 export function useRetryTaskSupplement(issueId: string) {
   const client = useQueryClient();
   return useMutation({
