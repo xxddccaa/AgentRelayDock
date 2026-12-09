@@ -344,6 +344,62 @@ describe("IssueRelayWorkbench", () => {
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
   });
 
+  it("resets a run's stop confirmation when the workbench switches runs", async () => {
+    vi.mocked(api.cancelTask).mockResolvedValue(task({ id: "task-b", status: "cancelled" }));
+    const first = task({ id: "task-a", status: "running" });
+    const second = task({ id: "task-b", status: "running", created_at: "2026-09-07T00:05:00Z" });
+    const { client } = setup([first]);
+    await userEvent.click(await screen.findByRole("button", { name: "Stop" }));
+    expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
+
+    vi.mocked(api.listTasksByIssue).mockResolvedValue([second]);
+    act(() => client.setQueryData(issueKeys.tasks("issue-1"), [second]));
+
+    // The confirmation belonged to the finished run, not to the next one.
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    const stop = within(await workbench()).getByRole("button", { name: "Stop" });
+    expect(stop).toBeEnabled();
+    await userEvent.click(stop);
+    await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Stop run" }));
+    await waitFor(() => expect(api.cancelTask).toHaveBeenCalledWith("issue-1", "task-b"));
+  });
+
+  it("does not carry a stopping state from one run to the next", async () => {
+    let settle!: () => void;
+    vi.mocked(api.cancelTask).mockReturnValue(new Promise((resolve) => { settle = () => resolve(task({ status: "cancelled" })); }));
+    const first = task({ id: "task-a", status: "running" });
+    const second = task({ id: "task-b", status: "running", created_at: "2026-09-07T00:05:00Z" });
+    const { client } = setup([first]);
+    await userEvent.click(await screen.findByRole("button", { name: "Stop" }));
+    await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Stop run" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Stopping..." })).toBeDisabled());
+
+    vi.mocked(api.listTasksByIssue).mockResolvedValue([second]);
+    act(() => client.setQueryData(issueKeys.tasks("issue-1"), [second]));
+
+    await waitFor(() => expect(document.querySelector("[data-relay-workbench]")).toHaveAttribute("data-relay-workbench", "task-b"));
+    expect(within(await workbench()).getByRole("button", { name: "Stop" })).toBeEnabled();
+    settle();
+  });
+
+  it("closes the first run's transcript when the workbench switches runs", async () => {
+    vi.mocked(api.listTaskMessages).mockResolvedValue([]);
+    const first = task({ id: "task-a", status: "completed" });
+    const second = task({ id: "task-b", status: "completed", created_at: "2026-09-07T00:05:00Z" });
+    const { client } = setup([first]);
+    await userEvent.click(await screen.findByRole("button", { name: "Transcript" }));
+    expect(await screen.findByRole("dialog")).toHaveTextContent("Full transcript");
+
+    vi.mocked(api.listTasksByIssue).mockResolvedValue([second]);
+    act(() => client.setQueryData(issueKeys.tasks("issue-1"), [second]));
+
+    // The dialog belonged to the run that is gone, so the next run starts
+    // without it and opens its own transcript on demand.
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await userEvent.click(within(await workbench()).getByRole("button", { name: "Transcript" }));
+    expect(await screen.findByRole("dialog")).toHaveTextContent("Full transcript");
+  });
+
   it("opens the transcript for any run", async () => {
     vi.mocked(api.listTaskMessages).mockResolvedValue([]);
     setup([task({ status: "completed" })]);

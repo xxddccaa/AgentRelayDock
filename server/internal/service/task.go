@@ -4300,7 +4300,6 @@ func (s *TaskService) FinalizeTaskClaim(
 	recordCommentReceipt bool,
 	authorize func(qtx *db.Queries, token *db.CreateTaskTokenParams) error,
 	issueSnapshot []byte,
-	claimedPriorSession bool,
 	daemonTokens ...db.CreateDaemonTokenParams,
 ) ([]pgtype.UUID, error) {
 	if len(daemonTokens) > 1 {
@@ -4339,16 +4338,6 @@ func (s *TaskService) FinalizeTaskClaim(
 			if _, err := qtx.CreateDaemonToken(ctx, daemonToken); err != nil {
 				return fmt.Errorf("create remote MCP daemon token: %w", err)
 			}
-		}
-		// Recorded even when false: an explicit "nothing was resumed" is what
-		// lets a run report a cold start instead of guessing from its lineage.
-		if err := qtx.SetTaskClaimContinuity(ctx, db.SetTaskClaimContinuityParams{
-			ClaimedPriorSession: claimedPriorSession,
-			TaskID:              task.ID,
-			RuntimeID:           task.RuntimeID,
-			DispatchedAt:        task.DispatchedAt,
-		}); err != nil {
-			return fmt.Errorf("set task claim continuity: %w", err)
 		}
 		if len(issueSnapshot) > 0 {
 			// Same CAS columns as the receipt below, so a stale handler cannot

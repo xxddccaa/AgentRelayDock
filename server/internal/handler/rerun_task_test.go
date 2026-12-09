@@ -68,8 +68,14 @@ func TestRerunTaskByUserContinuity(t *testing.T) {
 			} else if claimed.PriorSessionID != "source-session" || claimed.PriorWorkDir != "/tmp/source-workdir" {
 				t.Fatalf("default rerun lost continuity: %q / %q", claimed.PriorSessionID, claimed.PriorWorkDir)
 			}
+			// Claiming is not execution: without the daemon's receipt only an
+			// explicit fresh rerun is known.
+			if got := workbenchSessionMode(t, issueID, result.ID); got != modeBeforeReceipt(fresh) {
+				t.Fatalf("fresh=%v: session_mode after claim = %q, want %q", fresh, got, modeBeforeReceipt(fresh))
+			}
+			reportContextReceipt(t, result.ID, mockReceipt(claimed.PriorSessionID != "", false)).Want(http.StatusNoContent)
 			if got := workbenchSessionMode(t, issueID, result.ID); got != modeAfterClaim(fresh) {
-				t.Fatalf("fresh=%v: session_mode after claim = %q, want %q", fresh, got, modeAfterClaim(fresh))
+				t.Fatalf("fresh=%v: session_mode after receipt = %q, want %q", fresh, got, modeAfterClaim(fresh))
 			}
 		})
 	}
@@ -134,8 +140,17 @@ func TestRerunTaskByUserPrivateHistoricalAgent(t *testing.T) {
 	t.Cleanup(func() { testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, result.ID) })
 }
 
-// modeAfterClaim is what a rerun's session_mode must read once claim decided
-// whether a session was actually resumed.
+// modeBeforeReceipt is what a rerun's session_mode must read before the daemon
+// reported how it actually started.
+func modeBeforeReceipt(fresh bool) string {
+	if fresh {
+		return "fresh"
+	}
+	return ""
+}
+
+// modeAfterClaim is what a rerun's session_mode must read once execution
+// evidence says whether a session was actually resumed.
 func modeAfterClaim(fresh bool) string {
 	if fresh {
 		return "fresh"
@@ -198,6 +213,11 @@ func TestRerunTaskByUserSessionModeFromClaim(t *testing.T) {
 			if tc.want == "fresh" && claimed.PriorSessionID != "" {
 				t.Fatalf("precondition: expected the claim to start fresh, got %q", claimed.PriorSessionID)
 			}
+			// A claim is not execution evidence; the receipt is.
+			if got := workbenchSessionMode(t, issueID, result.ID); got != "" {
+				t.Fatalf("session_mode before the receipt = %q, want omitted", got)
+			}
+			reportContextReceipt(t, result.ID, mockReceipt(claimed.PriorSessionID != "", false)).Want(http.StatusNoContent)
 			if got := workbenchSessionMode(t, issueID, result.ID); got != tc.want {
 				t.Fatalf("session_mode = %q, want %q", got, tc.want)
 			}
@@ -230,6 +250,7 @@ func TestTaskSessionModeFreshFallbackAfterCompletion(t *testing.T) {
 	if claimed.PriorSessionID != "source-session" {
 		t.Fatalf("precondition: expected a resumed claim, got %q", claimed.PriorSessionID)
 	}
+	reportContextReceipt(t, result.ID, mockReceipt(true, false)).Want(http.StatusNoContent)
 	if got := workbenchSessionMode(t, issueID, result.ID); got != "resumed" {
 		t.Fatalf("session_mode before the fallback = %q, want resumed", got)
 	}
@@ -241,5 +262,72 @@ func TestTaskSessionModeFreshFallbackAfterCompletion(t *testing.T) {
 	}
 	if got := workbenchSessionMode(t, issueID, result.ID); got != "fresh" {
 		t.Fatalf("session_mode after the fresh fallback = %q, want fresh", got)
+	}
+}
+
+func mockReceipt(resumed, freshRetry bool) map[string]any {
+	return map[string]any{
+		"schema_version":  1,
+		"runtime":         "kiro",
+		"brief_delivery":  "stdin",
+		"resumed_session": resumed,
+		"fresh_retry":     freshRetry,
+		"mcp_servers":     []string{},
+		"sources":         []map[string]any{},
+	}
+}
+
+// TestTaskContextReceiptSessionMode covers the execution evidence that decides
+// a run's reported continuity.
+func TestTaskContextReceiptSessionMode(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	for _, tc := range []struct {
+		name    string
+		resumed bool
+		fresh   bool
+		want    string
+	}{
+		{name: "resumed the prior session", resumed: true, want: "resumed"},
+		{name: "fresh fallback without a retired session", fresh: true, want: "fresh"},
+		{name: "resume gate cleared the prior session", want: "fresh"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			issueID, taskID := contextReceiptFixture(t, "session mode", tc.name)
+			if got := workbenchSessionMode(t, issueID, taskID); got != "" {
+				t.Fatalf("session_mode before the receipt = %q, want omitted", got)
+			}
+			reportContextReceipt(t, taskID, mockReceipt(tc.resumed, tc.fresh)).Want(http.StatusNoContent)
+			if got := workbenchSessionMode(t, issueID, taskID); got != tc.want {
+				t.Fatalf("session_mode = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestTaskContextReceiptSessionModeIsWorkspaceScoped proves the batch read only
+// answers for runs in the workspace it was asked about.
+func TestTaskContextReceiptSessionModeIsWorkspaceScoped(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	issueID, taskID := contextReceiptFixture(t, "session mode workspace")
+	reportContextReceipt(t, taskID, mockReceipt(true, false)).Want(http.StatusNoContent)
+	var got []AgentTaskResponse
+	req := withURLParam(newRequest(http.MethodGet, "/api/issues/"+issueID+"/task-runs", nil), "id", issueID)
+	testutil.Call(t, testHandler.ListTasksByIssue, withChatTestWorkspaceCtx(t, req)).Want(http.StatusOK).JSON(&got)
+	found := false
+	for _, task := range got {
+		if task.ID != taskID {
+			continue
+		}
+		found = true
+		if task.SessionMode != "resumed" {
+			t.Fatalf("session_mode = %q, want resumed", task.SessionMode)
+		}
+	}
+	if !found {
+		t.Fatal("fixture run missing from its issue's runs")
 	}
 }

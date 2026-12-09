@@ -9859,39 +9859,6 @@ func (q *Queries) SetDeferredChannelIssueTaskRuntimeOverlay(ctx context.Context,
 	return result.RowsAffected(), nil
 }
 
-const setTaskClaimContinuity = `-- name: SetTaskClaimContinuity :exec
-UPDATE agent_task_queue
-SET context = COALESCE(context, '{}'::jsonb) ||
-              jsonb_build_object('claimed_prior_session', $1::boolean)
-WHERE id = $2
-  AND runtime_id = $3
-  AND status = 'dispatched'
-  AND started_at IS NULL
-  AND dispatched_at = $4
-`
-
-type SetTaskClaimContinuityParams struct {
-	ClaimedPriorSession bool               `json:"claimed_prior_session"`
-	TaskID              pgtype.UUID        `json:"task_id"`
-	RuntimeID           pgtype.UUID        `json:"runtime_id"`
-	DispatchedAt        pgtype.Timestamptz `json:"dispatched_at"`
-}
-
-// Record whether this claim actually asked the provider to resume a session,
-// so a run's continuity can be reported from what was sent rather than from
-// why it was enqueued. Same CAS as SetTaskIssueSnapshot: a stale handler must
-// not describe a newer reclaim's payload, nor one written after execution
-// started. The key is merged in, never replacing the rest of `context`.
-func (q *Queries) SetTaskClaimContinuity(ctx context.Context, arg SetTaskClaimContinuityParams) error {
-	_, err := q.db.Exec(ctx, setTaskClaimContinuity,
-		arg.ClaimedPriorSession,
-		arg.TaskID,
-		arg.RuntimeID,
-		arg.DispatchedAt,
-	)
-	return err
-}
-
 const setTaskDeliveredCommentIDs = `-- name: SetTaskDeliveredCommentIDs :one
 UPDATE agent_task_queue
 SET delivered_comment_ids = $1::uuid[]

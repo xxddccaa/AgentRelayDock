@@ -943,7 +943,7 @@ func sanitizeSessionDisplayID(raw string) string {
 // of what happened rather than from why it was enqueued. It returns "" when the
 // evidence is insufficient, and callers must omit the field then: a wrong
 // "resumed" claims context the agent never had.
-func taskSessionMode(t db.AgentTaskQueue) string {
+func taskSessionMode(t db.AgentTaskQueue, receipt *contextReceipt) string {
 	// A retired session means a resume was attempted and failed. Only a
 	// different session recorded for this run proves the fresh fallback ran.
 	retired := t.RetiredSessionID.String
@@ -953,34 +953,22 @@ func taskSessionMode(t db.AgentTaskQueue) string {
 		}
 		return ""
 	}
-	// An explicit fresh start never attempted a resume, whatever else happened.
-	if service.IsFreshRerun(t) || (t.ForceFreshSession && !t.RerunOfTaskID.Valid && !t.RetryOfTaskID.Valid) {
-		return "fresh"
-	}
-	// A missing rollout is an end-of-run archive signal, not proof of a cold
-	// start, so on its own it leaves the mode unknown.
-	if t.SessionRolloutMissing {
-		return ""
-	}
-	if claimed, known := claimedPriorSession(t.Context); known {
-		if claimed {
-			return "resumed"
+	// The daemon's receipt is authoritative once reported.
+	if receipt != nil {
+		if receipt.FreshRetry || !receipt.ResumedSession {
+			return "fresh"
 		}
+		return "resumed"
+	}
+	// Before execution there is no receipt. An explicit fresh rerun never
+	// attempts a resume, so it is known; nothing else is. An automatic retry
+	// inherits its parent's context, so its fresh_rerun flag is not evidence.
+	explicitFreshRerun := t.RerunOfTaskID.Valid && !t.RetryOfTaskID.Valid && service.IsFreshRerun(t)
+	explicitFreshStart := t.ForceFreshSession && !t.RerunOfTaskID.Valid && !t.RetryOfTaskID.Valid
+	if explicitFreshRerun || explicitFreshStart {
 		return "fresh"
 	}
 	return ""
-}
-
-// claimedPriorSession reads the claim's continuity record. ok is false for rows
-// that have not been claimed since it shipped, which includes queued runs.
-func claimedPriorSession(context []byte) (claimed, ok bool) {
-	var recorded struct {
-		ClaimedPriorSession *bool `json:"claimed_prior_session"`
-	}
-	if len(context) == 0 || json.Unmarshal(context, &recorded) != nil || recorded.ClaimedPriorSession == nil {
-		return false, false
-	}
-	return *recorded.ClaimedPriorSession, true
 }
 
 func taskToResponse(t db.AgentTaskQueue, workspaceID string) AgentTaskResponse {
@@ -1019,7 +1007,7 @@ func taskToResponse(t db.AgentTaskQueue, workspaceID string) AgentTaskResponse {
 	}
 	return AgentTaskResponse{
 		SessionID:             sanitizeSessionDisplayID(t.SessionID.String),
-		SessionMode:           taskSessionMode(t),
+		SessionMode:           taskSessionMode(t, nil),
 		WorkflowStep:          t.WorkflowStep.String,
 		SessionRolloutMissing: t.SessionRolloutMissing,
 		RetiredSessionID:      sanitizeSessionDisplayID(t.RetiredSessionID.String),
@@ -3382,6 +3370,7 @@ func (h *Handler) ListAgentTasks(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to list agent tasks")
 		return
 	}
+	h.hydrateTaskSessionModes(r.Context(), agent.WorkspaceID, tasks, resp)
 	h.hydrateTaskAttributions(r.Context(), attributionsOf(resp))
 	if includeUsage {
 		if err := h.hydrateAgentTaskUsage(r.Context(), agent.ID, taskIDs, resp); err != nil {

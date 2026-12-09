@@ -983,21 +983,6 @@ WHERE id = @task_id
   AND started_at IS NULL
   AND dispatched_at = @dispatched_at;
 
--- name: SetTaskClaimContinuity :exec
--- Record whether this claim actually asked the provider to resume a session,
--- so a run's continuity can be reported from what was sent rather than from
--- why it was enqueued. Same CAS as SetTaskIssueSnapshot: a stale handler must
--- not describe a newer reclaim's payload, nor one written after execution
--- started. The key is merged in, never replacing the rest of `context`.
-UPDATE agent_task_queue
-SET context = COALESCE(context, '{}'::jsonb) ||
-              jsonb_build_object('claimed_prior_session', sqlc.arg('claimed_prior_session')::boolean)
-WHERE id = @task_id
-  AND runtime_id = @runtime_id
-  AND status = 'dispatched'
-  AND started_at IS NULL
-  AND dispatched_at = @dispatched_at;
-
 -- name: LockTaskClaimGeneration :one
 -- Claim finalization holds this row lock while it mints the task token, so a
 -- late handler for a superseded claim generation (the task was redelivered,

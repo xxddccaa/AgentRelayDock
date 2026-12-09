@@ -49,49 +49,52 @@ func TestTaskContinuitySessionMode(t *testing.T) {
 	someRerun := pgtype.UUID{Bytes: [16]byte{1}, Valid: true}
 	someRetry := pgtype.UUID{Bytes: [16]byte{2}, Valid: true}
 	text := func(v string) pgtype.Text { return pgtype.Text{String: v, Valid: v != ""} }
+	resumed := &contextReceipt{ResumedSession: true}
+	freshFallback := &contextReceipt{FreshRetry: true}
+	freshStart := &contextReceipt{}
 	for _, tc := range []struct {
-		name string
-		task db.AgentTaskQueue
-		want string
+		name    string
+		task    db.AgentTaskQueue
+		receipt *contextReceipt
+		want    string
 	}{
-		{"cold start is unknown", db.AgentTaskQueue{}, ""},
-		{"queued resumed rerun before claim is unknown", db.AgentTaskQueue{
+		{"cold start before a receipt is unknown", db.AgentTaskQueue{}, nil, ""},
+		{"queued resumed rerun before a receipt is unknown", db.AgentTaskQueue{
 			RerunOfTaskID: someRerun, ForceFreshSession: true, Context: []byte(`{}`),
-		}, ""},
-		{"claimed resume", db.AgentTaskQueue{
-			RerunOfTaskID: someRerun, ForceFreshSession: true,
-			Context: []byte(`{"claimed_prior_session":true}`),
-		}, "resumed"},
-		{"claim found nothing resumable", db.AgentTaskQueue{
-			RerunOfTaskID: someRerun, ForceFreshSession: true,
-			Context: []byte(`{"claimed_prior_session":false}`),
-		}, "fresh"},
-		{"explicit fresh rerun before claim", db.AgentTaskQueue{
+		}, nil, ""},
+		{"explicit fresh rerun before a receipt", db.AgentTaskQueue{
 			RerunOfTaskID: someRerun, ForceFreshSession: true, Context: []byte(`{"fresh_rerun":true}`),
-		}, "fresh"},
-		{"forced fresh without lineage", db.AgentTaskQueue{ForceFreshSession: true}, "fresh"},
-		{"forced fresh retry is not evidence", db.AgentTaskQueue{ForceFreshSession: true, RetryOfTaskID: someRetry}, ""},
-		{"rollout missing alone is unknown", db.AgentTaskQueue{SessionRolloutMissing: true, Context: []byte(`{}`)}, ""},
-		{"rollout missing on an explicit fresh rerun", db.AgentTaskQueue{
-			SessionRolloutMissing: true, RerunOfTaskID: someRerun, ForceFreshSession: true,
+		}, nil, "fresh"},
+		{"forced fresh start without lineage", db.AgentTaskQueue{ForceFreshSession: true}, nil, "fresh"},
+		{"auto-retry never inherits its parent's fresh rerun", db.AgentTaskQueue{
+			RerunOfTaskID: someRerun, RetryOfTaskID: someRetry, ForceFreshSession: true,
 			Context: []byte(`{"fresh_rerun":true}`),
-		}, "fresh"},
+		}, nil, ""},
+		{"auto-retry that actually resumed", db.AgentTaskQueue{
+			RerunOfTaskID: someRerun, RetryOfTaskID: someRetry, ForceFreshSession: true, Context: []byte(`{"fresh_rerun":true}`),
+		}, resumed, "resumed"},
+		{"receipt: resumed", db.AgentTaskQueue{}, resumed, "resumed"},
+		{"receipt: fresh fallback without a retired session", db.AgentTaskQueue{}, freshFallback, "fresh"},
+		{"receipt: resume gate cleared the session", db.AgentTaskQueue{}, freshStart, "fresh"},
+		{"receipt: fresh fallback after a retired session", db.AgentTaskQueue{
+			RetiredSessionID: text("old-session"), SessionID: text("new-session"),
+		}, resumed, "fresh"},
 		{"retired without a new session is unknown", db.AgentTaskQueue{
 			RetiredSessionID: text("old-session"), SessionID: text("old-session"),
-		}, ""},
-		{"resume failed and a new session ran", db.AgentTaskQueue{
-			RerunOfTaskID: someRerun, ForceFreshSession: true, Context: []byte(`{"claimed_prior_session":true}`),
-			RetiredSessionID: text("old-session"), SessionID: text("new-session"),
-		}, "fresh"},
-		{"retired with no session recorded yet", db.AgentTaskQueue{
-			RetiredSessionID: text("old-session"), Context: []byte(`{"claimed_prior_session":true}`),
-		}, ""},
+		}, resumed, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := taskToResponse(tc.task, "ws").SessionMode; got != tc.want {
+			if got := taskSessionMode(tc.task, tc.receipt); got != tc.want {
 				t.Fatalf("session_mode = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestTaskToResponseWithoutReceiptOmitsMode(t *testing.T) {
+	resp := taskToResponse(db.AgentTaskQueue{RerunOfTaskID: pgtype.UUID{Bytes: [16]byte{1}, Valid: true}}, "ws")
+	if resp.SessionMode != "" {
+		t.Fatalf("response must not guess a mode before execution: %q", resp.SessionMode)
 	}
 }
 

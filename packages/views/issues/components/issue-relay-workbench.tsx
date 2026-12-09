@@ -84,7 +84,10 @@ function IssueWorkbench({ issueId }: { issueId: string }) {
     setDraft(text);
   };
   return (
+    // Keyed by run: the panel belongs to one run, so its stop confirmation,
+    // cancel state and open transcript must not carry over to the next one.
     <WorkbenchBody
+      key={task.id}
       issueId={issueId}
       task={task}
       steerable={steerable}
