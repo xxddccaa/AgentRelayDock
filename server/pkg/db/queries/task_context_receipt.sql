@@ -5,7 +5,9 @@ INSERT INTO task_context_receipt (task_id, workspace_id, issue_id, receipt)
 VALUES (@task_id, @workspace_id, sqlc.narg(issue_id), @receipt)
 ON CONFLICT (task_id) DO UPDATE
 SET receipt = EXCLUDED.receipt,
-    updated_at = now();
+    updated_at = now()
+WHERE NOT COALESCE((task_context_receipt.receipt->>'fresh_retry')::boolean, false)
+   OR COALESCE((EXCLUDED.receipt->>'fresh_retry')::boolean, false);
 
 -- name: GetTaskContextReceipt :one
 SELECT task_id, workspace_id, receipt, created_at, updated_at

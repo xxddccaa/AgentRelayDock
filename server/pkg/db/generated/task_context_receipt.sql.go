@@ -84,6 +84,8 @@ VALUES ($1, $2, $3, $4)
 ON CONFLICT (task_id) DO UPDATE
 SET receipt = EXCLUDED.receipt,
     updated_at = now()
+WHERE NOT COALESCE((task_context_receipt.receipt->>'fresh_retry')::boolean, false)
+   OR COALESCE((EXCLUDED.receipt->>'fresh_retry')::boolean, false)
 `
 
 type UpsertTaskContextReceiptParams struct {
