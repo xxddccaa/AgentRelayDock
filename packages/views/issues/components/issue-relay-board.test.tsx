@@ -289,6 +289,44 @@ describe("relay overview dialog", () => {
     });
   });
 
+  it("overrides a Lead B1 decision inline", async () => {
+    relayState.relays = [
+      relay({
+        stage: "coding",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        b1_decisions: [
+          decision({
+            id: "b1-1",
+            category: "b1",
+            status: "resolved",
+            decision_source: "lead_agent",
+            chosen_option: "A",
+            resolution_note: "The Lead kept the old contract.",
+            resolved_by_actor_type: "agent",
+            resolved_by_actor_id: "agent-3",
+          }),
+        ],
+      }),
+    ];
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+
+    fireEvent.click(screen.getByTestId("relay-overview-b1-override-b1-1"));
+    fireEvent.click(screen.getByTestId("relay-overview-b1-option-B"));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("relay-overview-b1-override-confirm"));
+    });
+
+    expect(resolveMutation.mutateAsync).toHaveBeenCalledWith({
+      decisionId: "b1-1",
+      input: {
+        chosen_option: "B",
+        resolution_note: "",
+        override: true,
+      },
+    });
+  });
+
   it("renders the Lead B1 audit trail", () => {
     relayState.relays = [
       relay({

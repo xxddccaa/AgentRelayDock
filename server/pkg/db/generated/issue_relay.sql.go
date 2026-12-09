@@ -404,14 +404,15 @@ func (q *Queries) ListIssueRelayDecisionsByRun(ctx context.Context, relayRunID p
 
 const listWorkspaceRelayDecisions = `-- name: ListWorkspaceRelayDecisions :many
 SELECT id, relay_run_id, workspace_id, issue_id, round, category, title, context_summary, options_json, status, decision_source, chosen_option, resolution_note, resolved_by_actor_type, resolved_by_actor_id, created_at, resolved_at FROM issue_relay_decision
-WHERE workspace_id = $1
+WHERE relay_run_id = ANY($1::uuid[])
 ORDER BY created_at DESC, id DESC
 `
 
 // Loaded in one query for the whole board so summary rows do not fan out into
-// one decision read per run.
-func (q *Queries) ListWorkspaceRelayDecisions(ctx context.Context, workspaceID pgtype.UUID) ([]IssueRelayDecision, error) {
-	rows, err := q.db.Query(ctx, listWorkspaceRelayDecisions, workspaceID)
+// one decision read per run. Scoped to the visible runs so a hidden-project
+// relay's decisions never leave the server.
+func (q *Queries) ListWorkspaceRelayDecisions(ctx context.Context, relayRunIds []pgtype.UUID) ([]IssueRelayDecision, error) {
+	rows, err := q.db.Query(ctx, listWorkspaceRelayDecisions, relayRunIds)
 	if err != nil {
 		return nil, err
 	}
@@ -450,7 +451,7 @@ func (q *Queries) ListWorkspaceRelayDecisions(ctx context.Context, workspaceID p
 
 const listWorkspaceRelayRuns = `-- name: ListWorkspaceRelayRuns :many
 SELECT r.id, r.workspace_id, r.issue_id, r.coder_agent_id, r.reviewer_agent_id, r.lead_agent_id, r.stage, r.round, r.max_context_rounds, r.max_total_rounds, r.focused_test_cmd, r.full_test_cmd, r.active_task_id, r.last_processed_task_id, r.pending_handoff_note, r.last_summary, r.blocked_reason, r.paused_from_stage, r.revision, r.created_by_user_id, r.created_at, r.updated_at, i.number AS issue_number, i.title AS issue_title,
-       i.status AS issue_status, i.project_id AS issue_project_id,
+       i.status AS issue_status,
        w.issue_prefix AS issue_prefix
 FROM issue_relay_run r
 JOIN issue i ON i.id = r.issue_id
@@ -469,12 +470,11 @@ type ListWorkspaceRelayRunsParams struct {
 }
 
 type ListWorkspaceRelayRunsRow struct {
-	IssueRelayRun  IssueRelayRun `json:"issue_relay_run"`
-	IssueNumber    int32         `json:"issue_number"`
-	IssueTitle     string        `json:"issue_title"`
-	IssueStatus    string        `json:"issue_status"`
-	IssueProjectID pgtype.UUID   `json:"issue_project_id"`
-	IssuePrefix    string        `json:"issue_prefix"`
+	IssueRelayRun IssueRelayRun `json:"issue_relay_run"`
+	IssueNumber   int32         `json:"issue_number"`
+	IssueTitle    string        `json:"issue_title"`
+	IssueStatus   string        `json:"issue_status"`
+	IssuePrefix   string        `json:"issue_prefix"`
 }
 
 // The workspace board: every relay run with the issue it works on and the
@@ -515,7 +515,6 @@ func (q *Queries) ListWorkspaceRelayRuns(ctx context.Context, arg ListWorkspaceR
 			&i.IssueNumber,
 			&i.IssueTitle,
 			&i.IssueStatus,
-			&i.IssueProjectID,
 			&i.IssuePrefix,
 		); err != nil {
 			return nil, err

@@ -335,6 +335,7 @@ export function useFilterChips(
       agentRunningFilter: s.agentRunningFilter,
       agentIdleFilter: s.agentIdleFilter,
       unreadFilter: s.unreadFilter,
+      b2BlockedFilter: s.b2BlockedFilter,
       dateFilter: s.dateFilter,
     };
     switch (dimension) {

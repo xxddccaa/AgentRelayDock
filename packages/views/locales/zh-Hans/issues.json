@@ -49,6 +49,9 @@
   "unread_filter_error": {
     "title": "无法加载未读任务"
   },
+  "relay_filter_error": {
+    "title": "无法加载协作板"
+  },
   "status_catalog_error": {
     "title": "状态列表加载失败",
     "hint": "加载状态后才能显示任务。",

@@ -142,6 +142,7 @@ export function useIssueSurfaceData({
   workingIssueIDs,
   unreadIssueIDs,
   relayBlockedIssueIDs,
+  relayFilterUnresolved,
   showSubIssues,
   loadProjects,
 }: {
@@ -192,6 +193,8 @@ export function useIssueSurfaceData({
   unreadIssueIDs: ReadonlySet<string>;
   /** Issue ids whose relay is waiting on a human B2 decision. */
   relayBlockedIssueIDs: ReadonlySet<string>;
+  /** The relay projection behind the B2 filter has no answer yet. */
+  relayFilterUnresolved: boolean;
   showSubIssues: boolean;
   loadProjects: boolean;
 }): IssueSurfaceData {
@@ -265,12 +268,17 @@ export function useIssueSurfaceData({
   // client predicates, so the relay filter (which the table query cannot
   // express) is applied to the loaded window here. Client-filtered surfaces
   // also apply it through `applyIssueFilters`; doing it twice is idempotent.
+  //
+  // While the relay projection has no answer, the filter stays off rather
+  // than matching against a placeholder-empty set: the surface is loading (or
+  // showing its retryable error), not "no relays are blocked".
+  const relayFilterActive = b2BlockedFilter && !relayFilterUnresolved;
   const relayScopedIssues = useMemo(
     () =>
-      b2BlockedFilter
+      relayFilterActive
         ? surfaceIssues.filter((issue) => relayBlockedIssueIDs.has(issue.id))
         : surfaceIssues,
-    [b2BlockedFilter, relayBlockedIssueIDs, surfaceIssues],
+    [relayBlockedIssueIDs, relayFilterActive, surfaceIssues],
   );
 
   const baseFilterState = useMemo<IssueFilterState>(
@@ -292,7 +300,7 @@ export function useIssueSurfaceData({
       workingOnly: agentRunningFilter,
       idleOnly: agentIdleFilter,
       unreadOnly: unreadFilter,
-      b2BlockedOnly: b2BlockedFilter,
+      b2BlockedOnly: relayFilterActive,
       showSubIssues,
     }),
     [
@@ -300,7 +308,7 @@ export function useIssueSurfaceData({
       assigneeFilters,
       agentRunningFilter,
       agentIdleFilter,
-      b2BlockedFilter,
+      relayFilterActive,
       unreadFilter,
       creatorFilters,
       dueDateFilters,
@@ -487,7 +495,7 @@ export function useIssueSurfaceData({
       activeIssueIds: activeIssueIDs,
       unreadFilter,
       unreadIssueIds: unreadIssueIDs,
-      b2BlockedFilter,
+      b2BlockedFilter: relayFilterActive,
       relayBlockedIssueIds: relayBlockedIssueIDs,
       creatorFilters,
       projectFilters,
@@ -508,7 +516,7 @@ export function useIssueSurfaceData({
       advancedFilter,
       assigneeFilters,
       agentRunningFilter,
-      b2BlockedFilter,
+      relayFilterActive,
       creatorFilters,
       agentIdleFilter,
       activeIssueIDs,

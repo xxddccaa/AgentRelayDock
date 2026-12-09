@@ -2174,6 +2174,9 @@
   "unread_filter_error": {
     "title": "Не удалось загрузить непрочитанные задачи"
   },
+  "relay_filter_error": {
+    "title": "Не удалось загрузить панель реле"
+  },
   "app_calls": {
     "section_title": "Приложения",
     "chips_label": "Приложения в этом выполнении",

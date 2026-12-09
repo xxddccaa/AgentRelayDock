@@ -371,6 +371,10 @@ export interface IssueTableFilters {
   /** Match the viewer's unread issues as the client holds them
    *  (`/api/issues/unread`). An explicit empty list matches nothing. */
   unread_issue_ids?: string[];
+  /** Match issues whose relay is waiting on a human B2 decision, as the client
+   *  holds them (`/api/workspaces/{id}/relays`). An explicit empty list
+   *  matches nothing. */
+  relay_blocked_issue_ids?: string[];
   include_sub_issues?: boolean;
 }
 

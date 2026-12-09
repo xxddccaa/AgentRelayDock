@@ -144,7 +144,7 @@ type WorkspaceRelaySummary struct {
 // workspace, ordered with blocked red lines first.
 func (h *Handler) ListWorkspaceRelays(w http.ResponseWriter, r *http.Request) {
 	workspaceID := workspaceIDFromURL(r, "id")
-	if _, ok := h.requireWorkspaceMember(w, r, workspaceID, "workspace not found"); !ok {
+	if _, ok := h.workspaceMember(w, r, workspaceID); !ok {
 		return
 	}
 	wsUUID, ok := parseUUIDOrBadRequest(w, workspaceID, "workspace id")
@@ -175,11 +175,18 @@ func (h *Handler) ListWorkspaceRelays(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to list relays")
 		return
 	}
-	decisions, err := h.Queries.ListWorkspaceRelayDecisions(r.Context(), wsUUID)
-	if err != nil {
-		slog.Warn("list workspace relay decisions failed", "workspace_id", workspaceID, "error", err)
-		writeError(w, http.StatusInternalServerError, "failed to list relays")
-		return
+	decisions := []db.IssueRelayDecision{}
+	if len(runs) > 0 {
+		runIDs := make([]pgtype.UUID, len(runs))
+		for i, row := range runs {
+			runIDs[i] = row.IssueRelayRun.ID
+		}
+		decisions, err = h.Queries.ListWorkspaceRelayDecisions(r.Context(), runIDs)
+		if err != nil {
+			slog.Warn("list workspace relay decisions failed", "workspace_id", workspaceID, "error", err)
+			writeError(w, http.StatusInternalServerError, "failed to list relays")
+			return
+		}
 	}
 
 	summaries := make([]WorkspaceRelaySummary, len(runs))
@@ -187,7 +194,7 @@ func (h *Handler) ListWorkspaceRelays(w http.ResponseWriter, r *http.Request) {
 	for i, row := range runs {
 		summaries[i] = WorkspaceRelaySummary{
 			RelayRunResponse: relayRunResponse(row.IssueRelayRun, nil),
-			IssueIdentifier:  row.IssuePrefix + "-" + strconv.Itoa(int(row.IssueNumber)),
+			IssueIdentifier:  service.IssueIdentifier(row.IssuePrefix, row.IssueNumber),
 			IssueTitle:       row.IssueTitle,
 			IssueStatus:      row.IssueStatus,
 			B1Decisions:      []RelayDecisionResponse{},
@@ -987,6 +994,7 @@ func decodeRelayOptions(raw []byte) []issuerelay.Option {
 // publishRelayUpdated announces the run; clients refetch it on the event.
 func (h *Handler) publishRelayUpdated(ctx context.Context, issue db.Issue, run db.IssueRelayRun) {
 	h.publish(protocol.EventIssueRelayUpdated, uuidToString(issue.WorkspaceID), "member", "", map[string]any{
+		"workspace_id": uuidToString(issue.WorkspaceID),
 		"issue_id":     uuidToString(issue.ID),
 		"relay_run_id": uuidToString(run.ID),
 		"stage":        run.Stage,

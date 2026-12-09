@@ -19,7 +19,10 @@ function isWaitingOnHuman(relay: WorkspaceRelaySummary): boolean {
  */
 export function useWorkspaceRelayMap(wsId: string) {
   const query = useQuery(workspaceRelaysOptions(wsId));
-  const relays = query.data?.relays ?? EMPTY_RELAYS;
+  // `data` stays undefined until the board answers, so a caller that gates a
+  // filter on it never mistakes a pending or failed read for "no relays".
+  const data = query.data?.relays;
+  const relays = data ?? EMPTY_RELAYS;
 
   const relayByIssueId = useMemo(
     () => new Map(relays.map((relay) => [relay.issue_id, relay])),
@@ -47,10 +50,14 @@ export function useWorkspaceRelayMap(wsId: string) {
   );
 
   return {
+    data,
     relays,
     relayByIssueId,
     b2BlockedIssueIds,
     b2BlockedCount,
     isLoading: query.isLoading,
+    isPending: query.isPending,
+    isError: query.isError,
+    refetch: query.refetch,
   };
 }

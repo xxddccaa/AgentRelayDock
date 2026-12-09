@@ -51,6 +51,9 @@
   "unread_filter_error": {
     "title": "Couldn't load your unread issues"
   },
+  "relay_filter_error": {
+    "title": "Couldn't load the relay board"
+  },
   "status_catalog_error": {
     "title": "Couldn't load the status list",
     "hint": "Issues can't be shown until statuses load.",

@@ -163,6 +163,9 @@ export interface FilterSnapshot {
   agentIdleFilter: boolean;
   /** Only issues with an agent result the viewer has not seen yet. */
   unreadFilter: boolean;
+  /** Only issues whose relay waits on a human B2 decision. Ephemeral: saved
+   *  views never carry it, so a reset restores it to false. */
+  b2BlockedFilter: boolean;
   /** Created/updated date condition, outside advanced mode like the agent
    *  flags. */
   dateFilter: IssueDateFilter | null;

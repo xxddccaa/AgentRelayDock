@@ -128,8 +128,12 @@ type issueTableFiltersRequest struct {
 	// UnreadIssueIDs is the viewer's unread issues as the client holds them
 	// (`/api/issues/unread`, plus any it keeps on screen after reading). An
 	// explicit empty list matches nothing.
-	UnreadIssueIDs   []string `json:"unread_issue_ids,omitempty"`
-	IncludeSubIssues *bool    `json:"include_sub_issues,omitempty"`
+	UnreadIssueIDs []string `json:"unread_issue_ids,omitempty"`
+	// RelayBlockedIssueIDs is the set of issues whose relay is waiting on a
+	// human B2 decision, as the client holds it. An explicit empty list
+	// matches nothing.
+	RelayBlockedIssueIDs []string `json:"relay_blocked_issue_ids,omitempty"`
+	IncludeSubIssues     *bool    `json:"include_sub_issues,omitempty"`
 }
 
 type issueTableSortRequest struct {
@@ -301,6 +305,8 @@ func canonicalIssueTableFingerprint(workspaceID string, spec issueTableQuerySpec
 		spec.Filters.WorkingIssueIDs != nil && len(spec.Filters.WorkingIssueIDs) == 0
 	explicitEmptyUnreadIssues :=
 		spec.Filters.UnreadIssueIDs != nil && len(spec.Filters.UnreadIssueIDs) == 0
+	explicitEmptyRelayBlockedIssues :=
+		spec.Filters.RelayBlockedIssueIDs != nil && len(spec.Filters.RelayBlockedIssueIDs) == 0
 	normalized := spec
 	normalized.Search = strings.TrimSpace(normalized.Search)
 	normalized.Scope.AssigneeTypes = sortedUniqueStrings(normalized.Scope.AssigneeTypes)
@@ -316,6 +322,7 @@ func canonicalIssueTableFingerprint(workspaceID string, spec issueTableQuerySpec
 	normalized.Filters.Assignees = sortedUniqueActors(normalized.Filters.Assignees)
 	normalized.Filters.WorkingIssueIDs = sortedUniqueStrings(normalized.Filters.WorkingIssueIDs)
 	normalized.Filters.UnreadIssueIDs = sortedUniqueStrings(normalized.Filters.UnreadIssueIDs)
+	normalized.Filters.RelayBlockedIssueIDs = sortedUniqueStrings(normalized.Filters.RelayBlockedIssueIDs)
 	normalized.Filters.Creators = sortedUniqueActors(normalized.Filters.Creators)
 	for key, values := range normalized.Filters.Properties {
 		normalized.Filters.Properties[key] = sortedUniqueRawJSON(values)
@@ -326,12 +333,14 @@ func canonicalIssueTableFingerprint(workspaceID string, spec issueTableQuerySpec
 		ExplicitEmptyAssignees     bool                `json:"explicit_empty_assignees,omitempty"`
 		ExplicitEmptyWorkingIssues bool                `json:"explicit_empty_working_issues,omitempty"`
 		ExplicitEmptyUnreadIssues  bool                `json:"explicit_empty_unread_issues,omitempty"`
+		ExplicitEmptyRelayBlocked  bool                `json:"explicit_empty_relay_blocked_issues,omitempty"`
 	}{
 		WorkspaceID:                workspaceID,
 		Query:                      normalized,
 		ExplicitEmptyAssignees:     explicitEmptyAssignees,
 		ExplicitEmptyWorkingIssues: explicitEmptyWorkingIssues,
 		ExplicitEmptyUnreadIssues:  explicitEmptyUnreadIssues,
+		ExplicitEmptyRelayBlocked:  explicitEmptyRelayBlockedIssues,
 	})
 	if err != nil {
 		return "", err
@@ -922,6 +931,20 @@ func (h *Handler) compileIssueTableQuery(w http.ResponseWriter, r *http.Request,
 			where = append(where, fmt.Sprintf(
 				"i.id = ANY(%s::uuid[])",
 				addArg(unreadIssueIDs),
+			))
+		}
+	}
+	relayBlockedIssueIDs, ok := parseIssueTableUUIDList(w, spec.Filters.RelayBlockedIssueIDs, "filters.relay_blocked_issue_ids")
+	if !ok {
+		return issueTableSQL{}, false
+	}
+	if spec.Filters.RelayBlockedIssueIDs != nil {
+		if len(relayBlockedIssueIDs) == 0 {
+			where = append(where, "FALSE")
+		} else {
+			where = append(where, fmt.Sprintf(
+				"i.id = ANY(%s::uuid[])",
+				addArg(relayBlockedIssueIDs),
 			))
 		}
 	}

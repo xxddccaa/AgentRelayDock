@@ -1100,6 +1100,7 @@ export function IssueFilterMenu({
   const agentRunningFilter = useViewStore((s) => s.agentRunningFilter);
   const agentIdleFilter = useViewStore((s) => s.agentIdleFilter);
   const unreadFilter = useViewStore((s) => s.unreadFilter);
+  const b2BlockedFilter = useViewStore((s) => s.b2BlockedFilter);
   const viewStoreApi = useViewStoreApi();
   const act = viewStoreApi.getState();
   const advancedMode = advancedFilter !== null;
@@ -1165,6 +1166,7 @@ export function IssueFilterMenu({
         agentRunningFilter,
         agentIdleFilter,
         unreadFilter,
+        b2BlockedFilter,
       },
       viewBaseline,
     ) > 0;

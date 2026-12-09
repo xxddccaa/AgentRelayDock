@@ -197,7 +197,7 @@ RETURNING *;
 -- workspace prefix needed to render its identifier. Blocked red lines sort
 -- first, then runs waiting on the lead, then everything still working.
 SELECT sqlc.embed(r), i.number AS issue_number, i.title AS issue_title,
-       i.status AS issue_status, i.project_id AS issue_project_id,
+       i.status AS issue_status,
        w.issue_prefix AS issue_prefix
 FROM issue_relay_run r
 JOIN issue i ON i.id = r.issue_id
@@ -210,9 +210,10 @@ ORDER BY (CASE WHEN r.stage = 'b2_blocked' THEN 0 WHEN r.stage = 'b1_pending' TH
 
 -- name: ListWorkspaceRelayDecisions :many
 -- Loaded in one query for the whole board so summary rows do not fan out into
--- one decision read per run.
+-- one decision read per run. Scoped to the visible runs so a hidden-project
+-- relay's decisions never leave the server.
 SELECT * FROM issue_relay_decision
-WHERE workspace_id = sqlc.arg('workspace_id')
+WHERE relay_run_id = ANY(sqlc.arg('relay_run_ids')::uuid[])
 ORDER BY created_at DESC, id DESC;
 
 -- name: ReopenIssueRelayStage :one

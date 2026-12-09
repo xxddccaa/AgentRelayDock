@@ -1382,6 +1382,11 @@ export function useRealtimeSync(
         onIssueDeleted(qc, wsId, issue_id);
         refreshIssueQueries(qc, wsId);
         void onInboxIssueDeleted(qc, wsId, issue_id);
+        // The workspace relay board carries the deleted issue's row and
+        // decisions; without this the B2 queue keeps offering a dead issue.
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelays(wsId) });
+      } else {
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
       }
     });
 

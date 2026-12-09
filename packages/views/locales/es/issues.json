@@ -1928,6 +1928,9 @@
   "unread_filter_error": {
     "title": "No se han podido cargar tus tareas sin leer"
   },
+  "relay_filter_error": {
+    "title": "No se pudo cargar el tablero de relevos"
+  },
   "relation_filter_error": {
     "title": "No se ha podido cargar el filtro «Relación conmigo»",
     "hint": "Las tareas filtradas por «Suscrito por mí» o «Trabajo de mis agentes» no se pueden mostrar hasta que se carguen tus suscripciones y agentes."

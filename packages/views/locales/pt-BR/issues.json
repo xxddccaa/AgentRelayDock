@@ -51,6 +51,9 @@
   "unread_filter_error": {
     "title": "Não foi possível carregar suas tarefas não lidas"
   },
+  "relay_filter_error": {
+    "title": "Não foi possível carregar o quadro de relays"
+  },
   "status_catalog_error": {
     "title": "Não foi possível carregar a lista de status",
     "hint": "As tarefas não podem ser exibidas até que os status sejam carregados.",

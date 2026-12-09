@@ -84,7 +84,14 @@ function RelayB2Item({ relay }: { relay: WorkspaceRelaySummary }) {
         >
           {relay.issue_identifier}
         </AppLink>
-        <span className="min-w-0 truncate text-body font-medium">{relay.issue_title}</span>
+        <AppLink
+          href={paths.issueDetail(
+            issueRouteRef({ id: relay.issue_id, identifier: relay.issue_identifier }),
+          )}
+          className="min-w-0 truncate text-body font-medium hover:underline"
+        >
+          {relay.issue_title}
+        </AppLink>
         <span className="shrink-0 rounded-full bg-foreground/5 px-1.5 py-0.5 font-mono text-caption text-muted-foreground">
           {t(($) => $.relay.overview.round_badge, {
             round: relay.round,
@@ -172,6 +179,10 @@ function RelayB1Row({
 }) {
   const { t } = useT("issues");
   const paths = useWorkspacePaths();
+  const resolve = useResolveIssueRelayDecision(relay.issue_id);
+  const [overriding, setOverriding] = useState(false);
+  const [choice, setChoice] = useState("");
+  const [note, setNote] = useState("");
   const statusLabel =
     decision.status === "pending"
       ? t(($) => $.relay.stages.b1_pending)
@@ -180,6 +191,36 @@ function RelayB1Row({
         : decision.decision_source === "human"
           ? t(($) => $.relay.source_human)
           : t(($) => $.relay.source_lead);
+  // The decision endpoint only reopens a resolved B1 while the run accepts a
+  // person's answer; other stages are settlement-only.
+  const canOverride =
+    decision.status === "resolved" &&
+    ["coding", "b1_pending", "b2_blocked", "failed"].includes(relay.stage);
+  const options = useMemo(
+    () =>
+      [...decision.options].sort(
+        (a, b) => Number(b.recommended) - Number(a.recommended),
+      ),
+    [decision.options],
+  );
+  const chosen = choice || (note.trim() ? "custom" : "");
+
+  const submitOverride = () => {
+    if (!chosen || resolve.isPending) return;
+    resolve
+      .mutateAsync({
+        decisionId: decision.id,
+        input: { chosen_option: chosen, resolution_note: note.trim(), override: true },
+      })
+      .then(
+        () => {
+          setOverriding(false);
+          setChoice("");
+          setNote("");
+        },
+        () => toast.error(t(($) => $.relay.action_failed)),
+      );
+  };
 
   return (
     <div
@@ -195,10 +236,29 @@ function RelayB1Row({
         >
           {relay.issue_identifier}
         </AppLink>
-        <span className="min-w-0 truncate font-medium">{relay.issue_title}</span>
+        <AppLink
+          href={paths.issueDetail(
+            issueRouteRef({ id: relay.issue_id, identifier: relay.issue_identifier }),
+          )}
+          className="min-w-0 truncate font-medium hover:underline"
+        >
+          {relay.issue_title}
+        </AppLink>
         <span className="shrink-0 rounded-full border px-1.5 py-0.5 text-caption text-muted-foreground">
           {statusLabel}
         </span>
+        {canOverride && (
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            className="ml-auto"
+            data-testid={`relay-overview-b1-override-${decision.id}`}
+            onClick={() => setOverriding((value) => !value)}
+          >
+            {t(($) => $.relay.override_button)}
+          </Button>
+        )}
       </div>
       <p className="min-w-0 break-words font-medium">{decision.title}</p>
       {decision.context_summary && (
@@ -216,6 +276,52 @@ function RelayB1Row({
         <p className="min-w-0 break-words text-muted-foreground">
           {decision.resolution_note}
         </p>
+      )}
+      {overriding && canOverride && (
+        <div className="space-y-2 border-t pt-2">
+          {options.length > 0 && (
+            <div
+              className="flex min-w-0 flex-wrap gap-1.5"
+              role="group"
+              aria-label={t(($) => $.relay.options_label)}
+            >
+              {options.map((option) => (
+                <Button
+                  key={option.id}
+                  type="button"
+                  size="xs"
+                  variant={choice === option.id ? "default" : "outline"}
+                  aria-pressed={choice === option.id}
+                  data-testid={`relay-overview-b1-option-${option.id}`}
+                  onClick={() => setChoice(option.id)}
+                >
+                  {decisionOptionText(option)}
+                </Button>
+              ))}
+            </div>
+          )}
+          <Input
+            className="h-8"
+            value={note}
+            onChange={(event) => setNote(event.target.value)}
+            aria-label={t(($) => $.relay.custom_option_label)}
+            placeholder={t(($) => $.relay.custom_option_placeholder)}
+          />
+          <Button
+            type="button"
+            size="xs"
+            data-testid="relay-overview-b1-override-confirm"
+            disabled={!chosen || resolve.isPending}
+            onClick={submitOverride}
+          >
+            {resolve.isPending ? (
+              <Loader2 className="animate-spin motion-reduce:animate-none" />
+            ) : (
+              <Play />
+            )}
+            {t(($) => $.relay.override_confirm)}
+          </Button>
+        </div>
       )}
     </div>
   );
@@ -249,11 +355,14 @@ function OverviewSection({
 export function RelayHeaderControls() {
   const wsId = useWorkspaceId();
   const { t } = useT("issues");
-  const { relays, b2BlockedCount } = useWorkspaceRelayMap(wsId);
+  const { relays, b2BlockedCount, isPending, isError } = useWorkspaceRelayMap(wsId);
   const b2BlockedFilter = useViewStore((s) => s.b2BlockedFilter);
   const toggleB2BlockedFilter = useViewStore((s) => s.toggleB2BlockedFilter);
   const [open, setOpen] = useState(false);
-  const showFilter = b2BlockedCount > 0 || b2BlockedFilter;
+  const boardSettled = !isPending && !isError;
+  // A pending or failed board must not flash "B2 Decisions (0)"; the active
+  // filter still keeps its own control visible so it can be turned off.
+  const showFilter = b2BlockedFilter || (boardSettled && b2BlockedCount > 0);
   const showOverview = relays.length > 0;
   if (!showFilter && !showOverview) return null;
 
@@ -310,6 +419,7 @@ export function RelayOverviewDialog({
   wsId: string;
 }) {
   const { t } = useT("issues");
+  const paths = useWorkspacePaths();
   const { relays } = useWorkspaceRelayMap(wsId);
 
   const b2Relays = useMemo(
@@ -366,12 +476,17 @@ export function RelayOverviewDialog({
                 className="flex min-w-0 items-center gap-2 rounded-md border px-2.5 py-2 text-caption"
                 data-relay-overview-run={relay.id}
               >
-                <span className="min-w-0 truncate">
+                <AppLink
+                  href={paths.issueDetail(
+                    issueRouteRef({ id: relay.issue_id, identifier: relay.issue_identifier }),
+                  )}
+                  className="min-w-0 truncate hover:underline"
+                >
                   <span className="font-mono text-muted-foreground">
                     {relay.issue_identifier}
                   </span>{" "}
                   {relay.issue_title}
-                </span>
+                </AppLink>
                 <span className="ml-auto shrink-0">
                   <IssueRelayBadge relay={relay} />
                 </span>

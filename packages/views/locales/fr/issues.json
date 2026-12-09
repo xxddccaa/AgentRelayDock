@@ -51,6 +51,9 @@
   "unread_filter_error": {
     "title": "Impossible de charger vos tâches non lues"
   },
+  "relay_filter_error": {
+    "title": "Impossible de charger le tableau des relais"
+  },
   "status_catalog_error": {
     "title": "Impossible de charger la liste des états",
     "hint": "Les tâches ne peuvent pas s’afficher tant que les statuts ne sont pas chargés.",
