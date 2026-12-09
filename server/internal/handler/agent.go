@@ -509,6 +509,20 @@ type AgentTaskResponse struct {
 	// RelativeDurableWorkDir is the privacy-safe display form. The absolute
 	// value is retained for explicit clipboard actions only.
 	RelativeDurableWorkDir string `json:"relative_durable_work_dir,omitempty"`
+	// SessionID is the provider session this run executed in. It is an opaque
+	// provider handle, not a filesystem path, so the UI can show and copy it to
+	// let a person compare continuity across runs.
+	SessionID string `json:"session_id,omitempty"`
+	// ForceFreshSession marks a run the user explicitly started without resuming
+	// the prior provider session.
+	ForceFreshSession bool `json:"force_fresh_session,omitempty"`
+	// WorkflowStep is the review-workflow step this run belongs to, when any.
+	WorkflowStep string `json:"workflow_step,omitempty"`
+	// SessionRolloutMissing and RetiredSessionID report a prior session that
+	// could not be resumed, so a continuity gap is visible instead of silent.
+	SessionRolloutMissing bool   `json:"session_rollout_missing,omitempty"`
+	RetiredSessionID      string `json:"retired_session_id,omitempty"`
+
 	// BranchName is the git branch this run delivered its work on, set only by
 	// worktree-mode local_directory tasks. Unlike WorkDir it is safe to show
 	// verbatim: it is a ref inside the user's own repo, not a filesystem path.
@@ -941,6 +955,11 @@ func taskToResponse(t db.AgentTaskQueue, workspaceID string) AgentTaskResponse {
 		handoffNote = t.HandoffNote.String
 	}
 	return AgentTaskResponse{
+		SessionID:             t.SessionID.String,
+		ForceFreshSession:     t.ForceFreshSession,
+		WorkflowStep:          t.WorkflowStep.String,
+		SessionRolloutMissing: t.SessionRolloutMissing,
+		RetiredSessionID:      t.RetiredSessionID.String,
 		// Task-scoped provenance must not transfer through copied retry context.
 		CancelledByCommentChange: t.Status == "cancelled" && cancellation.TaskID != "" && cancellation.TaskID == uuidToString(t.ID),
 		CancelledBy:              taskCancellationActorToResponse(t),
