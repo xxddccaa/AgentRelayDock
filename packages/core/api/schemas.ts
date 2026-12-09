@@ -127,6 +127,7 @@ import type {
   WorkspaceMcpServer,
   AccountDeletionBlocker,
   AccountDeletionPreflight,
+  IssueRelayState,
 } from "../types";
 import type { CreateFeedbackResponse } from "../feedback/types";
 
@@ -5417,3 +5418,61 @@ export const WorkspaceListItemSchema = z.object({
 export const WorkspacePinnedSchema = z.object({
   pinned_at: z.iso.datetime({ offset: true }).nullable().catch(null),
 });
+
+// 8+2 relay. Enum-ish strings stay `z.string()` so an unknown server value
+// still parses; the UI switches on known stages and falls back to raw text.
+export const RelayDecisionOptionSchema = z.object({
+  id: z.string(),
+  label: z.string().default(""),
+  recommended: z.boolean().optional().default(false),
+}).loose();
+
+export const RelayDecisionSchema = z.object({
+  id: z.string(),
+  relay_run_id: z.string().default(""),
+  round: z.number().int().default(1),
+  category: z.string().default("b1"),
+  title: z.string().default(""),
+  context_summary: z.string().default(""),
+  options: z.array(RelayDecisionOptionSchema).default([]),
+  status: z.string().default("pending"),
+  decision_source: z.string().nullable().default(null),
+  chosen_option: z.string().nullable().default(null),
+  resolution_note: z.string().nullable().default(null),
+  resolved_by_actor_type: z.string().nullable().default(null),
+  resolved_by_actor_id: z.string().nullable().default(null),
+  created_at: z.string().default(""),
+  resolved_at: z.string().nullable().default(null),
+}).loose();
+
+export const RelayRunSchema = z.object({
+  id: z.string(),
+  issue_id: z.string().default(""),
+  coder_agent_id: z.string().default(""),
+  reviewer_agent_id: z.string().default(""),
+  lead_agent_id: z.string().nullable().default(null),
+  stage: z.string().default("failed"),
+  round: z.number().int().default(1),
+  max_context_rounds: z.number().int().default(8),
+  max_total_rounds: z.number().int().default(10),
+  focused_test_cmd: z.string().nullable().default(null),
+  full_test_cmd: z.string().nullable().default(null),
+  active_task_id: z.string().nullable().default(null),
+  pending_handoff_note: z.string().nullable().default(null),
+  last_summary: z.string().nullable().default(null),
+  blocked_reason: z.string().nullable().default(null),
+  paused_from_stage: z.string().nullable().default(null),
+  revision: z.number().int().default(1),
+  created_by_user_id: z.string().default(""),
+  created_at: z.string().default(""),
+  updated_at: z.string().default(""),
+  force_fresh_session: z.boolean().default(false),
+  can_resume: z.boolean().default(false),
+}).loose();
+
+export const IssueRelayStateSchema = z.object({
+  run: RelayRunSchema.nullable().default(null),
+  decisions: z.array(RelayDecisionSchema).default([]),
+}).loose();
+
+export const EMPTY_ISSUE_RELAY_STATE: IssueRelayState = { run: null, decisions: [] };

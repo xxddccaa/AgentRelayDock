@@ -1,4 +1,5 @@
 import type { ListWeixinInstallationsResponse, WeixinLogin } from "../types/weixin";
+import type { IssueRelayState, ResolveIssueRelayDecisionInput, StartIssueRelayInput } from "../types/relay";
 import type { AccountDeletionPreflight } from "../types/account-deletion";
 import { ListWeixinInstallationsSchema, WeixinLoginSchema, EMPTY_WEIXIN_INSTALLATIONS, INVALID_WEIXIN_LOGIN } from "../weixin/schema";
 import {
@@ -419,6 +420,8 @@ import {
   CreateIssueResponseSchema,
   IssueSchema,
   AgentTaskSchema,
+  IssueRelayStateSchema,
+  EMPTY_ISSUE_RELAY_STATE,
   SourceContextPreviewSchema,
   CommentSubIssueTaskResponseSchema,
   ListWebhookDeliveriesResponseSchema,
@@ -3665,8 +3668,53 @@ export class ApiClient {
     });
   }
 
-  async retryTaskSupplement(issueId: string, taskId: string, commentId: string): Promise<void> {
-    await this.fetch(`/api/issues/${issueId}/tasks/${taskId}/supplements/${commentId}/retry`, {
+  // 8+2 relay
+  async getIssueRelay(issueId: string): Promise<IssueRelayState> {
+    const raw = await this.fetch<unknown>(`/api/issues/${issueId}/relay`);
+    return parseWithFallback<IssueRelayState>(raw, IssueRelayStateSchema, EMPTY_ISSUE_RELAY_STATE, {
+      endpoint: "GET /api/issues/:id/relay",
+    });
+  }
+
+  async startIssueRelay(issueId: string, body: StartIssueRelayInput): Promise<IssueRelayState> {
+    const raw = await this.fetch<unknown>(`/api/issues/${issueId}/relay`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    return parseWithFallback<IssueRelayState>(raw, IssueRelayStateSchema, EMPTY_ISSUE_RELAY_STATE, {
+      endpoint: "POST /api/issues/:id/relay",
+    });
+  }
+
+  async pauseIssueRelay(issueId: string): Promise<IssueRelayState> {
+    const raw = await this.fetch<unknown>(`/api/issues/${issueId}/relay/pause`, { method: "POST" });
+    return parseWithFallback<IssueRelayState>(raw, IssueRelayStateSchema, EMPTY_ISSUE_RELAY_STATE, {
+      endpoint: "POST /api/issues/:id/relay/pause",
+    });
+  }
+
+  async resumeIssueRelay(issueId: string): Promise<IssueRelayState> {
+    const raw = await this.fetch<unknown>(`/api/issues/${issueId}/relay/resume`, { method: "POST" });
+    return parseWithFallback<IssueRelayState>(raw, IssueRelayStateSchema, EMPTY_ISSUE_RELAY_STATE, {
+      endpoint: "POST /api/issues/:id/relay/resume",
+    });
+  }
+
+  async resolveIssueRelayDecision(
+    issueId: string,
+    decisionId: string,
+    body: ResolveIssueRelayDecisionInput,
+  ): Promise<IssueRelayState> {
+    const raw = await this.fetch<unknown>(`/api/issues/${issueId}/relay/decisions/${decisionId}/resolve`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    return parseWithFallback<IssueRelayState>(raw, IssueRelayStateSchema, EMPTY_ISSUE_RELAY_STATE, {
+      endpoint: "POST /api/issues/:id/relay/decisions/:decisionId/resolve",
+    });
+  }
+
+  async retryTaskSupplement(issueId: string, taskId: string, commentId: string): Promise<void> {    await this.fetch(`/api/issues/${issueId}/tasks/${taskId}/supplements/${commentId}/retry`, {
       method: "POST",
     });
   }

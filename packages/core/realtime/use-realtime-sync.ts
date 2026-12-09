@@ -114,6 +114,7 @@ import type {
   WorkspaceUpdatedPayload,
   MemberRemovedPayload,
   IssueUpdatedPayload,
+  IssueRelayUpdatedPayload,
   IssueCreatedPayload,
   IssueDeletedPayload,
   IssueAttachmentsChangedPayload,
@@ -761,6 +762,7 @@ function invalidateWorkspaceScopedQueries(qc: QueryClient): void {
   qc.invalidateQueries({ queryKey: issueKeys.usageAll() });
   qc.invalidateQueries({ queryKey: issueKeys.attachmentsAll() });
   qc.invalidateQueries({ queryKey: issueKeys.tasksAll() });
+  qc.invalidateQueries({ queryKey: issueKeys.relayAll() });
   // Per-chat-session caches are also keyed without wsId, so the
   // chatKeys.all(wsId) prefix above only reaches session lists / aggregates.
   // Message streams rely on WS invalidation with staleTime: Infinity; recover
@@ -1217,6 +1219,7 @@ export function useRealtimeSync(
     const specificEvents = new Set([
       "workspace:updated",
       "issue:updated", "issue:created", "issue:deleted", "issue_attachments:changed", "issue_labels:changed", "issue_unread:changed", "issue_metadata:changed", "issue_properties:changed", "property:created", "property:updated", "inbox:new",
+      "issue_relay:updated",
       "comment:created", "comment:updated", "comment:deleted",
       "comment:resolved", "comment:unresolved",
       "activity:created",
@@ -1337,6 +1340,17 @@ export function useRealtimeSync(
           onInboxIssueStatusChanged(qc, wsId, issue.id, issue.status);
         }
       }
+    });
+
+    const unsubIssueRelayUpdated = ws.on("issue_relay:updated", (p) => {
+      const { issue_id } = p as IssueRelayUpdatedPayload;
+      if (!issue_id) {
+        qc.invalidateQueries({ queryKey: issueKeys.relayAll() });
+        return;
+      }
+      qc.invalidateQueries({ queryKey: issueKeys.relay(issue_id) });
+      // A transition dispatches or cancels a run, so the execution log moved too.
+      qc.invalidateQueries({ queryKey: issueKeys.tasks(issue_id) });
     });
 
     const unsubIssueCreated = ws.on("issue:created", (p) => {
@@ -2175,6 +2189,7 @@ export function useRealtimeSync(
       unsubChatWakeupChanged();
       unsubGitHubInstallationCreated();
       unsubIssueUpdated();
+      unsubIssueRelayUpdated();
       unsubIssueCreated();
       unsubIssueDeleted();
       unsubIssueAttachmentsChanged();

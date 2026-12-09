@@ -3677,3 +3677,109 @@ describe("workspace guest lists", () => {
     expect(init.headers["X-Client-Capabilities"]).toBe(WORKSPACE_GUESTS_CAPABILITY);
   });
 });
+
+describe("ApiClient 8+2 relay", () => {
+  const relayRun = {
+    id: "run-1", issue_id: "issue-1", coder_agent_id: "agent-1", reviewer_agent_id: "agent-2",
+    lead_agent_id: null, stage: "coding", round: 1, max_context_rounds: 8, max_total_rounds: 10,
+    focused_test_cmd: "pnpm test", full_test_cmd: "make check", active_task_id: "task-1",
+    pending_handoff_note: null, last_summary: null, blocked_reason: null, paused_from_stage: null,
+    revision: 1, created_by_user_id: "user-1", created_at: "2026-09-07T00:00:00Z",
+    updated_at: "2026-09-07T00:00:00Z", force_fresh_session: false, can_resume: false,
+  };
+  const relayDecision = {
+    id: "decision-1", relay_run_id: "run-1", round: 2, category: "b2", title: "Pick a contract",
+    context_summary: "The migration changes a public contract.",
+    options: [
+      { id: "A", label: "Keep the old contract" },
+      { id: "B", label: "Adopt the new contract", recommended: true },
+    ],
+    status: "pending", decision_source: null, chosen_option: null, resolution_note: null,
+    resolved_by_actor_type: null, resolved_by_actor_id: null, created_at: "2026-09-07T00:00:00Z",
+    resolved_at: null,
+  };
+
+  function stubRelayResponse() {
+    const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(new Response(
+      JSON.stringify({ run: relayRun, decisions: [relayDecision] }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    )));
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
+
+  it("fetches the issue relay and defaults a missing recommended flag", async () => {
+    const fetchMock = stubRelayResponse();
+    const client = new ApiClient("https://api.example.test");
+    const state = await client.getIssueRelay("issue-1");
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.example.test/api/issues/issue-1/relay");
+    expect(fetchMock.mock.calls[0]?.[1]?.method ?? "GET").toBe("GET");
+    expect(state.run?.stage).toBe("coding");
+    expect(state.decisions[0]?.options).toEqual([
+      { id: "A", label: "Keep the old contract", recommended: false },
+      { id: "B", label: "Adopt the new contract", recommended: true },
+    ]);
+  });
+
+  it("starts a relay with the configured agents and commands", async () => {
+    const fetchMock = stubRelayResponse();
+    const client = new ApiClient("https://api.example.test");
+    await client.startIssueRelay("issue-1", {
+      coder_agent_id: "agent-1",
+      reviewer_agent_id: "agent-2",
+      lead_agent_id: "agent-3",
+      focused_test_cmd: "pnpm test",
+      full_test_cmd: "make check",
+    });
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.example.test/api/issues/issue-1/relay");
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("POST");
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      coder_agent_id: "agent-1",
+      reviewer_agent_id: "agent-2",
+      lead_agent_id: "agent-3",
+      focused_test_cmd: "pnpm test",
+      full_test_cmd: "make check",
+    });
+  });
+
+  it("pauses and resumes the relay", async () => {
+    const fetchMock = stubRelayResponse();
+    const client = new ApiClient("https://api.example.test");
+    await client.pauseIssueRelay("issue-1");
+    await client.resumeIssueRelay("issue-1");
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.example.test/api/issues/issue-1/relay/pause");
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("POST");
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("https://api.example.test/api/issues/issue-1/relay/resume");
+    expect(fetchMock.mock.calls[1]?.[1]?.method).toBe("POST");
+  });
+
+  it("resolves a decision through the decision endpoint", async () => {
+    const fetchMock = stubRelayResponse();
+    const client = new ApiClient("https://api.example.test");
+    await client.resolveIssueRelayDecision("issue-1", "decision-1", {
+      chosen_option: "B",
+      resolution_note: "Adopt the new contract",
+      override: true,
+    });
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.example.test/api/issues/issue-1/relay/decisions/decision-1/resolve");
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("POST");
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      chosen_option: "B",
+      resolution_note: "Adopt the new contract",
+      override: true,
+    });
+  });
+
+  it("falls back to an empty relay state on a malformed response", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ run: "not-a-run", decisions: "nope" }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    )));
+    const client = new ApiClient("https://api.example.test");
+    await expect(client.getIssueRelay("issue-1")).resolves.toEqual({ run: null, decisions: [] });
+  });
+});
