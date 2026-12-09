@@ -2194,6 +2194,14 @@
     "fresh_session": "Fresh session",
     "fresh_session_hint": "Rerun in a new session without this run's context",
     "rerun_failed": "Could not start the rerun",
-    "transcript": "Transcript"
+    "transcript": "Transcript",
+    "unsent_label": "Unsent steer draft",
+    "unsent_hint": "The run ended before this message was delivered.",
+    "unsent_copy": "Copy",
+    "unsent_post": "Post as comment",
+    "unsent_dismiss": "Dismiss",
+    "unsent_copied": "Unsent steer draft copied",
+    "unsent_copy_failed": "Could not copy the draft",
+    "unsent_post_failed": "Could not post the draft"
   }
 }

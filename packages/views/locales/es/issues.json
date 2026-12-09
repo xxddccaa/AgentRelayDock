@@ -2194,6 +2194,14 @@
     "fresh_session": "Sesión nueva",
     "fresh_session_hint": "Repetir en una sesión nueva sin el contexto de esta ejecución",
     "rerun_failed": "No se pudo iniciar la repetición",
-    "transcript": "Transcripción"
+    "transcript": "Transcripción",
+    "unsent_label": "Borrador de indicación no enviado",
+    "unsent_hint": "La ejecución terminó antes de entregar este mensaje.",
+    "unsent_copy": "Copiar",
+    "unsent_post": "Publicar como comentario",
+    "unsent_dismiss": "Descartar",
+    "unsent_copied": "Borrador no enviado copiado",
+    "unsent_copy_failed": "No se pudo copiar el borrador",
+    "unsent_post_failed": "No se pudo publicar el borrador"
   }
 }

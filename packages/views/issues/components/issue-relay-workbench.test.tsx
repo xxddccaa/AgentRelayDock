@@ -1,9 +1,10 @@
-import { cleanup, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 import { api } from "@multica/core/api";
+import { issueKeys } from "@multica/core/issues/queries";
 import { TooltipProvider } from "@multica/ui/components/ui/tooltip";
 import type { AgentTask } from "@multica/core/types";
 import { renderWithI18n } from "../../test/i18n";
@@ -19,7 +20,7 @@ const errorCodeMock = vi.hoisted(() => vi.fn());
 vi.mock("@multica/core/api", () => ({
   api: {
     listTasksByIssue: vi.fn(), cancelTask: vi.fn(), rerunTask: vi.fn(),
-    createTaskSupplement: vi.fn(), listTaskMessages: vi.fn(),
+    createTaskSupplement: vi.fn(), createComment: vi.fn(), listTaskMessages: vi.fn(),
   },
   dispatchReasonCode: dispatchReasonCodeMock,
   errorCode: errorCodeMock,
@@ -248,6 +249,80 @@ describe("IssueRelayWorkbench", () => {
     const first = vi.mocked(api.createTaskSupplement).mock.calls[0]![3];
     const second = vi.mocked(api.createTaskSupplement).mock.calls[1]![3];
     expect(second).toBe(first);
+  });
+
+  it("keeps the draft recoverable after the turn ends and the run leaves running", async () => {
+    const ended = new Error("conflict");
+    vi.mocked(api.createTaskSupplement).mockRejectedValue(ended);
+    errorCodeMock.mockImplementation((error: unknown) => (error === ended ? "task_supplement_turn_ended" : undefined));
+    const { client } = setup([task({ status: "running", supplement_capability: "task-supplement-v1", can_supplement: true })]);
+    await userEvent.type(await screen.findByRole("textbox", { name: "Message for the running agent" }), "check the migration{enter}");
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("The run ended before the message was delivered"));
+
+    // The 409 path refetches tasks; the run is now terminal and unrunnable.
+    const finished = task({ status: "completed", completed_at: "2026-09-07T00:10:00Z" });
+    vi.mocked(api.listTasksByIssue).mockResolvedValue([finished]);
+    act(() => client.setQueryData(issueKeys.tasks("issue-1"), [finished]));
+    await waitFor(() => expect(document.querySelector("[data-relay-workbench]")).toHaveTextContent("Completed"));
+    const unsent = await screen.findByText("check the migration");
+    expect(unsent.closest("[data-workbench-unsent]")).toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "Message for the running agent" })).not.toBeInTheDocument();
+    expect(within(await workbench()).getByText("The run ended before this message was delivered.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
+  });
+
+  it("copies and dismisses a preserved draft", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const ended = new Error("conflict");
+    vi.mocked(api.createTaskSupplement).mockRejectedValue(ended);
+    errorCodeMock.mockImplementation((error: unknown) => (error === ended ? "task_supplement_turn_ended" : undefined));
+    const { client } = setup([task({ status: "running", supplement_capability: "task-supplement-v1", can_supplement: true })]);
+    await userEvent.type(await screen.findByRole("textbox", { name: "Message for the running agent" }), "keep this{enter}");
+    const finished = task({ status: "completed" });
+    vi.mocked(api.listTasksByIssue).mockResolvedValue([finished]);
+    act(() => client.setQueryData(issueKeys.tasks("issue-1"), [finished]));
+    await waitFor(() => expect(document.querySelector("[data-workbench-unsent]")).not.toBeNull());
+    await userEvent.click(screen.getByRole("button", { name: "Copy" }));
+    expect(writeText).toHaveBeenCalledWith("keep this");
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Unsent steer draft copied"));
+    await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(document.querySelector("[data-workbench-unsent]")).toBeNull();
+    expect(client.getQueryData(issueKeys.tasks("issue-1"))).toBeDefined();
+  });
+
+  it("posts a preserved draft as an ordinary comment", async () => {
+    const ended = new Error("conflict");
+    vi.mocked(api.createTaskSupplement).mockRejectedValue(ended);
+    errorCodeMock.mockImplementation((error: unknown) => (error === ended ? "task_supplement_turn_ended" : undefined));
+    vi.mocked(api.createComment).mockResolvedValue({ id: "comment-9" } as Awaited<ReturnType<typeof api.createComment>>);
+    const { client } = setup([task({ status: "running", supplement_capability: "task-supplement-v1", can_supplement: true })]);
+    await userEvent.type(await screen.findByRole("textbox", { name: "Message for the running agent" }), "land it later{enter}");
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("The run ended before the message was delivered"));
+
+    const finished = task({ status: "completed" });
+    vi.mocked(api.listTasksByIssue).mockResolvedValue([finished]);
+    act(() => client.setQueryData(issueKeys.tasks("issue-1"), [finished]));
+
+    await userEvent.click(await screen.findByRole("button", { name: "Post as comment" }));
+    await waitFor(() => expect(vi.mocked(api.createComment).mock.calls[0]?.slice(0, 2)).toEqual(["issue-1", "land it later"]));
+    await waitFor(() => expect(document.querySelector("[data-workbench-unsent]")).toBeNull());
+  });
+
+  it("keeps the preserved draft when posting it fails", async () => {
+    const ended = new Error("conflict");
+    vi.mocked(api.createTaskSupplement).mockRejectedValue(ended);
+    errorCodeMock.mockImplementation((error: unknown) => (error === ended ? "task_supplement_turn_ended" : undefined));
+    vi.mocked(api.createComment).mockRejectedValue(new Error("boom"));
+    const { client } = setup([task({ status: "running", supplement_capability: "task-supplement-v1", can_supplement: true })]);
+    await userEvent.type(await screen.findByRole("textbox", { name: "Message for the running agent" }), "keep me{enter}");
+    const finished = task({ status: "failed" });
+    vi.mocked(api.listTasksByIssue).mockResolvedValue([finished]);
+    act(() => client.setQueryData(issueKeys.tasks("issue-1"), [finished]));
+
+    await userEvent.click(await screen.findByRole("button", { name: "Post as comment" }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Could not post the draft"));
+    expect(document.querySelector("[data-workbench-unsent-text]")).toHaveTextContent("keep me");
   });
 
   it("explains that the run ended and keeps the draft", async () => {

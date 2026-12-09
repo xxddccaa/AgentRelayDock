@@ -2100,6 +2100,14 @@
     "fresh_session": "全新工作階段",
     "fresh_session_hint": "在新工作階段中重跑，不帶本次執行的上下文",
     "rerun_failed": "無法發起重跑",
-    "transcript": "對話記錄"
+    "transcript": "對話記錄",
+    "unsent_label": "未送達的插話草稿",
+    "unsent_hint": "執行已結束，這則訊息未能送達。",
+    "unsent_copy": "複製",
+    "unsent_post": "作為留言發布",
+    "unsent_dismiss": "忽略",
+    "unsent_copied": "已複製未送達的草稿",
+    "unsent_copy_failed": "無法複製草稿",
+    "unsent_post_failed": "無法發布草稿"
   }
 }

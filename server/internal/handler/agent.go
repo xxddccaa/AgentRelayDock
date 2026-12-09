@@ -140,19 +140,19 @@ type AgentResponse struct {
 	// members infer another member's integration footprint. Redacted to
 	// `nil` + `composio_toolkit_allowlist_redacted=true` for non-owners,
 	// mirroring the existing mcp_config redaction contract.
-	ComposioToolkitAllowlist         []string               `json:"composio_toolkit_allowlist,omitempty"`
-	ComposioToolkitAllowlistRedacted bool                   `json:"composio_toolkit_allowlist_redacted,omitempty"`
+	ComposioToolkitAllowlist         []string `json:"composio_toolkit_allowlist,omitempty"`
+	ComposioToolkitAllowlistRedacted bool     `json:"composio_toolkit_allowlist_redacted,omitempty"`
 	// ToolDetailsVisibility is who can read the inputs and outputs of the
 	// agent's tool calls in its run logs: "everyone" who can see the run, or
 	// "restricted" to the agent's owner and workspace owners/admins.
-	ToolDetailsVisibility string              `json:"tool_details_visibility"`
-	OwnerID               *string             `json:"owner_id"`
-	Skills                           []AgentSkillSummary    `json:"skills"`
-	DisabledRuntimeSkills            []DisabledRuntimeSkill `json:"disabled_runtime_skills"`
-	CreatedAt                        string                 `json:"created_at"`
-	UpdatedAt                        string                 `json:"updated_at"`
-	ArchivedAt                       *string                `json:"archived_at"`
-	ArchivedBy                       *string                `json:"archived_by"`
+	ToolDetailsVisibility string                 `json:"tool_details_visibility"`
+	OwnerID               *string                `json:"owner_id"`
+	Skills                []AgentSkillSummary    `json:"skills"`
+	DisabledRuntimeSkills []DisabledRuntimeSkill `json:"disabled_runtime_skills"`
+	CreatedAt             string                 `json:"created_at"`
+	UpdatedAt             string                 `json:"updated_at"`
+	ArchivedAt            *string                `json:"archived_at"`
+	ArchivedBy            *string                `json:"archived_by"`
 }
 
 // runtimeConfigGatewayTokenMask is the placeholder the API substitutes for
@@ -939,20 +939,48 @@ func sanitizeSessionDisplayID(raw string) string {
 	return "sess-" + hex.EncodeToString(sum[:6])
 }
 
-// taskSessionMode reports the continuity the run was started with, or "" when
-// it cannot be told (cold start or a task predating the signal).
+// taskSessionMode reports the continuity this run actually had, from evidence
+// of what happened rather than from why it was enqueued. It returns "" when the
+// evidence is insufficient, and callers must omit the field then: a wrong
+// "resumed" claims context the agent never had.
 func taskSessionMode(t db.AgentTaskQueue) string {
-	switch {
-	case t.RerunOfTaskID.Valid:
-		if service.IsFreshRerun(t) {
+	// A retired session means a resume was attempted and failed. Only a
+	// different session recorded for this run proves the fresh fallback ran.
+	retired := t.RetiredSessionID.String
+	if t.RetiredSessionID.Valid && retired != "" {
+		if t.SessionID.Valid && t.SessionID.String != "" && t.SessionID.String != retired {
 			return "fresh"
 		}
-		return "resumed"
-	case t.SessionRolloutMissing || t.ForceFreshSession:
-		return "fresh"
-	default:
 		return ""
 	}
+	// An explicit fresh start never attempted a resume, whatever else happened.
+	if service.IsFreshRerun(t) || (t.ForceFreshSession && !t.RerunOfTaskID.Valid && !t.RetryOfTaskID.Valid) {
+		return "fresh"
+	}
+	// A missing rollout is an end-of-run archive signal, not proof of a cold
+	// start, so on its own it leaves the mode unknown.
+	if t.SessionRolloutMissing {
+		return ""
+	}
+	if claimed, known := claimedPriorSession(t.Context); known {
+		if claimed {
+			return "resumed"
+		}
+		return "fresh"
+	}
+	return ""
+}
+
+// claimedPriorSession reads the claim's continuity record. ok is false for rows
+// that have not been claimed since it shipped, which includes queued runs.
+func claimedPriorSession(context []byte) (claimed, ok bool) {
+	var recorded struct {
+		ClaimedPriorSession *bool `json:"claimed_prior_session"`
+	}
+	if len(context) == 0 || json.Unmarshal(context, &recorded) != nil || recorded.ClaimedPriorSession == nil {
+		return false, false
+	}
+	return *recorded.ClaimedPriorSession, true
 }
 
 func taskToResponse(t db.AgentTaskQueue, workspaceID string) AgentTaskResponse {

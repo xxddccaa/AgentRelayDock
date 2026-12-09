@@ -44,14 +44,10 @@ func TestRerunTaskByUserContinuity(t *testing.T) {
 				SessionMode string `json:"session_mode"`
 			}
 			testutil.Call(t, testHandler.RerunTaskByUser, withChatTestWorkspaceCtx(t, req)).Want(http.StatusAccepted).JSON(&result)
-			// force_fresh_session is pinned true for every manual rerun, so the
-			// response must report the mode from the fresh_rerun context flag.
-			wantMode := "resumed"
-			if fresh {
-				wantMode = "fresh"
-			}
-			if result.SessionMode != wantMode {
-				t.Fatalf("session_mode = %q, want %q", result.SessionMode, wantMode)
+			// An explicit fresh rerun never attempts a resume, so it is known
+			// before claim; a resumed rerun is only known once claim has run.
+			if fresh != (result.SessionMode == "fresh") || (!fresh && result.SessionMode != "") {
+				t.Fatalf("fresh=%v: session_mode = %q", fresh, result.SessionMode)
 			}
 			row, err := testHandler.Queries.GetAgentTask(t.Context(), parseUUID(result.ID))
 			if err != nil {
@@ -71,6 +67,9 @@ func TestRerunTaskByUserContinuity(t *testing.T) {
 				}
 			} else if claimed.PriorSessionID != "source-session" || claimed.PriorWorkDir != "/tmp/source-workdir" {
 				t.Fatalf("default rerun lost continuity: %q / %q", claimed.PriorSessionID, claimed.PriorWorkDir)
+			}
+			if got := workbenchSessionMode(t, issueID, result.ID); got != modeAfterClaim(fresh) {
+				t.Fatalf("fresh=%v: session_mode after claim = %q, want %q", fresh, got, modeAfterClaim(fresh))
 			}
 		})
 	}
@@ -133,4 +132,114 @@ func TestRerunTaskByUserPrivateHistoricalAgent(t *testing.T) {
 	}
 	testutil.Call(t, testHandler.RerunTaskByUser, withChatTestWorkspaceCtx(t, req)).Want(http.StatusAccepted).JSON(&result)
 	t.Cleanup(func() { testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, result.ID) })
+}
+
+// modeAfterClaim is what a rerun's session_mode must read once claim decided
+// whether a session was actually resumed.
+func modeAfterClaim(fresh bool) string {
+	if fresh {
+		return "fresh"
+	}
+	return "resumed"
+}
+
+func workbenchSessionMode(t *testing.T, issueID, taskID string) string {
+	t.Helper()
+	req := withURLParam(newRequest(http.MethodGet, "/api/issues/"+issueID+"/task-runs", nil), "id", issueID)
+	var tasks []AgentTaskResponse
+	testutil.Call(t, testHandler.ListTasksByIssue, withChatTestWorkspaceCtx(t, req)).Want(http.StatusOK).JSON(&tasks)
+	for _, task := range tasks {
+		if task.ID == taskID {
+			return task.SessionMode
+		}
+	}
+	t.Fatalf("run %s missing from the issue's runs", taskID)
+	return ""
+}
+
+// TestRerunTaskByUserSessionModeFromClaim covers the cases where the resume a
+// rerun asked for is not the continuity it got.
+func TestRerunTaskByUserSessionModeFromClaim(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	for _, tc := range []struct {
+		name string
+		cols testutil.Cols
+		want string
+	}{
+		{name: "source session unresumable", cols: testutil.Cols{"failure_reason": "api_invalid_request"}, want: "fresh"},
+		{name: "source still resumable", cols: testutil.Cols{}, want: "resumed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, context.Background())
+			issueID := dbfx.Issue(t, "rerun continuity evidence", testutil.Cols{
+				"assignee_type": "agent", "assignee_id": agentID,
+			})
+			cols := testutil.Cols{
+				"runtime_id": runtimeID, "issue_id": issueID, "status": "completed",
+				"session_id": "source-session", "work_dir": "/tmp/source-workdir",
+			}
+			for key, value := range tc.cols {
+				cols[key] = value
+			}
+			sourceID := dbfx.Task(t, agentID, cols)
+			req := withURLParam(newRequest(http.MethodPost, "/api/tasks/"+sourceID+"/rerun", map[string]any{"fresh": false}), "taskId", sourceID)
+			var result struct {
+				ID string `json:"id"`
+			}
+			testutil.Call(t, testHandler.RerunTaskByUser, withChatTestWorkspaceCtx(t, req)).Want(http.StatusAccepted).JSON(&result)
+			t.Cleanup(func() { testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, result.ID) })
+
+			claimed := claimTaskForRuntimeGuard(t, runtimeID, daemonID)
+			if tc.want == "resumed" && claimed.PriorSessionID != "source-session" {
+				t.Fatalf("precondition: expected the claim to resume, got %q", claimed.PriorSessionID)
+			}
+			if tc.want == "fresh" && claimed.PriorSessionID != "" {
+				t.Fatalf("precondition: expected the claim to start fresh, got %q", claimed.PriorSessionID)
+			}
+			if got := workbenchSessionMode(t, issueID, result.ID); got != tc.want {
+				t.Fatalf("session_mode = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestTaskSessionModeFreshFallbackAfterCompletion covers a resume the provider
+// abandoned mid-run: claim did resume, completion retired that session, so the
+// run's continuity is a fresh fallback rather than the resume it started with.
+func TestTaskSessionModeFreshFallbackAfterCompletion(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, context.Background())
+	issueID := dbfx.Issue(t, "resume abandoned mid-run", testutil.Cols{
+		"assignee_type": "agent", "assignee_id": agentID,
+	})
+	sourceID := dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id": runtimeID, "issue_id": issueID, "status": "completed", "session_id": "source-session",
+	})
+	req := withURLParam(newRequest(http.MethodPost, "/api/tasks/"+sourceID+"/rerun", map[string]any{"fresh": false}), "taskId", sourceID)
+	var result struct {
+		ID string `json:"id"`
+	}
+	testutil.Call(t, testHandler.RerunTaskByUser, withChatTestWorkspaceCtx(t, req)).Want(http.StatusAccepted).JSON(&result)
+	t.Cleanup(func() { testPool.Exec(context.Background(), `DELETE FROM agent_task_queue WHERE id = $1`, result.ID) })
+
+	claimed := claimTaskForRuntimeGuard(t, runtimeID, daemonID)
+	if claimed.PriorSessionID != "source-session" {
+		t.Fatalf("precondition: expected a resumed claim, got %q", claimed.PriorSessionID)
+	}
+	if got := workbenchSessionMode(t, issueID, result.ID); got != "resumed" {
+		t.Fatalf("session_mode before the fallback = %q, want resumed", got)
+	}
+	if _, err := testHandler.TaskService.StartTask(context.Background(), parseUUID(result.ID)); err != nil {
+		t.Fatalf("start the rerun: %v", err)
+	}
+	if _, err := testHandler.TaskService.CompleteTask(context.Background(), parseUUID(result.ID), []byte(`{}`), "new-session", "", "", false, "source-session", ""); err != nil {
+		t.Fatalf("complete with a retired fallback: %v", err)
+	}
+	if got := workbenchSessionMode(t, issueID, result.ID); got != "fresh" {
+		t.Fatalf("session_mode after the fresh fallback = %q, want fresh", got)
+	}
 }

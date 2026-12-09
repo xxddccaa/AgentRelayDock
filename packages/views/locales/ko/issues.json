@@ -2100,6 +2100,14 @@
     "fresh_session": "새 세션으로 실행",
     "fresh_session_hint": "이 실행의 컨텍스트 없이 새 세션에서 다시 실행",
     "rerun_failed": "다시 실행을 시작하지 못했습니다",
-    "transcript": "대화 기록"
+    "transcript": "대화 기록",
+    "unsent_label": "전달되지 않은 지시 초안",
+    "unsent_hint": "실행이 끝나 이 메시지가 전달되지 않았습니다.",
+    "unsent_copy": "복사",
+    "unsent_post": "댓글로 게시",
+    "unsent_dismiss": "버리기",
+    "unsent_copied": "전달되지 않은 초안을 복사했습니다",
+    "unsent_copy_failed": "초안을 복사하지 못했습니다",
+    "unsent_post_failed": "초안을 게시하지 못했습니다"
   }
 }

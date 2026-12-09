@@ -2100,6 +2100,14 @@
     "fresh_session": "全新会话",
     "fresh_session_hint": "在新会话中重跑，不带本次运行的上下文",
     "rerun_failed": "无法发起重跑",
-    "transcript": "对话记录"
+    "transcript": "对话记录",
+    "unsent_label": "未送达的插话草稿",
+    "unsent_hint": "运行已结束，这条消息未能送达。",
+    "unsent_copy": "复制",
+    "unsent_post": "作为评论发布",
+    "unsent_dismiss": "忽略",
+    "unsent_copied": "已复制未送达的草稿",
+    "unsent_copy_failed": "无法复制草稿",
+    "unsent_post_failed": "无法发布草稿"
   }
 }

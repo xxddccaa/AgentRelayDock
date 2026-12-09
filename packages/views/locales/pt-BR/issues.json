@@ -2194,6 +2194,14 @@
     "fresh_session": "Sessão nova",
     "fresh_session_hint": "Executar de novo em uma sessão nova, sem o contexto desta execução",
     "rerun_failed": "Não foi possível iniciar a nova execução",
-    "transcript": "Transcrição"
+    "transcript": "Transcrição",
+    "unsent_label": "Rascunho de orientação não enviado",
+    "unsent_hint": "A execução terminou antes de entregar esta mensagem.",
+    "unsent_copy": "Copiar",
+    "unsent_post": "Publicar como comentário",
+    "unsent_dismiss": "Descartar",
+    "unsent_copied": "Rascunho não enviado copiado",
+    "unsent_copy_failed": "Não foi possível copiar o rascunho",
+    "unsent_post_failed": "Não foi possível publicar o rascunho"
   }
 }

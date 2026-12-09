@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
@@ -9,6 +10,7 @@ import {
   FolderOpen,
   GitBranch,
   Loader2,
+  PenLine,
   RotateCcw,
   Send,
   Sparkles,
@@ -17,7 +19,8 @@ import {
 import { dispatchReasonCode, errorCode } from "@multica/core/api";
 import { createSafeId } from "@multica/core/utils";
 import { issueTasksOptions } from "@multica/core/issues/queries";
-import { useCancelIssueRun, useCreateTaskSupplement, useRerunIssueRun } from "@multica/core/issues/mutations";
+import { issueKeys } from "@multica/core/issues/queries";
+import { useCancelIssueRun, useCreateComment, useCreateTaskSupplement, useRerunIssueRun } from "@multica/core/issues/mutations";
 import { isSteerableTask } from "@multica/core/issues/run-steering";
 import { useActorName } from "@multica/core/workspace/hooks";
 import type { AgentTask } from "@multica/core/types";
@@ -54,14 +57,64 @@ function shortSessionId(sessionId: string): string {
 }
 
 export function IssueRelayWorkbench({ issueId }: { issueId: string }) {
-  const { data: tasks } = useQuery(issueTasksOptions(issueId));
-  const task = useMemo(() => pickWorkbenchTask(tasks ?? []), [tasks]);
-  if (!task) return null;
-  // Keyed by run so a draft or confirmation never carries over to the next run.
-  return <WorkbenchBody key={task.id} issueId={issueId} task={task} />;
+  // Keyed by issue only: a steer draft has to outlive the run that ended
+  // under it, so it must not reset when the workbench switches runs.
+  return <IssueWorkbench key={issueId} issueId={issueId} />;
 }
 
-function WorkbenchBody({ issueId, task }: { issueId: string; task: AgentTask }) {
+/** Sending a steer is only possible while the run still takes extra input. */
+function steerTarget(task: AgentTask | undefined): task is AgentTask {
+  return task !== undefined && task.status === "running" && isSteerableTask(task);
+}
+
+function IssueWorkbench({ issueId }: { issueId: string }) {
+  const { data: tasks } = useQuery(issueTasksOptions(issueId));
+  const task = useMemo(() => pickWorkbenchTask(tasks ?? []), [tasks]);
+  const [draft, setDraft] = useState("");
+  // One id per draft keeps a resend after a lost response idempotent; editing
+  // the text starts a new draft so a changed message is never swallowed.
+  const requestId = useRef<string | null>(null);
+  const [undelivered, setUndelivered] = useState(false);
+
+  if (!task) return null;
+  const pending = draft.trim() !== "";
+  const steerable = steerTarget(task);
+  const updateDraft = (text: string) => {
+    requestId.current = null;
+    setDraft(text);
+  };
+  return (
+    <WorkbenchBody
+      issueId={issueId}
+      task={task}
+      steerable={steerable}
+      draft={draft}
+      onDraftChange={updateDraft}
+      onSteerSent={() => { requestId.current = null; setUndelivered(false); setDraft(""); }}
+      onSteerUndelivered={() => setUndelivered(true)}
+      requestId={requestId}
+      showUndelivered={!steerable && pending}
+      undelivered={undelivered}
+      onDismissDraft={() => { setUndelivered(false); setDraft(""); }}
+    />
+  );
+}
+
+interface WorkbenchBodyProps {
+  issueId: string;
+  task: AgentTask;
+  steerable: boolean;
+  draft: string;
+  onDraftChange: (text: string) => void;
+  onSteerSent: () => void;
+  onSteerUndelivered: () => void;
+  requestId: { current: string | null };
+  showUndelivered: boolean;
+  undelivered: boolean;
+  onDismissDraft: () => void;
+}
+
+function WorkbenchBody({ issueId, task, steerable, draft, onDraftChange, onSteerSent, onSteerUndelivered, requestId, showUndelivered, undelivered, onDismissDraft }: WorkbenchBodyProps) {
   const { t } = useT("issues");
   const { getActorName } = useActorName();
   const agentName = getActorName("agent", task.agent_id);
@@ -127,7 +180,26 @@ function WorkbenchBody({ issueId, task }: { issueId: string; task: AgentTask }) 
         <SessionContinuity task={task} />
       </div>
 
-      {task.status === "running" && isSteerableTask(task) && <SteerInput issueId={issueId} task={task} />}
+      {steerable && (
+        <SteerInput
+          issueId={issueId}
+          task={task}
+          draft={draft}
+          onDraftChange={onDraftChange}
+          onSent={onSteerSent}
+          onUndelivered={onSteerUndelivered}
+          requestId={requestId}
+        />
+      )}
+      {showUndelivered && (
+        <UndeliveredDraft
+          issueId={issueId}
+          text={draft}
+          undelivered={undelivered}
+          onDismiss={onDismissDraft}
+          onPosted={onSteerSent}
+        />
+      )}
     </section>
   );
 }
@@ -238,27 +310,31 @@ function RerunControls({ issueId, task }: { issueId: string; task: AgentTask }) 
   );
 }
 
-function SteerInput({ issueId, task }: { issueId: string; task: AgentTask }) {
+function SteerInput({ issueId, task, draft, onDraftChange, onSent, onUndelivered, requestId }: {
+  issueId: string;
+  task: AgentTask;
+  draft: string;
+  onDraftChange: (text: string) => void;
+  onSent: () => void;
+  onUndelivered: () => void;
+  requestId: { current: string | null };
+}) {
   const { t } = useT("issues");
-  const [text, setText] = useState("");
-  // One id per draft keeps a resend after a lost response idempotent; editing
-  // the text starts a new draft so a changed message is never swallowed.
-  const requestId = useRef<string | null>(null);
   const supplement = useCreateTaskSupplement(issueId);
   const sending = supplement.isPending;
-  const content = text.trim();
+  const content = draft.trim();
 
   const send = () => {
     if (!content || sending) return;
     requestId.current ??= createSafeId();
     supplement.mutateAsync({ taskId: task.id, content, clientRequestId: requestId.current }).then(
-      () => {
-        requestId.current = null;
-        setText("");
+      onSent,
+      (error: unknown) => {
+        onUndelivered();
+        toast.error(errorCode(error) === "task_supplement_turn_ended"
+          ? t(($) => $.relay_workbench.steer_turn_ended)
+          : t(($) => $.relay_workbench.steer_failed));
       },
-      (error: unknown) => toast.error(errorCode(error) === "task_supplement_turn_ended"
-        ? t(($) => $.relay_workbench.steer_turn_ended)
-        : t(($) => $.relay_workbench.steer_failed)),
     );
   };
 
@@ -266,8 +342,8 @@ function SteerInput({ issueId, task }: { issueId: string; task: AgentTask }) {
     <form className="flex min-w-0 items-center gap-2" data-workbench-steer
       onSubmit={(event) => { event.preventDefault(); send(); }}>
       <Input
-        value={text}
-        onChange={(event) => { requestId.current = null; setText(event.target.value); }}
+        value={draft}
+        onChange={(event) => onDraftChange(event.target.value)}
         // Enter confirms an IME candidate; it must not submit mid-composition.
         onKeyDown={(event) => { if (event.key === "Enter" && event.nativeEvent.isComposing) event.preventDefault(); }}
         aria-label={t(($) => $.relay_workbench.steer_label)}
@@ -280,5 +356,67 @@ function SteerInput({ issueId, task }: { issueId: string; task: AgentTask }) {
         {t(($) => $.relay_workbench.steer_send)}
       </Button>
     </form>
+  );
+}
+
+/**
+ * A draft the running turn could not take: the run ended under it, or it was
+ * never sent. Live delivery is gone, so it is offered the paths that remain.
+ */
+function UndeliveredDraft({ issueId, text, undelivered, onDismiss, onPosted }: {
+  issueId: string;
+  text: string;
+  undelivered: boolean;
+  onDismiss: () => void;
+  onPosted: () => void;
+}) {
+  const { t } = useT("issues");
+  const queryClient = useQueryClient();
+  const createComment = useCreateComment(issueId);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast.success(t(($) => $.relay_workbench.unsent_copied));
+    } catch (error) {
+      console.error("copy steer draft failed", error);
+      toast.error(t(($) => $.relay_workbench.unsent_copy_failed));
+    }
+  };
+
+  const post = () => {
+    // The run is over, so this becomes an ordinary comment. The caller can
+    // unmount before it settles, so the outcome hangs off the promise.
+    createComment.mutateAsync({ content: text.trim() }).then(
+      () => {
+        void queryClient.invalidateQueries({ queryKey: issueKeys.timeline(issueId) });
+        onPosted();
+      },
+      () => toast.error(t(($) => $.relay_workbench.unsent_post_failed)),
+    );
+  };
+
+  return (
+    <div className="min-w-0 space-y-1.5 rounded-md border border-dashed px-2.5 py-2" data-workbench-unsent>
+      <div className="flex min-w-0 items-center gap-1.5 text-caption text-muted-foreground">
+        <PenLine aria-hidden className="size-3.5 shrink-0" />
+        <span className="font-medium text-foreground">{t(($) => $.relay_workbench.unsent_label)}</span>
+        {undelivered && <span aria-hidden>·</span>}
+        {undelivered && <span>{t(($) => $.relay_workbench.unsent_hint)}</span>}
+      </div>
+      <p className="whitespace-pre-wrap break-words rounded-sm bg-background/60 px-2 py-1 text-body" data-workbench-unsent-text>{text}</p>
+      <div className="flex flex-wrap items-center gap-1">
+        <Button type="button" size="xs" variant="outline" onClick={() => void copy()}>
+          <Copy />{t(($) => $.relay_workbench.unsent_copy)}
+        </Button>
+        <Button type="button" size="xs" variant="outline" disabled={createComment.isPending} onClick={post}>
+          {createComment.isPending ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : <Send />}
+          {t(($) => $.relay_workbench.unsent_post)}
+        </Button>
+        <Button type="button" size="xs" variant="ghost" className="ml-auto text-muted-foreground" onClick={onDismiss}>
+          {t(($) => $.relay_workbench.unsent_dismiss)}
+        </Button>
+      </div>
+    </div>
   );
 }

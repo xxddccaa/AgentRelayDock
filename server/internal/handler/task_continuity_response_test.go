@@ -47,23 +47,45 @@ func TestTaskToResponseOmitsEmptySessionContinuity(t *testing.T) {
 
 func TestTaskContinuitySessionMode(t *testing.T) {
 	someRerun := pgtype.UUID{Bytes: [16]byte{1}, Valid: true}
+	someRetry := pgtype.UUID{Bytes: [16]byte{2}, Valid: true}
+	text := func(v string) pgtype.Text { return pgtype.Text{String: v, Valid: v != ""} }
 	for _, tc := range []struct {
 		name string
 		task db.AgentTaskQueue
 		want string
 	}{
 		{"cold start is unknown", db.AgentTaskQueue{}, ""},
-		{"resumed rerun is not fresh despite the pinned column", db.AgentTaskQueue{
+		{"queued resumed rerun before claim is unknown", db.AgentTaskQueue{
 			RerunOfTaskID: someRerun, ForceFreshSession: true, Context: []byte(`{}`),
+		}, ""},
+		{"claimed resume", db.AgentTaskQueue{
+			RerunOfTaskID: someRerun, ForceFreshSession: true,
+			Context: []byte(`{"claimed_prior_session":true}`),
 		}, "resumed"},
-		{"fresh rerun", db.AgentTaskQueue{
+		{"claim found nothing resumable", db.AgentTaskQueue{
+			RerunOfTaskID: someRerun, ForceFreshSession: true,
+			Context: []byte(`{"claimed_prior_session":false}`),
+		}, "fresh"},
+		{"explicit fresh rerun before claim", db.AgentTaskQueue{
 			RerunOfTaskID: someRerun, ForceFreshSession: true, Context: []byte(`{"fresh_rerun":true}`),
 		}, "fresh"},
 		{"forced fresh without lineage", db.AgentTaskQueue{ForceFreshSession: true}, "fresh"},
-		{"missing rollout starts fresh", db.AgentTaskQueue{SessionRolloutMissing: true}, "fresh"},
-		{"rerun context wins over a missing rollout", db.AgentTaskQueue{
-			RerunOfTaskID: someRerun, SessionRolloutMissing: true, Context: []byte(`{}`),
-		}, "resumed"},
+		{"forced fresh retry is not evidence", db.AgentTaskQueue{ForceFreshSession: true, RetryOfTaskID: someRetry}, ""},
+		{"rollout missing alone is unknown", db.AgentTaskQueue{SessionRolloutMissing: true, Context: []byte(`{}`)}, ""},
+		{"rollout missing on an explicit fresh rerun", db.AgentTaskQueue{
+			SessionRolloutMissing: true, RerunOfTaskID: someRerun, ForceFreshSession: true,
+			Context: []byte(`{"fresh_rerun":true}`),
+		}, "fresh"},
+		{"retired without a new session is unknown", db.AgentTaskQueue{
+			RetiredSessionID: text("old-session"), SessionID: text("old-session"),
+		}, ""},
+		{"resume failed and a new session ran", db.AgentTaskQueue{
+			RerunOfTaskID: someRerun, ForceFreshSession: true, Context: []byte(`{"claimed_prior_session":true}`),
+			RetiredSessionID: text("old-session"), SessionID: text("new-session"),
+		}, "fresh"},
+		{"retired with no session recorded yet", db.AgentTaskQueue{
+			RetiredSessionID: text("old-session"), Context: []byte(`{"claimed_prior_session":true}`),
+		}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := taskToResponse(tc.task, "ws").SessionMode; got != tc.want {

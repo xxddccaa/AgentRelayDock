@@ -2100,6 +2100,14 @@
     "fresh_session": "新規セッション",
     "fresh_session_hint": "この実行のコンテキストなしで新しいセッションで再実行",
     "rerun_failed": "再実行を開始できませんでした",
-    "transcript": "トランスクリプト"
+    "transcript": "トランスクリプト",
+    "unsent_label": "未送信の指示メモ",
+    "unsent_hint": "実行が終了し、このメッセージは届きませんでした。",
+    "unsent_copy": "コピー",
+    "unsent_post": "コメントとして投稿",
+    "unsent_dismiss": "破棄",
+    "unsent_copied": "未送信のメモをコピーしました",
+    "unsent_copy_failed": "メモをコピーできませんでした",
+    "unsent_post_failed": "メモを投稿できませんでした"
   }
 }
