@@ -3782,4 +3782,45 @@ describe("ApiClient 8+2 relay", () => {
     const client = new ApiClient("https://api.example.test");
     await expect(client.getIssueRelay("issue-1")).resolves.toEqual({ run: null, decisions: [] });
   });
+
+  it("lists workspace relays with issue context and decisions", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({
+        relays: [{
+          ...relayRun,
+          issue_identifier: "MUL-1",
+          issue_title: "Ship the board",
+          issue_status: "in_progress",
+          pending_b2_count: 1,
+          pending_b2_decision: relayDecision,
+          b1_decisions: [],
+        }],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    ));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ApiClient("https://api.example.test");
+    const response = await client.listWorkspaceRelays("ws-1", { stage: "b2_blocked" });
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "https://api.example.test/api/workspaces/ws-1/relays?stage=b2_blocked",
+    );
+    expect(fetchMock.mock.calls[0]?.[1]?.method ?? "GET").toBe("GET");
+    expect(response.relays[0]).toMatchObject({
+      issue_identifier: "MUL-1",
+      issue_title: "Ship the board",
+      pending_b2_count: 1,
+      pending_b2_decision: { id: "decision-1" },
+    });
+    expect(response.relays[0]?.b1_decisions).toEqual([]);
+  });
+
+  it("falls back to no workspace relays on a malformed response", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ relays: "not-a-list" }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    )));
+    const client = new ApiClient("https://api.example.test");
+    await expect(client.listWorkspaceRelays("ws-1")).resolves.toEqual({ relays: [] });
+  });
 });

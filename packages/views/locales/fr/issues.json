@@ -171,6 +171,8 @@
     "agents_description": "Tâches assignées aux agents IA"
   },
   "filters": {
+    "section_relay": "Relais 8+2",
+    "b2_blocked": "Décisions B2",
     "tooltip": "Filtrer",
     "active_section": "Actifs",
     "placeholder": "Filtrer...",
@@ -2173,6 +2175,28 @@
     "marker_unassigned": "Aucun responsable : rien ne démarrera une fois celles-ci terminées."
   },
   "relay": {
+    "board": {
+      "b2_blocked": "B2 · R{{round}}/{{total}}",
+      "b1_pending": "B1 Lead · R{{round}}/{{total}}",
+      "full_testing": "Test complet · R{{round}}/{{total}}",
+      "approved": "8+2 approuvé",
+      "active": "8+2 · R{{round}}/{{total}}",
+      "stage_round": "{{stage}} · R{{round}}/{{total}}"
+    },
+    "overview": {
+      "button": "Vue d'ensemble du relais",
+      "b2_filter": "Décisions B2 ({{count}})",
+      "title": "Vue d'ensemble du relais",
+      "description": "Approuvez les relais bloqués et auditez les décisions du Lead dans cet espace de travail.",
+      "b2_section": "En attente d'un humain (B2)",
+      "b1_section": "Décisions B1 du Lead et audit",
+      "all_section": "Tous les relais 8+2",
+      "empty_b2": "Aucune décision B2 n'attend votre validation.",
+      "empty_b1": "Aucune décision du Lead enregistrée.",
+      "empty_all": "Aucun relais dans cet espace de travail.",
+      "no_blocked_reason": "Aucune raison enregistrée",
+      "round_badge": "R{{round}}/{{total}}"
+    },
     "start_button": "Lancer le relais 8+2",
     "configure_title": "Configurer le relais 8+2",
     "coder_label": "Agent codeur",

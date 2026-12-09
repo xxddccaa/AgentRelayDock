@@ -170,6 +170,8 @@
     "agents_description": "Задачи, назначенные ИИ-агентам"
   },
   "filters": {
+    "section_relay": "Эстафета 8+2",
+    "b2_blocked": "Решения B2",
     "tooltip": "Фильтр",
     "active_section": "Активные",
     "placeholder": "Фильтр...",
@@ -2367,6 +2369,28 @@
     "marker_unassigned": "Исполнитель не назначен, поэтому после их завершения ничего не начнётся."
   },
   "relay": {
+    "board": {
+      "b2_blocked": "B2 · R{{round}}/{{total}}",
+      "b1_pending": "B1 Lead · R{{round}}/{{total}}",
+      "full_testing": "Полный тест · R{{round}}/{{total}}",
+      "approved": "8+2 одобрено",
+      "active": "8+2 · R{{round}}/{{total}}",
+      "stage_round": "{{stage}} · R{{round}}/{{total}}"
+    },
+    "overview": {
+      "button": "Обзор эстафеты",
+      "b2_filter": "Решения B2 ({{count}})",
+      "title": "Обзор эстафеты",
+      "description": "Одобряйте заблокированные эстафеты и проверяйте решения лида в этом рабочем пространстве.",
+      "b2_section": "Ожидает человека (B2)",
+      "b1_section": "Решения лида B1 и аудит",
+      "all_section": "Все эстафеты 8+2",
+      "empty_b2": "Нет решений B2, ожидающих вас.",
+      "empty_b1": "Решения лида ещё не записаны.",
+      "empty_all": "В этом рабочем пространстве нет эстафет.",
+      "no_blocked_reason": "Причина не записана",
+      "round_badge": "R{{round}}/{{total}}"
+    },
     "start_button": "Запустить эстафету 8+2",
     "configure_title": "Настройка эстафеты 8+2",
     "coder_label": "Агент-кодер",

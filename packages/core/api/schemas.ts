@@ -128,6 +128,7 @@ import type {
   AccountDeletionBlocker,
   AccountDeletionPreflight,
   IssueRelayState,
+  WorkspaceRelaysResponse,
 } from "../types";
 import type { CreateFeedbackResponse } from "../feedback/types";
 
@@ -5476,3 +5477,18 @@ export const IssueRelayStateSchema = z.object({
 }).loose();
 
 export const EMPTY_ISSUE_RELAY_STATE: IssueRelayState = { run: null, decisions: [] };
+
+export const WorkspaceRelaySummarySchema = RelayRunSchema.extend({
+  issue_identifier: z.string().default(""),
+  issue_title: z.string().default(""),
+  issue_status: z.string().default(""),
+  pending_b2_count: z.number().int().nonnegative().default(0),
+  pending_b2_decision: RelayDecisionSchema.nullable().default(null),
+  b1_decisions: z.array(RelayDecisionSchema).default([]),
+}).loose();
+
+export const WorkspaceRelaysResponseSchema = z.object({
+  relays: z.array(WorkspaceRelaySummarySchema).default([]),
+}).loose();
+
+export const EMPTY_WORKSPACE_RELAYS_RESPONSE: WorkspaceRelaysResponse = { relays: [] };

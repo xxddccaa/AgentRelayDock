@@ -85,6 +85,7 @@ import { RefreshablePageIcon } from "../layout/refreshable-page-icon";
 import { ActionShortcutKeycaps } from "../common/shortcut-keycaps";
 import { ProjectIcon } from "../projects/components/project-icon";
 import { IssueDisplayControls, IssueFilterMenu } from "../issues/components/issues-header";
+import { RelayHeaderControls } from "../issues/components/relay-overview-dialog";
 import { ChipSpan, useFilterChips, type FilterChip } from "../issues/components/filter-chips-bar";
 import { useViewBaseline } from "../issues/surface/view-baseline-context";
 import { WorkspaceAgentWorkingChip } from "../issues/components/workspace-agent-working-chip";
@@ -243,7 +244,11 @@ export function IssueViewHeader({
   const reset = () => {
     if (activeView) {
       const seed = issueViewSeedDefinition(activeView);
-      storeApi.setState({ ...seed.query, ...seed.display } as Partial<typeof state>);
+      storeApi.setState({
+        ...seed.query,
+        ...seed.display,
+        b2BlockedFilter: false,
+      } as Partial<typeof state>);
     } else {
       storeApi.getState().clearFilters();
     }
@@ -565,6 +570,7 @@ export function IssueViewHeader({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          <RelayHeaderControls />
           {showAgentsChip && (
             <WorkspaceAgentWorkingChip
               value={agentRunningFilter}

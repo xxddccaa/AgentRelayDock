@@ -763,6 +763,7 @@ function invalidateWorkspaceScopedQueries(qc: QueryClient): void {
   qc.invalidateQueries({ queryKey: issueKeys.attachmentsAll() });
   qc.invalidateQueries({ queryKey: issueKeys.tasksAll() });
   qc.invalidateQueries({ queryKey: issueKeys.relayAll() });
+  qc.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
   // Per-chat-session caches are also keyed without wsId, so the
   // chatKeys.all(wsId) prefix above only reaches session lists / aggregates.
   // Message streams rely on WS invalidation with staleTime: Infinity; recover
@@ -1343,14 +1344,22 @@ export function useRealtimeSync(
     });
 
     const unsubIssueRelayUpdated = ws.on("issue_relay:updated", (p) => {
-      const { issue_id } = p as IssueRelayUpdatedPayload;
+      const { issue_id, workspace_id } = p as IssueRelayUpdatedPayload;
       if (!issue_id) {
         qc.invalidateQueries({ queryKey: issueKeys.relayAll() });
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
         return;
       }
       qc.invalidateQueries({ queryKey: issueKeys.relay(issue_id) });
       // A transition dispatches or cancels a run, so the execution log moved too.
       qc.invalidateQueries({ queryKey: issueKeys.tasks(issue_id) });
+      // The board badge, filter and overview read the workspace projection;
+      // without an id the prefix invalidation covers every workspace.
+      if (workspace_id) {
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelays(workspace_id) });
+      } else {
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
+      }
     });
 
     const unsubIssueCreated = ws.on("issue:created", (p) => {

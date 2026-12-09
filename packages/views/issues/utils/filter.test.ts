@@ -369,6 +369,33 @@ describe("filterIssues", () => {
     expect(result).toHaveLength(4);
   });
 
+  // --- B2 blocked relay filter ---
+  it("keeps only relay-blocked issues when b2BlockedFilter is on", () => {
+    const result = filterIssues(issues, {
+      ...NO_FILTER,
+      b2BlockedFilter: true,
+      relayBlockedIssueIds: new Set(["2", "4"]),
+    });
+    expect(result.map((i) => i.id)).toEqual(["2", "4"]);
+  });
+
+  it("hides everything when b2BlockedFilter is on with no blocked issues", () => {
+    const result = filterIssues(issues, {
+      ...NO_FILTER,
+      b2BlockedFilter: true,
+      relayBlockedIssueIds: new Set(),
+    });
+    expect(result).toHaveLength(0);
+  });
+
+  it("ignores relayBlockedIssueIds when b2BlockedFilter is off", () => {
+    const result = filterIssues(issues, {
+      ...NO_FILTER,
+      relayBlockedIssueIds: new Set(["1"]),
+    });
+    expect(result).toHaveLength(4);
+  });
+
   it("applies workingOnly from activity context without treating queued issues as working", () => {
     const result = applyIssueFilters(
       issues,

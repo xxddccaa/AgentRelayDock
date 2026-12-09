@@ -16,6 +16,7 @@ import {
   Eye,
   FolderKanban,
   SignalHigh,
+  Shield,
   Tag,
   ListTree,
   User,
@@ -240,6 +241,7 @@ export function useFilterChips(
   const agentRunningFilter = useViewStore((s) => s.agentRunningFilter);
   const agentIdleFilter = useViewStore((s) => s.agentIdleFilter);
   const unreadFilter = useViewStore((s) => s.unreadFilter);
+  const b2BlockedFilter = useViewStore((s) => s.b2BlockedFilter);
   const store = useViewStoreApi();
   const negated = new Set(negatedFilters);
 
@@ -481,6 +483,15 @@ export function useFilterChips(
         const s = store.getState();
         if (s.unreadFilter) s.toggleUnreadFilter();
       },
+    });
+  }
+  if (b2BlockedFilter) {
+    chips.push({
+      key: "b2Blocked",
+      icon: <Shield className={CHIP_ICON_CLASS} />,
+      label: t(($) => $.filters.section_relay),
+      value: t(($) => $.filters.b2_blocked),
+      onRemove: () => store.getState().setB2BlockedFilter(false),
     });
   }
   const [onlyPriority] = deltaPriority;

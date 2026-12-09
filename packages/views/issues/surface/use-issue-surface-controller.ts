@@ -78,6 +78,7 @@ import {
   type MoveIssueUpdates,
 } from "./use-issue-surface-actions";
 import { useIssueSurfaceData } from "./use-issue-surface-data";
+import { useWorkspaceRelayMap } from "../hooks/use-workspace-relays";
 import {
   useIssueStatusBranches,
   type IssueStatusPagination,
@@ -263,6 +264,7 @@ export function useIssueSurfaceController({
   const agentRunningFilter = useViewStore((s) => s.agentRunningFilter);
   const agentIdleFilter = useViewStore((s) => s.agentIdleFilter);
   const unreadFilter = useViewStore((s) => s.unreadFilter);
+  const b2BlockedFilter = useViewStore((s) => s.b2BlockedFilter);
   const showSubIssues = useViewStore((s) => s.showSubIssues);
   const ganttShowCompleted = useViewStore((s) => s.ganttShowCompleted);
   const cardProperties = useViewStore((s) => s.cardProperties);
@@ -535,7 +537,8 @@ export function useIssueSurfaceController({
     dateFilter != null ||
     agentRunningFilter === true ||
     agentIdleFilter === true ||
-    unreadFilter === true;
+    unreadFilter === true ||
+    b2BlockedFilter === true;
 
   const workingAgentMineRelation =
     scope.type === "my"
@@ -592,6 +595,7 @@ export function useIssueSurfaceController({
     return new Set(keptUnreadRef.current);
   }, [unreadFilter, unreadIssueList]);
   const membershipUnresolved = workingFilterUnresolved || unreadFilterUnresolved;
+  const { b2BlockedIssueIds } = useWorkspaceRelayMap(wsId);
 
   const derivedTableQuerySpec = useMemo<IssueTableQuerySpec>(() => {
     let queryScope: IssueTableQuerySpec["scope"];
@@ -906,6 +910,7 @@ export function useIssueSurfaceController({
         agentRunningFilter,
         agentIdleFilter,
         unreadFilter,
+        b2BlockedFilter,
         showSubIssues,
         dateParams,
         debouncedActiveSearch,
@@ -915,6 +920,7 @@ export function useIssueSurfaceController({
       agentRunningFilter,
       agentIdleFilter,
       unreadFilter,
+      b2BlockedFilter,
       assigneeFilters,
       creatorFilters,
       dateParams,
@@ -956,6 +962,7 @@ export function useIssueSurfaceController({
     includeNoAssignee,
     agentRunningFilter,
     unreadFilter,
+    b2BlockedFilter,
     agentIdleFilter,
     activeIssueIDs,
     creatorFilters,
@@ -973,6 +980,7 @@ export function useIssueSurfaceController({
     propertyFilters: effectivePropertyFilters,
     workingIssueIDs,
     unreadIssueIDs,
+    relayBlockedIssueIDs: b2BlockedIssueIds,
     showSubIssues,
     loadProjects:
       // The client-side project-status predicate (Gantt / swimlane extras)

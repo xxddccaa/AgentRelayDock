@@ -161,6 +161,8 @@
     "agents_description": "Tareas asignadas a agentes de IA"
   },
   "filters": {
+    "section_relay": "Relevo 8+2",
+    "b2_blocked": "Decisiones B2",
     "tooltip": "Filtrar",
     "placeholder": "Filtrar...",
     "search_status": "Buscar estado...",
@@ -2173,6 +2175,28 @@
     "marker_unassigned": "Sin responsable: nada comenzará cuando terminen."
   },
   "relay": {
+    "board": {
+      "b2_blocked": "B2 · R{{round}}/{{total}}",
+      "b1_pending": "B1 Lead · R{{round}}/{{total}}",
+      "full_testing": "Prueba completa · R{{round}}/{{total}}",
+      "approved": "8+2 aprobado",
+      "active": "8+2 · R{{round}}/{{total}}",
+      "stage_round": "{{stage}} · R{{round}}/{{total}}"
+    },
+    "overview": {
+      "button": "Resumen del relevo",
+      "b2_filter": "Decisiones B2 ({{count}})",
+      "title": "Resumen del relevo",
+      "description": "Aprueba los relevos bloqueados y audita las decisiones del Lead en este espacio de trabajo.",
+      "b2_section": "Esperando a una persona (B2)",
+      "b1_section": "Decisiones B1 del Lead y auditoría",
+      "all_section": "Todos los relevos 8+2",
+      "empty_b2": "Ninguna decisión B2 espera tu aprobación.",
+      "empty_b1": "Aún no hay decisiones del Lead.",
+      "empty_all": "No hay relevos en este espacio de trabajo.",
+      "no_blocked_reason": "Sin motivo registrado",
+      "round_badge": "R{{round}}/{{total}}"
+    },
     "start_button": "Iniciar relevo 8+2",
     "configure_title": "Configurar relevo 8+2",
     "coder_label": "Agente programador",

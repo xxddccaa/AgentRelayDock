@@ -357,6 +357,9 @@ export interface IssueViewState {
   // When true, the list only shows the viewer's unread issues (the sidebar's
   // unread dot). Saved into views; resolved per viewer.
   unreadFilter: boolean;
+  // When true, the surface only shows issues whose relay is blocked on a
+  // human B2 decision. Ephemeral board state: never saved into a view.
+  b2BlockedFilter: boolean;
   sortBy: SortField;
   sortDirection: SortDirection;
   /** Last explicit direction per field, so switching fields is reversible. */
@@ -430,6 +433,8 @@ export interface IssueViewState {
   toggleAgentRunningFilter: () => void;
   toggleAgentIdleFilter: () => void;
   toggleUnreadFilter: () => void;
+  toggleB2BlockedFilter: () => void;
+  setB2BlockedFilter: (value: boolean) => void;
   hideStatus: (status: IssueStatus) => void;
   showStatus: (status: IssueStatus) => void;
   clearFilters: () => void;
@@ -482,6 +487,7 @@ export const viewStoreSlice = (set: StoreApi<IssueViewState>["setState"]): Issue
   agentRunningFilter: false,
   agentIdleFilter: false,
   unreadFilter: false,
+  b2BlockedFilter: false,
   sortBy: "updated_at",
   sortDirection: "desc",
   sortDirections: { updated_at: "desc" },
@@ -645,6 +651,9 @@ export const viewStoreSlice = (set: StoreApi<IssueViewState>["setState"]): Issue
     set((state) => ({ agentIdleFilter: !state.agentIdleFilter, agentRunningFilter: false })),
   toggleUnreadFilter: () =>
     set((state) => ({ unreadFilter: !state.unreadFilter })),
+  toggleB2BlockedFilter: () =>
+    set((state) => ({ b2BlockedFilter: !state.b2BlockedFilter })),
+  setB2BlockedFilter: (value) => set({ b2BlockedFilter: value }),
   hideStatus: (status) =>
     set((state) =>
       state.hiddenStatuses.includes(status)
@@ -675,6 +684,7 @@ export const viewStoreSlice = (set: StoreApi<IssueViewState>["setState"]): Issue
       agentRunningFilter: false,
       agentIdleFilter: false,
       unreadFilter: false,
+      b2BlockedFilter: false,
     }),
   resetFiltersTo: (snapshot) => set({ ...snapshot }),
   clearFilterDimension: (dimension) =>
@@ -836,6 +846,7 @@ export const viewStorePersistOptions = (name: string) => ({
     agentRunningFilter: state.agentRunningFilter,
     agentIdleFilter: state.agentIdleFilter,
     unreadFilter: state.unreadFilter,
+    b2BlockedFilter: state.b2BlockedFilter,
     dateFilter: state.dateFilter,
     sortBy: state.sortBy,
     sortDirection: state.sortDirection,
@@ -979,6 +990,9 @@ export function mergeViewStatePersisted<T extends IssueViewState>(
     unreadFilter: p.unreadFilter === undefined
       ? current.unreadFilter
       : p.unreadFilter === true,
+    b2BlockedFilter: p.b2BlockedFilter === undefined
+      ? current.b2BlockedFilter
+      : p.b2BlockedFilter === true,
     dateFilter: p.dateFilter === undefined
       ? current.dateFilter
       : sanitizeIssueDateFilter(p.dateFilter),

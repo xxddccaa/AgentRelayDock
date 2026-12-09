@@ -1,0 +1,56 @@
+"use client";
+
+import { useMemo } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { workspaceRelaysOptions } from "@multica/core/issues/queries";
+import type { WorkspaceRelaySummary } from "@multica/core/types";
+
+const EMPTY_RELAYS: readonly WorkspaceRelaySummary[] = [];
+
+function isWaitingOnHuman(relay: WorkspaceRelaySummary): boolean {
+  return relay.stage === "b2_blocked" || relay.pending_b2_count > 0;
+}
+
+/**
+ * The workspace relay board, indexed for the surfaces that need it: card
+ * badges look up by issue id, the B2 filter needs the blocked issue ids, and
+ * the header needs the pending decision count. One query key keeps every
+ * consumer on the same cache entry.
+ */
+export function useWorkspaceRelayMap(wsId: string) {
+  const query = useQuery(workspaceRelaysOptions(wsId));
+  const relays = query.data?.relays ?? EMPTY_RELAYS;
+
+  const relayByIssueId = useMemo(
+    () => new Map(relays.map((relay) => [relay.issue_id, relay])),
+    [relays],
+  );
+
+  const b2BlockedIssueIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const relay of relays) {
+      if (isWaitingOnHuman(relay)) ids.add(relay.issue_id);
+    }
+    return ids;
+  }, [relays]);
+
+  const b2BlockedCount = useMemo(
+    () =>
+      relays.reduce(
+        (total, relay) =>
+          isWaitingOnHuman(relay)
+            ? total + Math.max(relay.pending_b2_count, relay.pending_b2_decision ? 1 : 0)
+            : total,
+        0,
+      ),
+    [relays],
+  );
+
+  return {
+    relays,
+    relayByIssueId,
+    b2BlockedIssueIds,
+    b2BlockedCount,
+    isLoading: query.isLoading,
+  };
+}

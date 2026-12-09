@@ -43,6 +43,15 @@ export function issueRelayOptions(issueId: string) {
   });
 }
 
+/** Workspace-wide relay board: every relay run plus its B1/B2 decisions. */
+export function workspaceRelaysOptions(wsId: string) {
+  return queryOptions({
+    queryKey: issueKeys.workspaceRelays(wsId),
+    queryFn: () => api.listWorkspaceRelays(wsId),
+    enabled: !!wsId,
+  });
+}
+
 export interface IssueSortParam {
   sort_by?: ListIssuesParams["sort_by"];
   sort_direction?: ListIssuesParams["sort_direction"];
@@ -209,6 +218,11 @@ export const issueKeys = {
   relayAll: () => ["issues", "relay"] as const,
   /** Per-issue 8+2 relay state: the run plus its B1/B2 decisions. */
   relay: (issueId: string) => [...issueKeys.relayAll(), issueId] as const,
+  /** Prefix across all workspaces, for reconnect recovery. */
+  workspaceRelaysAll: () => ["issues", "workspace-relays"] as const,
+  /** Workspace-wide relay board rows with issue context and decisions. */
+  workspaceRelays: (wsId: string) =>
+    [...issueKeys.workspaceRelaysAll(), wsId] as const,
   sourceContextPreview: (wsId: string, anchorCommentId: string) =>
     ["source-context", "preview", wsId, anchorCommentId] as const,
 };

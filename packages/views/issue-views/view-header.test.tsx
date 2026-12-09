@@ -53,6 +53,9 @@ vi.mock("../issues/components/issues-header", () => ({
     </>
   ),
 }));
+vi.mock("../issues/components/relay-overview-dialog", () => ({
+  RelayHeaderControls: () => null,
+}));
 
 const adapterFor = (pathname: string, search = ""): NavigationAdapter => ({
   pathname,
