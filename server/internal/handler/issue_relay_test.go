@@ -7,11 +7,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
 	"github.com/multica-ai/multica/server/internal/issuerelay"
+	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -967,5 +969,261 @@ func TestIssueRelayIsRemovedWithItsIssue(t *testing.T) {
 		if n != 0 {
 			t.Fatalf("%s still has %d rows after the issue was deleted", table, n)
 		}
+	}
+}
+
+// workspaceRelayFixture owns a workspace of its own: the board tests assert on
+// ordering and emptiness, which relay runs left in the shared handler
+// workspace by another test would break.
+type workspaceRelayFixture struct {
+	workspaceID string
+	coderID     string
+	reviewerID  string
+	leadID      string
+}
+
+func newWorkspaceRelayFixture(t *testing.T) workspaceRelayFixture {
+	t.Helper()
+	ws := dbfx.Workspace(t, "workspace relay board", "workspace-relay-board-"+uuid.NewString(),
+		testutil.Cols{"issue_prefix": "WRB"})
+	dbfx.Member(t, ws, testUserID, "owner")
+	t.Cleanup(func() {
+		ctx := context.Background()
+		for _, stmt := range []string{
+			`DELETE FROM issue_relay_decision WHERE workspace_id = $1`,
+			`DELETE FROM issue_relay_run WHERE workspace_id = $1`,
+			`DELETE FROM issue WHERE workspace_id = $1`,
+			`DELETE FROM project_member WHERE workspace_id = $1`,
+			`DELETE FROM project WHERE workspace_id = $1`,
+			`DELETE FROM member WHERE workspace_id = $1`,
+		} {
+			testPool.Exec(ctx, stmt, ws)
+		}
+	})
+	runtimeID := dbfx.Runtime(t, "workspace relay runtime "+uuid.NewString()[:8], testutil.Cols{"workspace_id": ws})
+	return workspaceRelayFixture{
+		workspaceID: ws,
+		coderID:     dbfx.Agent(t, "workspace relay coder "+uuid.NewString()[:8], runtimeID, testutil.Cols{"workspace_id": ws}),
+		reviewerID:  dbfx.Agent(t, "workspace relay reviewer "+uuid.NewString()[:8], runtimeID, testutil.Cols{"workspace_id": ws}),
+		leadID:      dbfx.Agent(t, "workspace relay lead "+uuid.NewString()[:8], runtimeID, testutil.Cols{"workspace_id": ws}),
+	}
+}
+
+func insertWorkspaceRelayRun(t *testing.T, f workspaceRelayFixture, issueID, stage string, updatedAt time.Time) string {
+	t.Helper()
+	return dbfx.Insert(t, "issue_relay_run", testutil.Cols{
+		"id":                 uuid.NewString(),
+		"workspace_id":       f.workspaceID,
+		"issue_id":           issueID,
+		"coder_agent_id":     f.coderID,
+		"reviewer_agent_id":  f.reviewerID,
+		"lead_agent_id":      f.leadID,
+		"stage":              stage,
+		"round":              2,
+		"created_by_user_id": testUserID,
+		"updated_at":         updatedAt,
+	})
+}
+
+func insertWorkspaceRelayDecision(t *testing.T, f workspaceRelayFixture, issueID, runID, category, status, title string, createdAt time.Time) string {
+	t.Helper()
+	return dbfx.Insert(t, "issue_relay_decision", testutil.Cols{
+		"id":           uuid.NewString(),
+		"relay_run_id": runID,
+		"workspace_id": f.workspaceID,
+		"issue_id":     issueID,
+		"round":        2,
+		"category":     category,
+		"title":        title,
+		"status":       status,
+		"created_at":   createdAt,
+	})
+}
+
+func listWorkspaceRelays(t *testing.T, userID, workspaceID, query string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := asUser(newRequest(http.MethodGet, "/api/workspaces/"+workspaceID+"/relays"+query, nil), userID)
+	req = withURLParam(req, "id", workspaceID)
+	w := httptest.NewRecorder()
+	testHandler.ListWorkspaceRelays(w, req)
+	return w
+}
+
+func decodeWorkspaceRelays(t *testing.T, w *httptest.ResponseRecorder) []WorkspaceRelaySummary {
+	t.Helper()
+	if w.Code != http.StatusOK {
+		t.Fatalf("list workspace relays: %d %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Relays []WorkspaceRelaySummary `json:"relays"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode workspace relays: %v", err)
+	}
+	return resp.Relays
+}
+
+func relaySummaryIndex(t *testing.T, relays []WorkspaceRelaySummary, runID string) int {
+	t.Helper()
+	for i, relay := range relays {
+		if relay.ID == runID {
+			return i
+		}
+	}
+	t.Fatalf("relay run %s missing from %+v", runID, relays)
+	return -1
+}
+
+func relaySummaryByRunID(t *testing.T, relays []WorkspaceRelaySummary, runID string) WorkspaceRelaySummary {
+	t.Helper()
+	return relays[relaySummaryIndex(t, relays, runID)]
+}
+
+func TestListWorkspaceRelays_OrdersB2FirstAndIncludesDecisions(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	base := time.Now().UTC().Add(-time.Hour)
+
+	// An empty board is a JSON array, never null.
+	empty := listWorkspaceRelays(t, testUserID, f.workspaceID, "")
+	if empty.Code != http.StatusOK || !strings.Contains(empty.Body.String(), `"relays":[]`) {
+		t.Fatalf("empty relay board: %d %s", empty.Code, empty.Body.String())
+	}
+
+	codingIssue := dbfx.Issue(t, "relay board coding", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	b1Issue := dbfx.Issue(t, "relay board b1", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	b2Issue := dbfx.Issue(t, "relay board b2", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	codingRun := insertWorkspaceRelayRun(t, f, codingIssue, issuerelay.StageCoding, base.Add(time.Minute))
+	b1Run := insertWorkspaceRelayRun(t, f, b1Issue, issuerelay.StageB1Pending, base.Add(2*time.Minute))
+	b2Run := insertWorkspaceRelayRun(t, f, b2Issue, issuerelay.StageB2Blocked, base.Add(3*time.Minute))
+
+	// The B2 run also carries a lead call, so the overview can audit it; two
+	// pending red lines prove the count and that the newest one is surfaced.
+	insertWorkspaceRelayDecision(t, f, b2Issue, b2Run, issuerelay.DecisionB1, issuerelay.StatusResolved, "B2 run lead call", base.Add(time.Minute))
+	insertWorkspaceRelayDecision(t, f, b2Issue, b2Run, issuerelay.DecisionB2, issuerelay.StatusPending, "B2 older pending", base.Add(2*time.Minute))
+	insertWorkspaceRelayDecision(t, f, b2Issue, b2Run, issuerelay.DecisionB2, issuerelay.StatusPending, "B2 newer pending", base.Add(4*time.Minute))
+	insertWorkspaceRelayDecision(t, f, b1Issue, b1Run, issuerelay.DecisionB1, issuerelay.StatusResolved, "B1 older call", base.Add(time.Minute))
+	insertWorkspaceRelayDecision(t, f, b1Issue, b1Run, issuerelay.DecisionB1, issuerelay.StatusPending, "B1 newer call", base.Add(3*time.Minute))
+
+	w := listWorkspaceRelays(t, testUserID, f.workspaceID, "")
+	relays := decodeWorkspaceRelays(t, w)
+	if len(relays) != 3 {
+		t.Fatalf("board = %+v, want the three fixture runs", relays)
+	}
+	if !(relaySummaryIndex(t, relays, b2Run) < relaySummaryIndex(t, relays, b1Run) &&
+		relaySummaryIndex(t, relays, b1Run) < relaySummaryIndex(t, relays, codingRun)) {
+		t.Fatalf("board order = %v, want b2_blocked, b1_pending, coding", []string{relays[0].ID, relays[1].ID, relays[2].ID})
+	}
+
+	var b2Identifier string
+	dbfx.QueryRow(t,
+		`SELECT w.issue_prefix || '-' || i.number::text FROM issue i JOIN workspace w ON w.id = i.workspace_id WHERE i.id = $1`,
+		b2Issue).Scan(&b2Identifier)
+	b2 := relaySummaryByRunID(t, relays, b2Run)
+	if b2.IssueIdentifier != b2Identifier || b2.IssueTitle != "relay board b2" || b2.IssueStatus != "in_progress" {
+		t.Fatalf("b2 issue fields = %+v", b2)
+	}
+	if b2.Stage != issuerelay.StageB2Blocked || b2.Round != 2 {
+		t.Fatalf("b2 run fields = stage %s round %d", b2.Stage, b2.Round)
+	}
+	if b2.PendingB2Count != 2 || b2.PendingB2Decision == nil || b2.PendingB2Decision.Title != "B2 newer pending" {
+		t.Fatalf("b2 pending decisions = count %d decision %+v", b2.PendingB2Count, b2.PendingB2Decision)
+	}
+	if len(b2.B1Decisions) != 1 || b2.B1Decisions[0].Title != "B2 run lead call" {
+		t.Fatalf("b2 lead decisions = %+v", b2.B1Decisions)
+	}
+
+	b1 := relaySummaryByRunID(t, relays, b1Run)
+	if b1.PendingB2Count != 0 || b1.PendingB2Decision != nil {
+		t.Fatalf("b1 run carries a pending B2: %+v", b1)
+	}
+	if len(b1.B1Decisions) != 2 || b1.B1Decisions[0].Title != "B1 newer call" || b1.B1Decisions[1].Title != "B1 older call" {
+		t.Fatalf("b1 decisions = %+v, want newest first", b1.B1Decisions)
+	}
+
+	coding := relaySummaryByRunID(t, relays, codingRun)
+	if coding.B1Decisions == nil || len(coding.B1Decisions) != 0 {
+		t.Fatalf("a run without decisions must carry an empty array, not null: %+v", coding.B1Decisions)
+	}
+	if !strings.Contains(w.Body.String(), `"b1_decisions":[]`) {
+		t.Fatalf("empty b1_decisions serialized as null: %s", w.Body.String())
+	}
+
+	filtered := decodeWorkspaceRelays(t, listWorkspaceRelays(t, testUserID, f.workspaceID, "?stage=b2_blocked"))
+	if len(filtered) != 1 || filtered[0].ID != b2Run {
+		t.Fatalf("?stage=b2_blocked = %+v, want only %s", filtered, b2Run)
+	}
+
+	invalid := listWorkspaceRelays(t, testUserID, f.workspaceID, "?stage=not_a_stage")
+	if invalid.Code != http.StatusBadRequest {
+		t.Fatalf("unknown stage = %d %s, want 400", invalid.Code, invalid.Body.String())
+	}
+}
+
+func TestListWorkspaceRelays_HidesPrivateProjectIssuesFromNonMembers(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	outsider := createPlainMember(t, "ws-relay-outsider-"+uuid.NewString()+"@example.test")
+	dbfx.Member(t, f.workspaceID, outsider, "member")
+
+	project := dbfx.Project(t, "secret relay project", testutil.Cols{
+		"workspace_id": f.workspaceID,
+		"visibility":   projectaccess.VisibilityPrivate,
+	})
+	// The owner is a project member; the outsider is only a workspace member.
+	dbfx.InsertNoID(t, "project_member", testutil.Cols{
+		"workspace_id": f.workspaceID,
+		"project_id":   project,
+		"user_id":      testUserID,
+	}, "project_id = $1 AND user_id = $2", project, testUserID)
+
+	secretIssue := dbfx.Issue(t, "secret relay issue", testutil.Cols{"workspace_id": f.workspaceID, "project_id": project})
+	publicIssue := dbfx.Issue(t, "public relay issue", testutil.Cols{"workspace_id": f.workspaceID})
+	secretRun := insertWorkspaceRelayRun(t, f, secretIssue, issuerelay.StageB2Blocked, time.Now().UTC())
+	publicRun := insertWorkspaceRelayRun(t, f, publicIssue, issuerelay.StageCoding, time.Now().UTC())
+	insertWorkspaceRelayDecision(t, f, secretIssue, secretRun, issuerelay.DecisionB2, issuerelay.StatusPending, "secret red line", time.Now().UTC())
+
+	outsiderRelays := decodeWorkspaceRelays(t, listWorkspaceRelays(t, outsider, f.workspaceID, ""))
+	if relayRunVisible(outsiderRelays, secretRun) {
+		t.Fatalf("a workspace member outside the private project sees its relay: %+v", outsiderRelays)
+	}
+	if !relayRunVisible(outsiderRelays, publicRun) {
+		t.Fatalf("the outsider lost the public relay: %+v", outsiderRelays)
+	}
+	if len(outsiderRelays) != 1 {
+		t.Fatalf("outsider board = %+v, want only the public run", outsiderRelays)
+	}
+
+	memberRelays := decodeWorkspaceRelays(t, listWorkspaceRelays(t, testUserID, f.workspaceID, ""))
+	if !relayRunVisible(memberRelays, secretRun) || !relayRunVisible(memberRelays, publicRun) {
+		t.Fatalf("the project member misses the private relay: %+v", memberRelays)
+	}
+}
+
+func relayRunVisible(relays []WorkspaceRelaySummary, runID string) bool {
+	for _, relay := range relays {
+		if relay.ID == runID {
+			return true
+		}
+	}
+	return false
+}
+
+func TestListWorkspaceRelays_BlocksNonWorkspaceMembers(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	outsider := createPlainMember(t, "ws-relay-nonmember-"+uuid.NewString()+"@example.test")
+
+	if w := listWorkspaceRelays(t, outsider, f.workspaceID, ""); w.Code != http.StatusNotFound && w.Code != http.StatusForbidden {
+		t.Fatalf("non-member relay access = %d %s, want 403 or 404", w.Code, w.Body.String())
+	}
+	if w := listWorkspaceRelays(t, testUserID, uuid.NewString(), ""); w.Code != http.StatusNotFound {
+		t.Fatalf("missing workspace relay access = %d %s, want 404", w.Code, w.Body.String())
 	}
 }

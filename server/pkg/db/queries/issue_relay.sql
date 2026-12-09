@@ -192,6 +192,29 @@ WHERE id = sqlc.arg('id') AND workspace_id = sqlc.arg('workspace_id')
   AND assignee_type IS DISTINCT FROM 'member'
 RETURNING *;
 
+-- name: ListWorkspaceRelayRuns :many
+-- The workspace board: every relay run with the issue it works on and the
+-- workspace prefix needed to render its identifier. Blocked red lines sort
+-- first, then runs waiting on the lead, then everything still working.
+SELECT sqlc.embed(r), i.number AS issue_number, i.title AS issue_title,
+       i.status AS issue_status, i.project_id AS issue_project_id,
+       w.issue_prefix AS issue_prefix
+FROM issue_relay_run r
+JOIN issue i ON i.id = r.issue_id
+JOIN workspace w ON w.id = r.workspace_id
+WHERE r.workspace_id = sqlc.arg('workspace_id')
+  AND (sqlc.narg('stage')::text IS NULL OR r.stage = sqlc.narg('stage')::text)
+  AND (sqlc.narg('hidden_project_ids')::uuid[] IS NULL OR NOT (COALESCE(i.project_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY(sqlc.narg('hidden_project_ids')::uuid[])))
+ORDER BY (CASE WHEN r.stage = 'b2_blocked' THEN 0 WHEN r.stage = 'b1_pending' THEN 1 ELSE 2 END) ASC,
+         r.updated_at DESC;
+
+-- name: ListWorkspaceRelayDecisions :many
+-- Loaded in one query for the whole board so summary rows do not fan out into
+-- one decision read per run.
+SELECT * FROM issue_relay_decision
+WHERE workspace_id = sqlc.arg('workspace_id')
+ORDER BY created_at DESC, id DESC;
+
 -- name: ReopenIssueRelayStage :one
 -- Re-dispatches a blocked or failed run's work stage after a person chose to
 -- continue. Restores the target stage and clears the block; the round is left
