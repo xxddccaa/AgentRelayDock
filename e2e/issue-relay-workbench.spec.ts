@@ -113,7 +113,8 @@ test("relay workbench exposes continuity metadata, live steer, and fresh/continu
     expect(rerunRes.status()).toBe(202);
     const rerunBody = await rerunRes.json();
     expect(rerunBody.session_mode).toBe("fresh");
-    await expect(workbench).toContainText("Fresh");
+    await expect(workbench).toHaveAttribute("data-relay-workbench", rerunBody.id);
+    await expect(workbench.locator("[data-workbench-continuity]")).toHaveText("Fresh");
   } finally {
     await api.cleanup();
     if (agentId) await db.query(`DELETE FROM agent_task_queue WHERE agent_id = $1`, [agentId]);
