@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -293,6 +294,94 @@ func TestClosedGuestSquadIssue_WorkerPlainReplyDoesNotWakeLeader(t *testing.T) {
 				t.Fatalf("in_progress guest worker reply = %+v, want one thread-parent leader trigger", triggers)
 			}
 		})
+	}
+}
+
+// TestClosedSquadIssue_HandoffOverflowStillReachesLeader covers the explicit
+// handoff redirect: when the round/daily cap sends an explicitly mentioned
+// member's comment to the leader, the outcome must not say "handed to leader"
+// while no leader run exists — even on a terminal issue. This path therefore
+// bypasses the implicit-fallback terminal suppression.
+func TestClosedSquadIssue_HandoffOverflowStillReachesLeader(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+
+	f := newSquadHandoffFixture(t, service.SquadHandoffModeDirect)
+	setIssueStatusForTest(t, f.issueID, "done")
+	// Three completed round trips make the next member-to-member pass round 4.
+	for i := 0; i < service.SquadHandoffRoundLimit; i++ {
+		f.seedMemberHandoff(t, f.memberA, f.memberB)
+		f.seedMemberHandoff(t, f.memberB, f.memberA)
+	}
+
+	content := handoffMention("agent", "Reviewer", f.memberB) + " one more pass please"
+	w := httptest.NewRecorder()
+	r := withURLParam(newRequest(http.MethodPost, "/api/issues/"+f.issueID+"/comments", map[string]any{
+		"content": content,
+	}), "id", f.issueID)
+	r.Header.Set("X-Agent-ID", f.memberA)
+	r.Header.Set("X-Task-ID", f.memberATask)
+	testHandler.CreateComment(w, r)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("CreateComment: expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp CommentResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode comment response: %v", err)
+	}
+
+	if n := f.queuedTasks(t, f.memberB); n != 0 {
+		t.Fatalf("redirected member mention queued %d member task(s), want 0", n)
+	}
+	if n := f.queuedTasks(t, f.leaderID); n != 1 {
+		t.Fatalf("redirected member mention queued %d leader task(s), want 1", n)
+	}
+	if len(resp.TriggerOutcomes) != 1 || resp.TriggerOutcomes[0].Status != DispatchBlocked ||
+		resp.TriggerOutcomes[0].ReasonCode != ReasonHandedToLeader {
+		t.Fatalf("trigger outcomes = %+v, want one blocked/handed_to_leader outcome", resp.TriggerOutcomes)
+	}
+	if got := f.handoffs(t); len(got) == 0 || got[0]["kind"] != "leader" || got[0]["reason"] != "round_limit" {
+		t.Fatalf("handoff records = %+v, want the newest record to be leader/round_limit", got)
+	}
+}
+
+// TestClosedSquadIssue_AgentCommentEditDoesNotWakeLeader covers the edit
+// surface: UpdateComment re-runs the same trigger computation, so editing a
+// plain agent comment on a terminal squad-assigned issue must stay quiet.
+func TestClosedSquadIssue_AgentCommentEditDoesNotWakeLeader(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+
+	fx := newSquadCommentTriggerFixture(t)
+	issueID := uuidToString(fx.Issue.ID)
+	setIssueStatusForTest(t, issueID, "done")
+	taskID := createHandlerTestTaskForAgentOnIssue(t, fx.OtherID, issueID)
+	commentID := dbfx.Comment(t, issueID, "initial plain note", testutil.Cols{
+		"author_type": "agent", "author_id": fx.OtherID,
+	})
+
+	w := httptest.NewRecorder()
+	r := withURLParam(newRequest(http.MethodPut, "/api/comments/"+commentID, map[string]any{
+		"content": "edited plain note, still no mention",
+	}), "commentId", commentID)
+	r.Header.Set("X-Agent-ID", fx.OtherID)
+	r.Header.Set("X-Task-ID", taskID)
+	testHandler.UpdateComment(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("UpdateComment: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp CommentResponse
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode comment response: %v", err)
+	}
+
+	if n := countQueuedCommentTriggerTasks(t, issueID, fx.LeaderID); n != 0 {
+		t.Fatalf("editing a plain agent comment on a done issue queued %d leader task(s), want 0", n)
+	}
+	if len(resp.TriggerOutcomes) != 0 {
+		t.Fatalf("editing a plain agent comment reported trigger outcomes %+v, want none", resp.TriggerOutcomes)
 	}
 }
 

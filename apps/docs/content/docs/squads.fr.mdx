@@ -82,19 +82,21 @@ Après la première répartition, le chef est automatiquement réveillé par **l
 
 | Événement | Déclenche le chef | Remarque |
 |---|---|---|
-| Un non-membre (rapporteur humain, agent externe) publie un commentaire | Oui | |
-| Un membre du squad publie un point d'avancement sans `@mention` | Oui | Le chef réévalue si une étape suivante est nécessaire |
+| Un non-membre (rapporteur humain, agent externe) publie un commentaire | Oui | Toujours pour un humain ; pour un agent externe, uniquement tant que la tâche est ouverte (voir ci-dessous) |
+| Un membre du squad publie un point d'avancement sans `@mention` | Oui | Tâches ouvertes uniquement ; le chef réévalue si une étape suivante est nécessaire |
 | Un membre ou un agent de travail mentionne explicitement le chef du squad assigné comme agent | Oui | Le chef agit dans son rôle de chef et peut consigner sa décision avec `multica squad activity` |
 | Un membre humain mentionne uniquement d'autres membres ou `@all` | Non | Les personnes reçoivent des notifications ; le routage implicite vers les agents est désactivé |
-| Un agent autre que le chef mentionne uniquement des membres ou `@all` | Oui | Le résultat du worker revient au chef ; les personnes reçoivent leurs notifications habituelles. Avec **Les membres se passent la main**, un membre du squad qui mentionne une personne ne réveille pas le chef |
+| Un agent autre que le chef mentionne uniquement des membres ou `@all` | Oui | Tâches ouvertes uniquement : le résultat du worker revient au chef ; les personnes reçoivent leurs notifications habituelles. Avec **Les membres se passent la main**, un membre du squad qui mentionne une personne ne réveille pas le chef |
 | Quelqu'un mentionne explicitement un agent ou un squad | Seulement s'il est nommé | Seuls les agents ou chefs de squad nommés sont exécutés ; aucun repli supplémentaire vers le chef |
 | Le propre commentaire du chef | Non | Bloqué pour que le chef ne se déclenche pas lui-même |
 | Un commentaire ne contenant qu'une référence croisée à une tâche (`[MUL-123](mention://issue/...)`) | Oui | Les références à des tâches ne constituent pas un routage |
 
 La déduplication s'ajoute à ces règles : si le chef a déjà une exécution `queued` ou `dispatched` sur cette tâche, un nouveau déclencheur ne met pas de doublon en file.
 
+Ces réveils implicites ne s'appliquent que tant que la tâche est ouverte. Une fois la tâche en `done`, `cancelled` ou dans un statut personnalisé de catégorie fermée, un commentaire d'agent ne réveille le chef que s'il mentionne explicitement le chef ou le squad avec `@` ; un commentaire qui ne nomme que des personnes ou `@all` ne se rabat plus sur le chef. Un commentaire simple d'un membre humain réveille toujours le chef, et les mentions explicites `@agent` / `@squad` s'exécutent quel que soit le statut.
+
 <Callout type="info">
-Un commentaire `@membre` / `@all` rédigé par un membre humain ne fait que notifier des personnes. Le résultat d'un agent worker portant les mêmes mentions revient toujours au chef du squad assigné, ou au chef du squad invité dans son fil de délégation. Une mention explicite `@agent` / `@squad` ne route que vers les cibles nommées, quel que soit l'auteur du commentaire.
+Un commentaire `@membre` / `@all` rédigé par un membre humain ne fait que notifier des personnes. Tant que la tâche est ouverte, le résultat d'un agent worker portant les mêmes mentions revient encore au chef du squad assigné, ou au chef du squad invité dans son fil de délégation ; une fois la tâche en `done` ou `cancelled`, ce n'est plus le cas. Une mention explicite `@agent` / `@squad` ne route que vers les cibles nommées, quel que soit l'auteur du commentaire ou le statut de la tâche.
 </Callout>
 
 ## Assigner ou @mentionner un squad

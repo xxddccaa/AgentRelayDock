@@ -192,7 +192,7 @@ func (h *Handler) applyDirectSquadHandoff(ctx context.Context, issue db.Issue, a
 			return kept, targets
 		}
 	}
-	if leader, ok := h.routeAssignedSquadLeaderFallback(ctx, issue, "agent", uuidToString(author.agentID), opts); ok {
+	if leader, ok := h.routeAssignedSquadLeader(ctx, issue, "agent", uuidToString(author.agentID), opts); ok {
 		leader.NonLeaderAgentReply = true
 		kept = append(kept, leader)
 		plan.add(squadHandoffRecord{kind: squadHandoffKindLeader, toType: "agent", toID: author.squad.LeaderID, reason: redirect, agentID: author.squad.LeaderID})

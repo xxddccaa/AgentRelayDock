@@ -3013,13 +3013,6 @@ func (h *Handler) routeGuestSquadLeaderFallback(ctx context.Context, issue db.Is
 	if parent == nil || !parent.ID.Valid {
 		return nil, false
 	}
-	// This is also an implicit wake: the worker reply names nobody, and the
-	// guest leader is derived from the delegation thread. A terminal issue has
-	// no loop left to close, so a plain reply must not reopen it. An explicit
-	// @squad mention on the comment is routed above and still runs.
-	if h.issueIsTerminal(ctx, issue) {
-		return nil, true
-	}
 	// A tombstone preserves only the reply tree, not the guest delegation's
 	// routing authority (#8323). The issue's assignment remains an independent
 	// source of authority for the assigned-squad fallback.
@@ -3048,6 +3041,15 @@ func (h *Handler) routeGuestSquadLeaderFallback(ctx context.Context, issue db.Is
 	if issue.AssigneeType.Valid && issue.AssigneeType.String == "squad" &&
 		issue.AssigneeID.Valid && issue.AssigneeID == leaderTask.SquadID {
 		return nil, false
+	}
+	// This IS a guest delegation reply, and its wake is implicit: the worker
+	// named nobody and the leader is derived from the thread. A terminal issue
+	// has no loop left to close, so suppress it. Checking only after the
+	// delegation is identified keeps unrelated replies falling through to
+	// memberHandoff and the other routes. An explicit @squad mention on the
+	// comment is routed above and still runs.
+	if h.issueIsTerminal(ctx, issue) {
+		return nil, true
 	}
 	trigger, ok := h.routeReplyToParentAuthor(ctx, issue, parent, "agent", authorID, opts)
 	if !ok || trigger.Squad == nil {
@@ -3226,17 +3228,26 @@ func (h *Handler) issueIsTerminal(ctx context.Context, issue db.Issue) bool {
 }
 
 func (h *Handler) routeAssignedSquadLeaderFallback(ctx context.Context, issue db.Issue, authorType, authorID string, opts commentTriggerComputeOptions) (commentAgentTrigger, bool) {
-	// Checked here as well as in routeAssigneeFallback: an agent-authored
-	// comment reaches this one directly, without passing through that caller.
-	if issue.TriageState.Valid {
-		return commentAgentTrigger{}, false
-	}
 	// The implicit wake exists to keep the leader→worker→leader loop closed on
 	// active work. A done or cancelled issue has no loop left to close, so a
 	// non-member comment that names nobody must not reopen it; an explicit
 	// @agent / @squad mention is routed above and still runs. A member's plain
 	// comment keeps its existing behavior.
 	if authorType != "member" && h.issueIsTerminal(ctx, issue) {
+		return commentAgentTrigger{}, false
+	}
+	return h.routeAssignedSquadLeader(ctx, issue, authorType, authorID, opts)
+}
+
+// routeAssignedSquadLeader resolves the assigned squad's leader without the
+// terminal-issue suppression of the implicit fallback. A direct handoff
+// overflow uses it because it has already promised the mention's author that
+// the leader covers the comment; dropping that run would leave a
+// handed_to_leader outcome with nothing running.
+func (h *Handler) routeAssignedSquadLeader(ctx context.Context, issue db.Issue, authorType, authorID string, opts commentTriggerComputeOptions) (commentAgentTrigger, bool) {
+	// Checked here as well as in routeAssigneeFallback: an agent-authored
+	// comment reaches this one directly, without passing through that caller.
+	if issue.TriageState.Valid {
 		return commentAgentTrigger{}, false
 	}
 	squad, err := h.Queries.GetSquadInWorkspace(ctx, db.GetSquadInWorkspaceParams{
