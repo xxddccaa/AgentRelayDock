@@ -188,7 +188,9 @@ func failRelayTask(t *testing.T, taskID, errMsg string) {
 
 func markRelayTaskRunning(t *testing.T, taskID string) {
 	t.Helper()
-	dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'running', started_at = now() WHERE id = $1`, taskID)
+	// A task starts once: a second call must not move its start past comments
+	// the running task already posted.
+	dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'running', started_at = COALESCE(started_at, now()) WHERE id = $1`, taskID)
 }
 
 // relayInboxCount counts the blocked-relay notices this issue produced.

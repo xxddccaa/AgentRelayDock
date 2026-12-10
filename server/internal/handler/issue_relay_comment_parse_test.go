@@ -15,10 +15,14 @@ import (
 // short wrap-up. The CLI stamps the authoring task on every comment it creates,
 // which is what ties a comment to the relay step that has to parse it.
 
-// relayTaskComment posts what agentID's task wrote on the issue while it ran.
-func relayTaskComment(t *testing.T, f relayFixture, agentID, taskID, content string) {
+// relayTaskComment posts what agentID's task wrote on the issue while it ran,
+// and returns the comment's id. The task is marked running first: an agent
+// can only comment once its task runs, and the relay reads a task's comments
+// from its start on.
+func relayTaskComment(t *testing.T, f relayFixture, agentID, taskID, content string) string {
 	t.Helper()
-	dbfx.Comment(t, f.issueID, content, testutil.Cols{
+	markRelayTaskRunning(t, taskID)
+	return dbfx.Comment(t, f.issueID, content, testutil.Cols{
 		"author_type":    "agent",
 		"author_id":      agentID,
 		"source_task_id": taskID,
@@ -269,5 +273,117 @@ func TestIssueRelayCodingSummaryFallsBackToTheCodersComment(t *testing.T) {
 				t.Fatalf("review handoff carries the comment %q: %q", tc.absent, note)
 			}
 		})
+	}
+}
+
+// A bare JSON answer the server mirrored into a fallback comment is two valid
+// documents, not one broken one.
+func TestIssueRelayReviewReadsMirroredBareJSON(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, false, "")
+	review := startRelayReview(t, f)
+	answer := `{"verdict":"APPROVE","items":[]}`
+	relayTaskComment(t, f, f.reviewerID, uuidToString(review.ID), answer)
+
+	completeRelayTask(t, uuidToString(review.ID), answer)
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageApproved {
+		t.Fatalf("stage = %s (%s), want approved", run.Stage, run.BlockedReason.String)
+	}
+}
+
+// The same review in a comment and in the reply is one review.
+func TestIssueRelayReviewCountsAMirroredFindingOnce(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, false, "")
+	review := startRelayReview(t, f)
+	answer := `VERDICT: REVISE
+[A] guard the loader against a nil issue
+[B1] cache the lookup?
+Option A: in-memory map
+Option B: no cache
+Recommended: B`
+	relayTaskComment(t, f, f.reviewerID, uuidToString(review.ID), answer)
+
+	completeRelayTask(t, uuidToString(review.ID), answer)
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageB2Blocked {
+		t.Fatalf("stage = %s, want the block a B1 trade-off hits without a lead", run.Stage)
+	}
+	decision := f.decisions(t, uuidToString(run.ID))[0]
+	if decision.Title != "cache the lookup?" {
+		t.Fatalf("decision = %+v, want the B1 trade-off", decision)
+	}
+	for name, text := range map[string]string{"last_summary": run.LastSummary.String, "decision context": decision.ContextSummary} {
+		for _, finding := range []string{"[A] guard the loader against a nil issue", "[B1] cache the lookup?"} {
+			if n := strings.Count(text, finding); n != 1 {
+				t.Fatalf("%s names %q %d times, want once: %q", name, finding, n, text)
+			}
+		}
+	}
+	opts := decodeRelayOptions(decision.OptionsJson)
+	if len(opts) != 2 || opts[0].Label != "in-memory map" || opts[1].Label != "no cache" || !opts[1].Recommended {
+		t.Fatalf("decision options = %+v", opts)
+	}
+}
+
+// An option line belongs to the finding it follows in the same text.
+func TestIssueRelayReviewKeepsOptionsOutOfAnotherSource(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, false, "")
+	review := startRelayReview(t, f)
+	relayTaskComment(t, f, f.reviewerID, uuidToString(review.ID), "[B2] add a column to issue")
+
+	completeRelayTask(t, uuidToString(review.ID), "Option A: new migration\nOption B: reuse metadata\nRecommended: B")
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageB2Blocked {
+		t.Fatalf("stage = %s, want b2_blocked", run.Stage)
+	}
+	decision := f.decisions(t, uuidToString(run.ID))[0]
+	if opts := decodeRelayOptions(decision.OptionsJson); len(opts) != 0 {
+		t.Fatalf("decision options = %+v, want none: the reply's options follow no finding of their own", opts)
+	}
+	if decision.ContextSummary != "[B2] add a column to issue" {
+		t.Fatalf("decision context = %q, want the red line alone", decision.ContextSummary)
+	}
+}
+
+// Editing a comment re-stamps the editing task on it, so a comment from an
+// earlier round that this round's reviewer edited would otherwise be read as
+// this round's answer.
+func TestIssueRelayReviewIgnoresAnEarlierRoundsCommentEditedThisRound(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, false, "")
+	round1 := startRelayReview(t, f)
+	stale := relayTaskComment(t, f, f.reviewerID, uuidToString(round1.ID), "VERDICT: REVISE\n[A] tighten the loop")
+	completeRelayTask(t, uuidToString(round1.ID), "")
+
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	round2 := f.latestTaskFor(t, f.reviewerID)
+	dbfx.Exec(t, `UPDATE comment SET source_task_id = $1, updated_at = now() WHERE id = $2`, uuidToString(round2.ID), stale)
+
+	completeRelayTask(t, uuidToString(round2.ID), "VERDICT: APPROVE")
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageApproved {
+		t.Fatalf("stage = %s (%s), want approved: the edited round-1 comment is not round 2's answer", run.Stage, run.BlockedReason.String)
+	}
+	if run.LastSummary.String != "VERDICT: APPROVE" {
+		t.Fatalf("last_summary = %q", run.LastSummary.String)
 	}
 }

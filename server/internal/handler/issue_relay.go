@@ -1071,7 +1071,12 @@ func (h *Handler) advanceIssueRelayOnTaskTerminal(ctx context.Context, task db.A
 		FocusedTestCmd:   textToPtrValue(run.FocusedTestCmd),
 		FullTestCmd:      textToPtrValue(run.FullTestCmd),
 		Succeeded:        succeeded,
-		Output:           h.relayStageOutput(ctx, task, run.Stage, succeeded, rawOutput),
+		Output:           rawOutput,
+	}
+	if succeeded {
+		comments := h.relayTaskComments(ctx, task)
+		in.Output = issuerelay.MergeStageOutput(run.Stage, comments, rawOutput)
+		in.ReviewSources = issuerelay.ReviewSources(comments, rawOutput)
 	}
 	var pending db.IssueRelayDecision
 	if run.Stage == issuerelay.StageB1Pending {
@@ -1112,24 +1117,29 @@ func (h *Handler) advanceIssueRelayOnTaskTerminal(ctx context.Context, task db.A
 	h.publishRelayUpdated(ctx, issue, dispatched)
 }
 
-// relayStageOutput is the text a stage's parser reads for a terminal task. A
-// failed task keeps its error text: comments a failed run left behind are not
-// the reason it failed. Reading the task's comments costs one query per
-// terminal relay task, and a failure to read them falls back to the reply
+// relayTaskComments returns what a successful task wrote on its own issue, the
+// other place its answer can sit. A failed task has none to read: comments a
+// failed run left behind are not the reason it failed. Reading them costs one
+// query per terminal relay task, and a failure to read them leaves the reply
 // alone, which no stage can read as an approval.
-func (h *Handler) relayStageOutput(ctx context.Context, task db.AgentTaskQueue, stage string, succeeded bool, rawOutput string) string {
-	if !succeeded {
-		return rawOutput
+func (h *Handler) relayTaskComments(ctx context.Context, task db.AgentTaskQueue) []string {
+	// A comment counts from the task's start: editing a comment re-stamps the
+	// editing task on it, so an earlier round's comment edited during this
+	// round would otherwise be read as this round's answer.
+	since := task.StartedAt
+	if !since.Valid {
+		since = task.CreatedAt
 	}
 	comments, err := h.Queries.ListIssueRelayTaskCommentContents(ctx, db.ListIssueRelayTaskCommentContentsParams{
 		IssueID:      task.IssueID,
 		SourceTaskID: task.ID,
+		Since:        since,
 	})
 	if err != nil {
 		slog.Warn("relay advance: load task comments failed", "task_id", uuidToString(task.ID), "error", err)
-		return rawOutput
+		return nil
 	}
-	return issuerelay.MergeStageOutput(stage, comments, rawOutput)
+	return comments
 }
 
 // relayShouldProcess applies the ownership and replay guards: only the task the

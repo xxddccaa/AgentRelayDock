@@ -408,21 +408,24 @@ WHERE issue_id = $1
   AND source_task_id = $2
   AND author_type = 'agent'
   AND deleted_at IS NULL
+  AND created_at >= $3::timestamptz
 ORDER BY created_at ASC, id ASC
 `
 
 type ListIssueRelayTaskCommentContentsParams struct {
-	IssueID      pgtype.UUID `json:"issue_id"`
-	SourceTaskID pgtype.UUID `json:"source_task_id"`
+	IssueID      pgtype.UUID        `json:"issue_id"`
+	SourceTaskID pgtype.UUID        `json:"source_task_id"`
+	Since        pgtype.Timestamptz `json:"since"`
 }
 
-// What a relay task wrote on its own issue, oldest first. An agent posts its
-// full report as a comment and answers the run with a short wrap-up, so the
-// protocol lines a stage has to parse can sit in either place. Only the task's
-// own agent comments count: system progress rows and tombstones are not the
-// agent's answer.
+// What a relay task wrote on its own issue while it ran, oldest first. An
+// agent posts its full report as a comment and answers the run with a short
+// wrap-up, so the protocol lines a stage has to parse can sit in either place.
+// Only the task's own agent comments count: system progress rows and
+// tombstones are not the agent's answer, and a comment created before the
+// task started was only edited by it.
 func (q *Queries) ListIssueRelayTaskCommentContents(ctx context.Context, arg ListIssueRelayTaskCommentContentsParams) ([]string, error) {
-	rows, err := q.db.Query(ctx, listIssueRelayTaskCommentContents, arg.IssueID, arg.SourceTaskID)
+	rows, err := q.db.Query(ctx, listIssueRelayTaskCommentContents, arg.IssueID, arg.SourceTaskID, arg.Since)
 	if err != nil {
 		return nil, err
 	}

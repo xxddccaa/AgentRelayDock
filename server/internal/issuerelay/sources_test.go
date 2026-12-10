@@ -1,11 +1,33 @@
 package issuerelay
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
 
-func TestMergeStageOutputReview(t *testing.T) {
+func TestReviewSources(t *testing.T) {
+	cases := []struct {
+		name     string
+		comments []string
+		raw      string
+		want     []string
+	}{
+		{"reply alone", nil, "VERDICT: APPROVE", []string{"VERDICT: APPROVE"}},
+		{"comments oldest first, then the reply", []string{"first", "second"}, "reply", []string{"first", "second", "reply"}},
+		{"comment alone", []string{"VERDICT: REVISE"}, "", []string{"VERDICT: REVISE"}},
+		{"blank sources carry nothing", []string{"", "  "}, "\n", []string{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ReviewSources(tc.comments, tc.raw); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("sources = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReviewSourcesParseAsOneReview(t *testing.T) {
 	cases := []struct {
 		name     string
 		comments []string
@@ -23,7 +45,7 @@ func TestMergeStageOutputReview(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := ParseReviewOutput(MergeStageOutput(StageReviewing, tc.comments, tc.raw))
+			got := ParseReviewOutputs(ReviewSources(tc.comments, tc.raw)...)
 			if got.Verdict != tc.want {
 				t.Fatalf("verdict = %q, want %q", got.Verdict, tc.want)
 			}
@@ -124,8 +146,10 @@ func TestMergeStageOutputCoding(t *testing.T) {
 	}
 }
 
-func TestMergeStageOutputLeavesStagesWithoutAParserAlone(t *testing.T) {
-	if got := MergeStageOutput(StagePaused, []string{"comment"}, "reply"); got != "reply" {
-		t.Fatalf("output = %q, want the reply", got)
+func TestMergeStageOutputLeavesStagesWithoutAMergedTextAlone(t *testing.T) {
+	for _, stage := range []string{StagePaused, StageReviewing} {
+		if got := MergeStageOutput(stage, []string{"comment"}, "reply"); got != "reply" {
+			t.Fatalf("%s output = %q, want the reply", stage, got)
+		}
 	}
 }

@@ -1,6 +1,9 @@
 package issuerelay
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func base(stage string, round int) Input {
 	return Input{Stage: stage, Round: round, MaxContextRounds: 8, MaxTotalRounds: 10, HasLead: true, Succeeded: true}
@@ -90,6 +93,23 @@ func TestNextReviewUnparseableBlocks(t *testing.T) {
 	in.Output = "looks great to me"
 	if p := Next(in); p.Stage != StageB2Blocked || !p.Notify {
 		t.Fatalf("%+v", p)
+	}
+}
+
+// The block for an unparseable review shows a person every text the reviewer
+// left, not only the reply.
+func TestNextReviewUnparseableShowsEverySource(t *testing.T) {
+	in := base(StageReviewing, 4)
+	in.Output = "posted my review as a comment"
+	in.ReviewSources = []string{"looks great to me", in.Output}
+	p := Next(in)
+	if p.Stage != StageB2Blocked || p.NewDecision == nil {
+		t.Fatalf("%+v", p)
+	}
+	for _, source := range in.ReviewSources {
+		if !strings.Contains(p.NewDecision.Context, source) {
+			t.Fatalf("context = %q, want it to carry %q", p.NewDecision.Context, source)
+		}
 	}
 }
 

@@ -78,6 +78,10 @@ type Input struct {
 	// Output is the agent's final text on success, or the error text on
 	// failure.
 	Output string
+	// ReviewSources are the separate texts a reviewing task's answer can sit
+	// in: the issue comments it posted and its final reply. Empty means Output
+	// alone.
+	ReviewSources []string
 }
 
 // Plan is the outcome of one terminal task.
@@ -142,7 +146,8 @@ func Next(in Input) Plan {
 }
 
 func nextAfterReview(in Input) Plan {
-	review := ParseReviewOutput(in.Output)
+	sources := in.reviewSources()
+	review := ParseReviewOutputs(sources...)
 	summary := clip(reviewSummary(review), summaryMaxRunes)
 	switch review.Verdict {
 	case VerdictBlocked:
@@ -173,9 +178,18 @@ func nextAfterReview(in Input) Plan {
 		}
 		return nextCoding(in, CodingNote(in.Round+1, in.MaxTotalRounds, in.FocusedTestCmd, "Reviewer findings", reviewContext(review)), summary)
 	}
-	p := blocked(in, "Reviewer output had no parseable VERDICT", "Reviewer output could not be parsed", clip(in.Output, handoffOutputRunes))
+	p := blocked(in, "Reviewer output had no parseable VERDICT", "Reviewer output could not be parsed", clip(strings.Join(sources, "\n\n"), handoffOutputRunes))
 	p.Summary = summary
 	return p
+}
+
+// reviewSources lists the texts the reviewer's answer may sit in. Callers that
+// pass a single Output keep working unchanged.
+func (in Input) reviewSources() []string {
+	if len(in.ReviewSources) > 0 {
+		return in.ReviewSources
+	}
+	return []string{in.Output}
 }
 
 func nextForB1(in Input, review ReviewResult, b1 []ReviewItem, summary string) Plan {

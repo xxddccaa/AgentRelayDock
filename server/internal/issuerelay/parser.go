@@ -94,11 +94,33 @@ func verdictRank(v string) int {
 // only path to VerdictApprove is an explicit "VERDICT: APPROVE" with no [A],
 // [B1] or [B2] marker anywhere in the output.
 func ParseReviewOutput(raw string) ReviewResult {
+	return reconcileReview(parseReviewSource(raw))
+}
+
+// ParseReviewOutputs reads a review whose answer sits in several texts, such
+// as a task's issue comments and its final reply. Each source is read on its
+// own, so an option line in one cannot attach to a finding in another and two
+// bare JSON answers stay two valid documents; the results then merge the way
+// the text and JSON halves of one answer do.
+func ParseReviewOutputs(sources ...string) ReviewResult {
+	merged := ReviewResult{Verdict: VerdictUnknown}
+	for _, source := range sources {
+		if strings.TrimSpace(source) == "" {
+			continue
+		}
+		merged = mergeReviewResults(merged, parseReviewSource(source))
+	}
+	// Reconciling once, on the merged result, keeps an approval in one source
+	// reported as overridden when another source carries the blocking marker.
+	return reconcileReview(merged)
+}
+
+func parseReviewSource(raw string) ReviewResult {
 	result := parseReviewText(raw)
 	if fromJSON, ok := parseReviewJSON(raw); ok {
 		result = mergeReviewResults(result, fromJSON)
 	}
-	return reconcileReview(result)
+	return result
 }
 
 // mergeReviewResults combines the text and JSON passes. An output may state its

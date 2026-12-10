@@ -219,6 +219,56 @@ func TestParseReviewOutputMalformedJSONIsUnknown(t *testing.T) {
 	}
 }
 
+func TestParseReviewOutputsReadsMirroredBareJSON(t *testing.T) {
+	answer := `{"verdict":"APPROVE","items":[]}`
+	if got := ParseReviewOutputs(answer, answer); got.Verdict != VerdictApprove || len(got.Items) != 0 {
+		t.Fatalf("got %+v, want the approval both copies state", got)
+	}
+}
+
+func TestParseReviewOutputsCountsAMirroredFindingOnce(t *testing.T) {
+	answer := "VERDICT: REVISE\n[A] fix the nil check\n[B1] cache the lookup?\nOption A: in-memory map\nOption B: no cache\nRecommended: B"
+	got := ParseReviewOutputs(answer, answer)
+	if got.Verdict != VerdictRevise || len(got.Items) != 2 {
+		t.Fatalf("got %+v, want each finding once", got)
+	}
+	if b1 := got.ItemsOf(CategoryB1)[0]; b1.OptionA != "in-memory map" || b1.OptionB != "no cache" || b1.Recommended != "B" {
+		t.Fatalf("b1 = %+v, want the options the mirrored copy carried", b1)
+	}
+}
+
+func TestParseReviewOutputsKeepsOptionsOutOfAnotherSource(t *testing.T) {
+	got := ParseReviewOutputs("[B2] add a column to issue", "Option A: new migration\nOption B: reuse metadata\nRecommended: B")
+	if got.Verdict != VerdictBlocked || len(got.Items) != 1 {
+		t.Fatalf("got %+v", got)
+	}
+	if b2 := got.Items[0]; b2.OptionA != "" || b2.OptionB != "" || b2.Recommended != "" {
+		t.Fatalf("b2 = %+v, want no options from a source that states no finding", b2)
+	}
+}
+
+func TestParseReviewOutputsKeepsTheStrictestVerdict(t *testing.T) {
+	cases := []struct {
+		name       string
+		sources    []string
+		want       string
+		downgraded bool
+	}{
+		{"revise outranks approve", []string{"VERDICT: REVISE\n[A] fix it", "VERDICT: APPROVE"}, VerdictRevise, false},
+		{"blocking item outranks approve", []string{"[A] fix it", "VERDICT: APPROVE"}, VerdictRevise, true},
+		{"red line outranks approve", []string{"[B2] change the contract", "VERDICT: APPROVE"}, VerdictBlocked, true},
+		{"nothing parseable", []string{"looks fine", "", "  "}, VerdictUnknown, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseReviewOutputs(tc.sources...)
+			if got.Verdict != tc.want || got.Downgraded != tc.downgraded {
+				t.Fatalf("got %+v, want %s downgraded=%v", got, tc.want, tc.downgraded)
+			}
+		})
+	}
+}
+
 func TestParseLeadOutput(t *testing.T) {
 	cases := []struct {
 		name      string

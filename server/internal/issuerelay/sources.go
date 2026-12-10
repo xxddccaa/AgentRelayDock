@@ -10,16 +10,14 @@ import (
 // their full report in a comment and answer the run with a short wrap-up, so
 // the protocol lines can be in either place.
 //
-// The stages differ because the parsers differ. The review parser reads
-// protocol lines anywhere and keeps the strictest verdict, so every source is
-// read together. The lead and full-test parsers absorb each line after their
-// marker into a rationale or summary, so each source is parsed alone and
-// exactly one text is handed on; sources that disagree resolve the way
-// conflicting lines inside one reply already do.
+// The stages differ because the parsers differ. The lead and full-test parsers
+// absorb each line after their marker into a rationale or summary, so each
+// source is parsed alone and exactly one text is handed on; sources that
+// disagree resolve the way conflicting lines inside one reply already do. The
+// review stage has no merged text: ParseReviewOutputs reads each of its
+// sources on its own, so the caller passes them separately.
 func MergeStageOutput(stage string, comments []string, rawOutput string) string {
 	switch stage {
-	case StageReviewing:
-		return joinSources(comments, rawOutput)
 	case StageB1Pending:
 		return leadSource(comments, rawOutput)
 	case StageFullTesting:
@@ -32,6 +30,22 @@ func MergeStageOutput(stage string, comments []string, rawOutput string) string 
 		}
 	}
 	return rawOutput
+}
+
+// ReviewSources lists the separate texts a reviewing task's answer may sit
+// in: its comments oldest first, then its final reply. Sources without text
+// are left out.
+func ReviewSources(comments []string, rawOutput string) []string {
+	sources := make([]string, 0, len(comments)+1)
+	for _, source := range comments {
+		if strings.TrimSpace(source) != "" {
+			sources = append(sources, source)
+		}
+	}
+	if strings.TrimSpace(rawOutput) != "" {
+		sources = append(sources, rawOutput)
+	}
+	return sources
 }
 
 // leadSource picks the lead's answer without letting one source's trailing
