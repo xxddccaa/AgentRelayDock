@@ -2896,6 +2896,7 @@ func (s *TaskService) OpenMikaOnboardingChat(ctx context.Context, session db.Cha
 // status and broadcasts task:cancelled, matching CancelTask and RerunIssue.
 func (s *TaskService) CancelTasksForIssue(ctx context.Context, issueID pgtype.UUID) error {
 	var cancelled []db.AgentTaskQueue
+	var pausedRelays []db.IssueRelayRun
 	// The cancel and its settlement commit together: a settlement that failed
 	// after the cancel committed could never be repaired, because the outbox
 	// scan excludes a comment whose covering task is terminal and already holds
@@ -2907,10 +2908,15 @@ func (s *TaskService) CancelTasksForIssue(ctx context.Context, issueID pgtype.UU
 		if err != nil {
 			return err
 		}
-		return SettleTerminalTaskState(ctx, qtx, cancelled...)
+		if err := SettleTerminalTaskState(ctx, qtx, cancelled...); err != nil {
+			return err
+		}
+		pausedRelays, err = pauseRelaysForCancelledTasks(ctx, qtx, cancelled)
+		return err
 	}); err != nil {
 		return err
 	}
+	s.broadcastPausedRelays(pausedRelays)
 	for _, t := range cancelled {
 		s.captureTaskCancelled(ctx, t)
 		s.broadcastTaskEvent(ctx, protocol.EventTaskCancelled, t)
@@ -2952,6 +2958,7 @@ func distinctAgentIDs(cancelled []db.AgentTaskQueue) []pgtype.UUID {
 // Returns the cancelled rows so callers can report counts / log them.
 func (s *TaskService) CancelTasksForAgent(ctx context.Context, agentID pgtype.UUID) ([]db.AgentTaskQueue, error) {
 	var cancelled []db.AgentTaskQueue
+	var pausedRelays []db.IssueRelayRun
 	if err := s.runInTx(ctx, func(qtx *db.Queries) error {
 		var err error
 		cancelled, err = qtx.CancelAgentTasksByAgent(ctx, agentID)
@@ -2961,10 +2968,15 @@ func (s *TaskService) CancelTasksForAgent(ctx context.Context, agentID pgtype.UU
 		if err := qtx.WithdrawChatTaskSupplementsByAgent(ctx, agentID); err != nil {
 			return err
 		}
-		return SettleTerminalTaskState(ctx, qtx, cancelled...)
+		if err := SettleTerminalTaskState(ctx, qtx, cancelled...); err != nil {
+			return err
+		}
+		pausedRelays, err = pauseRelaysForCancelledTasks(ctx, qtx, cancelled)
+		return err
 	}); err != nil {
 		return nil, err
 	}
+	s.broadcastPausedRelays(pausedRelays)
 	for _, t := range cancelled {
 		s.captureTaskCancelled(ctx, t)
 		s.broadcastTaskEvent(ctx, protocol.EventTaskCancelled, t)
@@ -2983,16 +2995,22 @@ func (s *TaskService) CancelTasksForAgent(ctx context.Context, agentID pgtype.UU
 // trigger FK; the returned rows let the handler re-route every surviving input.
 func (s *TaskService) CancelTasksByTriggerComment(ctx context.Context, commentID pgtype.UUID) ([]db.AgentTaskQueue, error) {
 	var cancelled []db.AgentTaskQueue
+	var pausedRelays []db.IssueRelayRun
 	if err := s.runInTx(ctx, func(qtx *db.Queries) error {
 		var err error
 		cancelled, err = qtx.CancelAgentTasksByTriggerComment(ctx, commentID)
 		if err != nil {
 			return err
 		}
-		return SettleTerminalTaskState(ctx, qtx, cancelled...)
+		if err := SettleTerminalTaskState(ctx, qtx, cancelled...); err != nil {
+			return err
+		}
+		pausedRelays, err = pauseRelaysForCancelledTasks(ctx, qtx, cancelled)
+		return err
 	}); err != nil {
 		return nil, err
 	}
+	s.broadcastPausedRelays(pausedRelays)
 	for _, t := range cancelled {
 		s.captureTaskCancelled(ctx, t)
 		s.broadcastTaskEvent(ctx, protocol.EventTaskCancelled, t)
@@ -3005,6 +3023,54 @@ func (s *TaskService) CancelTasksByTriggerComment(ctx context.Context, commentID
 	}
 	s.notifyTasksFinished(cancelled)
 	return cancelled, nil
+}
+
+// pauseRelaysForCancelledTasks pauses every working 8+2 relay whose active task
+// is among the cancelled rows. A cancelled task never delivers the terminal
+// callback that advances a relay, so without this the run keeps a dead active
+// task in a working stage and ignores every later task on the issue. It runs
+// with the same qtx as the cancellation; the caller announces the returned runs
+// after that transaction commits.
+func pauseRelaysForCancelledTasks(ctx context.Context, qtx *db.Queries, cancelled []db.AgentTaskQueue) ([]db.IssueRelayRun, error) {
+	var taskIDs []pgtype.UUID
+	for _, task := range cancelled {
+		if task.Status == "cancelled" && task.IssueID.Valid {
+			taskIDs = append(taskIDs, task.ID)
+		}
+	}
+	if len(taskIDs) == 0 {
+		return nil, nil
+	}
+	paused, err := qtx.PauseIssueRelayRunByActiveTasks(ctx, taskIDs)
+	if err != nil {
+		return nil, fmt.Errorf("pause relays for cancelled tasks: %w", err)
+	}
+	return paused, nil
+}
+
+// broadcastPausedRelays tells clients to refetch the runs a cancellation
+// paused. The payload mirrors the handler's relay announcement so both reach
+// the same subscribers.
+func (s *TaskService) broadcastPausedRelays(paused []db.IssueRelayRun) {
+	if s.Bus == nil {
+		return
+	}
+	for _, run := range paused {
+		workspaceID := util.UUIDToString(run.WorkspaceID)
+		s.Bus.Publish(events.Event{
+			Type:        protocol.EventIssueRelayUpdated,
+			WorkspaceID: workspaceID,
+			ActorType:   "member",
+			ActorID:     "",
+			Payload: map[string]any{
+				"workspace_id": workspaceID,
+				"issue_id":     util.UUIDToString(run.IssueID),
+				"relay_run_id": util.UUIDToString(run.ID),
+				"stage":        run.Stage,
+				"round":        run.Round,
+			},
+		})
+	}
 }
 
 // BroadcastCancelledTasks reconciles each affected agent's status and emits
@@ -3213,6 +3279,7 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 		task                 db.AgentTaskQueue
 		cancelledChatMessage *CancelledChatMessageResult
 		queuedChat           []db.AgentTaskQueue
+		pausedRelays         []db.IssueRelayRun
 		err                  error
 	)
 	if opts.QueuedOnly {
@@ -3284,6 +3351,10 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 			if err != nil {
 				return err
 			}
+			pausedRelays, err = pauseRelaysForCancelledTasks(ctx, qtx, []db.AgentTaskQueue{cancelled})
+			if err != nil {
+				return err
+			}
 			if !cancelled.ChatSessionID.Valid {
 				return nil
 			}
@@ -3307,6 +3378,7 @@ func (s *TaskService) CancelTaskWithResult(ctx context.Context, taskID pgtype.UU
 	slog.Info("task cancelled", "task_id", util.UUIDToString(task.ID), "issue_id", util.UUIDToString(task.IssueID))
 	s.captureTaskCancelled(ctx, task)
 	s.publishRequeuedChatTasks(ctx, queuedChat)
+	s.broadcastPausedRelays(pausedRelays)
 	if !opts.QueuedOnly {
 		cancelledChatMessage = s.finalizeCancelledChatMessage(ctx, task, opts)
 	}
@@ -6813,6 +6885,7 @@ func (s *TaskService) CancelTasksForArchivedAgent(ctx context.Context, agentID p
 func (s *TaskService) terminateTasksInTx(ctx context.Context, fail func(*db.Queries) ([]db.AgentTaskQueue, error)) ([]db.AgentTaskQueue, error) {
 	var failed []db.AgentTaskQueue
 	var queuedChat []db.AgentTaskQueue
+	var pausedRelays []db.IssueRelayRun
 	if err := s.runInTx(ctx, func(qtx *db.Queries) error {
 		var err error
 		failed, err = fail(qtx)
@@ -6850,11 +6923,18 @@ func (s *TaskService) terminateTasksInTx(ctx context.Context, fail func(*db.Quer
 			}
 		}
 		queuedChat, err = settleTerminalTaskState(ctx, qtx, failed...)
+		if err != nil {
+			return err
+		}
+		// This helper also terminates bulk failures; they keep their existing
+		// relay behavior, so only cancelled rows pause a run.
+		pausedRelays, err = pauseRelaysForCancelledTasks(ctx, qtx, failed)
 		return err
 	}); err != nil {
 		return nil, err
 	}
 	s.publishRequeuedChatTasks(ctx, queuedChat)
+	s.broadcastPausedRelays(pausedRelays)
 	return failed, nil
 }
 

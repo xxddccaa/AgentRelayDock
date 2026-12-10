@@ -102,6 +102,21 @@ WHERE id = sqlc.arg('id')
   AND stage IN ('coding', 'reviewing', 'b1_pending', 'full_testing')
 RETURNING *;
 
+-- name: PauseIssueRelayRunByActiveTasks :many
+-- Pauses every working run whose active task is one of the given tasks, for the
+-- cancellation paths that leave no terminal callback to move the run. The dead
+-- task is unbound so resuming re-dispatches the stage. Runs already paused,
+-- blocked, failed or approved are left alone.
+UPDATE issue_relay_run SET
+    paused_from_stage = stage,
+    stage = 'paused',
+    active_task_id = NULL,
+    revision = revision + 1,
+    updated_at = now()
+WHERE active_task_id = ANY(sqlc.arg('task_ids')::uuid[])
+  AND stage IN ('coding', 'reviewing', 'b1_pending', 'full_testing')
+RETURNING *;
+
 -- name: ResumeIssueRelayRun :one
 -- clear_active drops an active task the caller found already terminal so the
 -- stage's task can be dispatched again.

@@ -574,6 +574,65 @@ func (q *Queries) PauseIssueRelayRun(ctx context.Context, arg PauseIssueRelayRun
 	return i, err
 }
 
+const pauseIssueRelayRunByActiveTasks = `-- name: PauseIssueRelayRunByActiveTasks :many
+UPDATE issue_relay_run SET
+    paused_from_stage = stage,
+    stage = 'paused',
+    active_task_id = NULL,
+    revision = revision + 1,
+    updated_at = now()
+WHERE active_task_id = ANY($1::uuid[])
+  AND stage IN ('coding', 'reviewing', 'b1_pending', 'full_testing')
+RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at
+`
+
+// Pauses every working run whose active task is one of the given tasks, for the
+// cancellation paths that leave no terminal callback to move the run. The dead
+// task is unbound so resuming re-dispatches the stage. Runs already paused,
+// blocked, failed or approved are left alone.
+func (q *Queries) PauseIssueRelayRunByActiveTasks(ctx context.Context, taskIds []pgtype.UUID) ([]IssueRelayRun, error) {
+	rows, err := q.db.Query(ctx, pauseIssueRelayRunByActiveTasks, taskIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []IssueRelayRun{}
+	for rows.Next() {
+		var i IssueRelayRun
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.IssueID,
+			&i.CoderAgentID,
+			&i.ReviewerAgentID,
+			&i.LeadAgentID,
+			&i.Stage,
+			&i.Round,
+			&i.MaxContextRounds,
+			&i.MaxTotalRounds,
+			&i.FocusedTestCmd,
+			&i.FullTestCmd,
+			&i.ActiveTaskID,
+			&i.LastProcessedTaskID,
+			&i.PendingHandoffNote,
+			&i.LastSummary,
+			&i.BlockedReason,
+			&i.PausedFromStage,
+			&i.Revision,
+			&i.CreatedByUserID,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const reopenIssueRelayStage = `-- name: ReopenIssueRelayStage :one
 UPDATE issue_relay_run SET
     stage = $1,
