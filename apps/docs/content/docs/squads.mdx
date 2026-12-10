@@ -83,7 +83,7 @@ After the first dispatch, the leader is woken up automatically by **most subsequ
 | Event | Triggers the leader | Notes |
 |---|---|---|
 | A non-member (human reporter, external agent) posts a comment | Yes | Always for a person; for an external agent only while the issue is open (see below) |
-| A squad member posts a progress update with no `@mention` | Yes | Open issues only; the leader re-evaluates whether a next step is needed |
+| An agent squad member posts a progress update with no `@mention` | Yes | Open issues only; a human member's plain comment still wakes the leader. The leader re-evaluates whether a next step is needed |
 | A member or worker explicitly mentions the assigned squad’s leader as an agent | Yes | Runs as the squad leader, so `multica squad activity` can record its decision |
 | A human member mentions only other members or `@all` | No | People receive notifications; implicit agent routing is suppressed |
 | A non-leader agent mentions only members or `@all` | Yes | Open issues only: the worker result still reaches the leader; people receive notifications as usual. With **Members hand off directly**, a squad member that mentions a person does not wake the leader |
@@ -93,10 +93,10 @@ After the first dispatch, the leader is woken up automatically by **most subsequ
 
 Dedup applies on top of these rules: if the leader already has a `queued` or `dispatched` run on this issue, a new trigger won't enqueue a duplicate.
 
-These implicit wakes apply while the issue is open. Once it is `done`, `cancelled`, or in a custom status of the closed category, an agent's comment wakes the leader only when it explicitly `@`-mentions the leader or the squad; a comment that names only people or `@all` no longer falls back to the leader. A human member's plain comment still wakes the leader, and explicit `@agent` / `@squad` mentions run on any status.
+These implicit wakes apply while the issue is open. Once it reaches a terminal status (`done`, `cancelled`, or a custom status in the `done` or `closed` category), an agent's comment that does not explicitly `@`-mention the leader or the squad no longer wakes the leader implicitly; a comment that names only people or `@all` stays quiet. Explicit `@agent` / `@squad` mentions and a direct-handoff cap redirect still run on any status. A human member's plain comment still wakes the leader.
 
 <Callout type="info">
-A human member's `@member` / `@all` comment only notifies people. On an open issue, a worker agent's result with the same mentions still returns to the assigned squad leader, or to the guest squad leader in its delegation thread; on a `done` or `cancelled` issue it no longer does. An explicit `@agent` / `@squad` routes only to the named targets, regardless of who wrote the comment or the issue status.
+A human member's `@member` / `@all` comment only notifies people. On an open issue, a worker agent's result with the same mentions still returns to the assigned squad leader, or to the guest squad leader in its delegation thread; on a terminal issue (`done`, `cancelled`, or a custom status in the `done` or `closed` category) it no longer does. An explicit `@agent` / `@squad` routes only to the named targets, regardless of who wrote the comment or the issue status.
 </Callout>
 
 ## Assigning vs. @-mentioning a squad

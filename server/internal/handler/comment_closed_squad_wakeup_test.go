@@ -309,7 +309,7 @@ func TestClosedSquadIssue_HandoffOverflowStillReachesLeader(t *testing.T) {
 
 	f := newSquadHandoffFixture(t, service.SquadHandoffModeDirect)
 	setIssueStatusForTest(t, f.issueID, "done")
-	// Three completed round trips make the next member-to-member pass round 4.
+	// Seed enough member handoff records to exceed the round limit.
 	for i := 0; i < service.SquadHandoffRoundLimit; i++ {
 		f.seedMemberHandoff(t, f.memberA, f.memberB)
 		f.seedMemberHandoff(t, f.memberB, f.memberA)

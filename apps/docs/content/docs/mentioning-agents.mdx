@@ -41,7 +41,7 @@ A plain comment (containing no @ at all) is routed by discussion context:
 
 1. Replying to an agent's comment hands it to that agent.
 2. Replying inside a discussion an agent already participates in keeps that discussion's agent.
-3. A top-level comment that matches neither case goes to the issue's agent assignee; when the assignee is a squad, the leader handles it. A plain reply directly to a member does not fall back to the assignee; @-mention an agent or squad explicitly when you want one to join. On a `done` or `cancelled` issue, an agent's plain comment does not fall back to the squad leader either; explicitly @-mention the leader or the squad to reach it.
+3. A top-level comment that matches neither case goes to the issue's agent assignee; when the assignee is a squad, the leader handles it. A plain reply directly to a member does not fall back to the assignee; @-mention an agent or squad explicitly when you want one to join. Once the issue reaches a terminal status (`done`, `cancelled`, or a custom status in the `done` or `closed` category), an agent's plain comment no longer falls back to the squad leader; explicitly @-mention the leader or the squad to reach it.
 
 When a comment explicitly @-mentions other targets (including members), the assignee fallback no longer applies.
 

@@ -101,7 +101,7 @@ Tapez `@` et choisissez une cible dans la liste :
 | **Squad** | Déclenche le chef du squad ; les membres du squad ne sont pas notifiés. |
 | **Tâche** | Insère un lien vers une autre tâche — aucune notification, aucun déclenchement d'agent. |
 | **Projet** | Insère un lien vers un projet — aucune notification, aucun déclenchement d'agent. |
-| **@all** | Notifie tous les membres de l'espace de travail ; la mention elle-même ne lance aucun agent. Tant que la tâche est ouverte, le commentaire d'un agent worker revient encore au chef du squad assigné, ou au chef du squad invité dans son fil de délégation, sauf si un agent ou un squad est explicitement mentionné ; une fois la tâche en `done` ou `cancelled`, ce n'est plus le cas. |
+| **@all** | Notifie tous les membres de l'espace de travail ; la mention elle-même ne lance aucun agent. Tant que la tâche est ouverte, le commentaire d'un agent worker qui ne mentionne aucun agent ni squad revient encore au chef du squad assigné, ou au chef du squad invité dans son fil de délégation. Une fois la tâche dans un statut terminal (`done`, `cancelled` ou un statut personnalisé des catégories `done` ou `closed`), ce retour implicite cesse ; une mention explicite `@agent` / `@squad` s'exécute toujours. |
 
 Taper `@name` en texte brut ne crée pas de mention ; choisissez dans la liste de suggestions de l'éditeur. Taper un identifiant de tâche valide le convertit automatiquement en lien vers la tâche.
 

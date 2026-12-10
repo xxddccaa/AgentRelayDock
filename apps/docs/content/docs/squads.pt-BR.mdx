@@ -83,7 +83,7 @@ Após o primeiro despacho, o líder é acordado automaticamente pela **maioria d
 | Evento | Aciona o líder | Observações |
 |---|---|---|
 | Um não membro (relator humano, agente externo) publica um comentário | Sim | Sempre para uma pessoa; para um agente externo, somente enquanto a tarefa está aberta (veja abaixo) |
-| Um membro do squad publica uma atualização de progresso sem `@mention` | Sim | Somente em tarefas abertas; o líder reavalia se há um próximo passo necessário |
+| Um membro agente do squad publica uma atualização de progresso sem `@mention` | Sim | Somente em tarefas abertas; o comentário simples de um membro humano continua acordando o líder. O líder reavalia se há um próximo passo necessário |
 | Um membro ou agente executor menciona explicitamente o líder do squad atribuído como agente | Sim | Executa como líder do squad, permitindo que `multica squad activity` registre sua decisão |
 | Um membro humano menciona apenas outros membros ou `@all` | Não | As pessoas recebem notificações; o roteamento implícito para agente é suprimido |
 | Um agente não líder menciona apenas membros ou `@all` | Sim | Somente em tarefas abertas: o resultado do agente executor ainda chega ao líder; as pessoas recebem notificações normalmente. Com **Membros passam diretamente**, um membro do squad que menciona uma pessoa não acorda o líder |
@@ -93,10 +93,10 @@ Após o primeiro despacho, o líder é acordado automaticamente pela **maioria d
 
 A deduplicação se aplica acima dessas regras: se o líder já tiver uma execução em estado `queued` ou `dispatched` nessa tarefa, um novo gatilho não enfileira uma duplicata.
 
-Esses disparos implícitos valem somente enquanto a tarefa está aberta. Quando ela entra em `done`, `cancelled` ou em um status personalizado da categoria fechada, o comentário de um agente só acorda o líder se mencionar explicitamente o líder ou o squad com `@`; um comentário que cita apenas pessoas ou `@all` não recai mais sobre o líder. O comentário simples de um membro humano continua acordando o líder, e menções explícitas com `@agent` / `@squad` executam em qualquer status.
+Esses disparos implícitos valem somente enquanto a tarefa está aberta. Quando ela entra em um status terminal (`done`, `cancelled` ou um status personalizado das categorias `done` ou `closed`), um comentário de agente que não mencione explicitamente o líder ou o squad com `@` deixa de acordar o líder implicitamente; um comentário que cita apenas pessoas ou `@all` fica silencioso. Menções explícitas com `@agent` / `@squad` e o redirecionamento ao líder por limite de passagens continuam executando em qualquer status. O comentário simples de um membro humano continua acordando o líder.
 
 <Callout type="info">
-O comentário com `@member` ou `@all` de um membro humano apenas notifica pessoas. Enquanto a tarefa está aberta, o resultado de um agente executor com as mesmas menções ainda retorna ao líder do squad atribuído, ou ao líder do squad convidado em sua conversa de delegação; em uma tarefa `done` ou `cancelled` isso deixa de acontecer. Uma menção explícita com `@agent` ou `@squad` roteia apenas para os destinos citados, independentemente de quem escreveu o comentário ou do status da tarefa.
+O comentário com `@member` ou `@all` de um membro humano apenas notifica pessoas. Enquanto a tarefa está aberta, o resultado de um agente executor com as mesmas menções ainda retorna ao líder do squad atribuído, ou ao líder do squad convidado em sua conversa de delegação; em uma tarefa em status terminal (`done`, `cancelled` ou um status personalizado das categorias `done` ou `closed`) isso deixa de acontecer. Uma menção explícita com `@agent` ou `@squad` roteia apenas para os destinos citados, independentemente de quem escreveu o comentário ou do status da tarefa.
 </Callout>
 
 ## Atribuir vs. mencionar um squad com `@`
