@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/dbreader"
 	"github.com/multica-ai/multica/server/internal/fieldlimit"
+	"github.com/multica-ai/multica/server/internal/issuestatus"
 	"github.com/multica-ai/multica/server/internal/logger"
 	obsmetrics "github.com/multica-ai/multica/server/internal/metrics"
 	"github.com/multica-ai/multica/server/internal/service"
@@ -3012,6 +3013,13 @@ func (h *Handler) routeGuestSquadLeaderFallback(ctx context.Context, issue db.Is
 	if parent == nil || !parent.ID.Valid {
 		return nil, false
 	}
+	// This is also an implicit wake: the worker reply names nobody, and the
+	// guest leader is derived from the delegation thread. A terminal issue has
+	// no loop left to close, so a plain reply must not reopen it. An explicit
+	// @squad mention on the comment is routed above and still runs.
+	if h.issueIsTerminal(ctx, issue) {
+		return nil, true
+	}
 	// A tombstone preserves only the reply tree, not the guest delegation's
 	// routing authority (#8323). The issue's assignment remains an independent
 	// source of authority for the assigned-squad fallback.
@@ -3204,10 +3212,31 @@ func (h *Handler) assignedSquadLedBy(ctx context.Context, issue db.Issue, agentI
 	return &squad
 }
 
+// issueIsTerminal reports whether the issue has reached the done or cancelled
+// lifecycle state. issuestatus.Effective folds workspace-defined done/closed
+// statuses onto the canonical keys, so a custom terminal status behaves the
+// same as the built-in one. A built-in status resolves without a query; a nil
+// Querier can only happen in unit tests, where this fails open (not terminal).
+func (h *Handler) issueIsTerminal(ctx context.Context, issue db.Issue) bool {
+	if h.Queries == nil {
+		return false
+	}
+	status := issuestatus.Effective(ctx, h.Queries, issue.WorkspaceID, issue.Status)
+	return status == issuestatus.Done || status == issuestatus.Cancelled
+}
+
 func (h *Handler) routeAssignedSquadLeaderFallback(ctx context.Context, issue db.Issue, authorType, authorID string, opts commentTriggerComputeOptions) (commentAgentTrigger, bool) {
 	// Checked here as well as in routeAssigneeFallback: an agent-authored
 	// comment reaches this one directly, without passing through that caller.
 	if issue.TriageState.Valid {
+		return commentAgentTrigger{}, false
+	}
+	// The implicit wake exists to keep the leader→worker→leader loop closed on
+	// active work. A done or cancelled issue has no loop left to close, so a
+	// non-member comment that names nobody must not reopen it; an explicit
+	// @agent / @squad mention is routed above and still runs. A member's plain
+	// comment keeps its existing behavior.
+	if authorType != "member" && h.issueIsTerminal(ctx, issue) {
 		return commentAgentTrigger{}, false
 	}
 	squad, err := h.Queries.GetSquadInWorkspace(ctx, db.GetSquadInWorkspaceParams{
