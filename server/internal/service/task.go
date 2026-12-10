@@ -6649,6 +6649,7 @@ func (s *TaskService) RerunIssue(ctx context.Context, issueID pgtype.UUID, sourc
 	// `multica issue cancel-task` is for.
 	clearPendingSlot := func() int {
 		var cancelled []db.AgentTaskQueue
+		var pausedRelays []db.IssueRelayRun
 		// Atomic with the cancel: a pending coordinator task can already hold a
 		// recovery receipt, and nothing downstream could repair a settlement
 		// that failed after this committed.
@@ -6662,7 +6663,15 @@ func (s *TaskService) RerunIssue(ctx context.Context, issueID pgtype.UUID, sourc
 			if err != nil {
 				return err
 			}
-			return SettleTerminalTaskState(ctx, qtx, cancelled...)
+			if err := SettleTerminalTaskState(ctx, qtx, cancelled...); err != nil {
+				return err
+			}
+			// A relay's task that has not started yet lives in this same slot, so
+			// the rerun can cancel the run's active task without anyone pressing
+			// Stop. That task never delivers a terminal callback, so the run has
+			// to pause here or it waits on it forever.
+			pausedRelays, err = pauseRelaysForCancelledTasks(ctx, qtx, cancelled)
+			return err
 		})
 		if cerr != nil {
 			slog.Warn("rerun: cancel pending tasks failed",
@@ -6671,6 +6680,7 @@ func (s *TaskService) RerunIssue(ctx context.Context, issueID pgtype.UUID, sourc
 				"error", cerr,
 			)
 		}
+		s.broadcastPausedRelays(pausedRelays)
 		for _, t := range cancelled {
 			s.captureTaskCancelled(ctx, t)
 			s.ReconcileAgentStatus(ctx, t.AgentID)

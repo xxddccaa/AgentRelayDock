@@ -280,9 +280,82 @@ func TestIssueRelayBulkAndAutomaticCancelsPauseTheRun(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRelayFixture(t)
 			started := f.start(t, false, "")
+			announcements := captureRelayUpdated(t, started.Run.ID)
 			tc.cancel(t, f, *started.Run.ActiveTaskID)
 			assertRelayPaused(t, f, issuerelay.StageCoding)
+			published := announcements()
+			if len(published) != 1 {
+				t.Fatalf("cancel published %d relay updates, want 1", len(published))
+			}
+			if payload, ok := published[0].Payload.(map[string]any); !ok ||
+				payload["relay_run_id"] != started.Run.ID || payload["stage"] != issuerelay.StagePaused {
+				t.Fatalf("relay update payload = %v", published[0].Payload)
+			}
 			assertRelayResumes(t, f, issuerelay.StageCoding, f.coderID, *started.Run.ActiveTaskID)
+		})
+	}
+}
+
+// Rerun replaces the assignee's not-yet-started task without anyone pressing
+// Stop. When that task is the relay's own active task, the run must pause the
+// same way an explicit cancel pauses it, or it waits on a task that will never
+// report back.
+func TestIssueRelayRerunCancellingThePendingCodingTaskPausesAndResumes(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	for _, status := range []string{"queued", "dispatched"} {
+		t.Run(status, func(t *testing.T) {
+			f := newRelayFixture(t)
+			started := f.start(t, false, "")
+			codingTask := *started.Run.ActiveTaskID
+			dbfx.Exec(t, `UPDATE agent_task_queue SET status = $2 WHERE id = $1`, codingTask, status)
+			announcements := captureRelayUpdated(t, started.Run.ID)
+
+			w := httptest.NewRecorder()
+			testHandler.RerunIssue(w, relayURLParam("POST", nil, map[string]string{"id": f.issueID}))
+			if w.Code != http.StatusAccepted {
+				t.Fatalf("rerun: %d %s", w.Code, w.Body.String())
+			}
+
+			var cancelledStatus string
+			dbfx.QueryRow(t, `SELECT status FROM agent_task_queue WHERE id = $1`, codingTask).Scan(&cancelledStatus)
+			if cancelledStatus != "cancelled" {
+				t.Fatalf("rerun left the relay's %s task %s", status, cancelledStatus)
+			}
+			run := f.run(t)
+			if run.Stage != issuerelay.StagePaused || run.PausedFromStage.String != issuerelay.StageCoding || run.ActiveTaskID.Valid {
+				t.Fatalf("rerun left the run at %+v", run)
+			}
+			if view := relayView(t, f.issueID); !view.CanResume {
+				t.Fatalf("a rerun-paused run must be resumable: %+v", view)
+			}
+			published := announcements()
+			if len(published) != 1 {
+				t.Fatalf("rerun published %d relay updates, want 1", len(published))
+			}
+			if payload, ok := published[0].Payload.(map[string]any); !ok ||
+				payload["relay_run_id"] != started.Run.ID || payload["stage"] != issuerelay.StagePaused {
+				t.Fatalf("relay update payload = %v", published[0].Payload)
+			}
+
+			// The rerun's own task holds the agent's pending slot and is not the
+			// relay's, so finishing it leaves the run paused; Resume can then
+			// dispatch the stage again.
+			rerun := f.latestTaskFor(t, f.coderID)
+			if uuidToString(rerun.ID) == codingTask || f.liveTasks(t) != 1 {
+				t.Fatalf("rerun must leave exactly its own live task: %+v", f.tasks(t))
+			}
+			completeRelayTask(t, uuidToString(rerun.ID), "implemented")
+			if after := f.run(t); after.Stage != issuerelay.StagePaused || after.Revision != run.Revision {
+				t.Fatalf("the rerun's task moved a paused run: %+v -> %+v", run, after)
+			}
+
+			redispatched := assertRelayResumes(t, f, issuerelay.StageCoding, f.coderID, codingTask)
+			completeRelayTask(t, uuidToString(redispatched.ID), "implemented")
+			if after := f.run(t); after.Stage != issuerelay.StageReviewing || after.Round != 1 {
+				t.Fatalf("after the resumed coding task: stage=%s round=%d", after.Stage, after.Round)
+			}
 		})
 	}
 }
