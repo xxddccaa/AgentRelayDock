@@ -65,9 +65,11 @@ multica management revoke <agent-id>
 - **Agent 与小队管理**：`agent_list`、`agent_create`、`agent_update`、`squad_bind_roles`
 - **执行控制**：`run_trigger`（为 Issue 当前负责人触发 Run）、`run_status`、`run_cancel`
 - **Runtime 与成本模型定价**：`runtime_list`、`runtime_model_pricing_list`、`runtime_model_pricing_set`、`runtime_model_pricing_remove`
-- **8+2 接力控制**：`relay_list`（按阶段筛选、B2 阻塞优先）、`relay_get`、`relay_start`（指定 Coder / Reviewer / 可选 Lead 与测试命令）、`relay_pause`、`relay_resume`
+- **8+2 接力控制**：`relay_list`（按阶段筛选、B2 阻塞优先）、`relay_get`、`relay_start`（指定 Coder / Reviewer / 可选 Lead 与测试命令；重跑时省略测试命令会保留原值）、`relay_pause`、`relay_resume`
 
 > `relay_decision_resolve` 故意不在清单里：B2 人类红线（改 DDL/迁移、公开 API 或跨模块契约、跨仓/不可逆操作、需求歧义、轮次或全量测试耗尽）必须由人拍板。管理机器人可以启动、暂停、恢复接力，但不能替人批准红线决定。
+>
+> `relay_start` 有两道保护：存在待处理的 B2 决定时，管理机器人重跑会被拒绝（避免绕过红线）；重跑时省略 `focused_test_cmd` / `full_test_cmd` 会沿用已保存的命令，不会把 `full_testing` 安全闸门清空。人通过 Issue 工作台重跑仍可显式清空命令。
 
 #### 4. 日常怎么和 Management Bot 对话（示例）
 在 **Chat** 或某条 Issue 里 `@管理机器人`（把工作流引导给它）：

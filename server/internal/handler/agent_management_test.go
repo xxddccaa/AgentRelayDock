@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/middleware"
@@ -235,6 +236,46 @@ func TestManagementRelayTools(t *testing.T) {
 	if paused.Run.Stage != "paused" {
 		t.Fatalf("paused relay stage = %q, want paused", paused.Run.Stage)
 	}
+
+	// A management restart that omits the optional commands must keep the
+	// stored ones: an omission cannot silently drop the full-test safety gate.
+	if paused.Run.ActiveTaskID == nil {
+		t.Fatal("paused relay lost its active task")
+	}
+	dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'cancelled', completed_at = now() WHERE id = $1`, *paused.Run.ActiveTaskID)
+	restartArgs := map[string]string{
+		"issue_id":          f.issueID,
+		"coder_agent_id":    f.coderID,
+		"reviewer_agent_id": f.reviewerID,
+		"lead_agent_id":     f.leadID,
+	}
+	var restarted relayCallResponse
+	if err := json.Unmarshal([]byte(success("relay_start", restartArgs)), &restarted); err != nil {
+		t.Fatalf("decode relay_start restart: %v", err)
+	}
+	if restarted.Run.Stage != "coding" {
+		t.Fatalf("restarted relay stage = %q, want coding", restarted.Run.Stage)
+	}
+	if restarted.Run.FocusedTestCmd == nil || *restarted.Run.FocusedTestCmd != startArgs["focused_test_cmd"] {
+		t.Fatalf("restart dropped focused_test_cmd: %v", restarted.Run.FocusedTestCmd)
+	}
+	if restarted.Run.FullTestCmd == nil || *restarted.Run.FullTestCmd != startArgs["full_test_cmd"] {
+		t.Fatalf("restart dropped full_test_cmd: %v", restarted.Run.FullTestCmd)
+	}
+	if stored := f.run(t); stored.FocusedTestCmd.String != startArgs["focused_test_cmd"] || stored.FullTestCmd.String != startArgs["full_test_cmd"] {
+		t.Fatalf("stored commands = %q / %q, want %q / %q",
+			stored.FocusedTestCmd.String, stored.FullTestCmd.String,
+			startArgs["focused_test_cmd"], startArgs["full_test_cmd"])
+	}
+
+	// Pause and resume still work after the restart.
+	var pausedAgain relayCallResponse
+	if err := json.Unmarshal([]byte(success("relay_pause", map[string]string{"issue_id": f.issueID})), &pausedAgain); err != nil {
+		t.Fatalf("decode second relay_pause: %v", err)
+	}
+	if pausedAgain.Run.Stage != "paused" {
+		t.Fatalf("second pause stage = %q, want paused", pausedAgain.Run.Stage)
+	}
 	var resumed relayCallResponse
 	if err := json.Unmarshal([]byte(success("relay_resume", map[string]string{"issue_id": f.issueID})), &resumed); err != nil {
 		t.Fatalf("decode relay_resume: %v", err)
@@ -243,14 +284,30 @@ func TestManagementRelayTools(t *testing.T) {
 		t.Fatalf("resumed relay stage = %q, want coding", resumed.Run.Stage)
 	}
 
-	// A failed coding task blocks the run on a pending B2 red line; resume must
-	// leave that decision to a person.
+	// A failed coding task blocks the run on a pending B2 red line; neither
+	// resume nor a restart may let a management agent past it.
 	failRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "coder failed")
 	if run := f.run(t); run.Stage != "b2_blocked" {
 		t.Fatalf("failed relay stage = %q, want b2_blocked", run.Stage)
 	}
 	if result := call(managerToken, "relay_resume", map[string]string{"issue_id": f.issueID}); !result.Result.IsError {
 		t.Fatal("relay_resume must refuse while a B2 decision is pending")
+	}
+	if result := call(managerToken, "relay_start", startArgs); !result.Result.IsError {
+		t.Fatal("relay_start must refuse while a B2 decision is pending")
+	}
+	blocked := f.run(t)
+	if blocked.Stage != "b2_blocked" {
+		t.Fatalf("relay_start changed the blocked stage to %q", blocked.Stage)
+	}
+	pending := 0
+	for _, decision := range f.decisions(t, uuidToString(blocked.ID)) {
+		if decision.Category == "b2" && decision.Status == "pending" {
+			pending++
+		}
+	}
+	if pending == 0 {
+		t.Fatal("relay_start settled the pending B2 decision")
 	}
 
 	if result := call(managerToken, "relay_get", map[string]string{"issue_id": foreignIssue}); !result.Result.IsError {
@@ -263,6 +320,28 @@ func TestManagementRelayTools(t *testing.T) {
 	}
 	if result := call(managerToken, "relay_start", foreignStart); !result.Result.IsError {
 		t.Fatal("relay_start must not start a relay on another workspace's issue")
+	}
+
+	// A private project neither the run's originator nor the agent's owner
+	// belongs to stays hidden: its relay must vanish from the list and its
+	// issue must read as missing.
+	privateProject := dbfx.Project(t, "Relay management private project", testutil.Cols{"visibility": "private"})
+	privateIssue := dbfx.Issue(t, "Relay management private issue", testutil.Cols{"project_id": privateProject})
+	dbfx.Insert(t, "issue_relay_run", testutil.Cols{
+		"id":                 uuid.NewString(),
+		"workspace_id":       testWorkspaceID,
+		"issue_id":           privateIssue,
+		"coder_agent_id":     f.coderID,
+		"reviewer_agent_id":  f.reviewerID,
+		"stage":              "coding",
+		"round":              1,
+		"created_by_user_id": testUserID,
+	})
+	if got := success("relay_list", map[string]string{}); strings.Contains(got, privateIssue) {
+		t.Fatalf("relay_list exposed a private project's relay: %s", got)
+	}
+	if result := call(managerToken, "relay_get", map[string]string{"issue_id": privateIssue}); !result.Result.IsError {
+		t.Fatal("relay_get must not read an issue in a hidden private project")
 	}
 
 	testutil.Call(t, router.ServeHTTP, request(workerToken, "tools/call", map[string]any{
