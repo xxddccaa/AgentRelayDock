@@ -153,6 +153,7 @@
     "source_tab_repos": "Dépôts GitHub",
     "source_tab_local": "Dossier local",
     "local_heading": "Utiliser un dossier de cet ordinateur",
+    "local_heading_web": "Utiliser un dossier sur un ordinateur",
     "local_on_device": "Rattaché à {{device}}",
     "local_this_machine": "cette machine",
     "local_daemon_offline": "Daemon arrêté. Démarrez-le pour choisir un dossier.",

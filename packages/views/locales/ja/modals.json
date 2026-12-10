@@ -152,6 +152,7 @@
     "source_tab_repos": "GitHub リポジトリ",
     "source_tab_local": "ローカルフォルダ",
     "local_heading": "このコンピュータのフォルダを使う",
+    "local_heading_web": "コンピュータ上のフォルダを使う",
     "local_on_device": "{{device}} にバインド済み",
     "local_this_machine": "このマシン",
     "local_daemon_offline": "デーモンが停止しています。起動するとフォルダを選べます。",

@@ -17,6 +17,49 @@ let runtimeWorktreeMetadata: "advertised" | "daemon_cannot" | "server_recorded_n
   "advertised";
 // What the desktop validator reports for the picked folder.
 let pickedIsGitRepo: boolean | undefined = true;
+// Which shell the platform bridge impersonates, and what its local daemon
+// reports. Web has no daemon; it binds a folder to a machine from the runtime
+// list instead.
+let desktopShell = true;
+let daemonState = {
+  daemonId: "daemon-1" as string | null,
+  deviceName: "MacBook" as string | null,
+  running: true,
+};
+// Runtime rows as the query returns them. Built lazily so a test that changes
+// the advertised capability before rendering is reflected in the row the modal
+// groups into machines.
+let runtimeRowsOverride: unknown[] | null = null;
+
+function runtimeRow() {
+  return {
+    id: "rt-daemon-1",
+    workspace_id: "workspace-1",
+    daemon_id: "daemon-1",
+    name: "Claude (MacBook)",
+    custom_name: null,
+    runtime_mode: "local",
+    provider: "claude",
+    launch_header: "",
+    status: "online",
+    device_info: "MacBook · claude 9.9.9",
+    metadata: {
+      cli_version: runtimeCliVersion,
+      // A capability-aware server always writes the key — null when the
+      // daemon sent no header — so its absence means the SERVER is old.
+      ...(runtimeWorktreeMetadata === "advertised"
+        ? { capabilities: ["local-worktree-v1"] }
+        : runtimeWorktreeMetadata === "daemon_cannot"
+          ? { capabilities: ["skill-bundles-v1"] }
+          : {}),
+    },
+    owner_id: "user-1",
+    visibility: "private",
+    last_seen_at: new Date().toISOString(),
+    created_at: "2026-05-17T11:00:00Z",
+    updated_at: "2026-05-17T11:00:00Z",
+  };
+}
 
 const createProjectMock = vi.fn().mockResolvedValue({ id: "p1", slug: "p1" });
 
@@ -47,23 +90,7 @@ vi.mock("@tanstack/react-query", () => ({
   useQuery: (options: { queryKey?: unknown[] }) => {
     const key = options?.queryKey?.[0];
     if (key === "members" || key === "agents") return { data: [] };
-    return {
-      data: [
-        {
-          daemon_id: "daemon-1",
-          metadata: {
-            cli_version: runtimeCliVersion,
-            // A capability-aware server always writes the key — null when the
-            // daemon sent no header — so its absence means the SERVER is old.
-            ...(runtimeWorktreeMetadata === "advertised"
-              ? { capabilities: ["local-worktree-v1"] }
-              : runtimeWorktreeMetadata === "daemon_cannot"
-                ? { capabilities: ["skill-bundles-v1"] }
-                : {}),
-          },
-        },
-      ],
-    };
+    return { data: runtimeRowsOverride ?? [runtimeRow()] };
   },
   // runtimeListOptions builds its descriptor with this; the mocked useQuery
   // reads queryKey off it, so an identity passthrough is enough.
@@ -133,8 +160,11 @@ vi.mock("@multica/core/workspace/hooks", () => ({
 }));
 vi.mock("../navigation", () => ({ useNavigation: () => ({ push: vi.fn() }) }));
 vi.mock("../editor", () => {
-  const ContentEditor = React.forwardRef<HTMLTextAreaElement, { placeholder?: string }>(
-    ({ placeholder }, ref) => <textarea ref={ref} placeholder={placeholder} />,
+  const ContentEditor = React.forwardRef<{ getMarkdown: () => string }, { placeholder?: string }>(
+    ({ placeholder }, ref) => {
+      React.useImperativeHandle(ref, () => ({ getMarkdown: () => "" }));
+      return <textarea placeholder={placeholder} />;
+    },
   );
   ContentEditor.displayName = "ContentEditor";
   return {
@@ -159,13 +189,13 @@ vi.mock("../projects/components/project-due-date-picker", () => ({
 
 // Desktop-only surface: without these the Local folder tab never renders.
 vi.mock("../platform/local-directory", () => ({
-  isDesktopShell: () => true,
+  isDesktopShell: () => desktopShell,
   pickDirectory: () =>
     Promise.resolve({ ok: true, path: "/Users/dev/work/game-client", basename: "game-client" }),
   validateLocalDirectory: () => Promise.resolve({ ok: true, is_git_repo: pickedIsGitRepo }),
 }));
 vi.mock("../platform/use-local-daemon-status", () => ({
-  useLocalDaemonStatus: () => ({ daemonId: "daemon-1", deviceName: "MacBook", running: true }),
+  useLocalDaemonStatus: () => daemonState,
 }));
 
 // Render overlays inline so their contents are assertable.
@@ -206,6 +236,9 @@ describe("CreateProjectModal — local directory execution mode", () => {
     runtimeWorktreeMetadata = "advertised";
     serverValidatesWorktree = true;
     pickedIsGitRepo = true;
+    desktopShell = true;
+    daemonState = { daemonId: "daemon-1", deviceName: "MacBook", running: true };
+    runtimeRowsOverride = null;
   });
 
   // Preselection, not a silent default change: a git repo the runtime can
@@ -340,6 +373,63 @@ describe("CreateProjectModal — local directory execution mode", () => {
 // or wrong execution_mode is invisible until a task actually runs. Asserted on
 // the builder directly rather than through a full modal submit, which drags in
 // unrelated modal machinery without testing anything more about this contract.
+// Web has no local daemon, so the folder is bound to a machine from the
+// workspace's runtime list and the path is typed rather than picked.
+describe("CreateProjectModal — web local source", () => {
+  beforeEach(() => {
+    createProjectMock.mockClear();
+    runtimeCliVersion = "9.9.9";
+    runtimeWorktreeMetadata = "advertised";
+    serverValidatesWorktree = true;
+    desktopShell = false;
+    daemonState = { daemonId: null, deviceName: null, running: false };
+    runtimeRowsOverride = null;
+  });
+
+  it("creates a local resource from a typed absolute path", async () => {
+    const user = userEvent.setup();
+    renderWithI18n(<CreateProjectModal onClose={vi.fn()} />);
+
+    await user.click(screen.getByRole("button", { name: /^Local folder$/ }));
+    await user.type(screen.getByLabelText("Folder path"), "/srv/game-client");
+    await user.click(screen.getByRole("button", { name: "Create project" }));
+
+    await waitFor(() => expect(createProjectMock).toHaveBeenCalledTimes(1));
+    expect(createProjectMock.mock.calls[0]![0]).toMatchObject({
+      resources: [
+        {
+          resource_type: "local_directory",
+          resource_ref: {
+            local_path: "/srv/game-client",
+            daemon_id: "daemon-1",
+            label: "game-client",
+            execution_mode: "in_place",
+          },
+        },
+      ],
+    });
+  });
+
+  it("does not create a project from a relative path", async () => {
+    const user = userEvent.setup();
+    renderWithI18n(<CreateProjectModal onClose={vi.fn()} />);
+
+    await user.click(screen.getByRole("button", { name: /^Local folder$/ }));
+    await user.type(screen.getByLabelText("Folder path"), "relative/path");
+
+    expect(screen.getByText("Choose an absolute path.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create project" })).toBeDisabled();
+    expect(createProjectMock).not.toHaveBeenCalled();
+  });
+
+  it("hides the local source when no runtime is connected", async () => {
+    runtimeRowsOverride = [];
+    renderWithI18n(<CreateProjectModal onClose={vi.fn()} />);
+
+    expect(screen.queryByRole("button", { name: /^Local folder$/ })).not.toBeInTheDocument();
+  });
+});
+
 describe("buildLocalDirectoryResourceRef", () => {
   it("carries the chosen mode", () => {
     expect(

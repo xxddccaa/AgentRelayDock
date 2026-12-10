@@ -46,6 +46,14 @@ import {
   DropdownMenuTrigger,
 } from "@multica/ui/components/ui/dropdown-menu";
 import { Popover, PopoverTrigger, PopoverContent } from "@multica/ui/components/ui/popover";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@multica/ui/components/ui/select";
+import { Input } from "@multica/ui/components/ui/input";
 import { Tooltip, TooltipTrigger, TooltipContent } from "@multica/ui/components/ui/tooltip";
 import { TooltipHint } from "@multica/ui/components/common/tooltip-hint";
 import { Button } from "@multica/ui/components/ui/button";
@@ -83,7 +91,18 @@ import {
 } from "@multica/core/runtimes";
 import { useConfigStore } from "@multica/core/config";
 import type { LocalDirectoryExecutionMode } from "@multica/core/types";
-import { LocalDirectoryModeOptions } from "../projects/components/local-directory-mode-options";
+import {
+  LocalDirectoryModeOptions,
+  type WorktreeUnavailableReason,
+} from "../projects/components/local-directory-mode-options";
+import {
+  attachableLocalDirectoryMachines,
+  derivePathBasename,
+  isAbsolutePathInput,
+  isMachineOnline,
+  selectMachineDaemonId,
+} from "../projects/components/local-directory-input";
+import { buildRuntimeMachines } from "../runtimes/components/runtime-machines";
 import { getProjectFoldersExtension, useProjectFolders } from "../extensions";
 
 /**
@@ -112,6 +131,57 @@ export function buildLocalDirectoryResourceRef({
     ...(label ? { label } : {}),
     execution_mode: mode,
   };
+}
+
+function LocalModeControl({
+  value,
+  unavailableReason,
+  onChange,
+}: {
+  value: LocalDirectoryExecutionMode;
+  unavailableReason?: WorktreeUnavailableReason;
+  onChange: (mode: LocalDirectoryExecutionMode) => void;
+}) {
+  const { t: tProjects } = useT("projects");
+  const [open, setOpen] = useState(false);
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger
+        render={
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            // Sized to its short label so the wider "Change folder..." beside
+            // it fits whole in the narrow source popover.
+            className="h-6 shrink-0 text-caption"
+          >
+            {value === "worktree" ? (
+              <GitBranch className="size-3 shrink-0" />
+            ) : (
+              <Pencil className="size-3 shrink-0" />
+            )}
+            <span className="truncate">
+              {value === "worktree"
+                ? tProjects(($) => $.resources.mode_badge_worktree)
+                : tProjects(($) => $.resources.mode_badge_in_place)}
+            </span>
+          </Button>
+        }
+      />
+      <PopoverContent align="start" className="w-80 p-2">
+        <LocalDirectoryModeOptions
+          value={value}
+          onChange={(mode) => {
+            onChange(mode);
+            setOpen(false);
+          }}
+          unavailableReason={unavailableReason}
+        />
+      </PopoverContent>
+    </Popover>
+  );
 }
 
 function RepoUrlText({
@@ -215,8 +285,7 @@ export function CreateProjectModal({
   // working directory — never both. Mode is the source of truth for what
   // gets persisted on submit; switching mode does NOT clear the other
   // side's stash, so toggling back and forth restores the user's prior
-  // selection. Only the mode-matching side is sent to the API. Local mode
-  // is hidden entirely on web (no daemon to bind the path to).
+  // selection. Only the mode-matching side is sent to the API.
   const desktop = isDesktopShell();
   const daemonStatus = useLocalDaemonStatus();
   const [sourceMode, setSourceMode] = useState<"repos" | "local">("repos");
@@ -224,6 +293,12 @@ export function CreateProjectModal({
   const [selectedLocalLabel, setSelectedLocalLabel] = useState<string | null>(null);
   const [localPickError, setLocalPickError] = useState<string | null>(null);
   const [localPicking, setLocalPicking] = useState(false);
+  // Web cannot open the desktop picker, so the user types the path and picks
+  // the machine that will own it. Kept separate from the desktop state so
+  // switching shells never mixes a picked folder with a typed one.
+  const [webMachineDaemonId, setWebMachineDaemonId] = useState<string | null>(null);
+  const [webLocalPath, setWebLocalPath] = useState("");
+  const [webLocalLabel, setWebLocalLabel] = useState("");
   // Execution mode is chosen here rather than after creation: it decides
   // whether tasks edit this folder or hand back a branch, which is part of
   // what the user is setting up, not a setting to discover later.
@@ -235,13 +310,27 @@ export function CreateProjectModal({
   // undefined = could not check (older desktop build); the daemon re-checks
   // authoritatively, so unknown stays permissive.
   const [localIsGitRepo, setLocalIsGitRepo] = useState<boolean | undefined>(undefined);
-  const [localModeOpen, setLocalModeOpen] = useState(false);
 
   // Worktree mode needs a daemon new enough to implement it; the server refuses
   // to save the resource otherwise. In this flow the resource is attached in the
   // same call that creates the project, so an un-caught rejection would fail the
   // whole creation — check up front and disable the option instead.
   const { data: runtimes = [] } = useQuery(runtimeListOptions(wsId));
+  // The same machine grouping the runtimes page and the resources section use,
+  // so a path here names the machine exactly as it is named everywhere else.
+  const machines = buildRuntimeMachines(runtimes, {
+    now: Date.now(),
+    localDaemonId: daemonStatus.daemonId,
+    localMachineName: daemonStatus.deviceName,
+  });
+  // A project starts with no folders attached, so every daemon-backed machine
+  // is available. Cloud runtimes have no daemon_id and cannot own a path.
+  const availableMachines = attachableLocalDirectoryMachines(machines, []);
+  const selectedWebDaemonId = selectMachineDaemonId(
+    availableMachines,
+    webMachineDaemonId,
+  );
+  const canAddLocalSource = desktop || machines.length > 0;
   // Capability, not version: a dev-built daemon reports a git-describe string
   // that the version floor exempts, so the version check passed for a binary
   // with no worktree implementation (MUL-5707). A backend too old to record the
@@ -285,6 +374,36 @@ export function CreateProjectModal({
     worktreeUnavailableReason !== undefined
       ? "in_place"
       : (localMode ?? preselectedLocalMode);
+
+  // The two shells produce the same three values through different tools:
+  // desktop validates a picked path, web validates what was typed.
+  const trimmedWebLocalPath = webLocalPath.trim();
+  const effectiveLocalPath = desktop
+    ? selectedLocalPath
+    : trimmedWebLocalPath || null;
+  const effectiveLocalLabel = desktop
+    ? selectedLocalLabel
+    : webLocalLabel.trim() ||
+      (trimmedWebLocalPath ? derivePathBasename(trimmedWebLocalPath) : null);
+  const effectiveDaemonId = desktop
+    ? daemonStatus.daemonId
+    : selectedWebDaemonId;
+  // Web must not silently drop a local resource: a project created while
+  // "Local folder" is selected but no usable path is entered would look like
+  // it has a source until its first task finds none.
+  const webLocalSourceReady =
+    desktop ||
+    sourceMode !== "local" ||
+    (isAbsolutePathInput(trimmedWebLocalPath) && effectiveDaemonId !== null);
+
+  const handleWebLocalPathChange = (next: string) => {
+    setWebLocalPath(next);
+    setLocalPickError(
+      next.trim() && !isAbsolutePathInput(next)
+        ? tProjects(($) => $.resources.local_validate_not_absolute)
+        : null,
+    );
+  };
 
   const handleSourceModeChange = (mode: "repos" | "local") => {
     setSourceMode(mode);
@@ -360,7 +479,7 @@ export function CreateProjectModal({
   const leadLabel =
     leadType && leadId ? getActorName(leadType, leadId) : t(($) => $.create_project.lead);
   const hasLead = !!(leadType && leadId);
-  const hasSource = sourceMode === "local" ? !!selectedLocalPath : selectedRepos.length > 0;
+  const hasSource = sourceMode === "local" ? !!effectiveLocalPath : selectedRepos.length > 0;
 
   const createProject = useCreateProject();
   const paidFeatureError = usePaidFeatureErrorMessage();
@@ -378,6 +497,14 @@ export function CreateProjectModal({
     // directly, so a disabled button alone leaves the keyboard path open.
     if (!title.trim() || submitting) return;
     if (sourceMode === "repos" && hasRejectedRepoRef) return;
+    if (!desktop && sourceMode === "local" && !webLocalSourceReady) {
+      setLocalPickError(
+        !isAbsolutePathInput(trimmedWebLocalPath)
+          ? tProjects(($) => $.resources.local_validate_not_absolute)
+          : tProjects(($) => $.resources.local_no_machines_hint),
+      );
+      return;
+    }
     // `sourceMode` decides which side's stash gets persisted — the other
     // side is silently dropped, so repos picked then abandoned for local
     // mode don't leak into the project.
@@ -394,18 +521,14 @@ export function CreateProjectModal({
           resource_ref: ref ? { url, ref } : { url },
         };
       });
-    } else if (
-      sourceMode === "local" &&
-      selectedLocalPath &&
-      daemonStatus.daemonId
-    ) {
+    } else if (sourceMode === "local" && effectiveLocalPath && effectiveDaemonId) {
       resources = [
         {
           resource_type: "local_directory" as const,
           resource_ref: buildLocalDirectoryResourceRef({
-            localPath: selectedLocalPath,
-            daemonId: daemonStatus.daemonId,
-            label: selectedLocalLabel,
+            localPath: effectiveLocalPath,
+            daemonId: effectiveDaemonId,
+            label: effectiveLocalLabel,
             mode: effectiveLocalMode,
           }),
         },
@@ -797,8 +920,8 @@ export function CreateProjectModal({
                       <>
                         <FolderOpen className="size-3" />
                         <span className="max-w-[12rem] truncate">
-                          {selectedLocalPath
-                            ? selectedLocalLabel ?? selectedLocalPath
+                          {effectiveLocalPath
+                            ? effectiveLocalLabel ?? effectiveLocalPath
                             : t(($) => $.create_project.source_pill_local)}
                         </span>
                       </>
@@ -818,10 +941,9 @@ export function CreateProjectModal({
             )}
             <PopoverContent side="top" align="start" className="w-72 p-2 space-y-2" finalFocus={hasSource ? undefined : moreOptionsRef}>
               {/* Source mode is binary — repo OR local directory, never both.
-                  Local option is desktop-only because a local_directory
-                  resource has to be pinned to a daemon_id, which doesn't
-                  exist on the web. */}
-              {desktop && (
+                  Web can offer the local side once a runtime reports a
+                  daemon-backed machine to pin the path to. */}
+              {canAddLocalSource && (
                 <div className="grid grid-cols-2 gap-1 rounded-md bg-muted/60 p-0.5">
                   <button
                     type="button"
@@ -1009,124 +1131,184 @@ export function CreateProjectModal({
               ) : (
                 <>
                   <div className="text-caption font-medium text-muted-foreground">
-                    {t(($) => $.create_project.local_heading)}
+                    {desktop
+                      ? t(($) => $.create_project.local_heading)
+                      : t(($) => $.create_project.local_heading_web)}
                   </div>
-                  {/* Daemon must be online — daemon_id is required to bind
-                      the resource. If it's offline, surface why and disable
-                      the picker; once it boots we re-render automatically
-                      via useLocalDaemonStatus. */}
-                  {daemonStatus.daemonId && daemonStatus.running ? (
-                    <p className="text-micro text-muted-foreground">
-                      {t(($) => $.create_project.local_on_device, {
-                        device: daemonStatus.deviceName ?? t(($) => $.create_project.local_this_machine),
-                      })}
-                    </p>
-                  ) : (
-                    <p className="text-micro text-amber-600 dark:text-amber-400">
-                      {t(($) => $.create_project.local_daemon_offline)}
-                    </p>
-                  )}
+                  {desktop ? (
+                    <>
+                      {/* Daemon must be online — daemon_id is required to bind
+                          the resource. If it's offline, surface why and disable
+                          the picker; once it boots we re-render automatically
+                          via useLocalDaemonStatus. */}
+                      {daemonStatus.daemonId && daemonStatus.running ? (
+                        <p className="text-micro text-muted-foreground">
+                          {t(($) => $.create_project.local_on_device, {
+                            device: daemonStatus.deviceName ?? t(($) => $.create_project.local_this_machine),
+                          })}
+                        </p>
+                      ) : (
+                        <p className="text-micro text-amber-600 dark:text-amber-400">
+                          {t(($) => $.create_project.local_daemon_offline)}
+                        </p>
+                      )}
 
-                  {selectedLocalPath ? (
-                    <div className="rounded-md border px-2 py-2 space-y-1">
-                      <div className="flex items-start gap-2 text-caption">
-                        <FolderOpen className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
-                        <div className="min-w-0 flex-1">
-                          {selectedLocalLabel && (
-                            <div className="font-medium truncate">{selectedLocalLabel}</div>
-                          )}
-                          <div className="font-mono text-micro text-muted-foreground break-all">
-                            {selectedLocalPath}
+                      {selectedLocalPath ? (
+                        <div className="rounded-md border px-2 py-2 space-y-1">
+                          <div className="flex items-start gap-2 text-caption">
+                            <FolderOpen className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+                            <div className="min-w-0 flex-1">
+                              {selectedLocalLabel && (
+                                <div className="font-medium truncate">{selectedLocalLabel}</div>
+                              )}
+                              <div className="font-mono text-micro text-muted-foreground break-all">
+                                {selectedLocalPath}
+                              </div>
+                            </div>
+                            <TooltipHint label={t(($) => $.create_project.local_clear)}>
+                              <button
+                                type="button"
+                                onClick={clearLocalDirectory}
+                                className="text-muted-foreground hover:text-foreground"
+                                aria-label={t(($) => $.create_project.local_clear)}
+                              >
+                                <XIcon className="size-3" />
+                              </button>
+                            </TooltipHint>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <LocalModeControl
+                              value={effectiveLocalMode}
+                              unavailableReason={worktreeUnavailableReason}
+                              onChange={setLocalMode}
+                            />
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              className="h-6 flex-1 min-w-0 text-caption"
+                              onClick={handlePickLocalDirectory}
+                              disabled={localPicking || !daemonStatus.running}
+                            >
+                              <span className="truncate">
+                                {t(($) => $.create_project.local_change)}
+                              </span>
+                            </Button>
                           </div>
                         </div>
-                        <TooltipHint label={t(($) => $.create_project.local_clear)}>
-                          <button
-                            type="button"
-                            onClick={clearLocalDirectory}
-                            className="text-muted-foreground hover:text-foreground"
-                            aria-label={t(($) => $.create_project.local_clear)}
-                          >
-                            <XIcon className="size-3" />
-                          </button>
-                        </TooltipHint>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <Popover open={localModeOpen} onOpenChange={setLocalModeOpen}>
-                          <PopoverTrigger
-                            render={
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="ghost"
-                                // Sized to its (short) label so the wider
-                                // "Change folder..." beside it fits whole.
-                                className="h-6 shrink-0 text-caption"
-                              >
-                                {effectiveLocalMode === "worktree" ? (
-                                  <GitBranch className="size-3 shrink-0" />
-                                ) : (
-                                  <Pencil className="size-3 shrink-0" />
-                                )}
-                                {/* Short labels: the panel is ~380px wide and
-                                    two buttons share it, so the full option
-                                    titles truncate to uselessness. The picker
-                                    below carries the full wording. */}
-                                <span className="truncate">
-                                  {effectiveLocalMode === "worktree"
-                                    ? tProjects(($) => $.resources.mode_badge_worktree)
-                                    : tProjects(($) => $.resources.mode_badge_in_place)}
-                                </span>
-                              </Button>
-                            }
-                          />
-                          <PopoverContent align="start" className="w-80 p-2">
-                            <LocalDirectoryModeOptions
-                              value={effectiveLocalMode}
-                              onChange={(mode) => {
-                                setLocalMode(mode);
-                                setLocalModeOpen(false);
-                              }}
-                              unavailableReason={worktreeUnavailableReason}
-                            />
-                          </PopoverContent>
-                        </Popover>
+                      ) : (
                         <Button
                           type="button"
                           size="sm"
-                          variant="ghost"
-                          className="h-6 flex-1 min-w-0 text-caption"
+                          variant="outline"
+                          className="w-full text-caption"
                           onClick={handlePickLocalDirectory}
                           disabled={localPicking || !daemonStatus.running}
                         >
-                          <span className="truncate">
-                            {t(($) => $.create_project.local_change)}
-                          </span>
+                          <FolderOpen className="size-3" />
+                          {localPicking
+                            ? t(($) => $.create_project.local_picking)
+                            : t(($) => $.create_project.local_pick)}
                         </Button>
-                      </div>
-                    </div>
+                      )}
+
+                      {localPickError && (
+                        <p className="text-micro text-destructive">{localPickError}</p>
+                      )}
+
+                      <p className="text-micro text-muted-foreground leading-snug">
+                        {t(($) => $.create_project.local_hint)}
+                      </p>
+                    </>
                   ) : (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      className="w-full text-caption"
-                      onClick={handlePickLocalDirectory}
-                      disabled={localPicking || !daemonStatus.running}
-                    >
-                      <FolderOpen className="size-3" />
-                      {localPicking
-                        ? t(($) => $.create_project.local_picking)
-                        : t(($) => $.create_project.local_pick)}
-                    </Button>
-                  )}
+                    <>
+                      {availableMachines.length > 0 ? (
+                        <div className="space-y-1.5">
+                          <div className="text-micro text-muted-foreground">
+                            {tProjects(($) => $.resources.local_machine_label)}
+                          </div>
+                          <Select
+                            items={availableMachines.map((machine) => ({
+                              value: machine.daemonId!,
+                              label: `${machine.title} · ${
+                                isMachineOnline(machine)
+                                  ? tProjects(($) => $.resources.local_online)
+                                  : tProjects(($) => $.resources.local_offline)
+                              }`,
+                            }))}
+                            value={selectedWebDaemonId ?? ""}
+                            onValueChange={(value) => setWebMachineDaemonId(value ?? null)}
+                          >
+                            <SelectTrigger className="w-full" size="sm">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {availableMachines.map((machine) => (
+                                <SelectItem key={machine.daemonId!} value={machine.daemonId!}>
+                                  <span className="truncate">{machine.title}</span>
+                                  <span className="text-micro text-muted-foreground">
+                                    {isMachineOnline(machine)
+                                      ? tProjects(($) => $.resources.local_online)
+                                      : tProjects(($) => $.resources.local_offline)}
+                                  </span>
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      ) : (
+                        <p className="text-micro text-muted-foreground">
+                          {tProjects(($) => $.resources.local_no_machines_hint)}
+                        </p>
+                      )}
 
-                  {localPickError && (
-                    <p className="text-micro text-destructive">{localPickError}</p>
-                  )}
+                      <div className="space-y-1">
+                        <div className="text-micro text-muted-foreground">
+                          {tProjects(($) => $.resources.local_path_label)}
+                        </div>
+                        <Input
+                          value={webLocalPath}
+                          onChange={(event) => handleWebLocalPathChange(event.target.value)}
+                          placeholder={tProjects(($) => $.resources.local_path_placeholder)}
+                          spellCheck={false}
+                          aria-label={tProjects(($) => $.resources.local_path_label)}
+                          aria-invalid={
+                            webLocalPath.trim() && !isAbsolutePathInput(webLocalPath)
+                              ? true
+                              : undefined
+                          }
+                        />
+                      </div>
 
-                  <p className="text-micro text-muted-foreground leading-snug">
-                    {t(($) => $.create_project.local_hint)}
-                  </p>
+                      <div className="space-y-1">
+                        <div className="text-micro text-muted-foreground">
+                          {tProjects(($) => $.resources.local_label_label)}
+                        </div>
+                        <Input
+                          value={webLocalLabel}
+                          onChange={(event) => setWebLocalLabel(event.target.value)}
+                          placeholder={tProjects(($) => $.resources.local_label_placeholder)}
+                          aria-label={tProjects(($) => $.resources.local_label_label)}
+                        />
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <LocalModeControl
+                          value={effectiveLocalMode}
+                          unavailableReason={worktreeUnavailableReason}
+                          onChange={setLocalMode}
+                        />
+                      </div>
+
+                      {localPickError && (
+                        <p className="text-micro text-destructive">{localPickError}</p>
+                      )}
+
+                      <p className="text-micro text-muted-foreground leading-snug">
+                        {t(($) => $.create_project.local_hint)}
+                      </p>
+                    </>
+                  )}
                 </>
               )}
             </PopoverContent>
@@ -1181,7 +1363,8 @@ export function CreateProjectModal({
             disabled={
               !title.trim() ||
               submitting ||
-              (sourceMode === "repos" && hasRejectedRepoRef)
+              (sourceMode === "repos" && hasRejectedRepoRef) ||
+              !webLocalSourceReady
             }
             className="shrink-0"
           >

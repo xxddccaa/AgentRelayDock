@@ -147,6 +147,7 @@
     "source_tab_repos": "Репозитории GitHub",
     "source_tab_local": "Локальная папка",
     "local_heading": "Использовать папку на этом компьютере",
+    "local_heading_web": "Использовать папку на выбранном компьютере",
     "local_on_device": "Привязано к {{device}}",
     "local_this_machine": "этому устройству",
     "local_daemon_offline": "Демон не запущен. Запустите его, чтобы выбрать папку.",

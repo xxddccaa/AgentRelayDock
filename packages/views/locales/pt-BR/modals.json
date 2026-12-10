@@ -153,6 +153,7 @@
     "source_tab_repos": "Repositórios do GitHub",
     "source_tab_local": "Pasta local",
     "local_heading": "Usar uma pasta neste computador",
+    "local_heading_web": "Usar uma pasta em um computador",
     "local_on_device": "Vinculada a {{device}}",
     "local_this_machine": "esta máquina",
     "local_daemon_offline": "Daemon offline. Inicie-o para escolher uma pasta.",

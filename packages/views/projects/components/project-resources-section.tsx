@@ -40,6 +40,15 @@ import {
 } from "@multica/core/runtimes";
 import { useConfigStore } from "@multica/core/config";
 import { Button } from "@multica/ui/components/ui/button";
+import { Input } from "@multica/ui/components/ui/input";
+import { Label } from "@multica/ui/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@multica/ui/components/ui/select";
 import { Spinner } from "@multica/ui/components/ui/spinner";
 import {
   Dialog,
@@ -88,6 +97,14 @@ import {
   buildRuntimeMachines,
   type RuntimeMachine,
 } from "../../runtimes/components/runtime-machines";
+import {
+  attachableLocalDirectoryMachines,
+  derivePathBasename,
+  isAbsolutePathInput,
+  isMachineOnline,
+  localDirectoryMachines,
+  selectMachineDaemonId,
+} from "./local-directory-input";
 import { useT } from "../../i18n";
 import { githubShortLabel } from "../../common/github-url";
 import {
@@ -183,19 +200,20 @@ export function ProjectResourcesSection({
   const others = resources.filter(
     (r) => !isGithubRef(r) && !isLocalDirectoryRef(r),
   );
-  // Picking a folder needs the desktop's daemon_id, so web cannot add one. It
-  // still lists existing folders, and changing their mode or removing them
-  // only rewrites the resource, which works from anywhere.
+  // The desktop binds a folder to the daemon running beside it. Web has no
+  // local daemon, but it can bind a folder to any machine this workspace's
+  // runtimes report, so both modes can add one; only the source of the path
+  // differs (native picker vs. a typed absolute path).
   const desktopMode = isDesktopShell();
-  const canAddFolder = desktopMode && !readOnly;
+  const canAddFolder = !readOnly;
 
   const daemonStatus = useLocalDaemonStatus();
   const localDaemonId = daemonStatus.daemonId;
-  // Runtimes only name the machines folders live on, so a project without
-  // folders (and a guest who cannot add one) never asks for them.
+  // Runtimes name the machines folders live on and, in web, are the only way
+  // to know which machines a folder can be added to at all.
   const { data: runtimes = [] } = useQuery({
     ...runtimeListOptions(wsId),
-    enabled: folders.length > 0 || canAddFolder,
+    enabled: folders.length > 0 || !readOnly,
   });
   // Whether this server checks execution_mode on save at all. One declared
   // boolean, no inference — servers that predate it drop execution_mode and
@@ -219,6 +237,15 @@ export function ProjectResourcesSection({
     daemonStatus.deviceName ??
     undefined;
 
+  // Web mode cannot ask the native picker, so it offers every machine that can
+  // still take a folder. Machines that already have one are excluded because
+  // the server allows exactly one local_directory per machine per project.
+  const daemonMachines = localDirectoryMachines(machines);
+  const availableMachines = attachableLocalDirectoryMachines(
+    daemonMachines,
+    folders.map((folder) => folder.resource_ref),
+  );
+
   const isCurrent = (folder: LocalDirectoryResource) =>
     desktopMode && localDaemonId !== null && folder.resource_ref.daemon_id === localDaemonId;
   // This computer's folder first: it is the one that applies to runs here.
@@ -241,6 +268,9 @@ export function ProjectResourcesSection({
             hasCurrentFolder={hasCurrentFolder}
             daemonStatus={daemonStatus}
             runtimes={runtimes}
+            desktopMode={desktopMode}
+            availableMachines={availableMachines}
+            daemonMachineCount={daemonMachines.length}
             serverValidatesWorktree={serverValidatesWorktree}
           />
         )
@@ -315,6 +345,9 @@ function AddResourceMenu({
   hasCurrentFolder,
   daemonStatus,
   runtimes,
+  desktopMode,
+  availableMachines,
+  daemonMachineCount,
   serverValidatesWorktree,
 }: {
   wsId: string;
@@ -325,6 +358,9 @@ function AddResourceMenu({
   hasCurrentFolder: boolean;
   daemonStatus: LocalDaemonStatus;
   runtimes: AgentRuntime[];
+  desktopMode: boolean;
+  availableMachines: RuntimeMachine[];
+  daemonMachineCount: number;
   serverValidatesWorktree: boolean;
 }) {
   const { t } = useT("projects");
@@ -336,20 +372,33 @@ function AddResourceMenu({
   const openingRepo = useRef(false);
   const [picking, setPicking] = useState(false);
   const [pending, setPending] = useState<PendingFolder | null>(null);
+  const [webDialogOpen, setWebDialogOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const daemonId = daemonStatus.daemonId;
   const daemonReady = daemonStatus.running && daemonId !== null;
 
-  // The server allows one folder per computer, so the entry explains why it
-  // is unavailable rather than disappearing.
+  // The server allows one folder per computer. Desktop explains why this
+  // computer cannot add another; web has to explain the two reasons its whole
+  // machine list can be empty — no runtime at all, or every machine has one.
   const folderBlocker = !canAddFolder
     ? t(($) => $.resources.add_local_desktop_only)
-    : !daemonReady
-      ? t(($) => $.resources.local_daemon_offline_hint)
-      : hasCurrentFolder
-        ? t(($) => $.resources.add_local_exists)
-        : null;
+    : desktopMode
+      ? !daemonReady
+        ? t(($) => $.resources.local_daemon_offline_hint)
+        : hasCurrentFolder
+          ? t(($) => $.resources.add_local_exists)
+          : null
+      : daemonMachineCount === 0
+        ? t(($) => $.resources.local_no_machines_hint)
+        : availableMachines.length === 0
+          ? t(($) => $.resources.add_local_exists)
+          : null;
+  const folderHint =
+    folderBlocker ??
+    (desktopMode
+      ? t(($) => $.resources.add_local_hint)
+      : t(($) => $.resources.add_local_hint_web));
 
   const attachRepo = async (url: string, ref?: string) => {
     try {
@@ -440,6 +489,25 @@ function AddResourceMenu({
     }
   };
 
+  const addWebFolder = async (input: {
+    daemonId: string;
+    path: string;
+    label: string;
+    mode: LocalDirectoryExecutionMode;
+  }) => {
+    await createResource.mutateAsync({
+      resource_type: "local_directory",
+      resource_ref: {
+        local_path: input.path,
+        daemon_id: input.daemonId,
+        label: input.label,
+        execution_mode: input.mode,
+      },
+    });
+    toast.success(t(($) => $.resources.toast_local_attached));
+    setWebDialogOpen(false);
+  };
+
   return (
     <>
       <DropdownMenu>
@@ -470,9 +538,12 @@ function AddResourceMenu({
           <AddMenuItem
             icon={<FolderOpen />}
             title={t(($) => $.resources.add_local)}
-            hint={folderBlocker ?? t(($) => $.resources.add_local_hint)}
+            hint={folderHint}
             disabled={folderBlocker !== null}
-            onClick={() => void pickFolder()}
+            onClick={() => {
+              if (desktopMode) void pickFolder();
+              else setWebDialogOpen(true);
+            }}
           />
         </DropdownMenuContent>
       </DropdownMenu>
@@ -552,6 +623,14 @@ function AddResourceMenu({
           </DialogContent>
         )}
       </Dialog>
+      {webDialogOpen && (
+        <AddLocalDirectoryDialog
+          machines={availableMachines}
+          serverValidatesWorktree={serverValidatesWorktree}
+          onAdd={addWebFolder}
+          onClose={() => setWebDialogOpen(false)}
+        />
+      )}
     </>
   );
 }
@@ -581,6 +660,197 @@ function AddMenuItem({
         <span className="block text-caption text-muted-foreground">{hint}</span>
       </span>
     </DropdownMenuItem>
+  );
+}
+
+/**
+ * Web's counterpart to the desktop directory picker. The browser cannot read
+ * the filesystem, so the user types an absolute path and chooses which machine
+ * will own it; the daemon validates the path when the resource is used.
+ */
+function AddLocalDirectoryDialog({
+  machines,
+  serverValidatesWorktree,
+  onAdd,
+  onClose,
+}: {
+  machines: RuntimeMachine[];
+  serverValidatesWorktree: boolean;
+  onAdd: (input: {
+    daemonId: string;
+    path: string;
+    label: string;
+    mode: LocalDirectoryExecutionMode;
+  }) => Promise<void>;
+  onClose: () => void;
+}) {
+  const { t } = useT("projects");
+  const [preferredDaemonId, setPreferredDaemonId] = useState<string | null>(null);
+  const [path, setPath] = useState("");
+  const [label, setLabel] = useState("");
+  const [mode, setMode] = useState<LocalDirectoryExecutionMode>("in_place");
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const selectedDaemonId = selectMachineDaemonId(machines, preferredDaemonId);
+  const trimmedPath = path.trim();
+  const pathError =
+    trimmedPath && !isAbsolutePathInput(trimmedPath)
+      ? t(($) => $.resources.local_validate_not_absolute)
+      : null;
+  const effectiveLabel = label.trim() || (trimmedPath ? derivePathBasename(trimmedPath) : "");
+  const machineItems = machines.map((machine) => ({
+    value: machine.daemonId!,
+    label: `${machine.title} · ${
+      isMachineOnline(machine)
+        ? t(($) => $.resources.local_online)
+        : t(($) => $.resources.local_offline)
+    }`,
+  }));
+
+  const submit = async () => {
+    if (!selectedDaemonId || !isAbsolutePathInput(trimmedPath) || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await onAdd({
+        daemonId: selectedDaemonId,
+        path: trimmedPath,
+        label: effectiveLabel,
+        mode,
+      });
+    } catch (err) {
+      // Keep the form open: the usual failures (one folder per machine, an
+      // unknown path) are fixed by editing what is already on screen.
+      setError(errorMessage(err, t(($) => $.resources.toast_attach_failed)));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !saving) onClose();
+      }}
+    >
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>{t(($) => $.resources.local_dialog_title)}</DialogTitle>
+          <DialogDescription>
+            {t(($) => $.resources.local_dialog_description_web)}
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <Label
+              htmlFor="web-local-machine"
+              className="text-caption font-medium text-muted-foreground"
+            >
+              {t(($) => $.resources.local_machine_label)}
+            </Label>
+            {machines.length > 0 ? (
+              <Select
+                items={machineItems}
+                value={selectedDaemonId ?? ""}
+                onValueChange={(value) => setPreferredDaemonId(value ?? null)}
+              >
+                <SelectTrigger id="web-local-machine" className="w-full" size="sm">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {machines.map((machine) => (
+                    <SelectItem key={machine.daemonId!} value={machine.daemonId!}>
+                      <span className="truncate">{machine.title}</span>
+                      <span className="text-micro text-muted-foreground">
+                        {isMachineOnline(machine)
+                          ? t(($) => $.resources.local_online)
+                          : t(($) => $.resources.local_offline)}
+                      </span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            ) : (
+              <p className="text-caption text-muted-foreground">
+                {t(($) => $.resources.local_no_machines_hint)}
+              </p>
+            )}
+          </div>
+          <div className="space-y-1.5">
+            <Label
+              htmlFor="web-local-path"
+              className="text-caption font-medium text-muted-foreground"
+            >
+              {t(($) => $.resources.local_path_label)}
+            </Label>
+            <Input
+              id="web-local-path"
+              value={path}
+              onChange={(event) => {
+                const next = event.target.value;
+                setPath(next);
+                setError(null);
+              }}
+              placeholder={t(($) => $.resources.local_path_placeholder)}
+              spellCheck={false}
+              aria-invalid={pathError ? true : undefined}
+            />
+            {pathError && <p className="text-caption text-destructive">{pathError}</p>}
+          </div>
+          <div className="space-y-1.5">
+            <Label
+              htmlFor="web-local-label"
+              className="text-caption font-medium text-muted-foreground"
+            >
+              {t(($) => $.resources.local_label_label)}
+            </Label>
+            <Input
+              id="web-local-label"
+              value={label}
+              onChange={(event) => {
+                setLabel(event.target.value);
+                setError(null);
+              }}
+              placeholder={t(($) => $.resources.local_label_placeholder)}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <div className="text-caption font-medium text-muted-foreground">
+              {t(($) => $.resources.local_dialog_mode_label)}
+            </div>
+            <LocalDirectoryModeOptions
+              value={mode}
+              onChange={setMode}
+              unavailableReason={worktreeUnavailableReason(
+                undefined,
+                serverValidatesWorktree,
+              )}
+            />
+          </div>
+        </div>
+        {error && <InlineError message={error} />}
+        <DialogFooter>
+          <Button variant="outline" size="sm" onClick={onClose} disabled={saving}>
+            {t(($) => $.resources.mode_cancel)}
+          </Button>
+          <Button
+            size="sm"
+            onClick={() => void submit()}
+            disabled={
+              saving ||
+              !selectedDaemonId ||
+              !trimmedPath ||
+              !isAbsolutePathInput(trimmedPath)
+            }
+            aria-busy={saving}
+          >
+            {t(($) => $.resources.mode_add)}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 

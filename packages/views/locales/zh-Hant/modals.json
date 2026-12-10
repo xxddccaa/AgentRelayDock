@@ -152,6 +152,7 @@
     "source_tab_repos": "GitHub 倉庫",
     "source_tab_local": "本地資料夾",
     "local_heading": "使用本機的資料夾",
+    "local_heading_web": "使用某台電腦上的資料夾",
     "local_on_device": "繫結到 {{device}}",
     "local_this_machine": "本機",
     "local_daemon_offline": "守護程序未執行，啟動後才能選擇資料夾。",

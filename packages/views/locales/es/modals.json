@@ -128,6 +128,7 @@
     "source_tab_repos": "Repos de GitHub",
     "source_tab_local": "Carpeta local",
     "local_heading": "Usar una carpeta de este ordenador",
+    "local_heading_web": "Usar una carpeta de un ordenador",
     "local_on_device": "Vinculado a {{device}}",
     "local_this_machine": "esta máquina",
     "local_daemon_offline": "El daemon está detenido. Inícialo para elegir una carpeta.",
