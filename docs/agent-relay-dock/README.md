@@ -10,7 +10,7 @@
 | 文档 | 适合什么时候看 | 核心内容 |
 | --- | --- | --- |
 | [01 — 最初构想、需求对齐与长期实践标尺](./01-vision-and-alignment.md) | 复盘“我到底要造一个什么样的研发驾驶舱”、检验长期实用价值 | 源头痛点、五大核心诉求、P1–P3 已达成 vs 待实战验证清单 |
-| [02 — 从零上手指南与 Management Bot 实战](./02-user-guide-and-management-bot.md) | 刚打开系统不知道先点哪里、想配好团队机器人立刻开跑 | 服务核对、角色绑定、管理机器人授权与 16 个工具、8+2 单任务与多任务操作、排障 FAQ |
+| [02 — 从零上手指南与 Management Bot 实战](./02-user-guide-and-management-bot.md) | 刚打开系统不知道先点哪里、想配好团队机器人立刻开跑 | 服务核对、角色绑定、管理机器人授权与 21 个工具、8+2 单任务与多任务操作、排障 FAQ |
 | [03 — 系统架构、核心名词与流转机制](./03-architecture-and-glossary.md) | 想看清“Issue / Run / Session / Worktree / 8+2 / B1·B2”之间谁管谁 | 概念词典、前后端/Daemon 全景架构图、8+2 状态机流转图、并发与隐私边界 |
 | [04 — 白盒揭秘：Issue 与 Agent 之间注入了什么提示词](./04-prompts-and-runtime-wiring.md) | 好奇“为什么 Agent 会去扫评论、为什么评审结论能自动驱动下一步” | `CLAUDE.md`/`AGENTS.md` 静态底座、每轮动态 Prompt、Issue 5 步流、8+2 `HandoffNote` 协议、Management MCP 桥 |
 

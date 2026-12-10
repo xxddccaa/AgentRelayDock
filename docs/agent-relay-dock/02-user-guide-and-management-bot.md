@@ -58,19 +58,24 @@ multica management revoke <agent-id>
 - **对不支持 MCP 的运行时**，Daemon 会在指令中提示它改用 CLI：`multica management list` 和 `multica management call <tool> '<JSON>'`。
 - **它的权限边界与人类安全护栏**：该机器人使用你的 Workpsace Run Token，遵循你当前的权限，并且服务端写入了强制约束——它 **只能报告服务端明确返回成功的操作**，**不能代替绑定好的 Reviewer 擅自宣布评审通过，也不能跳过既定人类审批门槛**。
 
-#### 3. Management Bot 目前拥有的全部 16 个内置工具
+#### 3. Management Bot 目前拥有的全部 21 个内置工具
 来自 `server/internal/handler/agent_management.go` 的真实工具白名单：
 
 - **项目与 Issue**：`project_list`、`issue_create`、`issue_list`、`issue_assign`（只指派不立即发 Run）、`comment_post`（发评论，会正常触发 @ 路由）
 - **Agent 与小队管理**：`agent_list`、`agent_create`、`agent_update`、`squad_bind_roles`
 - **执行控制**：`run_trigger`（为 Issue 当前负责人触发 Run）、`run_status`、`run_cancel`
 - **Runtime 与成本模型定价**：`runtime_list`、`runtime_model_pricing_list`、`runtime_model_pricing_set`、`runtime_model_pricing_remove`
+- **8+2 接力控制**：`relay_list`（按阶段筛选、B2 阻塞优先）、`relay_get`、`relay_start`（指定 Coder / Reviewer / 可选 Lead 与测试命令）、`relay_pause`、`relay_resume`
+
+> `relay_decision_resolve` 故意不在清单里：B2 人类红线（改 DDL/迁移、公开 API 或跨模块契约、跨仓/不可逆操作、需求歧义、轮次或全量测试耗尽）必须由人拍板。管理机器人可以启动、暂停、恢复接力，但不能替人批准红线决定。
 
 #### 4. 日常怎么和 Management Bot 对话（示例）
 在 **Chat** 或某条 Issue 里 `@管理机器人`（把工作流引导给它）：
 > “查看当前可用的 runtime，并在该 runtime 下帮我创建两个 Agent：一个叫 `RelayCoder`（擅长 Go/TS 编码与修补），一个叫 `RelayReviewer`（专注严格 Diff 审查，按 A/B1/B2/D 分级），然后给我新建一张标题为‘优化登录鉴权日志’的 Issue 并分配给 `RelayCoder`。”
 
-*(注意：当前 `8+2 Relay` 的启动按钮暂未进入上述 16 个 MCP 工具列表；团队架子让管理机器人建完之后，点进对应 Issue 点一下 **`Start 8+2 Relay`** 即可起跑。)*
+> “给刚建的 Issue 用 `RelayCoder` 当 Coder、`RelayReviewer` 当 Reviewer 起一条 `8+2` 接力，定向测试跑 `go test ./internal/...`，全量跑 `make check`。卡在 B2 时把红线标题和选项报给我，由我来拍板。”
+
+*(说明：管理机器人现在可以通过 `relay_start` 直接起跑 `8+2 Relay`，用 `relay_get` / `relay_list` 查进度，用 `relay_pause` / `relay_resume` 暂停恢复；但 `relay_decision_resolve` 刻意不提供——凡是需要人拍板的 B2 红线，仍必须由人打开 Issue 工作台或 `Relay Overview` 点 `Approve & Resume`。)*
 
 ---
 
