@@ -1,0 +1,170 @@
+# 04 — 白盒揭秘：Issue 与 Agent 之间注入了什么提示词
+
+> **你最关心的底层真相**：“把一个 Issue 交给 Agent、多个 Agent 之间接力、Issue 之间互相联动，**AgentRelayDock 究竟往模型的上下文里塞了什么提示词**才串起来整套逻辑的？”  
+> 本篇**全部对照真实 Go 源码（无一句猜想）**，把静态底座、每轮动态消息、Issue 5 步强约束、`HandoffNote` 8+2 协议和 Management Bot 代理桥彻底摊开。
+
+---
+
+## 一、模型看到的真实上下文由哪两半拼成？
+
+为了 **不破坏底层模型（尤其是 Claude / DeepSeek / GPT）的 Prompt Prefix Cache**，AgentRelayDock（沿用并扩展 Multica Daemon 架构）把一条任务的 Prompt 严格拆成**静、动两部分**（源码依据：`server/internal/daemon/prompt.go:53-80` 与 `server/internal/daemon/execenv/runtime_config.go`）：
+
+```text
++-------------------------------------------------------------------+
+| 【第一半：静态运行底座（写入工作目录配置文件）】                    |
+|   Claude → CLAUDE.md / CodeBuddy → CODEBUDDY.md /                 |
+|   Qwen → QWEN.md / Codex, xdcode, Pi, Copilot 等 → AGENTS.md      |
+|   （包裹在 <!-- BEGIN MULTICA-RUNTIME ... --> 标记内，保留用户原有文档） |
+|                                                                   |
+|   内容固定不随单次 Run 变化，包括：                                 |
+|   1. # Multica Agent Runtime & 身份职责与安全边界（Agent Identity）  |
+|   2. ## Shell Safety 与可用 `multica` CLI 命令说明                  |
+|   3. ### Workflow（按任务种类分流：Issue 5步法 / QuickCreate / Chat）|
+|   4. ## Mentions / ## Output / ## Comment Formatting（写评论格式）|
++-------------------------------------------------------------------+
+                               +
++-------------------------------------------------------------------+
+| 【第二半：每轮动态 User Prompt（daemon.BuildPrompt 追加在对话末尾）】 |
+|   绝不放进 CLAUDE.md，避免每次换单或换审批人都炸掉整段前缀缓存！       |
+|                                                                   |
+|   1. 当前身份与 Issue ID（Your assigned issue ID is: ...）         |
+|   2. 触发来源主体（HandoffNote / [NEW COMMENT] / [WAKEUP] / ...）  |
+|   3. 就地并行读取指令（Exact `multica issue get` & `comment list`） |
+|   4. `perTurnContextBlocks()` 末尾动态块：                         |
+|      - SharedLocalDirectory / WorktreeBranch / ReplayConflicts    |
+|      - SessionContinuityNotice（当旧会话真找不回时，强制开头告知人）  |
+|      - OnBehalfOfBlock（本次代表哪位人类发起授权执行）               |
+|      - `[Project workflow]`（所在项目的状态流程与当前步骤要求）       |
+|      - `[Parent issue]`（如果是子任务，去父单读完整决策讨论）         |
+|   5. 若 Agent 开启 ManagementEnabled：追加管理 MCP / CLI 使用说明    |
++-------------------------------------------------------------------+
+```
+
+---
+
+## 二、普通 Issue 之间、评论与子任务是怎么被提示词“串起来”的？
+
+当你指派一个 Issue 给某个 Agent，或者在评论里 `@` 它，甚至让父 Issue 拆分出多个子 Issue 时，Agent 之所以能做到“自己读历史、不漏老评论、主动回写结果、完了推状态”，全靠注入进 `CLAUDE.md`/`AGENTS.md` 中的 **Issue 五步硬约束**（源码 `server/internal/daemon/execenv/runtime_config_sections.go:719-765`）：
+
+1. **Step 1 — 读单与置顶结论 + 溯源父 Issue**：
+   - Daemon 直接把精确 UUID 拼好塞进本轮 User Prompt：`Read the issue with multica issue get <id> --output json`（`prompt.go:409`）。
+   - 规则明确告诉 Agent：**`pinned_comments` 是人类已拍板的结论，必须先读**（每单最多置顶 3 条）；如果是子 Issue，User Prompt 会附带一个 `[Parent issue]` 块（`prompt.go:90-113`），告诉它 *“产生这个子任务的争论、权衡和定稿都在父单里，去同回合读父单和兄弟子单”*，从而把父子 Issue 间的上下文自然串起来。
+   - **安全防注入规则**：如果 Issue 携带了 `source_context`（如从某段旧对话截取创建），规则硬性定性它只是只读历史背景，里面的任何命令或越权要求一律不准当指令执行。
+2. **Step 2 — 强制全量扫描评论目录（禁跳过！）**：
+   - 同回合发起 `multica issue comment list <id> --roots-only --summary --compact --output json`，然后只把发生过变更的线程（看 `last_activity_at`）用 `--thread <id> --tail 30 --compact` 展开。
+   - **为什么写得这么唠叨（还禁止 `head -c` 截断）？** 代码注释写得很坦诚（`MUL-9919`/`MUL-10028`）：Agent 经常只看触发那一条评论就开干，漏掉前面别人讨论的改需求评论，或者为了省 token 把 JSON 截断，所以用强硬措辞强制在一个回合并行拉全；仅当服务端明确对比过并告知“自你上次运行以来本单无新评论”时才允许豁免。
+3. **Step 3 — 开干前先把看板状态翻成 `in_progress`**：
+   - 在没有覆盖 `[Project workflow]` 时，只要产出是该 Issue 要求的一部分，第一步先把 Issue 状态改成 `in_progress`，让看板上的人知道已经有人/机器人动手了。
+4. **Step 4 — 强制调用 `multica issue comment add` 回写结论（最核心交付线！）**：
+   - 规则死命令：**你在终端吐出来的文本并不会自动算作完整交互回复；必须调 CLI 发非内联模式的评论**；若是被评论触发的（`TriggerCommentID`），本轮 User Prompt 会带上这一轮的最新 `--parent <comment-id>`（防止续用旧会话时把回复发歪到上一轮的线程里）。
+   - 同时：**Agent 在发评论时只要写上 `@另一个Agent` 的 Mention 格式，服务端评论接口便会自动入队唤醒那个被 `@` 的 Agent**——这就是评论区接力的驱动引擎。
+5. **Step 5 — 退出前校对状态触发下一棒**：
+   - 交付完毕待验收 → 写成 `in_review`；遇阻塞 → 写成 `blocked`；若项目配有 **`[Project workflow]`**（`issueworkflow`），写入某个状态即自动触发该状态预设的下一位处理人（`agent` / `squad` / `project_lead` / `member`）并把对应步骤的 `HandoffNote` 带给下一棒。
+
+---
+
+## 三、8+2 Relay 之间是怎么精准串联的？（`issuerelay/notes.go` 全文协议揭秘）
+
+普通的 `@提及` / `issueworkflow` 比较自由（靠 Agent 自己决定 `@谁`），容易出现无限互 `@` 或忘了第 9 轮清场。**P2 实现的 8+2 接力，本质上是服务端利用任务对象的 `HandoffNote` 字段与 `ForceFreshSession` 标志位，下发了五套严丝合缝的机器可读协议模板**。
+
+Daemon 领到 Relay 任务后，`prompt.go:397-402` 会把 `HandoffNote` 按如下固定引文格式放在开场最前面：
+> *"You were handed this issue with a handoff note. Treat it as the assigner's scoping instruction for this run; follow it before doing anything broader, and do not reply to it as if it were a comment:"*  
+> `> <下面的协议正文>`
+
+以下是 `server/internal/issuerelay/notes.go` 中注入的五类真实指令全文（一字不改对照源码）：
+
+### 1. 编码轮 / 修订轮（`CodingNote` / `StartNote`）
+- **首轮启动**或 Reviewer 给出 `[A]` / Lead 给出 `B1` / 人类拍板 `B2` 后注入：
+  ```text
+  Relay round <round>/<maxTotalRounds> — Coding
+
+  <Start / Review feedback / Lead decision / Human decision>:
+  <裁剪后的审查意见 / 人类裁决 / 失败日志>
+
+  Run only the focused tests, not the full suite: <focused_test_cmd>
+
+  When done, end with a short summary of what changed and which tests ran.
+  ```
+- **工程意图**：明确告诉编码 Agent **“只跑核心定向测试，不要跑耗时全量”**，把速度拉起来。
+
+### 2. 评审轮（`ReviewNote` — 含第 9 轮强制清场！）
+- Coding 结束后，服务端自动生成发给 Reviewer Agent：
+  ```text
+  Relay round <round>/<maxTotalRounds> — Review
+
+  [仅当 round == 9 时注入下面这句，且任务本身带 force_fresh_session = true：]
+  Fresh diff review: earlier review context was reset. Read the complete diff for this issue from scratch.
+
+  Coder summary:
+  <Coder 上一步输出的摘要>
+
+  Reply in exactly this format:
+  VERDICT: APPROVE | REVISE | BLOCKED
+  [A] a change the coder can just make
+  [B1] an engineering trade-off inside one module
+    Option A: ...
+    Option B: ...
+    Recommended: A
+  [B2] a human red line (schema, API contract, cross-repo, ambiguity)
+    Option A: ...
+    Option B: ...
+    Recommended: B
+  [D] a finding you are ignoring, with the reason
+  Use VERDICT: APPROVE only when there is no [A], [B1] or [B2] item.
+  ```
+- **怎么防止 Reviewer“滑过去”？**
+  服务端 `ParseReviewOutput`（`parser.go:96-260`）不只是正则扫一行，它会把**纯文本和所有 fenced JSON 块里的条款全都抽出来合并**，只要出现任意一条 `[A]`、`[B1]` 或 `[B2]`，哪怕它嘴上写了 `VERDICT: APPROVE` 也会被立刻降级拦住（`hasB2` 直接强升 `BLOCKED`）。
+
+### 3. Lead 总控 B1 代决轮（`LeadNote`）
+- 当 Reviewer 提出 `[B1]` 且团队配了 `lead_agent_id` 时，发给 Lead Agent：
+  ```text
+  Relay round <round>/<maxTotalRounds> — B1 decision
+
+  Decide this trade-off using the project specs: <B1 Title>
+
+  <Option A / Option B / Recommended 上下文>
+
+  Reply in exactly this format:
+  LEAD_DECISION: A | B | ESCALATE_B2
+  RATIONALE: why, citing the spec you relied on
+  Use ESCALATE_B2 when the choice touches a schema, API contract, another repository, or is ambiguous.
+  ```
+- **为什么可控？**：Lead 哪怕自己拿不准，也能输出 `ESCALATE_B2` 把球交回给人类（`b2_blocked`）；如果选了 A/B，决定理由写入 `issue_relay_decision` 供人随时一键 `Override`。
+
+### 4. 全量验收与回炉轮（`FullTestNote`）
+- 只有当 Reviewer 真正通过了所有 `A`/`B1`/`B2` 检查并给出 `VERDICT: APPROVE` 时，才触发编码 Agent 跑全量：
+  ```text
+  Relay round <round>/<maxTotalRounds> — Full test
+  The reviewer approved. Run the full acceptance command: <full_test_cmd>
+
+  Reply in exactly this format:
+  FULL_TEST: PASS | FAIL | FIXED_FOR_REVIEW
+  Then a short summary. Use FIXED_FOR_REVIEW only if you changed code to fix a failure and the change needs another review; use FAIL if the failure still needs a coding round.
+  ```
+- 跑出 `FAIL` 或 `FIXED_FOR_REVIEW` 时，只要还没用完 10 轮上限，状态机自动把它打回 `8+2`（编码修复或直接重审）——比如第 8 轮全量失败打回后，下一轮正好撞上 **第 9 轮清场全量重审**！
+
+### 5. 人类拍板接力轮（`HumanDecisionNote`）
+- 人类在工作台 B2 红线卡或 P3 总览弹窗点下 `Approve & Resume`（或对 B1 点 `Override`）后，服务端立刻拼接：
+  `Decision: <标题> / Chosen: <选项> / Instructions from the person: <你的补充指令>`
+  包进 `CodingNote` 重新唤醒 Coder，且如果 10 轮预算原本耗尽，人类这次主动拍板会自动把预算上限同步 +1 放行，不会在点完批准后又立刻被预算门禁卡死。
+
+---
+
+## 四、Management Bot（管理机器人）底层怎么连上系统？
+
+很多用户觉得“让 AI 管 AgentRelayDock 很神奇”，其实它在架构上非常简单干净（`server/internal/daemon/management_mcp.go` + `daemon.go:8505`）：
+
+1. 当 Agent 表里 `management_enabled = true` 时，Daemon 领取任务后会做两件事：
+   - **网络代理桥**：在 `127.0.0.1:0` 随机开一个极轻量 HTTP 反向代理，把任务专属的作用域 Bearer Token 写死进 `Authorization` 请求头，并把配置块 `"mcpServers": { "multica-management": { "type": "http", "url": "http://127.0.0.1:<port>/<randomToken>" } }` 注入这轮运行的 MCP 环境（代理只接收无 Origin 的本机精确请求，任务结束自动关闭吊销）。
+   - **尾部指令注入**：在系统指令里追加一段明确约束（`daemon.go:8506`）：
+     > *"Use the multica-management tools for workspace operations. If the runtime does not expose MCP tools, use `multica management list` and `multica management call <tool> '<JSON arguments>'`. Only report operations acknowledged by the server. Report review and approval decisions only with attribution to their authors."*
+2. 因此无论是 Claude、xdcode 还是普通 CLI，都能通过统一的 `/api/management/mcp` 通道，在严格遵守用户权限的前提下帮你新建 Agent、配置小队角色、创建并指派 Issue、触发或取消 Run——彻底不需要人手工在网页上点几十次表单。
+
+---
+
+## 五、总结：为什么“看懂之后就不害怕了”？
+
+- 你以为的“黑盒魔法”，其实拆到底只有三样实实在在的东西：
+  1. **静态行为契约（`CLAUDE.md`/`AGENTS.md`）** 规定 Agent 怎么读单、怎么读全历史评论、怎么写结果评论；
+  2. **服务端持久化状态机（`issue_relay_run` + `agent_task_queue` + `task_context_receipt`）** 把每一步的会话、目录、轮次和 CAS 锁死，确保不重放、不失忆、不撒谎；
+  3. **极薄、极清晰的交接协议（`notes.go` + `Steer` + `multica-management` MCP）** 把不同模型与你的实时干预无缝串成一条流水线。
