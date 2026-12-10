@@ -37,7 +37,7 @@
 
 工作区 owner/admin 可通过 `multica management grant <agent-id>` 授权已存在的 Agent，通过 `multica management revoke <agent-id>` 撤销。管理 Run 使用工作区绑定的 Run Token，按 Run 有效角色和现有业务权限访问项目、任务和 Agent。日常操作在授权范围内直接执行。
 
-工具允许查项目、建单、查单、指派、发评论、查 Agent、建 Agent、改 Agent、小队角色绑定、启动 Run、查状态和取消 Run。已发布的工具名单只覆盖这些操作。工作流评审结论和需要人处理的审批继续由各自的业务入口处理。
+工具允许查项目、建单、查单、指派、发评论、查 Agent、建 Agent、改 Agent、小队角色绑定、启动 Run、查状态和取消 Run，以及 8+2 接力的列出、读取、启动、暂停与恢复（`relay_list`、`relay_get`、`relay_start`、`relay_pause`、`relay_resume`）。已发布的工具名单只覆盖这些操作。工作流评审结论和需要人处理的审批继续由各自的业务入口处理；`relay_decision_resolve` 不在管理工具内，B2 人类红线审批与人类 B1 override 只能由人完成。
 
 Daemon 给支持该配置的提供方挂载 `multica-management` MCP。提供方也可使用本项目 CLI 的 `management list` 和 `management call`。这两个入口共享服务端权限和业务规则。
 

@@ -88,6 +88,11 @@ var managementTools = []managementTool{
 		"runtime_id": "string", "model": "string", "input": "number", "output": "number", "cache_read": "number", "cache_write": "number", "source_url": "string",
 	}, "runtime_id", "model", "input", "output", "cache_read", "cache_write", "source_url"),
 	newManagementTool("runtime_model_pricing_remove", "Clear a runtime model's estimate override and restore the default estimate.", map[string]string{"runtime_id": "string", "model": "string"}, "runtime_id", "model"),
+	newManagementTool("relay_list", "List 8+2 relays in the current workspace, ordered with B2-blocked issues first. Optional stage filter.", map[string]string{"stage": "string"}),
+	newManagementTool("relay_get", "Read the 8+2 relay run and B1/B2 decisions for an issue.", map[string]string{"issue_id": "string"}, "issue_id"),
+	newManagementTool("relay_start", "Start or reconfigure an 8+2 relay on an issue with coder, reviewer, optional lead, and test commands. Omit a test command when restarting to keep the stored one; a restart is refused while a human B2 decision is pending.", map[string]string{"issue_id": "string", "coder_agent_id": "string", "reviewer_agent_id": "string", "lead_agent_id": "string", "focused_test_cmd": "string", "full_test_cmd": "string"}, "issue_id", "coder_agent_id", "reviewer_agent_id"),
+	newManagementTool("relay_pause", "Pause an active 8+2 relay on an issue.", map[string]string{"issue_id": "string"}, "issue_id"),
+	newManagementTool("relay_resume", "Resume a paused or unblocked 8+2 relay on an issue (refuses while a B2 human redline decision is pending).", map[string]string{"issue_id": "string"}, "issue_id"),
 }
 
 func (tool managementTool) validArguments(args map[string]json.RawMessage) bool {
@@ -266,7 +271,7 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 			body[key] = value
 		}
 	}
-	if name == "project_list" || name == "issue_list" {
+	if name == "project_list" || name == "issue_list" || name == "relay_list" {
 		for key, value := range body {
 			if key == "limit" || key == "offset" {
 				query.Set(key, string(value))
@@ -274,6 +279,9 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 				query.Set(key, managementString(body, key))
 			}
 		}
+	}
+	if name == "relay_list" {
+		params.URLParams.Add("id", h.resolveWorkspaceID(r))
 	}
 	if name == "issue_assign" {
 		body["suppress_run"] = json.RawMessage("true")
@@ -322,6 +330,16 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 		h.ListAgentRuntimes(result, request)
 	case "runtime_model_pricing_list", "runtime_model_pricing_set", "runtime_model_pricing_remove":
 		h.manageRuntimeModelPricing(result, request, name, args)
+	case "relay_list":
+		h.ListWorkspaceRelays(result, request)
+	case "relay_get":
+		h.GetIssueRelay(result, request)
+	case "relay_start":
+		h.StartIssueRelay(result, request)
+	case "relay_pause":
+		h.PauseIssueRelay(result, request)
+	case "relay_resume":
+		h.ResumeIssueRelay(result, request)
 	}
 	return map[string]any{
 		"content": []map[string]string{{"type": "text", "text": result.body.String()}},

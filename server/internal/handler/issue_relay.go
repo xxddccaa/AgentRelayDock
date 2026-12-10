@@ -303,12 +303,14 @@ func (h *Handler) GetIssueRelay(w http.ResponseWriter, r *http.Request) {
 }
 
 // StartIssueRelayRequest configures and starts the 8+2 relay on an issue.
+// A nil test command means the caller omitted it; a management restart then
+// keeps the stored one instead of silently dropping a safety gate.
 type StartIssueRelayRequest struct {
-	CoderAgentID    string `json:"coder_agent_id"`
-	ReviewerAgentID string `json:"reviewer_agent_id"`
-	LeadAgentID     string `json:"lead_agent_id"`
-	FocusedTestCmd  string `json:"focused_test_cmd"`
-	FullTestCmd     string `json:"full_test_cmd"`
+	CoderAgentID    string  `json:"coder_agent_id"`
+	ReviewerAgentID string  `json:"reviewer_agent_id"`
+	LeadAgentID     string  `json:"lead_agent_id"`
+	FocusedTestCmd  *string `json:"focused_test_cmd"`
+	FullTestCmd     *string `json:"full_test_cmd"`
 }
 
 // StartIssueRelay starts, restarts, or reconfigures the issue's relay and
@@ -365,6 +367,33 @@ func (h *Handler) StartIssueRelay(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "the relay's run is still active; pause it before restarting")
 		return
 	}
+	focusedTestCmd, fullTestCmd := "", ""
+	if req.FocusedTestCmd != nil {
+		focusedTestCmd = *req.FocusedTestCmd
+	}
+	if req.FullTestCmd != nil {
+		fullTestCmd = *req.FullTestCmd
+	}
+	if found && isMachineCredentialActor(r) {
+		// A pending red line is a question only a person can answer; a machine
+		// restart would let the run past it. Restarting also keeps the stored
+		// commands unless the caller sent new ones, so an omission cannot erase
+		// the full-test gate the relay depends on.
+		if _, err := h.Queries.GetLatestPendingIssueRelayDecision(r.Context(), existing.ID); err == nil {
+			writeError(w, http.StatusConflict, "resolve the pending B2 decision before restarting")
+			return
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			slog.Warn("start issue relay: load pending decision failed", "relay_run_id", uuidToString(existing.ID), "error", err)
+			writeError(w, http.StatusInternalServerError, "failed to verify pending B2 decisions")
+			return
+		}
+		if req.FocusedTestCmd == nil && existing.FocusedTestCmd.Valid {
+			focusedTestCmd = existing.FocusedTestCmd.String
+		}
+		if req.FullTestCmd == nil && existing.FullTestCmd.Valid {
+			fullTestCmd = existing.FullTestCmd.String
+		}
+	}
 
 	tx, err := h.TxStarter.Begin(r.Context())
 	if err != nil {
@@ -389,7 +418,7 @@ func (h *Handler) StartIssueRelay(w http.ResponseWriter, r *http.Request) {
 	default:
 		issue = assignedIssue
 	}
-	note := issuerelay.StartNote(issuerelay.DefaultMaxTotalRounds, req.FocusedTestCmd)
+	note := issuerelay.StartNote(issuerelay.DefaultMaxTotalRounds, focusedTestCmd)
 	run, err := qtx.UpsertStartIssueRelayRun(r.Context(), db.UpsertStartIssueRelayRunParams{
 		ID:                 dbid.NewV7(),
 		WorkspaceID:        issue.WorkspaceID,
@@ -397,8 +426,8 @@ func (h *Handler) StartIssueRelay(w http.ResponseWriter, r *http.Request) {
 		CoderAgentID:       agents["coder"].ID,
 		ReviewerAgentID:    agents["reviewer"].ID,
 		LeadAgentID:        agentIDOrInvalid(agents["lead"]),
-		FocusedTestCmd:     textOrNull(req.FocusedTestCmd),
-		FullTestCmd:        textOrNull(req.FullTestCmd),
+		FocusedTestCmd:     textOrNull(focusedTestCmd),
+		FullTestCmd:        textOrNull(fullTestCmd),
 		PendingHandoffNote: textOrNull(note),
 		CreatedByUserID:    actorUserID,
 	})

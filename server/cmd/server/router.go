@@ -2454,8 +2454,11 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Post("/pull-requests", h.LinkIssuePullRequest)
 					r.Delete("/pull-requests/{prId}", h.UnlinkIssuePullRequest)
 					r.Put("/pr-auto-complete", h.SetIssuePRAutoComplete)
-					// 8+2 relay control: a person starts, pauses, resumes and
-					// decides; every read stays a plain member read.
+					// 8+2 relay control. These issue routes are human-only,
+					// including the B2 decision resolve below. Management
+					// agents reach relay_list/get/start/pause/resume through
+					// the management MCP endpoint, which dispatches to the same
+					// handlers with machine-credential guards.
 					r.Get("/relay", h.GetIssueRelay)
 					r.With(handler.RequireHumanActor).Post("/relay", h.StartIssueRelay)
 					r.With(handler.RequireHumanActor).Post("/relay/pause", h.PauseIssueRelay)
