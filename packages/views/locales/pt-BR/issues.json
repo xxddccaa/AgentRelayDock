@@ -2248,7 +2248,7 @@
       "pipeline_title": "Como o revezamento avança",
       "orchestration_note": "O backend do Dock executa a máquina de estados. Quando o turno do programador termina, o backend analisa a saída e despacha o revisor, o líder ou os testes completos como uma execução separada. O programador nunca chama o revisor por conta própria.",
       "stage_coder": "Programador",
-      "stage_coder_hint": "R1–R{{max}} contexto retomado · R{{next}}–R{{total}} diff completo reiniciado",
+      "stage_coder_hint": "R1–R{{max}} contexto retomado · R{{next}} diff completo revisado · R{{total}} retomado",
       "stage_reviewer": "Revisor",
       "stage_reviewer_hint": "VERDICT: APPROVE | REVISE | BLOCKED · [A] [B1] [B2] [D]",
       "stage_decisions": "B1 líder / B2 humano",

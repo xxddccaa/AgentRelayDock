@@ -731,14 +731,67 @@ describe("relay whitebox", () => {
 
   it("highlights the reviewing phase and the fresh-diff round", async () => {
     setup([], {
-      relay: { run: relayRun({ stage: "reviewing", round: 9 }), decisions: [] },
+      relay: { run: relayRun({ stage: "reviewing", round: 9, force_fresh_session: true }), decisions: [] },
     });
 
     const details = await openDetails();
 
     expect(details.querySelector('[data-relay-stage-step="reviewer"]')).toHaveAttribute("data-active");
-    expect(details.querySelector("[data-relay-details-fresh]")).toHaveTextContent("Fresh session");
+    expect(details.querySelector('[data-relay-stage-step="reviewer"] [data-relay-details-fresh]'))
+      .toHaveTextContent("Fresh session");
+    expect(details.querySelector('[data-relay-stage-step="coder"] [data-relay-details-fresh]')).toBeNull();
     expect(details.querySelector('[data-relay-stage-step="full_test"]')).not.toHaveAttribute("data-active");
+  });
+
+  it("does not show the fresh badge for round-9 coding", async () => {
+    setup([], {
+      relay: { run: relayRun({ stage: "coding", round: 9, force_fresh_session: false }), decisions: [] },
+    });
+
+    const details = await openDetails();
+
+    expect(details.querySelector("[data-relay-details-fresh]")).toBeNull();
+  });
+
+  it("does not show the fresh badge for round-10 reviewing", async () => {
+    setup([], {
+      relay: { run: relayRun({ stage: "reviewing", round: 10, force_fresh_session: false }), decisions: [] },
+    });
+
+    const details = await openDetails();
+
+    expect(details.querySelector("[data-relay-details-fresh]")).toBeNull();
+  });
+
+  it("flags a failed run without highlighting a pipeline phase", async () => {
+    setup([], {
+      relay: { run: relayRun({ stage: "failed" }), decisions: [] },
+    });
+
+    const details = await openDetails();
+
+    expect(details.querySelector("[data-relay-details-failed]")).toHaveTextContent("Run failed");
+    for (const step of details.querySelectorAll("[data-relay-stage-step]")) {
+      expect(step).not.toHaveAttribute("data-active");
+    }
+  });
+
+  it("still shows a bound agent's prompts after that agent is archived", async () => {
+    setup([], {
+      relay: { run: relayRun(), decisions: [] },
+      agents: [
+        agent({ instructions: "Write focused changes." }),
+        agent({
+          id: "agent-2", name: "Reviewer", instructions: "Review strictly.",
+          archived_at: "2026-09-08T00:00:00Z",
+        }),
+      ],
+      runtimes: [runtime()],
+    });
+
+    const details = await openDetails();
+
+    expect(details.querySelector('[data-relay-role-prompt="reviewer"]')).toHaveTextContent("Review strictly.");
   });
 
   it("keeps the paused-from phase highlighted while paused", async () => {
@@ -798,8 +851,11 @@ describe("relay whitebox", () => {
 
     const contracts = document.querySelector("[data-relay-contracts]");
     expect(contracts).toHaveTextContent("VERDICT: APPROVE | REVISE | BLOCKED");
+    expect(contracts).toHaveTextContent("Use VERDICT: APPROVE only when there is no [A], [B1] or [B2] item.");
     expect(contracts).toHaveTextContent("LEAD_DECISION: A | B | ESCALATE_B2");
+    expect(contracts).toHaveTextContent("Use ESCALATE_B2 when the choice touches a schema, API contract, another repository, or is ambiguous.");
     expect(contracts).toHaveTextContent("FULL_TEST: PASS | FAIL | FIXED_FOR_REVIEW");
+    expect(contracts).toHaveTextContent("use FAIL if the failure still needs a coding round.");
   });
 
   it("lists only this relay's tasks in chronological order", async () => {

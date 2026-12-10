@@ -99,7 +99,7 @@ function IssueWorkbench({ issueId }: { issueId: string }) {
     if (!run) return null;
     return (
       <IssueRelayPanel issueId={issueId} run={run} decisions={decisions}
-        agents={activeAgents} runtimes={runtimes} tasks={tasks ?? []} marker="relay" />
+        agents={agentRows} runtimes={runtimes} tasks={tasks ?? []} marker="relay" />
     );
   }
   const pending = draft.trim() !== "";
@@ -111,7 +111,7 @@ function IssueWorkbench({ issueId }: { issueId: string }) {
   return (
     <>
       {run ? (
-        <IssueRelayPanel issueId={issueId} run={run} decisions={decisions} agents={activeAgents}
+        <IssueRelayPanel issueId={issueId} run={run} decisions={decisions} agents={agentRows}
           runtimes={runtimes} tasks={tasks ?? []} />
       ) : canStart ? (
         <IssueRelayStartBar issueId={issueId} agents={activeAgents} runtimes={runtimes} />

@@ -2248,7 +2248,7 @@
       "pipeline_title": "Cómo avanza el relevo",
       "orchestration_note": "El backend de Dock ejecuta la máquina de estados. Cuando termina el turno del programador, el backend analiza su salida y lanza al revisor, al líder o las pruebas completas como una ejecución aparte. El programador nunca llama al revisor por su cuenta.",
       "stage_coder": "Programador",
-      "stage_coder_hint": "R1–R{{max}} contexto continuado · R{{next}}–R{{total}} diff completo reiniciado",
+      "stage_coder_hint": "R1–R{{max}} contexto continuado · R{{next}} diff completo revisado · R{{total}} continuado",
       "stage_reviewer": "Revisor",
       "stage_reviewer_hint": "VERDICT: APPROVE | REVISE | BLOCKED · [A] [B1] [B2] [D]",
       "stage_decisions": "B1 líder / B2 humano",

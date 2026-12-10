@@ -2248,7 +2248,7 @@
       "pipeline_title": "Déroulé du relais",
       "orchestration_note": "Le backend Dock pilote la machine à états. Quand le tour du codeur se termine, le backend analyse sa sortie et lance le relecteur, le pilote ou les tests complets comme une exécution distincte. Le codeur n'appelle jamais le relecteur lui-même.",
       "stage_coder": "Codeur",
-      "stage_coder_hint": "R1–R{{max}} contexte repris · R{{next}}–R{{total}} diff complet réinitialisé",
+      "stage_coder_hint": "R1–R{{max}} contexte repris · R{{next}} diff complet réexaminé · R{{total}} repris",
       "stage_reviewer": "Relecteur",
       "stage_reviewer_hint": "VERDICT: APPROVE | REVISE | BLOCKED · [A] [B1] [B2] [D]",
       "stage_decisions": "B1 pilote / B2 humain",

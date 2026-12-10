@@ -2154,7 +2154,7 @@
       "pipeline_title": "リレーの進行フロー",
       "orchestration_note": "Dock バックエンドが状態機械を進行します。コーダーのターンが終わると、バックエンドが出力を解析し、レビュアー・リード・全量テストを別の実行としてディスパッチします。コーダーがレビュアーを直接呼ぶことはありません。",
       "stage_coder": "コーダー",
-      "stage_coder_hint": "R1–R{{max}} はコンテキストを継続 · R{{next}}–R{{total}} は差分を新規に確認",
+      "stage_coder_hint": "R1–R{{max}} はコンテキストを継続 · R{{next}} は差分を新規にレビュー · R{{total}} は継続",
       "stage_reviewer": "レビュアー",
       "stage_reviewer_hint": "VERDICT: APPROVE | REVISE | BLOCKED · [A] [B1] [B2] [D]",
       "stage_decisions": "B1 リード / B2 人間",

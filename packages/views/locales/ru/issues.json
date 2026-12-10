@@ -2442,7 +2442,7 @@
       "pipeline_title": "Как движется эстафета",
       "orchestration_note": "Бэкенд Dock управляет машиной состояний. Когда ход кодера завершается, бэкенд разбирает его вывод и запускает ревьюера, ведущего агента или полные тесты отдельным запуском. Кодер никогда не вызывает ревьюера сам.",
       "stage_coder": "Кодер",
-      "stage_coder_hint": "R1–R{{max}} контекст продолжается · R{{next}}–R{{total}} полный diff заново",
+      "stage_coder_hint": "R1–R{{max}} контекст продолжается · R{{next}} полный diff заново · R{{total}} продолжается",
       "stage_reviewer": "Ревьюер",
       "stage_reviewer_hint": "VERDICT: APPROVE | REVISE | BLOCKED · [A] [B1] [B2] [D]",
       "stage_decisions": "B1 ведущий / B2 человек",

@@ -30,21 +30,33 @@ const CONTRACTS = {
 Run only the focused tests, not the full suite: <focused_test_cmd>
 When done, end with a short summary of what changed and which tests ran.`,
   review: `Relay round X/Y — Review
-Fresh diff review: earlier review context was reset. Read the complete diff from scratch.
+Fresh diff review: earlier review context was reset. Read the complete diff for this issue from scratch.
+
 Reply in exactly this format:
 VERDICT: APPROVE | REVISE | BLOCKED
 [A] a change the coder can just make
 [B1] an engineering trade-off inside one module
+  Option A: ...
+  Option B: ...
+  Recommended: A
 [B2] a human red line (schema, API contract, cross-repo, ambiguity)
-[D] a finding you are ignoring, with the reason`,
+  Option A: ...
+  Option B: ...
+  Recommended: B
+[D] a finding you are ignoring, with the reason
+Use VERDICT: APPROVE only when there is no [A], [B1] or [B2] item.`,
   lead: `Relay round X/Y — B1 decision
+Decide this trade-off using the project specs: <title>
 Reply in exactly this format:
 LEAD_DECISION: A | B | ESCALATE_B2
-RATIONALE: why, citing the spec you relied on`,
+RATIONALE: why, citing the spec you relied on
+Use ESCALATE_B2 when the choice touches a schema, API contract, another repository, or is ambiguous.`,
   fullTest: `Relay round X/Y — Full test
-Run the full acceptance command: <full_test_cmd>
+The reviewer approved. Run the full acceptance command: <full_test_cmd>
+
 Reply in exactly this format:
-FULL_TEST: PASS | FAIL | FIXED_FOR_REVIEW`,
+FULL_TEST: PASS | FAIL | FIXED_FOR_REVIEW
+Then a short summary. Use FIXED_FOR_REVIEW only if you changed code to fix a failure and the change needs another review; use FAIL if the failure still needs a coding round.`,
 } as const;
 
 function SectionTitle({ icon, title }: { icon: ReactNode; title: string }) {
@@ -93,7 +105,9 @@ function StatePipeline({ run }: { run: RelayRun }) {
   const { t } = useT("issues");
   const stageLabel = useStageLabel();
   const phase = relayPipelinePhase(run.stage, run.paused_from_stage);
-  const fresh = run.force_fresh_session || run.round > run.max_context_rounds;
+  // The server sets this only for the round-9 reviewer reset; deriving it from
+  // the round alone would also mark coding and round-10 review as fresh.
+  const fresh = run.force_fresh_session;
   return (
     <div className="min-w-0 space-y-1.5">
       <SectionTitle icon={<Workflow />} title={t(($) => $.relay.details.pipeline_title)} />
@@ -112,18 +126,19 @@ function StatePipeline({ run }: { run: RelayRun }) {
             <span data-relay-details-round className="rounded-full bg-foreground/5 px-1.5 py-0.5 font-mono text-caption">
               {t(($) => $.relay.details.round, { round: run.round, total: run.max_total_rounds })}
             </span>
-            {fresh && (
-              <span data-relay-details-fresh
-                className="flex items-center gap-0.5 rounded-full border border-info/40 px-1.5 py-0.5 text-caption text-info">
-                <Sparkles aria-hidden className="size-3" />
-                {t(($) => $.relay.details.fresh_session)}
-              </span>
-            )}
           </div>
         </PipelineStep>
         <PipelineStep phase="reviewer" index={2} active={phase === "reviewer"}
           title={t(($) => $.relay.details.stage_reviewer)}
-          hint={t(($) => $.relay.details.stage_reviewer_hint)} />
+          hint={t(($) => $.relay.details.stage_reviewer_hint)}>
+          {fresh && (
+            <span data-relay-details-fresh
+              className="mt-1 inline-flex items-center gap-0.5 rounded-full border border-info/40 px-1.5 py-0.5 text-caption text-info">
+              <Sparkles aria-hidden className="size-3" />
+              {t(($) => $.relay.details.fresh_session)}
+            </span>
+          )}
+        </PipelineStep>
         <PipelineStep phase="decisions" index={3} active={phase === "decisions"}
           title={t(($) => $.relay.details.stage_decisions)}
           hint={t(($) => $.relay.details.stage_decisions_hint)} />

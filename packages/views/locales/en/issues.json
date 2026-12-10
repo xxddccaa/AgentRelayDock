@@ -2248,7 +2248,7 @@
       "pipeline_title": "How the relay moves",
       "orchestration_note": "The Dock backend runs the state machine. When the Coder's turn ends, the backend parses its output and dispatches the Reviewer, Lead, or Full test as a separate run. The Coder never calls the Reviewer itself.",
       "stage_coder": "Coder",
-      "stage_coder_hint": "R1–R{{max}} resume context · R{{next}}–R{{total}} fresh diff reset",
+      "stage_coder_hint": "R1–R{{max}} resume context · R{{next}} fresh review · R{{total}} resumes",
       "stage_reviewer": "Reviewer",
       "stage_reviewer_hint": "VERDICT: APPROVE | REVISE | BLOCKED · [A] [B1] [B2] [D]",
       "stage_decisions": "B1 Lead / B2 Human",

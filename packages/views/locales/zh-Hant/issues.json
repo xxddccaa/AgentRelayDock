@@ -2154,7 +2154,7 @@
       "pipeline_title": "接力如何流轉",
       "orchestration_note": "接力狀態機由 Dock 後端調度：編碼 Agent 結束本輪後，後端解析其輸出，再以獨立任務派發評審 Agent、總控或全量測試。編碼 Agent 不會自行呼叫評審。",
       "stage_coder": "編碼",
-      "stage_coder_hint": "R1–R{{max}} 續接上下文 · R{{next}}–R{{total}} 全新 diff 重置",
+      "stage_coder_hint": "R1–R{{max}} 續接上下文 · R{{next}} 全新 diff 審查 · R{{total}} 續接",
       "stage_reviewer": "評審",
       "stage_reviewer_hint": "VERDICT: APPROVE | REVISE | BLOCKED · [A] [B1] [B2] [D]",
       "stage_decisions": "B1 總控 / B2 人工",

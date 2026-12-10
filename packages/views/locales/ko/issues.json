@@ -2154,7 +2154,7 @@
       "pipeline_title": "릴레이 진행 흐름",
       "orchestration_note": "Dock 백엔드가 상태 머신을 진행합니다. 코더의 턴이 끝나면 백엔드가 출력을 해석해 리뷰어, 리드, 전체 테스트를 별도 실행으로 디스패치합니다. 코더가 리뷰어를 직접 호출하지는 않습니다.",
       "stage_coder": "코더",
-      "stage_coder_hint": "R1–R{{max}} 컨텍스트 이어가기 · R{{next}}–R{{total}} 새 diff 초기화",
+      "stage_coder_hint": "R1–R{{max}} 컨텍스트 이어가기 · R{{next}} 새 diff 리뷰 · R{{total}} 이어가기",
       "stage_reviewer": "리뷰어",
       "stage_reviewer_hint": "VERDICT: APPROVE | REVISE | BLOCKED · [A] [B1] [B2] [D]",
       "stage_decisions": "B1 리드 / B2 사람",

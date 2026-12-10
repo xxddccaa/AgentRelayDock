@@ -1,4 +1,5 @@
 import type { Agent, AgentRuntime, AgentTask, RelayRun } from "@multica/core/types";
+import { runtimeDisplayName } from "@multica/core/runtimes";
 import { useT } from "../../i18n";
 
 export type RelayRole = "coder" | "reviewer" | "lead";
@@ -37,7 +38,7 @@ export function relayAgentMeta(
     agent,
     runtime,
     provider,
-    runtimeName: runtime ? runtime.custom_name?.trim() || runtime.name : undefined,
+    runtimeName: runtime ? runtimeDisplayName(runtime) : undefined,
     runtimeStatus: runtime?.status,
     model,
     thinkingLevel,
