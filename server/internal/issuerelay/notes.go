@@ -9,6 +9,12 @@ import (
 // the run's opening prompt. They carry the output protocol the parsers read,
 // so an agent that follows them is machine-readable without a bespoke prompt.
 
+// commentReminder keeps the protocol in the reply of an agent that also posts
+// its full report as an issue comment. The stage parsers read both places, and
+// a reply that carries the protocol alone still parses when the comment is
+// missing.
+const commentReminder = "If you also post an issue comment, still keep these exact protocol lines, each starting at the beginning of a line, in your final reply."
+
 // StartNote is the first coding round's handoff.
 func StartNote(maxTotalRounds int, focusedTestCmd string) string {
 	return CodingNote(1, maxTotalRounds, focusedTestCmd, "Start", "Implement this issue.")
@@ -51,7 +57,8 @@ VERDICT: APPROVE | REVISE | BLOCKED
   Option B: ...
   Recommended: B
 [D] a finding you are ignoring, with the reason
-Use VERDICT: APPROVE only when there is no [A], [B1] or [B2] item.`)
+Use VERDICT: APPROVE only when there is no [A], [B1] or [B2] item.
+` + commentReminder)
 	return b.String()
 }
 
@@ -67,7 +74,8 @@ func LeadNote(round, maxTotalRounds int, title, context string) string {
 Reply in exactly this format:
 LEAD_DECISION: A | B | ESCALATE_B2
 RATIONALE: why, citing the spec you relied on
-Use ESCALATE_B2 when the choice touches a schema, API contract, another repository, or is ambiguous.`)
+Use ESCALATE_B2 when the choice touches a schema, API contract, another repository, or is ambiguous.
+` + commentReminder)
 	return b.String()
 }
 
@@ -78,7 +86,8 @@ The reviewer approved. Run the full acceptance command: %s
 
 Reply in exactly this format:
 FULL_TEST: PASS | FAIL | FIXED_FOR_REVIEW
-Then a short summary. Use FIXED_FOR_REVIEW only if you changed code to fix a failure and the change needs another review; use FAIL if the failure still needs a coding round.`, round, maxTotalRounds, fullTestCmd)
+Then a short summary. Use FIXED_FOR_REVIEW only if you changed code to fix a failure and the change needs another review; use FAIL if the failure still needs a coding round.
+`+commentReminder, round, maxTotalRounds, fullTestCmd)
 }
 
 // HumanDecisionNote is the coder's handoff after a person settles a decision.

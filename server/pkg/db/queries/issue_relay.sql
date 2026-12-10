@@ -91,6 +91,19 @@ WHERE parent_task_id = $1 AND status <> 'cancelled'
 ORDER BY created_at DESC
 LIMIT 1;
 
+-- name: ListIssueRelayTaskCommentContents :many
+-- What a relay task wrote on its own issue, oldest first. An agent posts its
+-- full report as a comment and answers the run with a short wrap-up, so the
+-- protocol lines a stage has to parse can sit in either place. Only the task's
+-- own agent comments count: system progress rows and tombstones are not the
+-- agent's answer.
+SELECT content FROM comment
+WHERE issue_id = $1
+  AND source_task_id = $2
+  AND author_type = 'agent'
+  AND deleted_at IS NULL
+ORDER BY created_at ASC, id ASC;
+
 -- name: PauseIssueRelayRun :one
 UPDATE issue_relay_run SET
     paused_from_stage = stage,

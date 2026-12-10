@@ -1071,7 +1071,7 @@ func (h *Handler) advanceIssueRelayOnTaskTerminal(ctx context.Context, task db.A
 		FocusedTestCmd:   textToPtrValue(run.FocusedTestCmd),
 		FullTestCmd:      textToPtrValue(run.FullTestCmd),
 		Succeeded:        succeeded,
-		Output:           rawOutput,
+		Output:           h.relayStageOutput(ctx, task, run.Stage, succeeded, rawOutput),
 	}
 	var pending db.IssueRelayDecision
 	if run.Stage == issuerelay.StageB1Pending {
@@ -1110,6 +1110,26 @@ func (h *Handler) advanceIssueRelayOnTaskTerminal(ctx context.Context, task db.A
 		return
 	}
 	h.publishRelayUpdated(ctx, issue, dispatched)
+}
+
+// relayStageOutput is the text a stage's parser reads for a terminal task. A
+// failed task keeps its error text: comments a failed run left behind are not
+// the reason it failed. Reading the task's comments costs one query per
+// terminal relay task, and a failure to read them falls back to the reply
+// alone, which no stage can read as an approval.
+func (h *Handler) relayStageOutput(ctx context.Context, task db.AgentTaskQueue, stage string, succeeded bool, rawOutput string) string {
+	if !succeeded {
+		return rawOutput
+	}
+	comments, err := h.Queries.ListIssueRelayTaskCommentContents(ctx, db.ListIssueRelayTaskCommentContentsParams{
+		IssueID:      task.IssueID,
+		SourceTaskID: task.ID,
+	})
+	if err != nil {
+		slog.Warn("relay advance: load task comments failed", "task_id", uuidToString(task.ID), "error", err)
+		return rawOutput
+	}
+	return issuerelay.MergeStageOutput(stage, comments, rawOutput)
 }
 
 // relayShouldProcess applies the ownership and replay guards: only the task the
@@ -1340,7 +1360,8 @@ func clipText(s string, max int) string {
 }
 
 // relayTerminalOutput extracts the text a terminal task report carries: the
-// error on failure, otherwise the run's final output.
+// error on failure, otherwise the run's final output, which is empty when the
+// agent answered with nothing but the report it posted as a comment.
 func relayTerminalOutput(result []byte, errMsg string) string {
 	if errMsg != "" {
 		return errMsg
@@ -1348,7 +1369,7 @@ func relayTerminalOutput(result []byte, errMsg string) string {
 	var payload struct {
 		Output string `json:"output"`
 	}
-	if json.Unmarshal(result, &payload) == nil && payload.Output != "" {
+	if json.Unmarshal(result, &payload) == nil {
 		return payload.Output
 	}
 	return string(result)

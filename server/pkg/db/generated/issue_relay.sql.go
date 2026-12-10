@@ -402,6 +402,45 @@ func (q *Queries) ListIssueRelayDecisionsByRun(ctx context.Context, relayRunID p
 	return items, nil
 }
 
+const listIssueRelayTaskCommentContents = `-- name: ListIssueRelayTaskCommentContents :many
+SELECT content FROM comment
+WHERE issue_id = $1
+  AND source_task_id = $2
+  AND author_type = 'agent'
+  AND deleted_at IS NULL
+ORDER BY created_at ASC, id ASC
+`
+
+type ListIssueRelayTaskCommentContentsParams struct {
+	IssueID      pgtype.UUID `json:"issue_id"`
+	SourceTaskID pgtype.UUID `json:"source_task_id"`
+}
+
+// What a relay task wrote on its own issue, oldest first. An agent posts its
+// full report as a comment and answers the run with a short wrap-up, so the
+// protocol lines a stage has to parse can sit in either place. Only the task's
+// own agent comments count: system progress rows and tombstones are not the
+// agent's answer.
+func (q *Queries) ListIssueRelayTaskCommentContents(ctx context.Context, arg ListIssueRelayTaskCommentContentsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listIssueRelayTaskCommentContents, arg.IssueID, arg.SourceTaskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var content string
+		if err := rows.Scan(&content); err != nil {
+			return nil, err
+		}
+		items = append(items, content)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listWorkspaceRelayDecisions = `-- name: ListWorkspaceRelayDecisions :many
 SELECT id, relay_run_id, workspace_id, issue_id, round, category, title, context_summary, options_json, status, decision_source, chosen_option, resolution_note, resolved_by_actor_type, resolved_by_actor_id, created_at, resolved_at FROM issue_relay_decision
 WHERE relay_run_id = ANY($1::uuid[])
