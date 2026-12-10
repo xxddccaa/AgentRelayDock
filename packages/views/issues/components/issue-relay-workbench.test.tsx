@@ -6,7 +6,7 @@ import type { ReactNode } from "react";
 import { api } from "@multica/core/api";
 import { issueKeys } from "@multica/core/issues/queries";
 import { TooltipProvider } from "@multica/ui/components/ui/tooltip";
-import type { Agent, AgentTask, IssueRelayState, RelayDecision, RelayRun } from "@multica/core/types";
+import type { Agent, AgentRuntime, AgentTask, IssueRelayState, RelayDecision, RelayRun } from "@multica/core/types";
 import { renderWithI18n } from "../../test/i18n";
 import { IssueRelayWorkbench, pickWorkbenchTask } from "./issue-relay-workbench";
 
@@ -23,6 +23,7 @@ vi.mock("@multica/core/api", () => ({
     createTaskSupplement: vi.fn(), createComment: vi.fn(), listTaskMessages: vi.fn(),
     listAgents: vi.fn(), getIssueRelay: vi.fn(), startIssueRelay: vi.fn(),
     pauseIssueRelay: vi.fn(), resumeIssueRelay: vi.fn(), resolveIssueRelayDecision: vi.fn(),
+    listRuntimes: vi.fn(),
   },
   dispatchReasonCode: dispatchReasonCodeMock,
   errorCode: errorCodeMock,
@@ -57,6 +58,16 @@ function agent(overrides: Partial<Agent> = {}): Agent {
   };
 }
 
+function runtime(overrides: Partial<AgentRuntime> = {}): AgentRuntime {
+  return {
+    id: "runtime-1", workspace_id: "workspace", daemon_id: "daemon-1", name: "Claude (host)",
+    custom_name: null, runtime_mode: "local", provider: "claude", launch_header: "",
+    status: "online", device_info: "", metadata: {}, owner_id: null, visibility: "private",
+    last_seen_at: null, created_at: "2026-09-07T00:00:00Z", updated_at: "2026-09-07T00:00:00Z",
+    ...overrides,
+  };
+}
+
 function relayRun(overrides: Partial<RelayRun> = {}): RelayRun {
   return {
     id: "run-1", issue_id: "issue-1", coder_agent_id: "agent-1", reviewer_agent_id: "agent-2",
@@ -85,10 +96,11 @@ function decision(overrides: Partial<RelayDecision> = {}): RelayDecision {
 
 function setup(
   tasks: AgentTask[],
-  options: { relay?: IssueRelayState; agents?: Agent[] } = {},
+  options: { relay?: IssueRelayState; agents?: Agent[]; runtimes?: AgentRuntime[] } = {},
 ): { container: HTMLElement; client: QueryClient } {
   vi.mocked(api.listTasksByIssue).mockResolvedValue(tasks);
   vi.mocked(api.listAgents).mockResolvedValue(options.agents ?? []);
+  vi.mocked(api.listRuntimes).mockResolvedValue(options.runtimes ?? []);
   vi.mocked(api.getIssueRelay).mockResolvedValue(options.relay ?? { run: null, decisions: [] });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   const wrap = (children: ReactNode) => (
@@ -628,5 +640,198 @@ describe("8+2 relay", () => {
     const log = await screen.findByTestId("relay-b1-log");
     expect(within(log).getByText("Decided by Lead")).toBeInTheDocument();
     expect(within(log).queryByRole("button", { name: "Override" })).not.toBeInTheDocument();
+  });
+});
+
+function richAgents(): Agent[] {
+  return [
+    agent({ model: "deepseek-v4.1-flash", thinking_level: "high", instructions: "Write focused changes." }),
+    agent({
+      id: "agent-2", name: "Reviewer", runtime_id: "runtime-2", model: "gpt-5.1",
+      thinking_level: "medium", instructions: "Review strictly.",
+    }),
+    agent({ id: "agent-3", name: "Lead", runtime_id: "runtime-2", model: "gpt-5.1" }),
+  ];
+}
+
+function richRuntimes(): AgentRuntime[] {
+  return [
+    runtime(),
+    runtime({ id: "runtime-2", name: "xdcode (host)", provider: "xdcode" }),
+  ];
+}
+
+async function openDetails(): Promise<HTMLElement> {
+  await userEvent.click(await screen.findByRole("button", { name: "Flow & prompts" }));
+  const details = document.querySelector("[data-relay-details]");
+  expect(details).not.toBeNull();
+  return details as HTMLElement;
+}
+
+describe("relay whitebox", () => {
+  it("shows provider, model and thinking on each role chip", async () => {
+    setup([], {
+      relay: { run: relayRun({ lead_agent_id: "agent-3" }), decisions: [] },
+      agents: richAgents(),
+      runtimes: richRuntimes(),
+    });
+
+    expect(await screen.findByText("claude · deepseek-v4.1-flash · high")).toBeInTheDocument();
+    expect(screen.getByText("xdcode · gpt-5.1 · medium")).toBeInTheDocument();
+    expect(screen.getByText("xdcode · gpt-5.1")).toBeInTheDocument();
+  });
+
+  it("omits the runtime badge when the agent or runtime is unknown", async () => {
+    setup([], {
+      relay: { run: relayRun(), decisions: [] },
+      agents: [agent({ model: "" })],
+      runtimes: [],
+    });
+
+    await screen.findByTestId("relay-round-badge");
+    expect(document.querySelector("[data-relay-agent-runtime]")).toBeNull();
+  });
+
+  it("shows provider and model beside each agent in the start form", async () => {
+    setup([], { agents: richAgents(), runtimes: richRuntimes() });
+
+    await userEvent.click(await screen.findByRole("button", { name: "Start 8+2 Relay" }));
+    await userEvent.click(screen.getByRole("combobox", { name: "Coder agent" }));
+
+    expect(await screen.findByRole("option", { name: /Coder/ }))
+      .toHaveTextContent("claude · deepseek-v4.1-flash · high");
+    expect(screen.getByRole("combobox", { name: "Coder agent" })).toHaveTextContent("Coder");
+  });
+
+  it("expands the flow, commands and queued handoff prompt", async () => {
+    setup([], {
+      relay: {
+        run: relayRun({
+          round: 2,
+          focused_test_cmd: "pnpm test issues",
+          full_test_cmd: "make check",
+          pending_handoff_note: "Relay round 2/10 — Coding\nPlease fix the parser.",
+        }),
+        decisions: [],
+      },
+      agents: richAgents(),
+      runtimes: richRuntimes(),
+    });
+
+    const details = await openDetails();
+
+    expect(details).toHaveTextContent("The Dock backend runs the state machine");
+    expect(details.querySelector('[data-relay-stage-step="coder"]')).toHaveAttribute("data-active");
+    expect(details.querySelector('[data-relay-stage-step="reviewer"]')).not.toHaveAttribute("data-active");
+    expect(details.querySelector('[data-relay-command="focused"]')).toHaveTextContent("pnpm test issues");
+    expect(details.querySelector('[data-relay-command="full"]')).toHaveTextContent("make check");
+    expect(details.querySelector("[data-relay-handoff]")).toHaveTextContent("Please fix the parser.");
+    expect(details.querySelector('[data-relay-role-prompt="coder"]')).toHaveTextContent("Write focused changes.");
+  });
+
+  it("highlights the reviewing phase and the fresh-diff round", async () => {
+    setup([], {
+      relay: { run: relayRun({ stage: "reviewing", round: 9 }), decisions: [] },
+    });
+
+    const details = await openDetails();
+
+    expect(details.querySelector('[data-relay-stage-step="reviewer"]')).toHaveAttribute("data-active");
+    expect(details.querySelector("[data-relay-details-fresh]")).toHaveTextContent("Fresh session");
+    expect(details.querySelector('[data-relay-stage-step="full_test"]')).not.toHaveAttribute("data-active");
+  });
+
+  it("keeps the paused-from phase highlighted while paused", async () => {
+    setup([], {
+      relay: {
+        run: relayRun({ stage: "paused", paused_from_stage: "full_testing" }),
+        decisions: [],
+      },
+    });
+
+    const details = await openDetails();
+
+    expect(details.querySelector('[data-relay-stage-step="full_test"]')).toHaveAttribute("data-active");
+    expect(details.querySelector("[data-relay-details-paused]")).toHaveTextContent("Paused from Full testing");
+  });
+
+  it("falls back when commands and role instructions are unset", async () => {
+    setup([], {
+      relay: { run: relayRun(), decisions: [] },
+      agents: [agent()],
+      runtimes: [runtime()],
+    });
+
+    const details = await openDetails();
+
+    expect(details.querySelector('[data-relay-command="focused"]'))
+      .toHaveTextContent("Not set — the Coder picks targeted tests");
+    expect(details.querySelector('[data-relay-command="full"]'))
+      .toHaveTextContent("Not set — APPROVE completes directly");
+    expect(details.querySelector("[data-relay-handoff]")).toBeNull();
+    expect(details).toHaveTextContent("No handoff queued");
+    expect(details.querySelector('[data-relay-role-prompt="coder"]'))
+      .toHaveTextContent("No custom instructions configured");
+  });
+
+  it("copies the queued handoff prompt", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    setup([], {
+      relay: { run: relayRun({ pending_handoff_note: "handoff body" }), decisions: [] },
+    });
+
+    await openDetails();
+    await userEvent.click(screen.getByRole("button", { name: "Copy" }));
+
+    expect(writeText).toHaveBeenCalledWith("handoff body");
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Handoff prompt copied"));
+  });
+
+  it("reveals the backend output contracts on demand", async () => {
+    setup([], { relay: { run: relayRun(), decisions: [] } });
+
+    await openDetails();
+    expect(document.querySelector("[data-relay-contracts]")).toBeNull();
+
+    await userEvent.click(screen.getByRole("button", { name: "Backend output contracts" }));
+
+    const contracts = document.querySelector("[data-relay-contracts]");
+    expect(contracts).toHaveTextContent("VERDICT: APPROVE | REVISE | BLOCKED");
+    expect(contracts).toHaveTextContent("LEAD_DECISION: A | B | ESCALATE_B2");
+    expect(contracts).toHaveTextContent("FULL_TEST: PASS | FAIL | FIXED_FOR_REVIEW");
+  });
+
+  it("lists only this relay's tasks in chronological order", async () => {
+    const run = relayRun({ active_task_id: "task-1" });
+    setup([
+      task({
+        id: "task-1", agent_id: "agent-1", status: "running",
+        created_at: "2026-09-07T00:00:00Z", started_at: "2026-09-07T00:00:00Z",
+      }),
+      task({
+        id: "task-2", agent_id: "agent-2", status: "completed",
+        created_at: "2026-09-07T00:05:00Z", started_at: "2026-09-07T00:05:00Z",
+        completed_at: "2026-09-07T00:06:20Z", workflow_step: "review",
+      }),
+      task({ id: "task-old", agent_id: "agent-1", created_at: "2026-09-06T23:00:00Z" }),
+      task({ id: "task-other", agent_id: "agent-9", created_at: "2026-09-07T00:07:00Z" }),
+      task({ id: "task-restricted", agent_id: "agent-2", created_at: "2026-09-07T00:08:00Z", restricted: true }),
+    ], {
+      relay: { run, decisions: [] },
+      agents: richAgents(),
+      runtimes: richRuntimes(),
+    });
+
+    const details = await openDetails();
+    const rows = [...details.querySelectorAll("[data-relay-history-row]")];
+
+    expect(rows.map((row) => row.getAttribute("data-relay-history-row"))).toEqual(["task-1", "task-2"]);
+    expect(rows[1]).toHaveTextContent("#2");
+    expect(rows[1]).toHaveTextContent("Reviewer");
+    expect(rows[1]).toHaveTextContent("xdcode · gpt-5.1 · medium");
+    expect(rows[1]).toHaveTextContent("Completed");
+    expect(rows[1]).toHaveTextContent("review");
+    expect(rows[1]).toHaveTextContent("1m 20s");
   });
 });

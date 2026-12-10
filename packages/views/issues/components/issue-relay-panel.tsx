@@ -4,6 +4,8 @@ import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import {
   AlertTriangle,
+  ChevronDown,
+  ChevronRight,
   ListChecks,
   Loader2,
   Pause,
@@ -11,30 +13,31 @@ import {
   RotateCcw,
   Shield,
   Sparkles,
+  Workflow,
 } from "@multica/ui/icons";
-import type { Agent, RelayDecision, RelayRun, StartIssueRelayInput } from "@multica/core/types";
+import type {
+  Agent,
+  AgentRuntime,
+  AgentTask,
+  RelayDecision,
+  RelayRun,
+} from "@multica/core/types";
 import {
   usePauseIssueRelay,
   useResolveIssueRelayDecision,
   useResumeIssueRelay,
-  useStartIssueRelay,
 } from "@multica/core/issues/mutations";
 import { useActorName } from "@multica/core/workspace/hooks";
 import { Button } from "@multica/ui/components/ui/button";
 import { Input } from "@multica/ui/components/ui/input";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@multica/ui/components/ui/select";
 import { ActorAvatar } from "../../common/actor-avatar";
 import { useT } from "../../i18n";
+import { IssueRelayDetails } from "./issue-relay-details";
+import { relayAgentMeta, useStageLabel } from "./issue-relay-meta";
+import { RelayStartForm } from "./issue-relay-start-form";
 
 const ACTIVE_STAGES = new Set(["coding", "reviewing", "b1_pending", "full_testing"]);
 const RESTARTABLE_STAGES = new Set(["paused", "approved", "failed", "b2_blocked"]);
-const NO_LEAD = "__none__";
 
 export function isRelayActive(stage: string): boolean {
   return ACTIVE_STAGES.has(stage);
@@ -49,143 +52,22 @@ function optionText(option: { id: string; label: string }): string {
   return option.label ? `${option.id} — ${option.label}` : option.id;
 }
 
-function useStageLabel() {
-  const { t } = useT("issues");
-  return (stage: string): string => {
-    switch (stage) {
-      case "coding": return t(($) => $.relay.stages.coding);
-      case "reviewing": return t(($) => $.relay.stages.reviewing);
-      case "b1_pending": return t(($) => $.relay.stages.b1_pending);
-      case "b2_blocked": return t(($) => $.relay.stages.b2_blocked);
-      case "full_testing": return t(($) => $.relay.stages.full_testing);
-      case "approved": return t(($) => $.relay.stages.approved);
-      case "paused": return t(($) => $.relay.stages.paused);
-      case "failed": return t(($) => $.relay.stages.failed);
-      default: return stage;
-    }
-  };
-}
-
-/** Collapsed entry point. Once started, the header strip replaces it. */
-export function IssueRelayStartBar({ issueId, agents }: { issueId: string; agents: Agent[] }) {
-  const { t } = useT("issues");
-  const [open, setOpen] = useState(false);
-  if (open) {
-    return (
-      <section className="mt-3 min-w-0 rounded-lg border bg-muted/30 px-3 py-2" data-relay-start-form>
-        <RelayStartForm issueId={issueId} agents={agents} onDone={() => setOpen(false)} />
-      </section>
-    );
-  }
-  return (
-    <div className="mt-3 flex min-w-0 items-center" data-relay-start-bar>
-      <Button type="button" size="xs" variant="outline" onClick={() => setOpen(true)}>
-        <Sparkles />{t(($) => $.relay.start_button)}
-      </Button>
-    </div>
-  );
-}
-
-function RelayStartForm({ issueId, agents, run, onDone }: {
-  issueId: string;
-  agents: Agent[];
-  run?: RelayRun;
-  onDone: () => void;
-}) {
-  const { t } = useT("issues");
-  const start = useStartIssueRelay(issueId);
-  const active = useMemo(() => agents.filter((agent) => !agent.archived_at), [agents]);
-  const [coderId, setCoderId] = useState(run?.coder_agent_id ?? "");
-  const [reviewerId, setReviewerId] = useState(run?.reviewer_agent_id ?? "");
-  const [leadId, setLeadId] = useState(run?.lead_agent_id ?? "");
-  const [focusedCmd, setFocusedCmd] = useState(run?.focused_test_cmd ?? "");
-  const [fullCmd, setFullCmd] = useState(run?.full_test_cmd ?? "");
-
-  const coder = coderId || active[0]?.id || "";
-  const reviewers = active.filter((agent) => agent.id !== coder);
-  const reviewer = reviewerId && reviewerId !== coder ? reviewerId : reviewers[0]?.id ?? "";
-  const leads = active.filter((agent) => agent.id !== coder);
-  const lead = leadId === NO_LEAD ? "" : leadId && leadId !== coder ? leadId : "";
-  const valid = !!coder && !!reviewer && coder !== reviewer;
-
-  const items = (list: Agent[]) => list.map((agent) => ({ value: agent.id, label: agent.name }));
-  const submit = () => {
-    if (!valid || start.isPending) return;
-    const body: StartIssueRelayInput = { coder_agent_id: coder, reviewer_agent_id: reviewer };
-    if (lead) body.lead_agent_id = lead;
-    if (focusedCmd.trim()) body.focused_test_cmd = focusedCmd.trim();
-    if (fullCmd.trim()) body.full_test_cmd = fullCmd.trim();
-    // A successful start replaces the form with the relay header, so the
-    // outcome hangs off the promise rather than a per-call callback.
-    start.mutateAsync(body).then(onDone, () => toast.error(t(($) => $.relay.start_failed)));
-  };
-
-  return (
-    <form className="min-w-0 space-y-2" onSubmit={(event) => { event.preventDefault(); submit(); }}>
-      <div className="text-label font-medium">{t(($) => $.relay.configure_title)}</div>
-      <div className="grid min-w-0 gap-2 sm:grid-cols-3">
-        <AgentSelect label={t(($) => $.relay.coder_label)} value={coder}
-          items={items(active)} onChange={setCoderId} />
-        <AgentSelect label={t(($) => $.relay.reviewer_label)} value={reviewer}
-          items={items(reviewers)} onChange={setReviewerId} />
-        <AgentSelect label={t(($) => $.relay.lead_label)} value={lead || NO_LEAD}
-          items={[...items(leads), { value: NO_LEAD, label: t(($) => $.relay.lead_none) }]}
-          onChange={setLeadId} />
-      </div>
-      <div className="grid min-w-0 gap-2 sm:grid-cols-2">
-        <Input className="h-8 min-w-0" value={focusedCmd} onChange={(e) => setFocusedCmd(e.target.value)}
-          aria-label={t(($) => $.relay.focused_cmd_label)} placeholder={t(($) => $.relay.focused_cmd_label)} />
-        <Input className="h-8 min-w-0" value={fullCmd} onChange={(e) => setFullCmd(e.target.value)}
-          aria-label={t(($) => $.relay.full_cmd_label)} placeholder={t(($) => $.relay.full_cmd_label)} />
-      </div>
-      <div className="flex flex-wrap items-center gap-2">
-        <Button type="submit" size="xs" disabled={!valid || start.isPending}>
-          {start.isPending ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : <Play />}
-          {t(($) => $.relay.submit_start)}
-        </Button>
-        <Button type="button" size="xs" variant="ghost" onClick={onDone}>
-          {t(($) => $.relay.cancel_start)}
-        </Button>
-        {!valid && <span className="text-caption text-muted-foreground">{t(($) => $.relay.validation_same_agent)}</span>}
-      </div>
-    </form>
-  );
-}
-
-/** A labeled Base UI select; items are required so the trigger shows labels. */
-function AgentSelect({ label, value, items, onChange }: {
-  label: string;
-  value: string;
-  items: { value: string; label: string }[];
-  onChange: (value: string) => void;
-}) {
-  return (
-    <Select items={items} value={value} onValueChange={(next) => onChange(String(next))} disabled={items.length === 0}>
-      <SelectTrigger size="sm" className="w-full min-w-0" aria-label={label}>
-        <SelectValue />
-      </SelectTrigger>
-      <SelectContent alignItemWithTrigger={false} align="start">
-        {items.map((item) => (
-          <SelectItem key={item.value} value={item.value} className="text-caption">
-            {item.label}
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
-  );
-}
-
-export function IssueRelayPanel({ issueId, run, decisions, agents, marker }: {
+export function IssueRelayPanel({ issueId, run, decisions, agents, runtimes = [], tasks = [], marker }: {
   issueId: string;
   run: RelayRun;
   decisions: RelayDecision[];
   agents: Agent[];
+  /** Workspace runtimes, used to show each role's CLI provider. */
+  runtimes?: AgentRuntime[];
+  /** Issue runs, used for the relay-only execution timeline. */
+  tasks?: AgentTask[];
   /** Marks the workbench container when no P1 task body renders below it. */
   marker?: string;
 }) {
   const { t } = useT("issues");
   const stageLabel = useStageLabel();
   const [reconfiguring, setReconfiguring] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   // The server only sets this while the run is actually in the round-9 review;
   // deriving it from the round alone would show the pill during coding too.
   const fresh = run.force_fresh_session;
@@ -217,13 +99,29 @@ export function IssueRelayPanel({ issueId, run, decisions, agents, marker }: {
           )}
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-3">
-          <RelayAgent label={t(($) => $.relay.coder_label)} agentId={run.coder_agent_id} />
-          <RelayAgent label={t(($) => $.relay.reviewer_label)} agentId={run.reviewer_agent_id} />
-          {run.lead_agent_id && <RelayAgent label={t(($) => $.relay.lead_label)} agentId={run.lead_agent_id} />}
+          <RelayAgent label={t(($) => $.relay.coder_label)} agentId={run.coder_agent_id}
+            agents={agents} runtimes={runtimes} />
+          <RelayAgent label={t(($) => $.relay.reviewer_label)} agentId={run.reviewer_agent_id}
+            agents={agents} runtimes={runtimes} />
+          {run.lead_agent_id && (
+            <RelayAgent label={t(($) => $.relay.lead_label)} agentId={run.lead_agent_id}
+              agents={agents} runtimes={runtimes} />
+          )}
         </div>
+        <Button type="button" size="xs" variant="ghost" data-relay-details-toggle
+          aria-expanded={detailsOpen} onClick={() => setDetailsOpen((value) => !value)}>
+          {detailsOpen ? <ChevronDown /> : <ChevronRight />}
+          <Workflow />{t(($) => $.relay.details_toggle)}
+        </Button>
         <RelayActions issueId={issueId} run={run} hasPendingB2={pendingB2.length > 0}
           onReconfigure={() => setReconfiguring((v) => !v)} />
       </div>
+
+      {detailsOpen && (
+        <div className="min-w-0 border-t pt-2" data-relay-details>
+          <IssueRelayDetails run={run} agents={agents} runtimes={runtimes} tasks={tasks} />
+        </div>
+      )}
 
       {(run.blocked_reason || run.last_summary) && (
         <div className="min-w-0 space-y-1 border-t pt-2 text-caption" data-relay-summary>
@@ -245,7 +143,8 @@ export function IssueRelayPanel({ issueId, run, decisions, agents, marker }: {
 
       {reconfiguring && (
         <div className="border-t pt-2" data-relay-reconfigure>
-          <RelayStartForm issueId={issueId} agents={agents} run={run} onDone={() => setReconfiguring(false)} />
+          <RelayStartForm issueId={issueId} agents={agents} runtimes={runtimes} run={run}
+            onDone={() => setReconfiguring(false)} />
         </div>
       )}
 
@@ -257,13 +156,36 @@ export function IssueRelayPanel({ issueId, run, decisions, agents, marker }: {
   );
 }
 
-function RelayAgent({ label, agentId }: { label: string; agentId: string }) {
+function RelayAgent({ label, agentId, agents, runtimes }: {
+  label: string;
+  agentId: string;
+  agents: readonly Agent[];
+  runtimes: readonly AgentRuntime[];
+}) {
+  const { t } = useT("issues");
   const { getActorName } = useActorName();
+  const meta = relayAgentMeta(agentId, agents, runtimes);
+  const runtimeTitle = [
+    meta.runtimeName,
+    meta.runtimeStatus === "online"
+      ? t(($) => $.relay.details.runtime_online)
+      : meta.runtimeStatus === "offline"
+        ? t(($) => $.relay.details.runtime_offline)
+        : undefined,
+    meta.model,
+    meta.thinkingLevel,
+  ].filter(Boolean).join(" · ");
   return (
     <span className="flex min-w-0 items-center gap-1.5 text-caption text-muted-foreground" data-relay-agent>
       <ActorAvatar actorType="agent" actorId={agentId} size="xs" />
       <span className="shrink-0">{label}:</span>
       <span className="max-w-32 truncate text-foreground">{getActorName("agent", agentId)}</span>
+      {meta.summary && (
+        <span data-relay-agent-runtime title={runtimeTitle || undefined}
+          className="min-w-0 max-w-44 truncate rounded-full border px-1.5 py-0.5 font-mono text-caption">
+          {meta.summary}
+        </span>
+      )}
     </span>
   );
 }

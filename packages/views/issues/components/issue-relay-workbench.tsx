@@ -22,6 +22,7 @@ import { issueRelayOptions, issueTasksOptions } from "@multica/core/issues/queri
 import { issueKeys } from "@multica/core/issues/queries";
 import { useCancelIssueRun, useCreateComment, useCreateTaskSupplement, useRerunIssueRun } from "@multica/core/issues/mutations";
 import { isSteerableTask } from "@multica/core/issues/run-steering";
+import { runtimeListOptions } from "@multica/core/runtimes/queries";
 import { useActorName } from "@multica/core/workspace/hooks";
 import { agentListOptions } from "@multica/core/workspace/queries";
 import { useWorkspaceId } from "@multica/core/hooks";
@@ -35,7 +36,8 @@ import { ActorAvatar } from "../../common/actor-avatar";
 import { TranscriptButton } from "../../common/task-transcript";
 import { useT } from "../../i18n";
 import { compareActiveIssueTasks } from "./active-task-order";
-import { IssueRelayPanel, IssueRelayStartBar } from "./issue-relay-panel";
+import { IssueRelayPanel } from "./issue-relay-panel";
+import { IssueRelayStartBar } from "./issue-relay-start-form";
 import { TaskStatusIcon } from "./task-status-icon";
 import { useStatusLabel } from "./task-run-labels";
 import { TerminateTaskConfirmDialog } from "./terminate-task-confirm-dialog";
@@ -75,6 +77,7 @@ function IssueWorkbench({ issueId }: { issueId: string }) {
   const { data: tasks } = useQuery(issueTasksOptions(issueId));
   const { data: relay } = useQuery(issueRelayOptions(issueId));
   const { data: agentRows = [] } = useQuery(agentListOptions(wsId));
+  const { data: runtimes = [] } = useQuery({ ...runtimeListOptions(wsId), enabled: !!wsId });
   const task = useMemo(() => pickWorkbenchTask(tasks ?? []), [tasks]);
   const activeAgents = useMemo(() => agentRows.filter((agent) => !agent.archived_at), [agentRows]);
   const run = relay?.run ?? null;
@@ -90,13 +93,13 @@ function IssueWorkbench({ issueId }: { issueId: string }) {
     // A brand-new issue can start the 8+2 relay directly; with fewer than two
     // runnable agents there is nothing to offer, so the workbench stays hidden.
     if (!canStart) return null;
-    return <IssueRelayStartBar issueId={issueId} agents={activeAgents} />;
+    return <IssueRelayStartBar issueId={issueId} agents={activeAgents} runtimes={runtimes} />;
   }
   if (!task) {
     if (!run) return null;
     return (
       <IssueRelayPanel issueId={issueId} run={run} decisions={decisions}
-        agents={activeAgents} marker="relay" />
+        agents={activeAgents} runtimes={runtimes} tasks={tasks ?? []} marker="relay" />
     );
   }
   const pending = draft.trim() !== "";
@@ -108,9 +111,10 @@ function IssueWorkbench({ issueId }: { issueId: string }) {
   return (
     <>
       {run ? (
-        <IssueRelayPanel issueId={issueId} run={run} decisions={decisions} agents={activeAgents} />
+        <IssueRelayPanel issueId={issueId} run={run} decisions={decisions} agents={activeAgents}
+          runtimes={runtimes} tasks={tasks ?? []} />
       ) : canStart ? (
-        <IssueRelayStartBar issueId={issueId} agents={activeAgents} />
+        <IssueRelayStartBar issueId={issueId} agents={activeAgents} runtimes={runtimes} />
       ) : null}
       {/* Keyed by run: the panel belongs to one run, so its stop confirmation,
           cancel state and open transcript must not carry over to the next one. */}
