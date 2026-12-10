@@ -20,12 +20,22 @@ export function derivePathBasename(path: string): string {
 
 /**
  * Whether the value is an absolute path as the server accepts it: a POSIX
- * absolute path or a Windows drive path. Web users type this by hand because
- * the browser cannot open the desktop directory picker.
+ * absolute path, a Windows drive path, or a UNC share (`\\host\share`). Web
+ * users type this by hand because the browser cannot open the desktop
+ * directory picker.
+ *
+ * The UNC check mirrors `isAbsoluteLocalPath` in
+ * `server/internal/handler/project_resource.go`; it additionally requires
+ * something after the `\\` prefix so a bare pair of backslashes is not treated
+ * as a share.
  */
 export function isAbsolutePathInput(value: string): boolean {
   const trimmed = value.trim();
-  return trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed);
+  return (
+    trimmed.startsWith("/") ||
+    /^[A-Za-z]:[\\/]/.test(trimmed) ||
+    (trimmed.startsWith("\\\\") && trimmed.length > 2)
+  );
 }
 
 /** A machine can host a folder only when it has a daemon to bind the path to. */

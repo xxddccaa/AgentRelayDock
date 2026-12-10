@@ -31,7 +31,7 @@ let daemonState = {
 // groups into machines.
 let runtimeRowsOverride: unknown[] | null = null;
 
-function runtimeRow() {
+function runtimeRow(overrides: Record<string, unknown> = {}) {
   return {
     id: "rt-daemon-1",
     workspace_id: "workspace-1",
@@ -58,6 +58,7 @@ function runtimeRow() {
     last_seen_at: new Date().toISOString(),
     created_at: "2026-05-17T11:00:00Z",
     updated_at: "2026-05-17T11:00:00Z",
+    ...overrides,
   };
 }
 
@@ -172,10 +173,23 @@ vi.mock("../editor", () => {
     TitleEditor: ({
       placeholder,
       onChange,
+      onSubmit,
     }: {
       placeholder?: string;
       onChange?: (value: string) => void;
-    }) => <input placeholder={placeholder} onChange={(e) => onChange?.(e.target.value)} />,
+      onSubmit?: () => void;
+    }) => (
+      <input
+        placeholder={placeholder}
+        onChange={(e) => onChange?.(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            onSubmit?.();
+          }
+        }}
+      />
+    ),
   };
 });
 vi.mock("../issues/components/priority-icon", () => ({ PriorityIcon: () => <span /> }));
@@ -369,10 +383,6 @@ describe("CreateProjectModal — local directory execution mode", () => {
   });
 });
 
-// The payload is what the server stores and the daemon later reads; a missing
-// or wrong execution_mode is invisible until a task actually runs. Asserted on
-// the builder directly rather than through a full modal submit, which drags in
-// unrelated modal machinery without testing anything more about this contract.
 // Web has no local daemon, so the folder is bound to a machine from the
 // workspace's runtime list and the path is typed rather than picked.
 describe("CreateProjectModal — web local source", () => {
@@ -422,11 +432,85 @@ describe("CreateProjectModal — web local source", () => {
     expect(createProjectMock).not.toHaveBeenCalled();
   });
 
+  // Enter in the title submits without the button's disabled state. When the
+  // web local source is incomplete, the error must be visible — which means
+  // also opening the source panel the user cannot otherwise see.
+  it("opens the source panel when Enter submits an incomplete web local source", async () => {
+    const user = userEvent.setup();
+    renderWithI18n(<CreateProjectModal onClose={vi.fn()} />);
+
+    await user.click(screen.getByRole("button", { name: /^Local folder$/ }));
+    // The tab and the overflow item both read "Local folder"; the pill is absent.
+    expect(screen.getAllByRole("button", { name: /^Local folder$/ })).toHaveLength(2);
+
+    await user.click(screen.getByPlaceholderText("Project title"));
+    await user.keyboard("{Enter}");
+
+    expect(screen.getByText("Choose an absolute path.")).toBeInTheDocument();
+    // The source pill only renders once the popover is open.
+    expect(screen.getAllByRole("button", { name: /^Local folder$/ })).toHaveLength(3);
+    expect(createProjectMock).not.toHaveBeenCalled();
+  });
+
   it("hides the local source when no runtime is connected", async () => {
     runtimeRowsOverride = [];
     renderWithI18n(<CreateProjectModal onClose={vi.fn()} />);
 
     expect(screen.queryByRole("button", { name: /^Local folder$/ })).not.toBeInTheDocument();
+  });
+
+  // A cloud-only workspace has runtimes, but none can own a path. Offering the
+  // tab would leave Create permanently disabled with no way forward.
+  it("hides the local source when every runtime is cloud-only", async () => {
+    runtimeRowsOverride = [
+      runtimeRow({
+        id: "rt-cloud-1",
+        daemon_id: null,
+        name: "Qoder cloud",
+        runtime_mode: "cloud",
+        provider: "qoder",
+        device_info: null,
+      }),
+    ];
+    renderWithI18n(<CreateProjectModal onClose={vi.fn()} />);
+
+    expect(screen.queryByRole("button", { name: /^Local folder$/ })).not.toBeInTheDocument();
+  });
+
+  it("submits the daemon of the machine selected in web", async () => {
+    runtimeRowsOverride = [
+      runtimeRow(),
+      runtimeRow({
+        id: "rt-daemon-2",
+        daemon_id: "daemon-2",
+        name: "Claude (Studio)",
+        device_info: "Studio · claude 9.9.9",
+      }),
+    ];
+    const user = userEvent.setup();
+    renderWithI18n(<CreateProjectModal onClose={vi.fn()} />);
+
+    await user.click(screen.getByRole("button", { name: /^Local folder$/ }));
+    await user.click(screen.getByRole("combobox", { name: "Computer" }));
+    await user.click(await screen.findByRole("option", { name: /^Studio/ }));
+    await user.type(screen.getByLabelText("Folder path"), "/srv/studio");
+
+    await user.click(screen.getByRole("button", { name: "Create project" }));
+
+    await waitFor(() => expect(createProjectMock).toHaveBeenCalledTimes(1));
+    expect(createProjectMock.mock.calls[0]![0]).toMatchObject({
+      resources: [
+        {
+          resource_type: "local_directory",
+          resource_ref: {
+            local_path: "/srv/studio",
+            daemon_id: "daemon-2",
+            label: "studio",
+            execution_mode: "in_place",
+          },
+        },
+      ],
+    });
   });
 });
 

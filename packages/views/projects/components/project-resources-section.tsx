@@ -205,7 +205,6 @@ export function ProjectResourcesSection({
   // runtimes report, so both modes can add one; only the source of the path
   // differs (native picker vs. a typed absolute path).
   const desktopMode = isDesktopShell();
-  const canAddFolder = !readOnly;
 
   const daemonStatus = useLocalDaemonStatus();
   const localDaemonId = daemonStatus.daemonId;
@@ -264,7 +263,6 @@ export function ProjectResourcesSection({
             projectId={projectId}
             attachedUrls={new Set(repos.map((r) => r.resource_ref.url))}
             workspaceRepos={workspace?.repos ?? []}
-            canAddFolder={canAddFolder}
             hasCurrentFolder={hasCurrentFolder}
             daemonStatus={daemonStatus}
             runtimes={runtimes}
@@ -341,7 +339,6 @@ function AddResourceMenu({
   projectId,
   attachedUrls,
   workspaceRepos,
-  canAddFolder,
   hasCurrentFolder,
   daemonStatus,
   runtimes,
@@ -354,7 +351,6 @@ function AddResourceMenu({
   projectId: string;
   attachedUrls: Set<string>;
   workspaceRepos: { url: string; description?: string | null }[];
-  canAddFolder: boolean;
   hasCurrentFolder: boolean;
   daemonStatus: LocalDaemonStatus;
   runtimes: AgentRuntime[];
@@ -381,19 +377,17 @@ function AddResourceMenu({
   // The server allows one folder per computer. Desktop explains why this
   // computer cannot add another; web has to explain the two reasons its whole
   // machine list can be empty — no runtime at all, or every machine has one.
-  const folderBlocker = !canAddFolder
-    ? t(($) => $.resources.add_local_desktop_only)
-    : desktopMode
-      ? !daemonReady
-        ? t(($) => $.resources.local_daemon_offline_hint)
-        : hasCurrentFolder
-          ? t(($) => $.resources.add_local_exists)
-          : null
-      : daemonMachineCount === 0
-        ? t(($) => $.resources.local_no_machines_hint)
-        : availableMachines.length === 0
-          ? t(($) => $.resources.add_local_exists)
-          : null;
+  const folderBlocker = desktopMode
+    ? !daemonReady
+      ? t(($) => $.resources.local_daemon_offline_hint)
+      : hasCurrentFolder
+        ? t(($) => $.resources.add_local_exists)
+        : null
+    : daemonMachineCount === 0
+      ? t(($) => $.resources.local_no_machines_hint)
+      : availableMachines.length === 0
+        ? t(($) => $.resources.add_local_exists)
+        : null;
   const folderHint =
     folderBlocker ??
     (desktopMode
@@ -694,6 +688,10 @@ function AddLocalDirectoryDialog({
 
   const selectedDaemonId = selectMachineDaemonId(machines, preferredDaemonId);
   const trimmedPath = path.trim();
+  const worktreeUnavailable = worktreeUnavailableReason(
+    undefined,
+    serverValidatesWorktree,
+  );
   const pathError =
     trimmedPath && !isAbsolutePathInput(trimmedPath)
       ? t(($) => $.resources.local_validate_not_absolute)
@@ -823,11 +821,13 @@ function AddLocalDirectoryDialog({
             <LocalDirectoryModeOptions
               value={mode}
               onChange={setMode}
-              unavailableReason={worktreeUnavailableReason(
-                undefined,
-                serverValidatesWorktree,
-              )}
+              unavailableReason={worktreeUnavailable}
             />
+            {worktreeUnavailable === undefined && (
+              <p className="text-caption text-muted-foreground">
+                {t(($) => $.resources.local_worktree_unverified_hint)}
+              </p>
+            )}
           </div>
         </div>
         {error && <InlineError message={error} />}

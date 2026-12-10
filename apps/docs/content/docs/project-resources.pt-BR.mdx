@@ -44,7 +44,7 @@ Se o subdiretório de destino do repositório já contiver outro repositório ou
 
 ## Adicionar um diretório local
 
-A interface para adicionar um diretório local existe apenas no Desktop, porque navegadores não podem selecionar pastas no seu computador.
+Você pode adicionar um diretório local pelo app web ou pelo app Desktop. No navegador, escolha um computador registrado (um daemon de runtime) e informe o caminho absoluto da pasta; o app Desktop abre o seletor nativo do sistema e valida a pasta antes de salvar.
 
 <Callout type="warning">
 **Este recurso é para casos especiais; não o escolha apenas por conveniência.** O tipo `local_directory` existe para quem não tem alternativa — o caso clássico é um projeto de jogo cujo checkout tem dezenas de gigabytes, em que clonar novamente a cada execução simplesmente não é viável.
@@ -55,7 +55,7 @@ Se o seu diretório for um repositório git comum que pode ser clonado, use `git
 <Steps>
 <Step>
 
-Certifique-se de que o daemon local do Desktop está online.
+Certifique-se de que o daemon do agente está online no computador que contém a pasta.
 
 </Step>
 <Step>
@@ -65,12 +65,12 @@ Em um projeto existente, siga as etapas abaixo a partir de **Recursos** na pági
 </Step>
 <Step>
 
-Clique em **Adicionar**, escolha **Pasta local...** e selecione a pasta desejada. A caixa que abre exibe o caminho; clique em **Alterar...** para escolher outra. A opção fica indisponível no navegador, quando o daemon local estiver offline ou quando este computador já tiver uma pasta vinculada ao projeto.
+Clique em **Adicionar** e escolha **Pasta local...**. No app Desktop, selecione a pasta no seletor nativo; a caixa exibe o caminho e **Alterar...** permite escolher outra. No navegador, escolha o computador na lista de máquinas e informe o caminho absoluto da pasta. A opção fica indisponível enquanto nenhum runtime com daemon estiver registrado, ou quando todas as máquinas já tiverem uma pasta para este projeto.
 
 </Step>
 <Step>
 
-Escolha **Editar diretamente** ou **Executar em paralelo**, descritos em [Como as execuções compartilham o diretório](#how-runs-share-the-directory), e clique em **Adicionar pasta**. O Desktop pré-seleciona **Executar em paralelo** quando a pasta é um repositório git que o runtime naquela máquina consegue isolar, e **Editar diretamente** nos demais casos. Para mudar depois, clique no rótulo de modo da pasta em **Recursos** e escolha outro modo; a alteração é salva imediatamente.
+Escolha **Editar diretamente** ou **Executar em paralelo**, descritos em [Como as execuções compartilham o diretório](#how-runs-share-the-directory), e clique em **Adicionar pasta**. O app Desktop pré-seleciona **Executar em paralelo** quando a pasta é um repositório git que o runtime naquela máquina consegue isolar, e **Editar diretamente** nos demais casos. No navegador, a pasta começa em **Editar diretamente**; **Executar em paralelo** exige um repositório git na máquina de destino, e o daemon verifica isso quando uma tarefa executa, porque o navegador não consegue inspecionar o caminho antes. Para mudar depois, clique no rótulo de modo da pasta em **Recursos** e escolha outro modo; a alteração é salva imediatamente.
 
 </Step>
 </Steps>

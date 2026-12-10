@@ -136,10 +136,12 @@ export function buildLocalDirectoryResourceRef({
 function LocalModeControl({
   value,
   unavailableReason,
+  note,
   onChange,
 }: {
   value: LocalDirectoryExecutionMode;
   unavailableReason?: WorktreeUnavailableReason;
+  note?: string;
   onChange: (mode: LocalDirectoryExecutionMode) => void;
 }) {
   const { t: tProjects } = useT("projects");
@@ -179,6 +181,9 @@ function LocalModeControl({
           }}
           unavailableReason={unavailableReason}
         />
+        {note && (
+          <p className="mt-2 text-caption text-muted-foreground">{note}</p>
+        )}
       </PopoverContent>
     </Popover>
   );
@@ -330,7 +335,10 @@ export function CreateProjectModal({
     availableMachines,
     webMachineDaemonId,
   );
-  const canAddLocalSource = desktop || machines.length > 0;
+  // Only machines with a daemon can own a local path. A workspace with only
+  // cloud runtimes therefore hides the local source instead of offering a tab
+  // that can never satisfy its own validation.
+  const canAddLocalSource = desktop || availableMachines.length > 0;
   // Capability, not version: a dev-built daemon reports a git-describe string
   // that the version floor exempts, so the version check passed for a binary
   // with no worktree implementation (MUL-5707). A backend too old to record the
@@ -498,6 +506,9 @@ export function CreateProjectModal({
     if (!title.trim() || submitting) return;
     if (sourceMode === "repos" && hasRejectedRepoRef) return;
     if (!desktop && sourceMode === "local" && !webLocalSourceReady) {
+      // This path is reachable from TitleEditor's Enter key while the source
+      // popover is closed; open it so the inline error is actually visible.
+      setRepoPopoverOpen(true);
       setLocalPickError(
         !isAbsolutePathInput(trimmedWebLocalPath)
           ? tProjects(($) => $.resources.local_validate_not_absolute)
@@ -1239,7 +1250,11 @@ export function CreateProjectModal({
                             value={selectedWebDaemonId ?? ""}
                             onValueChange={(value) => setWebMachineDaemonId(value ?? null)}
                           >
-                            <SelectTrigger className="w-full" size="sm">
+                            <SelectTrigger
+                              className="w-full"
+                              size="sm"
+                              aria-label={tProjects(($) => $.resources.local_machine_label)}
+                            >
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
@@ -1296,6 +1311,11 @@ export function CreateProjectModal({
                         <LocalModeControl
                           value={effectiveLocalMode}
                           unavailableReason={worktreeUnavailableReason}
+                          note={
+                            worktreeUnavailableReason === undefined
+                              ? tProjects(($) => $.resources.local_worktree_unverified_hint)
+                              : undefined
+                          }
                           onChange={setLocalMode}
                         />
                       </div>

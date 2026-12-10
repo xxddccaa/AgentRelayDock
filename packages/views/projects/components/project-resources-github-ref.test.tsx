@@ -10,6 +10,29 @@ import { renderWithI18n } from "../../test/i18n";
 const updateMock = vi.fn().mockResolvedValue({});
 const createMock = vi.fn().mockResolvedValue({});
 const deleteHookMock = vi.fn();
+// Runtimes the resources section groups into machines. Empty by default: the
+// folder flows below either exercise web's "no machine" state or set this.
+let runtimeRows: unknown[] = [];
+
+function machineRuntime(daemonId: string, host: string) {
+  return {
+    id: `rt-${daemonId}`,
+    workspace_id: "workspace-1",
+    daemon_id: daemonId,
+    name: `Claude (${host})`,
+    runtime_mode: "local",
+    provider: "claude",
+    launch_header: "",
+    status: "online",
+    device_info: `${host} · claude 1.0.0`,
+    metadata: {},
+    owner_id: "u1",
+    visibility: "private",
+    last_seen_at: new Date().toISOString(),
+    created_at: "2026-05-17T11:00:00Z",
+    updated_at: "2026-05-17T11:00:00Z",
+  };
+}
 
 const PINNED = {
   id: "res-1",
@@ -62,6 +85,7 @@ vi.mock("@tanstack/react-query", async (importOriginal) => ({
   useQuery: (options: { queryKey?: unknown[] }) => {
     const key = options?.queryKey?.[0];
     if (key === "project-resources") return { data: [PINNED, PLAIN] };
+    if (key === "runtimes") return { data: runtimeRows };
     return { data: [] };
   },
   queryOptions: (options: unknown) => options,
@@ -78,7 +102,8 @@ vi.mock("@multica/core/config", () => ({
   useConfigStore: (selector: (state: { localWorktreeSupported: boolean }) => unknown) =>
     selector({ localWorktreeSupported: true }),
 }));
-vi.mock("@multica/core/runtimes", () => ({
+vi.mock("@multica/core/runtimes", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@multica/core/runtimes")>()),
   runtimeListOptions: () => ({ queryKey: ["runtimes"], queryFn: vi.fn() }),
   runtimeAdvertisesLocalWorktree: () => true,
 }));
@@ -114,6 +139,7 @@ describe("ProjectResourcesSection — github_repo checkout ref", () => {
   beforeEach(() => {
     updateMock.mockClear();
     createMock.mockClear();
+    runtimeRows = [];
     deleteHookMock.mockReset().mockReturnValue({ mutateAsync: vi.fn(), isPending: false });
   });
 
@@ -512,13 +538,28 @@ describe("ProjectResourcesSection — github_repo checkout ref", () => {
     await waitFor(() => expect(clipboard.copyText).toHaveBeenCalledWith("https://github.com/multica-ai/multica"));
   });
 
-  // Picking a folder needs this machine's daemon, so web keeps the entry and
-  // says where it works instead.
-  it("tells web that folders are added from the desktop app", async () => {
+  // Web binds a folder to a machine from the runtime list. With no runtime it
+  // says so; with one it opens the manual path dialog.
+  it("tells web to connect a runtime before a folder can be added", async () => {
     renderWithI18n(<ProjectResourcesSection projectId="p1" />);
     fireEvent.click(screen.getByRole("button", { name: "Add" }));
     const item = await screen.findByRole("menuitem", { name: /^Local folder/ });
     expect(item.getAttribute("aria-disabled")).toBe("true");
-    expect(item.textContent).toContain("Only in the desktop app");
+    expect(item.textContent).toContain("No runtime is connected yet");
+  });
+
+  it("opens the web local-folder dialog when a machine can host one", async () => {
+    runtimeRows = [machineRuntime("daemon-2", "studio-pc.local")];
+    renderWithI18n(<ProjectResourcesSection projectId="p1" />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    const item = await screen.findByRole("menuitem", { name: /^Local folder/ });
+    expect(item.getAttribute("aria-disabled")).not.toBe("true");
+    fireEvent.click(item);
+
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Add local folder")).toBeTruthy();
+    expect(within(dialog).getByLabelText("Folder path")).toBeTruthy();
+    expect(within(dialog).getByText(/studio-pc\.local/)).toBeTruthy();
   });
 });
