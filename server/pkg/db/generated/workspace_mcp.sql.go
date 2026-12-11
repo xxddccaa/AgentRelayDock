@@ -347,6 +347,18 @@ func (q *Queries) RemoveAgentMcpServer(ctx context.Context, arg RemoveAgentMcpSe
 	return result.RowsAffected(), nil
 }
 
+const removeAllAgentMcpServers = `-- name: RemoveAllAgentMcpServers :exec
+DELETE FROM agent_mcp_server
+WHERE agent_id = $1
+`
+
+// Bindings carry no FK, so an agent that is reset in place keeps them unless
+// the reset sweeps them itself.
+func (q *Queries) RemoveAllAgentMcpServers(ctx context.Context, agentID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, removeAllAgentMcpServers, agentID)
+	return err
+}
+
 const setAgentMcpServerEnabled = `-- name: SetAgentMcpServerEnabled :execrows
 UPDATE agent_mcp_server
 SET enabled = $3

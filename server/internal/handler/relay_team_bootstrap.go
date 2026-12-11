@@ -173,6 +173,17 @@ func (h *Handler) BootstrapRelayTeam(w http.ResponseWriter, r *http.Request) {
 		"squad_created", squadCreated,
 	)...)
 
+	// A new row starts at 'offline'. Every runtime was online under its lock a
+	// moment ago, so each member is reconciled to 'idle' as CreateAgent and the
+	// Mika bootstrap do, and the response and broadcast report that instead of
+	// the column default.
+	for i, row := range created {
+		h.TaskService.ReconcileAgentStatus(ctx, row.ID)
+		if refreshed, err := h.Queries.GetAgent(ctx, row.ID); err == nil {
+			created[i] = refreshed
+		}
+	}
+
 	actorType, actorID := h.resolveActor(r, userID, workspaceID)
 	resp := relayTeamBootstrapResponse{
 		CreatedAgents:  h.relayTeamAgentResponses(r, created, actorType, userID),
@@ -272,15 +283,15 @@ func (h *Handler) resolveRelayTeamRuntime(
 func (h *Handler) acceptRelayTeamRuntime(
 	w http.ResponseWriter, r *http.Request, member db.Member, workspaceID, field string, runtime db.AgentRuntime,
 ) bool {
+	if uuidToString(runtime.WorkspaceID) != workspaceID {
+		writeError(w, http.StatusBadRequest, field+": runtime not found in this workspace")
+		return false
+	}
 	// The Qoder bridge takes the agent to run from
 	// runtime_config.qoder_agent_id, and a bootstrap always writes an empty
 	// runtime_config, so every member created here would fail its first run.
 	if runtime.Provider == "qoder_cloud" {
 		writeError(w, http.StatusBadRequest, field+": qoder_cloud runtimes require a qoder_agent_id and cannot be used to bootstrap the relay team")
-		return false
-	}
-	if uuidToString(runtime.WorkspaceID) != workspaceID {
-		writeError(w, http.StatusBadRequest, field+": runtime not found in this workspace")
 		return false
 	}
 	if !h.canUseRuntimeForAgent(r, member, runtime) {
@@ -414,14 +425,23 @@ func (h *Handler) resolveRelayTeamRole(
 			return h.relayTeamRoleAfterLostRevive(w, r, qtx, workspaceID, spec.SystemKey)
 		}
 		if err == nil {
-			// Skill attachments are rows, not columns, so the revive cannot
-			// reset them; leaving the previous owner's set would run their
-			// instructions under the new owner.
-			if err := qtx.RemoveAllAgentSkills(ctx, existing.ID); err != nil {
-				slog.Warn("clear relay team agent skills failed", append(logger.RequestAttrs(r),
-					"error", err, "workspace_id", uuidToString(workspaceID), "system_key", spec.SystemKey)...)
-				writeError(w, http.StatusInternalServerError, "failed to create the relay team agent")
-				return db.Agent{}, false, false
+			// Attachments are rows, not columns, so the revive cannot reset
+			// them. Left in place, the previous owner's skills and MCP servers
+			// would run under the new owner, and their connected-app grant
+			// would apply to the new owner's accounts.
+			for _, clear := range []func() error{
+				func() error { return qtx.RemoveAllAgentSkills(ctx, existing.ID) },
+				func() error {
+					return qtx.DeleteAgentAppsExcept(ctx, db.DeleteAgentAppsExceptParams{AgentID: existing.ID, Keep: []string{}})
+				},
+				func() error { return qtx.RemoveAllAgentMcpServers(ctx, existing.ID) },
+			} {
+				if err := clear(); err != nil {
+					slog.Warn("clear relay team agent attachments failed", append(logger.RequestAttrs(r),
+						"error", err, "workspace_id", uuidToString(workspaceID), "system_key", spec.SystemKey)...)
+					writeError(w, http.StatusInternalServerError, "failed to create the relay team agent")
+					return db.Agent{}, false, false
+				}
 			}
 		}
 	} else {

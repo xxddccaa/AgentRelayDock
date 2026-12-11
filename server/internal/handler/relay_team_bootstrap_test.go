@@ -252,13 +252,21 @@ func TestRelayTeamBootstrap_CreatesTeamAndSquad(t *testing.T) {
 		if a.Visibility != "private" || a.PermissionMode != "private" || a.RuntimeMode != "local" || a.MaxConcurrentTasks != 1 {
 			t.Fatalf("%s: unexpected product fields: %+v", spec.SystemKey, a)
 		}
+		// The runtime is online, so the member is reported idle rather than
+		// with the column default the row was inserted with.
+		if a.Status != "idle" {
+			t.Fatalf("%s: status = %q, want idle on an online runtime", spec.SystemKey, a.Status)
+		}
 		if a.OwnerID == nil || *a.OwnerID != testUserID {
 			t.Fatalf("%s: owner = %v, want the caller", spec.SystemKey, a.OwnerID)
 		}
 
 		var managementEnabled bool
-		var kind string
-		dbfx.QueryRow(t, `SELECT management_enabled, kind FROM agent WHERE id = $1`, a.ID).Scan(&managementEnabled, &kind)
+		var kind, status string
+		dbfx.QueryRow(t, `SELECT management_enabled, kind, status FROM agent WHERE id = $1`, a.ID).Scan(&managementEnabled, &kind, &status)
+		if status != "idle" {
+			t.Fatalf("%s: stored status = %q, want idle", spec.SystemKey, status)
+		}
 		if managementEnabled != spec.ManagementEnabled {
 			t.Fatalf("%s: management_enabled = %v, want %v", spec.SystemKey, managementEnabled, spec.ManagementEnabled)
 		}
@@ -570,6 +578,23 @@ func TestRelayTeamBootstrap_RefusesQoderRuntime(t *testing.T) {
 			t.Fatalf("%v: a refused bootstrap created %d relay team rows", body, n)
 		}
 	}
+
+	// A Qoder runtime in another workspace is not this workspace's business.
+	foreignWorkspace := dbfx.Workspace(t, "Relay Foreign", "relay-team-qoder-foreign")
+	foreignQoder := dbfx.Runtime(t, "Relay Foreign Qoder Host", testutil.Cols{
+		"workspace_id": foreignWorkspace,
+		"provider":     "qoder_cloud",
+	})
+	w := callBootstrapRelayTeam(t, map[string]any{"coder_runtime_id": foreignQoder})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("foreign qoder runtime: expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "runtime not found in this workspace") || strings.Contains(w.Body.String(), "qoder_agent_id") {
+		t.Fatalf("foreign qoder runtime must get the uniform not-found refusal: %s", w.Body.String())
+	}
+	if n := countRelayTeamAgents(t); n != 0 {
+		t.Fatalf("a refused bootstrap created %d relay team rows", n)
+	}
 }
 
 // A profile delete locks its runtimes in ascending ID order, so the bootstrap
@@ -625,7 +650,8 @@ func TestRelayTeamRuntimeLocks_FollowTheProfileDeleteOrder(t *testing.T) {
 // A revive hands the member to whoever bootstraps next, so nothing the previous
 // owner stored on it may survive: the env endpoint authorizes on ownership, a
 // leftover mcp_config would run the previous owner's servers for the new one,
-// and a leftover skill set would run the previous owner's instructions.
+// a leftover skill set would run the previous owner's instructions, and a
+// leftover connected-app grant would apply to the new owner's accounts.
 func TestRelayTeamRevive_ResetsThePreviousOwnersRow(t *testing.T) {
 	if testHandler == nil {
 		t.Skip("database not available")
@@ -638,6 +664,29 @@ func TestRelayTeamRevive_ResetsThePreviousOwnersRow(t *testing.T) {
 
 	first := bootstrapRelayTeamAs(t, ownerA, map[string]any{"coder_runtime_id": hostA, "language": "en"})
 	coderID := relayTeamAgent(first.CreatedAgents, service.RelayCoderSystemKey).ID
+	serverID := dbfx.Insert(t, "workspace_mcp_server", testutil.Cols{
+		"workspace_id": testWorkspaceID,
+		"name":         "Relay Previous Owner Server",
+		"config":       testutil.Raw("'{}'::jsonb"),
+		"created_by":   ownerA,
+	})
+	dbfx.Exec(t, `INSERT INTO agent_mcp_server (agent_id, server_id) VALUES ($1, $2)`, coderID, serverID)
+	dbfx.Cleanup(t, `DELETE FROM agent_mcp_server WHERE agent_id = $1`, coderID)
+	dbfx.Insert(t, "agent_app", testutil.Cols{
+		"workspace_id":  testWorkspaceID,
+		"agent_id":      coderID,
+		"toolkit_slug":  "notion",
+		"account_scope": "personal",
+		"level":         "write",
+		"created_by":    ownerA,
+	})
+	if n := dbfx.Count(t, `SELECT count(*) FROM agent_app WHERE agent_id = $1`, coderID); n != 1 {
+		t.Fatalf("seeding the previous owner's connected app failed: %d rows", n)
+	}
+	if n := dbfx.Count(t, `SELECT count(*) FROM agent_mcp_server WHERE agent_id = $1`, coderID); n != 1 {
+		t.Fatalf("seeding the previous owner's MCP server failed: %d rows", n)
+	}
+
 	w := httptest.NewRecorder()
 	testHandler.ArchiveAgent(w, withURLParam(
 		newRequestAs(ownerA, "POST", "/api/agents/"+coderID+"/archive", nil), "id", coderID))
@@ -711,6 +760,15 @@ func TestRelayTeamRevive_ResetsThePreviousOwnersRow(t *testing.T) {
 	}
 	if n := dbfx.Count(t, `SELECT count(*) FROM agent_skill WHERE agent_id = $1`, coderID); n != 0 {
 		t.Fatalf("revived coder kept %d of the previous owner's skills", n)
+	}
+	if n := dbfx.Count(t, `SELECT count(*) FROM agent_app WHERE agent_id = $1`, coderID); n != 0 {
+		t.Fatalf("revived coder kept %d of the previous owner's connected apps", n)
+	}
+	if n := dbfx.Count(t, `SELECT count(*) FROM agent_mcp_server WHERE agent_id = $1`, coderID); n != 0 {
+		t.Fatalf("revived coder kept %d of the previous owner's MCP servers", n)
+	}
+	if second.CreatedAgents[0].Status != "idle" {
+		t.Fatalf("revived coder status = %q, want idle on an online runtime", second.CreatedAgents[0].Status)
 	}
 
 	w = httptest.NewRecorder()

@@ -9888,9 +9888,9 @@ type ReviveRelayTeamAgentParams struct {
 // one member's credentials to whoever bootstraps next, which no owner or admin
 // ever consented to. thinking_level and service_tier are cleared with the model
 // because both are validated against the runtime's provider and the archived
-// values may belong to the provider the agent is being moved off. Skill
-// attachments live in agent_skill and are removed by the caller in the same
-// transaction.
+// values may belong to the provider the agent is being moved off. Skill,
+// connected-app and workspace MCP server attachments live in their own tables
+// and are removed by the caller in the same transaction.
 func (q *Queries) ReviveRelayTeamAgent(ctx context.Context, arg ReviveRelayTeamAgentParams) (Agent, error) {
 	row := q.db.QueryRow(ctx, reviveRelayTeamAgent,
 		arg.Name,

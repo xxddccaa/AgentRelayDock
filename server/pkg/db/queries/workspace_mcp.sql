@@ -98,3 +98,9 @@ WHERE agent_id = $1 AND server_id = $2;
 -- name: RemoveAgentMcpServer :execrows
 DELETE FROM agent_mcp_server
 WHERE agent_id = $1 AND server_id = $2;
+
+-- name: RemoveAllAgentMcpServers :exec
+-- Bindings carry no FK, so an agent that is reset in place keeps them unless
+-- the reset sweeps them itself.
+DELETE FROM agent_mcp_server
+WHERE agent_id = $1;
