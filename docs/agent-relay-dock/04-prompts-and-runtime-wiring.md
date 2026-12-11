@@ -172,7 +172,7 @@ Daemon 领到 Relay 任务后，`prompt.go:397-402` 会把 `HandoffNote` 按如�
    - **网络代理桥**：在 `127.0.0.1:0` 随机开一个极轻量 HTTP 反向代理，把任务专属的作用域 Bearer Token 写死进 `Authorization` 请求头，并把配置块 `"mcpServers": { "multica-management": { "type": "http", "url": "http://127.0.0.1:<port>/<randomToken>" } }` 注入这轮运行的 MCP 环境（代理只接收无 Origin 的本机精确请求，任务结束自动关闭吊销）。
    - **尾部指令注入**：在系统指令里追加一段明确约束（`daemon.go:8506`）：
      > *"Use the multica-management tools for workspace operations. If the runtime does not expose MCP tools, use `multica management list` and `multica management call <tool> '<JSON arguments>'`. Only report operations acknowledged by the server. Report review and approval decisions only with attribution to their authors."*
-2. 因此无论是 Claude、xdcode 还是普通 CLI，都能通过统一的 `/api/management/mcp` 通道，在严格遵守用户权限的前提下帮你新建 Agent、配置小队角色、创建/查看/指派 Issue、查看项目目录与历史 Run/评论，以及用 `relay_list` / `relay_get` / `relay_start` / `relay_pause` / `relay_resume` / `relay_update_commands` 起停、调整命令和巡检 `8+2` 接力——彻底不需要人手工在网页上点几十次表单。
+2. 因此无论是 Claude、xdcode 还是普通 CLI，都能通过统一的 `/api/management/mcp` 通道，在严格遵守用户权限的前提下帮你新建 Agent、查询并配置小队角色、创建/查看/更新/指派 Issue、查看与绑定/解绑项目目录及历史 Run/评论，以及用 `relay_list` / `relay_get` / `relay_start` / `relay_pause` / `relay_resume` / `relay_update_commands` 起停、调整命令和巡检 `8+2` 接力——彻底不需要人手工在网页上点几十次表单。
 3. **但 B2 不外包给机器人**：工具白名单里没有 `relay_decision_resolve`。管理机器人可以把接力跑到 `b2_blocked` 并把红线问题报给你，但批准/覆盖 B2 或人类 B1 override 仍必须由人在 Issue 工作台或 `Relay Overview` 里完成，服务端人类操作入口也会拒绝机器凭证。
 
 ---

@@ -58,11 +58,11 @@ multica management revoke <agent-id>
 - **对不支持 MCP 的运行时**，Daemon 会在指令中提示它改用 CLI：`multica management list` 和 `multica management call <tool> '<JSON>'`。
 - **它的权限边界与人类安全护栏**：该机器人使用你的 Workpsace Run Token，遵循你当前的权限，并且服务端写入了强制约束——它 **只能报告服务端明确返回成功的操作**，**不能代替绑定好的 Reviewer 擅自宣布评审通过，也不能跳过既定人类审批门槛**。
 
-#### 3. Management Bot 目前拥有的全部 27 个内置工具
+#### 3. Management Bot 目前拥有的全部 31 个内置工具
 来自 `server/internal/handler/agent_management.go` 的真实工具白名单：
 
-- **项目与 Issue**：`project_list`、`project_resources`（查看项目绑定的本地目录与仓库）、`issue_create`、`issue_list`、`issue_get`（查看单条 Issue 详情）、`comment_list`（分页查看评论）、`issue_assign`（只指派不立即发 Run）、`comment_post`（发评论，会正常触发 @ 路由）
-- **Agent 与小队管理**：`agent_list`、`agent_create`、`agent_update`（含更新 `model` 与 `thinking_level`）、`squad_bind_roles`
+- **项目与 Issue**：`project_list`、`project_resources`（查看项目绑定的本地目录与仓库）、`project_resource_add`（为项目绑定本地目录或仓库）、`project_resource_remove`（解绑项目资源）、`issue_create`、`issue_list`、`issue_get`（查看单条 Issue 详情）、`issue_update`（更新已有 Issue 的标题、描述、状态、优先级或所属项目，不自动发 Run）、`comment_list`（分页查看评论）、`issue_assign`（只指派不立即发 Run）、`comment_post`（发评论，会正常触发 @ 路由）
+- **Agent 与小队管理**：`agent_list`、`agent_create`、`agent_update`（含更新 `model` 与 `thinking_level`）、`squad_list`（列出工作区小队及成员摘要）、`squad_bind_roles`
 - **执行控制**：`run_trigger`（为 Issue 当前负责人触发 Run）、`run_status`、`run_cancel`、`task_list`（分页查看 Issue 历史 Run）、`task_messages`（分页读取 Run 执行记录）
 - **Runtime 与成本模型定价**：`runtime_list`、`runtime_model_pricing_list`、`runtime_model_pricing_set`、`runtime_model_pricing_remove`
 - **8+2 接力控制**：`relay_list`（按阶段筛选、B2 阻塞优先）、`relay_get`、`relay_start`（指定 Coder / Reviewer / 可选 Lead 与测试命令；重跑时省略测试命令会保留原值）、`relay_pause`、`relay_resume`、`relay_update_commands`（在 `approved` 前原地修改测试命令而不重置轮次；若正处于活跃全量测试或有待决 B2 红线则拒绝修改）
