@@ -1041,6 +1041,63 @@ func (q *Queries) SetIssueRelayRunActiveTask(ctx context.Context, arg SetIssueRe
 	return i, err
 }
 
+const updateIssueRelayCommands = `-- name: UpdateIssueRelayCommands :one
+UPDATE issue_relay_run SET
+    focused_test_cmd = CASE WHEN $1::boolean THEN $2::text ELSE focused_test_cmd END,
+    full_test_cmd = CASE WHEN $3::boolean THEN $4::text ELSE full_test_cmd END,
+    revision = revision + 1,
+    updated_at = now()
+WHERE id = $5 AND stage <> 'approved'
+RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at
+`
+
+type UpdateIssueRelayCommandsParams struct {
+	SetFocused     bool        `json:"set_focused"`
+	FocusedTestCmd pgtype.Text `json:"focused_test_cmd"`
+	SetFull        bool        `json:"set_full"`
+	FullTestCmd    pgtype.Text `json:"full_test_cmd"`
+	ID             pgtype.UUID `json:"id"`
+}
+
+// Replaces the relay's test commands in place. round and stage are left alone
+// so a broken command can be fixed while the run is paused, blocked, failed or
+// working instead of restarting it from round 1. An approved run matches no row.
+func (q *Queries) UpdateIssueRelayCommands(ctx context.Context, arg UpdateIssueRelayCommandsParams) (IssueRelayRun, error) {
+	row := q.db.QueryRow(ctx, updateIssueRelayCommands,
+		arg.SetFocused,
+		arg.FocusedTestCmd,
+		arg.SetFull,
+		arg.FullTestCmd,
+		arg.ID,
+	)
+	var i IssueRelayRun
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.IssueID,
+		&i.CoderAgentID,
+		&i.ReviewerAgentID,
+		&i.LeadAgentID,
+		&i.Stage,
+		&i.Round,
+		&i.MaxContextRounds,
+		&i.MaxTotalRounds,
+		&i.FocusedTestCmd,
+		&i.FullTestCmd,
+		&i.ActiveTaskID,
+		&i.LastProcessedTaskID,
+		&i.PendingHandoffNote,
+		&i.LastSummary,
+		&i.BlockedReason,
+		&i.PausedFromStage,
+		&i.Revision,
+		&i.CreatedByUserID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const upsertStartIssueRelayRun = `-- name: UpsertStartIssueRelayRun :one
 INSERT INTO issue_relay_run (
     id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id,

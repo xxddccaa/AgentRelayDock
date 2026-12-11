@@ -262,6 +262,12 @@ func nextAfterFullTest(in Input) Plan {
 			Handoff:    ReviewNote(next, in.MaxTotalRounds, in.MaxContextRounds, "Full test run fixed issues; review the fixes.\n"+result.Summary),
 			Summary:    clip(result.Summary, summaryMaxRunes),
 		}
+	case FullTestEnvBlocked:
+		// The suite could not run for reasons the coder cannot fix in a coding
+		// round, so a person decides instead of the run looping back to coding.
+		p := blocked(in, "Full test blocked by environment", "Full test blocked by environment", result.Summary)
+		p.Summary = clip(result.Summary, summaryMaxRunes)
+		return p
 	case FullTestFail:
 		return nextCoding(in, CodingNote(in.Round+1, in.MaxTotalRounds, in.FocusedTestCmd, "Full test failed", result.Summary), clip(result.Summary, summaryMaxRunes))
 	}

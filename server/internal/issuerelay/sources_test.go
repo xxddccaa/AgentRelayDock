@@ -109,6 +109,9 @@ func TestMergeStageOutputFullTest(t *testing.T) {
 		{"reply carries the report", []string{"FULL_TEST: PASS\nfrom the comment"}, "FULL_TEST: PASS\nfrom the reply", FullTestPass, "from the reply"},
 		{"comment failure outranks reply pass", []string{"FULL_TEST: FAIL\nTestX failed"}, "FULL_TEST: PASS", FullTestFail, "TestX failed"},
 		{"reply fix outranks comment pass", []string{"FULL_TEST: PASS"}, "FULL_TEST: FIXED_FOR_REVIEW\npatched", FullTestFixedForReview, "patched"},
+		{"comment env block outranks reply pass", []string{"FULL_TEST: ENV_BLOCKED\nprotoc is missing"}, "FULL_TEST: PASS", FullTestEnvBlocked, "protoc is missing"},
+		{"reply env block outranks comment fix", []string{"FULL_TEST: FIXED_FOR_REVIEW\npatched"}, "FULL_TEST: ENV_BLOCKED\nno toolchain", FullTestEnvBlocked, "no toolchain"},
+		{"comment failure outranks reply env block", []string{"FULL_TEST: FAIL\nTestX failed"}, "FULL_TEST: ENV_BLOCKED\nprotoc is missing", FullTestFail, "TestX failed"},
 		{"nothing parseable", []string{"tests passed I think"}, "Posted the full test report", FullTestUnknown, ""},
 	}
 	for _, tc := range cases {

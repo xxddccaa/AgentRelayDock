@@ -1229,3 +1229,292 @@ func TestListWorkspaceRelays_BlocksNonWorkspaceMembers(t *testing.T) {
 		t.Fatalf("missing workspace relay access = %d %s, want 404", w.Code, w.Body.String())
 	}
 }
+
+// patchRelayCommands calls the command update the way the router does.
+func patchRelayCommands(issueID string, body any) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	testHandler.UpdateIssueRelayCommands(w, relayURLParam("PATCH", body, map[string]string{"id": issueID}))
+	return w
+}
+
+// A full suite the environment cannot run is a question for a person, not a
+// coding round the coder cannot act on. A person who accepts the work as-is
+// approves the run where it stands and nothing is dispatched.
+func TestIssueRelayEnvBlockedFullTestAcceptsAsIs(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, false, "make check")
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID), "VERDICT: APPROVE")
+	if run := f.run(t); run.Stage != issuerelay.StageFullTesting {
+		t.Fatalf("stage = %s, want full_testing", run.Stage)
+	}
+	fullTest := f.latestTaskFor(t, f.coderID)
+	coderTasks := f.taskCountFor(t, f.coderID)
+
+	completeRelayTask(t, uuidToString(fullTest.ID), "FULL_TEST: ENV_BLOCKED\nprotoc is not installed")
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageB2Blocked || run.Round != 1 || run.ActiveTaskID.Valid {
+		t.Fatalf("run after ENV_BLOCKED = %+v", run)
+	}
+	if run.BlockedReason.String != "Full test blocked by environment" || run.LastSummary.String != "protoc is not installed" {
+		t.Fatalf("blocked_reason = %q last_summary = %q", run.BlockedReason.String, run.LastSummary.String)
+	}
+	if f.relayInboxCount(t) != 1 || f.liveTasks(t) != 0 || f.taskCountFor(t, f.coderID) != coderTasks {
+		t.Fatalf("inbox = %d live tasks = %d coder tasks = %d", f.relayInboxCount(t), f.liveTasks(t), f.taskCountFor(t, f.coderID))
+	}
+	decisions := f.decisions(t, uuidToString(run.ID))
+	if len(decisions) != 1 || decisions[0].Category != issuerelay.DecisionB2 || decisions[0].Status != issuerelay.StatusPending {
+		t.Fatalf("decisions = %+v", decisions)
+	}
+	decision := decisions[0]
+	if decision.Title != "Full test blocked by environment" || !strings.Contains(decision.ContextSummary, "protoc is not installed") {
+		t.Fatalf("decision = %+v", decision)
+	}
+
+	w := f.resolve(t, uuidToString(decision.ID), map[string]any{
+		"accept_approved": true, "resolution_note": "the environment lacks protoc",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("accept as-is: %d %s", w.Code, w.Body.String())
+	}
+	var out relayCallResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode accept as-is: %v", err)
+	}
+	if out.Run.Stage != issuerelay.StageApproved || out.Run.Round != 1 || len(out.Decisions) != 1 {
+		t.Fatalf("accepted run = %+v", out.Run)
+	}
+	run = f.run(t)
+	if run.Stage != issuerelay.StageApproved || run.Round != 1 || run.ActiveTaskID.Valid ||
+		run.PendingHandoffNote.Valid || run.BlockedReason.Valid || run.PausedFromStage.Valid {
+		t.Fatalf("approved run = %+v", run)
+	}
+	if run.LastSummary.String != "Accepted as-is by human the environment lacks protoc" {
+		t.Fatalf("last_summary = %q", run.LastSummary.String)
+	}
+	resolved := f.decisions(t, uuidToString(run.ID))[0]
+	if resolved.Status != issuerelay.StatusResolved || resolved.ChosenOption.String != "approve_as_is" ||
+		resolved.DecisionSource.String != issuerelay.SourceHuman || resolved.ResolvedByActorType.String != "member" ||
+		resolved.ResolutionNote.String != "the environment lacks protoc" {
+		t.Fatalf("resolved decision = %+v", resolved)
+	}
+	if n := f.taskCountFor(t, f.coderID); n != coderTasks {
+		t.Fatalf("accepting as-is dispatched %d coding tasks", n-coderTasks)
+	}
+	if f.liveTasks(t) != 0 {
+		t.Fatalf("accepting as-is left %d live tasks", f.liveTasks(t))
+	}
+}
+
+// Accepting as-is answers a pending B2 and nothing else: a B1 belongs to the
+// lead, an override reverses a decision instead of approving a run, and a
+// settled decision is final.
+func TestIssueRelayAcceptApprovedRejectsB1OverrideAndSettled(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, true, "")
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID),
+		"VERDICT: REVISE\n[B1] cache the lookup?\nOption A: in-memory map\nOption B: no cache\nRecommended: B")
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageB1Pending {
+		t.Fatalf("stage = %s, want b1_pending", run.Stage)
+	}
+	b1 := f.decisions(t, uuidToString(run.ID))[0]
+	for _, body := range []map[string]any{
+		{"accept_approved": true},
+		{"accept_approved": true, "override": true},
+	} {
+		if w := f.resolve(t, uuidToString(b1.ID), body); w.Code == http.StatusOK {
+			t.Fatalf("resolve %v was accepted", body)
+		}
+		if f.run(t).Stage != issuerelay.StageB1Pending || f.decisions(t, uuidToString(run.ID))[0].Status != issuerelay.StatusPending {
+			t.Fatalf("resolve %v moved the run", body)
+		}
+	}
+
+	// A B2 with an override is refused; the same B2 accepted with a named
+	// option approves the run and records that option.
+	if w := f.resolve(t, uuidToString(b1.ID), map[string]any{"chosen_option": "B"}); w.Code != http.StatusOK {
+		t.Fatalf("resolve B1: %d %s", w.Code, w.Body.String())
+	}
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "cached")
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID),
+		"VERDICT: BLOCKED\n[B2] add a column to issue\nOption A: new migration\nOption B: reuse metadata")
+	run = f.run(t)
+	if run.Stage != issuerelay.StageB2Blocked {
+		t.Fatalf("stage = %s, want b2_blocked", run.Stage)
+	}
+	b2 := f.decisions(t, uuidToString(run.ID))[0]
+	if w := f.resolve(t, uuidToString(b2.ID), map[string]any{"accept_approved": true, "override": true}); w.Code != http.StatusBadRequest {
+		t.Fatalf("accept as-is with an override: %d %s, want 400", w.Code, w.Body.String())
+	}
+	if f.run(t).Stage != issuerelay.StageB2Blocked || f.decisions(t, uuidToString(run.ID))[0].Status != issuerelay.StatusPending {
+		t.Fatal("a refused acceptance moved the run")
+	}
+
+	w := f.resolve(t, uuidToString(b2.ID), map[string]any{"accept_approved": true, "chosen_option": "ship_it"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("accept as-is: %d %s", w.Code, w.Body.String())
+	}
+	run = f.run(t)
+	if run.Stage != issuerelay.StageApproved || run.Round != 2 {
+		t.Fatalf("approved run = stage %s round %d", run.Stage, run.Round)
+	}
+	accepted := f.decisions(t, uuidToString(run.ID))[0]
+	if accepted.Status != issuerelay.StatusResolved || accepted.ChosenOption.String != "ship_it" {
+		t.Fatalf("accepted decision = %+v", accepted)
+	}
+	if w := f.resolve(t, uuidToString(b2.ID), map[string]any{"accept_approved": true}); w.Code != http.StatusConflict {
+		t.Fatalf("accepting a settled decision: %d %s, want 409", w.Code, w.Body.String())
+	}
+}
+
+// A broken test command is fixed where the run stands: its round, stage and
+// live task survive the update, a blank command clears, and an approved run is
+// final.
+func TestIssueRelayUpdateCommandsKeepsRoundAndStage(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	started := f.start(t, false, "just test")
+
+	for _, body := range []any{nil, map[string]any{}} {
+		if w := patchRelayCommands(f.issueID, body); w.Code != http.StatusBadRequest {
+			t.Fatalf("update with %v: %d %s, want 400", body, w.Code, w.Body.String())
+		}
+	}
+
+	w := patchRelayCommands(f.issueID, map[string]any{"full_test_cmd": "cargo test -p relay"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("update commands: %d %s", w.Code, w.Body.String())
+	}
+	var out relayCallResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode update commands: %v", err)
+	}
+	if out.Run.Stage != issuerelay.StageCoding || out.Run.Round != 1 || out.Run.Revision != started.Run.Revision+1 {
+		t.Fatalf("updated run = stage %q round %d revision %d", out.Run.Stage, out.Run.Round, out.Run.Revision)
+	}
+	if out.Run.ActiveTaskID == nil || *out.Run.ActiveTaskID != *started.Run.ActiveTaskID {
+		t.Fatalf("updating the commands changed the active task: %v", out.Run.ActiveTaskID)
+	}
+	if out.Run.FullTestCmd == nil || *out.Run.FullTestCmd != "cargo test -p relay" {
+		t.Fatalf("full_test_cmd = %v", out.Run.FullTestCmd)
+	}
+	if out.Run.FocusedTestCmd == nil || *out.Run.FocusedTestCmd != "go test ./internal/issuerelay/..." {
+		t.Fatalf("an omitted focused_test_cmd was not preserved: %v", out.Run.FocusedTestCmd)
+	}
+	if stored := f.run(t); stored.FullTestCmd.String != "cargo test -p relay" || stored.Stage != issuerelay.StageCoding || stored.Round != 1 {
+		t.Fatalf("stored run = %+v", stored)
+	}
+
+	w = patchRelayCommands(f.issueID, map[string]any{"focused_test_cmd": "   "})
+	if w.Code != http.StatusOK {
+		t.Fatalf("clear focused command: %d %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode cleared commands: %v", err)
+	}
+	if out.Run.FocusedTestCmd != nil || out.Run.FullTestCmd == nil || *out.Run.FullTestCmd != "cargo test -p relay" {
+		t.Fatalf("cleared run = focused %v full %v", out.Run.FocusedTestCmd, out.Run.FullTestCmd)
+	}
+
+	// Only a person changes the relay over HTTP; the management agent reaches
+	// the same handler through its own endpoint.
+	req := relayURLParam("PATCH", map[string]any{"full_test_cmd": "true"}, map[string]string{"id": f.issueID})
+	req.Header.Set("X-Actor-Source", "task_token")
+	w = httptest.NewRecorder()
+	RequireHumanActor(http.HandlerFunc(testHandler.UpdateIssueRelayCommands)).ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("machine credential: %d %s, want 403", w.Code, w.Body.String())
+	}
+	if f.run(t).FullTestCmd.String != "cargo test -p relay" {
+		t.Fatal("a refused update changed the stored command")
+	}
+
+	other := dbfx.Issue(t, "relay commands issue without a relay")
+	if w := patchRelayCommands(other, map[string]any{"full_test_cmd": "make check"}); w.Code != http.StatusNotFound {
+		t.Fatalf("update without a relay: %d %s, want 404", w.Code, w.Body.String())
+	}
+
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID), "VERDICT: APPROVE")
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "FULL_TEST: PASS\nall green")
+	if run := f.run(t); run.Stage != issuerelay.StageApproved {
+		t.Fatalf("stage = %s, want approved", run.Stage)
+	}
+	if w := patchRelayCommands(f.issueID, map[string]any{"full_test_cmd": "make check"}); w.Code != http.StatusConflict {
+		t.Fatalf("update an approved relay: %d %s, want 409", w.Code, w.Body.String())
+	}
+	if f.run(t).FullTestCmd.String != "cargo test -p relay" {
+		t.Fatal("a refused update changed the stored command")
+	}
+}
+
+// The fixed command is the one the next full test runs: a note built before
+// the fix would send the agent back to the command that does not work.
+func TestIssueRelayResumeAfterCommandFixRunsTheNewFullTestCommand(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, false, "just test")
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID), "VERDICT: APPROVE")
+	failRelayTask(t, uuidToString(f.latestTaskFor(t, f.coderID).ID), "just: command not found")
+	blocked := f.run(t)
+	if blocked.Stage != issuerelay.StageB2Blocked {
+		t.Fatalf("stage = %s, want b2_blocked", blocked.Stage)
+	}
+	settlePendingRelayDecisions(t, blocked.ID)
+
+	if w := patchRelayCommands(f.issueID, map[string]any{"full_test_cmd": "cargo test -p relay"}); w.Code != http.StatusOK {
+		t.Fatalf("update commands: %d %s", w.Code, w.Body.String())
+	}
+	if run := f.run(t); run.Stage != issuerelay.StageB2Blocked || run.Round != 1 || run.FullTestCmd.String != "cargo test -p relay" {
+		t.Fatalf("blocked run after the fix = %+v", run)
+	}
+	if w := resumeRelay(t, f.issueID); w.Code != http.StatusOK {
+		t.Fatalf("resume: %d %s", w.Code, w.Body.String())
+	}
+	if run := f.run(t); run.Stage != issuerelay.StageFullTesting || run.Round != 1 {
+		t.Fatalf("resumed run = stage %s round %d", run.Stage, run.Round)
+	}
+	note := f.latestTaskFor(t, f.coderID).HandoffNote.String
+	if !strings.Contains(note, "cargo test -p relay") || strings.Contains(note, "just test") {
+		t.Fatalf("resumed full-test handoff = %q", note)
+	}
+
+	// The same holds for a run paused in full testing whose task is gone.
+	dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'cancelled', completed_at = now() WHERE id = $1`, uuidToString(f.run(t).ActiveTaskID))
+	w := httptest.NewRecorder()
+	testHandler.PauseIssueRelay(w, relayURLParam("POST", nil, map[string]string{"id": f.issueID}))
+	if w.Code != http.StatusOK || f.run(t).Stage != issuerelay.StagePaused {
+		t.Fatalf("pause: %d %s", w.Code, w.Body.String())
+	}
+	if w := patchRelayCommands(f.issueID, map[string]any{"full_test_cmd": "make check"}); w.Code != http.StatusOK {
+		t.Fatalf("update commands while paused: %d %s", w.Code, w.Body.String())
+	}
+	if run := f.run(t); run.Stage != issuerelay.StagePaused || run.PausedFromStage.String != issuerelay.StageFullTesting || run.Round != 1 {
+		t.Fatalf("paused run after the fix = %+v", run)
+	}
+	if w := resumeRelay(t, f.issueID); w.Code != http.StatusOK {
+		t.Fatalf("resume: %d %s", w.Code, w.Body.String())
+	}
+	if run := f.run(t); run.Stage != issuerelay.StageFullTesting {
+		t.Fatalf("resumed stage = %s, want full_testing", run.Stage)
+	}
+	note = f.latestTaskFor(t, f.coderID).HandoffNote.String
+	if !strings.Contains(note, "make check") || strings.Contains(note, "cargo test -p relay") {
+		t.Fatalf("resumed full-test handoff = %q", note)
+	}
+}

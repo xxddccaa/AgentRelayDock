@@ -261,3 +261,15 @@ WHERE id = sqlc.arg('id')
   AND revision = sqlc.arg('revision')
   AND stage = ANY(sqlc.arg('stages')::text[])
 RETURNING *;
+
+-- name: UpdateIssueRelayCommands :one
+-- Replaces the relay's test commands in place. round and stage are left alone
+-- so a broken command can be fixed while the run is paused, blocked, failed or
+-- working instead of restarting it from round 1. An approved run matches no row.
+UPDATE issue_relay_run SET
+    focused_test_cmd = CASE WHEN sqlc.arg('set_focused')::boolean THEN sqlc.narg('focused_test_cmd')::text ELSE focused_test_cmd END,
+    full_test_cmd = CASE WHEN sqlc.arg('set_full')::boolean THEN sqlc.narg('full_test_cmd')::text ELSE full_test_cmd END,
+    revision = revision + 1,
+    updated_at = now()
+WHERE id = sqlc.arg('id') AND stage <> 'approved'
+RETURNING *;

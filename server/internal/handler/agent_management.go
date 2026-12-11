@@ -98,6 +98,7 @@ var managementTools = []managementTool{
 	newManagementTool("relay_start", "Start or reconfigure an 8+2 relay on an issue with coder, reviewer, optional lead, and test commands. Omit a test command when restarting to keep the stored one; a restart is refused while a human B2 decision is pending.", map[string]string{"issue_id": "string", "coder_agent_id": "string", "reviewer_agent_id": "string", "lead_agent_id": "string", "focused_test_cmd": "string", "full_test_cmd": "string"}, "issue_id", "coder_agent_id", "reviewer_agent_id"),
 	newManagementTool("relay_pause", "Pause an active 8+2 relay on an issue.", map[string]string{"issue_id": "string"}, "issue_id"),
 	newManagementTool("relay_resume", "Resume a paused or unblocked 8+2 relay on an issue (refuses while a B2 human redline decision is pending).", map[string]string{"issue_id": "string"}, "issue_id"),
+	newManagementTool("relay_update_commands", "Change an 8+2 relay's test commands without restarting it, keeping its round and stage. Omit a command to keep the stored one; send an empty string to clear it. Refused once the relay is approved.", map[string]string{"issue_id": "string", "focused_test_cmd": "string", "full_test_cmd": "string"}, "issue_id"),
 }
 
 func (tool managementTool) validArguments(args map[string]json.RawMessage) bool {
@@ -373,6 +374,8 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 		h.PauseIssueRelay(result, request)
 	case "relay_resume":
 		h.ResumeIssueRelay(result, request)
+	case "relay_update_commands":
+		h.UpdateIssueRelayCommands(result, request)
 	}
 	return map[string]any{
 		"content": []map[string]string{{"type": "text", "text": result.body.String()}},

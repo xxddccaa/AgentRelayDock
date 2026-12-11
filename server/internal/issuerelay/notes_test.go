@@ -16,7 +16,7 @@ func TestProtocolNotesKeepTheReplyReminder(t *testing.T) {
 	}{
 		{"review", ReviewNote(1, 10, 8, "coder summary"), "VERDICT: APPROVE | REVISE | BLOCKED"},
 		{"lead", LeadNote(1, 10, "cache the lookup?", "Option A / Option B"), "LEAD_DECISION: A | B | ESCALATE_B2"},
-		{"full test", FullTestNote(1, 10, "make check"), "FULL_TEST: PASS | FAIL | FIXED_FOR_REVIEW"},
+		{"full test", FullTestNote(1, 10, "make check"), "FULL_TEST: PASS | FAIL | ENV_BLOCKED | FIXED_FOR_REVIEW"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -27,5 +27,20 @@ func TestProtocolNotesKeepTheReplyReminder(t *testing.T) {
 				t.Fatalf("note lost the protocol line %q:\n%s", tc.marker, tc.note)
 			}
 		})
+	}
+}
+
+// An agent that cannot run the suite for environmental reasons needs a status
+// of its own: FAIL would send the relay into a coding round that cannot help.
+func TestFullTestNoteExplainsEnvBlocked(t *testing.T) {
+	note := FullTestNote(1, 10, "make check")
+	for _, want := range []string{
+		"FULL_TEST: PASS | FAIL | ENV_BLOCKED | FIXED_FOR_REVIEW",
+		"Use FIXED_FOR_REVIEW only if you changed code to fix a failure and the change needs another review; use FAIL if the failure still needs a coding round.",
+		"Use ENV_BLOCKED when missing OS dependencies, toolchains, or unrelated baseline build failures prevent the full suite from running (not code regressions).",
+	} {
+		if !strings.Contains(note, want) {
+			t.Fatalf("note lost %q:\n%s", want, note)
+		}
 	}
 }

@@ -315,12 +315,18 @@ func TestParseFullTestOutput(t *testing.T) {
 		{"pass inline", "FULL_TEST: PASS - ok", FullTestPass, "ok"},
 		{"fail", "FULL_TEST: FAIL\nTestX failed", FullTestFail, "TestX failed"},
 		{"fixed", "full_test: fixed_for_review\npatched nil deref", FullTestFixedForReview, "patched nil deref"},
+		{"env blocked", "FULL_TEST: ENV_BLOCKED\nprotoc is not installed", FullTestEnvBlocked, "protoc is not installed"},
+		{"env blocked inline", "full_test: env_blocked - missing toolchain", FullTestEnvBlocked, "missing toolchain"},
 		{"markdown", "**FULL_TEST: PASS**", FullTestPass, ""},
 		{"fail beats pass", "FULL_TEST: PASS\nFULL_TEST: FAIL", FullTestFail, ""},
+		{"fail beats env blocked", "FULL_TEST: ENV_BLOCKED\nFULL_TEST: FAIL", FullTestFail, ""},
+		{"env blocked beats fixed", "FULL_TEST: FIXED_FOR_REVIEW\nFULL_TEST: ENV_BLOCKED", FullTestEnvBlocked, ""},
+		{"env blocked beats pass", "FULL_TEST: PASS\nFULL_TEST: ENV_BLOCKED", FullTestEnvBlocked, ""},
 		{"fixed beats pass", "FULL_TEST: PASS\nFULL_TEST: FIXED_FOR_REVIEW", FullTestFixedForReview, ""},
 		{"none", "tests passed I think", FullTestUnknown, ""},
 		{"empty", "", FullTestUnknown, ""},
 		{"passed word is not PASS", "FULL_TEST: PASSED", FullTestUnknown, ""},
+		{"env blocked word is not ENV_BLOCKED", "FULL_TEST: ENV_BLOCKEDX", FullTestUnknown, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -332,6 +338,34 @@ func TestParseFullTestOutput(t *testing.T) {
 				t.Fatalf("summary = %q, want it to contain %q", got.Summary, tc.summary)
 			}
 		})
+	}
+}
+
+// The rank decides which of several statements wins, and fullTestSource picks
+// a source with it: a real failure must never be hidden by an environment
+// excuse, and an environment block must never be hidden by a pass.
+func TestFullTestRank(t *testing.T) {
+	ranks := map[string]int{
+		FullTestFail:           4,
+		FullTestEnvBlocked:     3,
+		FullTestFixedForReview: 2,
+		FullTestPass:           1,
+		FullTestUnknown:        0,
+	}
+	for status, want := range ranks {
+		if got := fullTestRank(status); got != want {
+			t.Fatalf("fullTestRank(%q) = %d, want %d", status, got, want)
+		}
+	}
+	for stricter, looser := range map[string]string{
+		FullTestFail:           FullTestEnvBlocked,
+		FullTestEnvBlocked:     FullTestFixedForReview,
+		FullTestFixedForReview: FullTestPass,
+		FullTestPass:           FullTestUnknown,
+	} {
+		if fullTestRank(stricter) <= fullTestRank(looser) {
+			t.Fatalf("%s must outrank %s", stricter, looser)
+		}
 	}
 }
 

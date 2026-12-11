@@ -495,6 +495,73 @@ func (h *Handler) PauseIssueRelay(w http.ResponseWriter, r *http.Request) {
 	h.respondRelay(r.Context(), w, http.StatusOK, paused)
 }
 
+// UpdateIssueRelayCommandsRequest changes the relay's test commands. A nil
+// field keeps the stored command; an empty or blank one clears it.
+type UpdateIssueRelayCommandsRequest struct {
+	FocusedTestCmd *string `json:"focused_test_cmd"`
+	FullTestCmd    *string `json:"full_test_cmd"`
+}
+
+// UpdateIssueRelayCommands replaces the relay's test commands without touching
+// its round or stage, so a broken command can be fixed while the run is paused,
+// blocked, failed or working instead of restarting it from round 1. An approved
+// run is final.
+func (h *Handler) UpdateIssueRelayCommands(w http.ResponseWriter, r *http.Request) {
+	issue, ok := h.loadIssueForUser(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	var req UpdateIssueRelayCommandsRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.FocusedTestCmd == nil && req.FullTestCmd == nil {
+		writeError(w, http.StatusBadRequest, "focused_test_cmd or full_test_cmd is required")
+		return
+	}
+	run, found, err := h.loadIssueRelayRun(r.Context(), issue.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "relay not started")
+		return
+	}
+	if run.Stage == issuerelay.StageApproved {
+		writeError(w, http.StatusConflict, "the relay is approved; its commands can no longer change")
+		return
+	}
+	updated, err := h.Queries.UpdateIssueRelayCommands(r.Context(), db.UpdateIssueRelayCommandsParams{
+		ID:             run.ID,
+		SetFocused:     req.FocusedTestCmd != nil,
+		FocusedTestCmd: relayCommandOrNull(req.FocusedTestCmd),
+		SetFull:        req.FullTestCmd != nil,
+		FullTestCmd:    relayCommandOrNull(req.FullTestCmd),
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusConflict, "the relay was approved before its commands changed; reload and retry")
+		return
+	}
+	if err != nil {
+		slog.Warn("update issue relay commands failed", "relay_run_id", uuidToString(run.ID), "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to update relay commands")
+		return
+	}
+	h.publishRelayUpdated(r.Context(), issue, updated)
+	h.respondRelay(r.Context(), w, http.StatusOK, updated)
+}
+
+// relayCommandOrNull maps a command the caller sent onto its column value:
+// blank clears to NULL.
+func relayCommandOrNull(cmd *string) pgtype.Text {
+	if cmd == nil {
+		return pgtype.Text{}
+	}
+	return textOrNull(*cmd)
+}
+
 // ResumeIssueRelay restores a paused run, or reopens a blocked or failed one,
 // and dispatches its work stage again when no live task covers it.
 func (h *Handler) ResumeIssueRelay(w http.ResponseWriter, r *http.Request) {
@@ -662,7 +729,13 @@ type ResolveIssueRelayDecisionRequest struct {
 	ChosenOption   string `json:"chosen_option"`
 	ResolutionNote string `json:"resolution_note"`
 	Override       bool   `json:"override"`
+	// AcceptApproved settles a pending B2 by approving the run where it stands,
+	// without a further coding round.
+	AcceptApproved bool `json:"accept_approved"`
 }
+
+// acceptAsIsOption is what a B2 accepted without a named option records.
+const acceptAsIsOption = "approve_as_is"
 
 // ResolveIssueRelayDecision records a human decision and dispatches the coder
 // with it.
@@ -686,6 +759,9 @@ func (h *Handler) ResolveIssueRelayDecision(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	req.ChosenOption = strings.TrimSpace(req.ChosenOption)
+	if req.AcceptApproved && req.ChosenOption == "" {
+		req.ChosenOption = acceptAsIsOption
+	}
 	if req.ChosenOption == "" {
 		writeError(w, http.StatusBadRequest, "chosen_option is required")
 		return
@@ -710,6 +786,20 @@ func (h *Handler) ResolveIssueRelayDecision(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	if req.AcceptApproved {
+		switch {
+		case req.Override:
+			writeError(w, http.StatusBadRequest, "accept_approved cannot be combined with override")
+			return
+		case decision.Category != issuerelay.DecisionB2:
+			writeError(w, http.StatusConflict, "only a B2 decision can be accepted as-is")
+			return
+		case decision.Status != issuerelay.StatusPending:
+			writeError(w, http.StatusConflict, "this decision is already resolved")
+			return
+		}
+	}
+
 	// A pending decision is resolved; a decided B1 is overridden by a person who
 	// disagrees with the lead's call. A settled B2 is final — overriding the
 	// red line a person already answered would let one member reverse another
@@ -729,6 +819,11 @@ func (h *Handler) ResolveIssueRelayDecision(w http.ResponseWriter, r *http.Reque
 
 	userID, _ := requireUserID(w, r)
 	actorUserID := parseUUID(userID)
+
+	if req.AcceptApproved {
+		h.acceptIssueRelayDecisionAsIs(w, r, issue, run, decision, req, actorUserID)
+		return
+	}
 
 	tx, err := h.TxStarter.Begin(r.Context())
 	if err != nil {
@@ -817,6 +912,86 @@ func (h *Handler) ResolveIssueRelayDecision(w http.ResponseWriter, r *http.Reque
 	}
 	h.publishRelayUpdated(r.Context(), issue, advanced)
 	h.respondRelay(r.Context(), w, http.StatusOK, advanced)
+}
+
+// acceptIssueRelayDecisionAsIs settles a pending B2 by approving the run where
+// it stands. A person who accepts the work as-is must not pay for a coding
+// round that has nothing to act on: the decision and the approval commit
+// together, and nothing is dispatched.
+func (h *Handler) acceptIssueRelayDecisionAsIs(w http.ResponseWriter, r *http.Request, issue db.Issue, run db.IssueRelayRun, decision db.IssueRelayDecision, req ResolveIssueRelayDecisionRequest, actorUserID pgtype.UUID) {
+	tx, err := h.TxStarter.Begin(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to resolve decision")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	qtx := h.Queries.WithTx(tx)
+
+	if _, err := qtx.ResolveIssueRelayDecision(r.Context(), db.ResolveIssueRelayDecisionParams{
+		ID:                  decision.ID,
+		Status:              issuerelay.StatusResolved,
+		DecisionSource:      textOrNull(issuerelay.SourceHuman),
+		ChosenOption:        textOrNull(req.ChosenOption),
+		ResolutionNote:      textOrNull(req.ResolutionNote),
+		ResolvedByActorType: textOrNull("member"),
+		ResolvedByActorID:   actorUserID,
+		FromStatuses:        []string{issuerelay.StatusPending},
+	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, http.StatusConflict, "this decision changed while resolving; reload and retry")
+			return
+		}
+		slog.Warn("accept issue relay decision failed", "decision_id", uuidToString(decision.ID), "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to resolve decision")
+		return
+	}
+	if err := qtx.ResolvePendingIssueRelayDecisionsByRun(r.Context(), db.ResolvePendingIssueRelayDecisionsByRunParams{
+		RelayRunID:          run.ID,
+		ResolutionNote:      "Settled with another decision on this run",
+		ResolvedByActorType: textOrNull("member"),
+		ResolvedByActorID:   actorUserID,
+	}); err != nil {
+		slog.Warn("settle sibling relay decisions failed", "relay_run_id", uuidToString(run.ID), "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to resolve decision")
+		return
+	}
+
+	summary := "Accepted as-is by human"
+	if req.ResolutionNote != "" {
+		summary += " " + req.ResolutionNote
+	}
+	approved, err := qtx.AdvanceIssueRelayRunWithRevision(r.Context(), db.AdvanceIssueRelayRunWithRevisionParams{
+		ID:                 run.ID,
+		Revision:           run.Revision,
+		Stage:              issuerelay.StageApproved,
+		Round:              run.Round,
+		PendingHandoffNote: textOrNull(""),
+		LastSummary:        textOrNull(clipText(summary, 600)),
+		BlockedReason:      textOrNull(""),
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusConflict, "the relay changed while resolving; reload and retry")
+		return
+	}
+	if err != nil {
+		slog.Warn("approve issue relay after decision failed", "relay_run_id", uuidToString(run.ID), "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to resolve decision")
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to resolve decision")
+		return
+	}
+
+	// A run approved in a stage that still had a live task must not leave that
+	// task running against a finished relay.
+	if run.ActiveTaskID.Valid && h.relayTaskLive(r.Context(), run.ActiveTaskID) {
+		if _, err := h.TaskService.CancelTask(r.Context(), run.ActiveTaskID); err != nil {
+			slog.Warn("cancel superseded relay task failed", "task_id", uuidToString(run.ActiveTaskID), "error", err)
+		}
+	}
+	h.publishRelayUpdated(r.Context(), issue, approved)
+	h.respondRelay(r.Context(), w, http.StatusOK, approved)
 }
 
 // ResolveIssueRelayPauseConflict is not a route; it documents nothing.
@@ -945,6 +1120,12 @@ func relayAgentForRole(run db.IssueRelayRun, role string) pgtype.UUID {
 // from the task that produced it. Full testing and B1 must never silently
 // resume as an ordinary coding round.
 func (h *Handler) relayStageResumeNote(ctx context.Context, run db.IssueRelayRun, role string) string {
+	// The stored command is what a full test dispatched again must run: a note
+	// built before the command was fixed would send the agent back to the
+	// broken one.
+	if run.Stage == issuerelay.StageFullTesting && strings.TrimSpace(run.FullTestCmd.String) != "" {
+		return issuerelay.FullTestNote(int(run.Round), int(run.MaxTotalRounds), run.FullTestCmd.String)
+	}
 	if note := textToPtrValue(run.PendingHandoffNote); note != "" {
 		return note
 	}

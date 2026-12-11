@@ -73,7 +73,7 @@ func leadSource(comments []string, rawOutput string) string {
 }
 
 // fullTestSource picks the most restrictive report, so a PASS in one place
-// cannot hide a FAIL in another.
+// cannot hide a FAIL or an ENV_BLOCKED in another.
 func fullTestSource(comments []string, rawOutput string) string {
 	status, source := FullTestUnknown, ""
 	for _, text := range replyFirst(comments, rawOutput) {

@@ -356,6 +356,7 @@ func ParseLeadOutput(raw string) LeadResult {
 const (
 	FullTestPass            = "PASS"
 	FullTestFail            = "FAIL"
+	FullTestEnvBlocked      = "ENV_BLOCKED"
 	FullTestFixedForReview  = "FIXED_FOR_REVIEW"
 	FullTestUnknown         = "UNKNOWN"
 	fullTestSummaryMaxRunes = 2000
@@ -367,11 +368,13 @@ type FullTestResult struct {
 	Summary string
 }
 
-var fullTestPattern = regexp.MustCompile(`(?i)^FULL_TEST\s*[:：]\s*[*_` + "`" + `]*\s*(PASS|FAIL|FIXED_FOR_REVIEW)\b\s*[*_` + "`" + `]*\s*[-:–—]?\s*(.*)$`)
+var fullTestPattern = regexp.MustCompile(`(?i)^FULL_TEST\s*[:：]\s*[*_` + "`" + `]*\s*(PASS|FAIL|ENV_BLOCKED|FIXED_FOR_REVIEW)\b\s*[*_` + "`" + `]*\s*[-:–—]?\s*(.*)$`)
 
 func fullTestRank(s string) int {
 	switch s {
 	case FullTestFail:
+		return 4
+	case FullTestEnvBlocked:
 		return 3
 	case FullTestFixedForReview:
 		return 2
@@ -382,7 +385,8 @@ func fullTestRank(s string) int {
 }
 
 // ParseFullTestOutput reads the full-test report. Several statements resolve
-// to the most restrictive one (FAIL over FIXED_FOR_REVIEW over PASS); no
+// to the most restrictive one (FAIL over ENV_BLOCKED over FIXED_FOR_REVIEW
+// over PASS); no
 // statement yields FullTestUnknown, which callers must not treat as a pass.
 func ParseFullTestOutput(raw string) FullTestResult {
 	result := FullTestResult{Status: FullTestUnknown}

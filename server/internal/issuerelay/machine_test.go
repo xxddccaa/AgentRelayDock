@@ -178,6 +178,41 @@ func TestNextFullTest(t *testing.T) {
 	}
 }
 
+// An environment block is a question for a person, not a coding round: the
+// coder cannot install the missing toolchain by editing the issue's code.
+func TestNextFullTestEnvBlockedSurfacesB2(t *testing.T) {
+	for _, round := range []int{1, 10} {
+		in := base(StageFullTesting, round)
+		in.FullTestCmd = "make check"
+		in.Output = "FULL_TEST: ENV_BLOCKED\nprotoc is not installed; baseline build fails without it"
+		p := Next(in)
+		if p.Stage != StageB2Blocked || p.Round != round || p.Dispatch != RoleNone || !p.Notify {
+			t.Fatalf("round %d: %+v", round, p)
+		}
+		if p.BlockedReason != "Full test blocked by environment" {
+			t.Fatalf("round %d: blocked reason = %q", round, p.BlockedReason)
+		}
+		if p.NewDecision == nil || p.NewDecision.Category != DecisionB2 || p.NewDecision.Title != "Full test blocked by environment" {
+			t.Fatalf("round %d: decision = %+v", round, p.NewDecision)
+		}
+		if !strings.Contains(p.NewDecision.Context, "protoc is not installed") {
+			t.Fatalf("round %d: decision context = %q", round, p.NewDecision.Context)
+		}
+		if p.Summary != "protoc is not installed; baseline build fails without it" {
+			t.Fatalf("round %d: summary = %q", round, p.Summary)
+		}
+	}
+}
+
+func TestNextFullTestEnvBlockedClipsSummary(t *testing.T) {
+	in := base(StageFullTesting, 3)
+	in.Output = "FULL_TEST: ENV_BLOCKED\n" + strings.Repeat("é", summaryMaxRunes*2)
+	p := Next(in)
+	if n := len([]rune(p.Summary)); n != summaryMaxRunes+1 {
+		t.Fatalf("summary has %d runes, want %d plus the ellipsis", n, summaryMaxRunes)
+	}
+}
+
 func TestNextFailureBlocks(t *testing.T) {
 	for _, stage := range []string{StageCoding, StageReviewing, StageB1Pending, StageFullTesting} {
 		in := base(stage, 2)

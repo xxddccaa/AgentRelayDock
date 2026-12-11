@@ -85,8 +85,8 @@ func FullTestNote(round, maxTotalRounds int, fullTestCmd string) string {
 The reviewer approved. Run the full acceptance command: %s
 
 Reply in exactly this format:
-FULL_TEST: PASS | FAIL | FIXED_FOR_REVIEW
-Then a short summary. Use FIXED_FOR_REVIEW only if you changed code to fix a failure and the change needs another review; use FAIL if the failure still needs a coding round.
+FULL_TEST: PASS | FAIL | ENV_BLOCKED | FIXED_FOR_REVIEW
+Then a short summary. Use FIXED_FOR_REVIEW only if you changed code to fix a failure and the change needs another review; use FAIL if the failure still needs a coding round. Use ENV_BLOCKED when missing OS dependencies, toolchains, or unrelated baseline build failures prevent the full suite from running (not code regressions).
 `+commentReminder, round, maxTotalRounds, fullTestCmd)
 }
 

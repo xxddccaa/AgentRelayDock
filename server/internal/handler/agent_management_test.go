@@ -67,14 +67,14 @@ func TestManagementRunPermissionsAndToolCalls(t *testing.T) {
 	testutil.Call(t, router.ServeHTTP, wrongWorkspace).Want(http.StatusForbidden)
 	var listed managementTestResponse
 	testutil.Call(t, router.ServeHTTP, request(managerToken, "tools/list", nil)).Want(http.StatusOK).JSON(&listed)
-	if len(listed.Result.Tools) != 26 {
-		t.Fatalf("got %d management tools, want 26", len(listed.Result.Tools))
+	if len(listed.Result.Tools) != 27 {
+		t.Fatalf("got %d management tools, want 27", len(listed.Result.Tools))
 	}
 	listedNames := make(map[string]bool, len(listed.Result.Tools))
 	for _, tool := range listed.Result.Tools {
 		listedNames[tool.Name] = true
 	}
-	for _, name := range []string{"project_resources", "issue_get", "comment_list", "task_list", "task_messages"} {
+	for _, name := range []string{"project_resources", "issue_get", "comment_list", "task_list", "task_messages", "relay_update_commands"} {
 		if !listedNames[name] {
 			t.Fatalf("management tool %s is not listed", name)
 		}
@@ -511,6 +511,92 @@ func TestManagementContextTools(t *testing.T) {
 	}
 	refused("agent_update", map[string]string{"agent_id": target, "thinking_level": "warp-speed"})
 	refused("agent_update", map[string]string{"agent_id": manager, "model": "claude-opus-5-5"})
+}
+
+// A fixed test command must reach the relay where it stands: the run keeps its
+// round and stage, and the management agent cannot touch a relay it may not
+// see or one that is already approved.
+func TestManagementRelayUpdateCommands(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	manager := createHandlerTestAgent(t, "Relay commands management agent", nil)
+	tokenIssue := dbfx.Issue(t, "Relay commands token issue")
+	foreignWorkspace := dbfx.Workspace(t, "Relay commands foreign workspace", "relay-commands-foreign")
+	foreignIssue := dbfx.Issue(t, "Relay commands foreign issue", testutil.Cols{"workspace_id": foreignWorkspace})
+	privateProject := dbfx.Project(t, "Relay commands private project", testutil.Cols{"visibility": "private"})
+	privateIssue := dbfx.Issue(t, "Relay commands private issue", testutil.Cols{"project_id": privateProject})
+	managerToken := managementTaskToken(t, manager, tokenIssue, testUserID)
+	grant := testutil.WithURLParams(newRequest(http.MethodPut, "/api/agents/"+manager+"/management", map[string]bool{"enabled": true}), "id", manager)
+	testutil.Call(t, testHandler.SetAgentManagement, grant).Want(http.StatusOK)
+
+	router := chi.NewRouter()
+	router.Use(middleware.Auth(testHandler.Queries, nil, nil))
+	router.Use(middleware.RequireWorkspaceRole(testHandler.Queries, "owner", "admin"))
+	router.Post("/api/management/mcp", testHandler.AgentManagementMCP)
+	call := func(tool string, args any) managementTestResponse {
+		t.Helper()
+		request := newRequest(http.MethodPost, "/api/management/mcp", map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": tool, "arguments": args},
+		})
+		request.Header.Set("Authorization", "Bearer "+managerToken)
+		var result managementTestResponse
+		testutil.Call(t, router.ServeHTTP, request).Want(http.StatusOK).JSON(&result)
+		return result
+	}
+	update := func(args any) relayCallResponse {
+		t.Helper()
+		result := call("relay_update_commands", args)
+		if result.Error != nil || result.Result.IsError || len(result.Result.Content) != 1 {
+			t.Fatalf("relay_update_commands failed: %+v", result)
+		}
+		var out relayCallResponse
+		if err := json.Unmarshal([]byte(result.Result.Content[0].Text), &out); err != nil {
+			t.Fatalf("decode relay_update_commands: %v", err)
+		}
+		return out
+	}
+
+	started := f.start(t, false, "just test")
+	updated := update(map[string]string{"issue_id": f.issueID, "full_test_cmd": "cargo test -p relay"})
+	if updated.Run.Stage != "coding" || updated.Run.Round != 1 || updated.Run.Revision != started.Run.Revision+1 {
+		t.Fatalf("updated run = stage %q round %d revision %d", updated.Run.Stage, updated.Run.Round, updated.Run.Revision)
+	}
+	if updated.Run.ActiveTaskID == nil || *updated.Run.ActiveTaskID != *started.Run.ActiveTaskID {
+		t.Fatalf("updating the commands changed the active task: %v", updated.Run.ActiveTaskID)
+	}
+	if updated.Run.FullTestCmd == nil || *updated.Run.FullTestCmd != "cargo test -p relay" {
+		t.Fatalf("full_test_cmd = %v, want the new command", updated.Run.FullTestCmd)
+	}
+	if updated.Run.FocusedTestCmd == nil || *updated.Run.FocusedTestCmd != "go test ./internal/issuerelay/..." {
+		t.Fatalf("an omitted focused_test_cmd was not preserved: %v", updated.Run.FocusedTestCmd)
+	}
+	if stored := f.run(t); stored.FullTestCmd.String != "cargo test -p relay" || stored.Stage != "coding" || stored.Round != 1 {
+		t.Fatalf("stored run = %+v", stored)
+	}
+
+	cleared := update(map[string]string{"issue_id": f.issueID, "focused_test_cmd": "   "})
+	if cleared.Run.FocusedTestCmd != nil {
+		t.Fatalf("a blank focused_test_cmd was not cleared: %v", cleared.Run.FocusedTestCmd)
+	}
+	if cleared.Run.FullTestCmd == nil || *cleared.Run.FullTestCmd != "cargo test -p relay" {
+		t.Fatalf("clearing one command changed the other: %v", cleared.Run.FullTestCmd)
+	}
+
+	if result := call("relay_update_commands", map[string]string{"issue_id": f.issueID}); !result.Result.IsError {
+		t.Fatal("relay_update_commands without a command must be refused")
+	}
+	for _, hidden := range []string{foreignIssue, privateIssue} {
+		if result := call("relay_update_commands", map[string]string{"issue_id": hidden, "full_test_cmd": "make check"}); !result.Result.IsError {
+			t.Fatalf("relay_update_commands accepted issue %s", hidden)
+		}
+	}
+
+	dbfx.Exec(t, `UPDATE issue_relay_run SET stage = 'approved' WHERE issue_id = $1`, f.issueID)
+	if result := call("relay_update_commands", map[string]string{"issue_id": f.issueID, "full_test_cmd": "make check"}); !result.Result.IsError {
+		t.Fatal("relay_update_commands must refuse an approved relay")
+	}
 }
 
 func TestManagementRuntimeModelPricing(t *testing.T) {

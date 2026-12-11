@@ -2456,13 +2456,15 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Put("/pr-auto-complete", h.SetIssuePRAutoComplete)
 					// 8+2 relay control. These issue routes are human-only,
 					// including the B2 decision resolve below. Management
-					// agents reach relay_list/get/start/pause/resume through
-					// the management MCP endpoint, which dispatches to the same
-					// handlers with machine-credential guards.
+					// agents reach relay_list/get/start/pause/resume and
+					// relay_update_commands through the management MCP
+					// endpoint, which dispatches to the same handlers with
+					// machine-credential guards.
 					r.Get("/relay", h.GetIssueRelay)
 					r.With(handler.RequireHumanActor).Post("/relay", h.StartIssueRelay)
 					r.With(handler.RequireHumanActor).Post("/relay/pause", h.PauseIssueRelay)
 					r.With(handler.RequireHumanActor).Post("/relay/resume", h.ResumeIssueRelay)
+					r.With(handler.RequireHumanActor).Patch("/relay/commands", h.UpdateIssueRelayCommands)
 					r.With(handler.RequireHumanActor).Post("/relay/decisions/{decisionId}/resolve", h.ResolveIssueRelayDecision)
 				})
 			})
