@@ -1237,9 +1237,10 @@ func patchRelayCommands(issueID string, body any) *httptest.ResponseRecorder {
 	return w
 }
 
-// A full suite the environment cannot run is a question for a person, not a
-// coding round the coder cannot act on. A person who accepts the work as-is
-// approves the run where it stands and nothing is dispatched.
+// A full suite the environment cannot run is a question for a person when the
+// relay has no lead, not a coding round the coder cannot act on. A person who
+// accepts the work as-is approves the run where it stands and nothing is
+// dispatched.
 func TestIssueRelayEnvBlockedFullTestAcceptsAsIs(t *testing.T) {
 	if testHandler == nil || testPool == nil {
 		t.Skip("database not available")
@@ -1516,5 +1517,159 @@ func TestIssueRelayResumeAfterCommandFixRunsTheNewFullTestCommand(t *testing.T) 
 	note = f.latestTaskFor(t, f.coderID).HandoffNote.String
 	if !strings.Contains(note, "make check") || strings.Contains(note, "cargo test -p relay") {
 		t.Fatalf("resumed full-test handoff = %q", note)
+	}
+}
+
+// reachEnvBlockedLead drives a lead-backed relay from start to the B1 the lead
+// answers: the review approved, and the full suite could not run on the host.
+func reachEnvBlockedLead(t *testing.T, f relayFixture) {
+	t.Helper()
+	f.start(t, true, "make check")
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID), "VERDICT: APPROVE")
+	if run := f.run(t); run.Stage != issuerelay.StageFullTesting {
+		t.Fatalf("stage = %s, want full_testing", run.Stage)
+	}
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.coderID).ID), "FULL_TEST: ENV_BLOCKED\nprotoc is not installed")
+}
+
+// A full suite the host cannot run is the lead's call when the relay has one:
+// the review already approved, so what is left is the test command. The lead
+// replaces it, the run tests again with the new command, and nothing reaches a
+// person.
+func TestIssueRelayEnvBlockedFullTestLeadUpdatesTheCommand(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	reachEnvBlockedLead(t, f)
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageB1Pending || run.Round != 1 || run.FullTestCmd.String != "make check" {
+		t.Fatalf("run after ENV_BLOCKED = %+v", run)
+	}
+	decisions := f.decisions(t, uuidToString(run.ID))
+	if len(decisions) != 1 || decisions[0].Category != issuerelay.DecisionB1 || decisions[0].Status != issuerelay.StatusPending {
+		t.Fatalf("decisions = %+v", decisions)
+	}
+	if decisions[0].Title != "Full test blocked by environment" || !strings.Contains(decisions[0].ContextSummary, "protoc is not installed") {
+		t.Fatalf("B1 decision = %+v", decisions[0])
+	}
+	leadTask := f.latestTaskFor(t, f.leadID)
+	if uuidToString(leadTask.ID) != uuidToString(run.ActiveTaskID) {
+		t.Fatalf("active task %s is not the lead's task %s", uuidToString(run.ActiveTaskID), uuidToString(leadTask.ID))
+	}
+	note := leadTask.HandoffNote.String
+	if !strings.Contains(note, "Current full_test_cmd: make check") || !strings.Contains(note, "UPDATE_FULL_TEST") {
+		t.Fatalf("lead handoff = %q", note)
+	}
+	if f.relayInboxCount(t) != 0 {
+		t.Fatalf("a lead-settled block must not notify a person: inbox = %d", f.relayInboxCount(t))
+	}
+
+	completeRelayTask(t, uuidToString(leadTask.ID),
+		"LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: go test ./internal/issuerelay\nRATIONALE: narrow to affected pkg")
+
+	run = f.run(t)
+	if run.Stage != issuerelay.StageFullTesting || run.Round != 1 || run.FullTestCmd.String != "go test ./internal/issuerelay" {
+		t.Fatalf("run after the lead = %+v", run)
+	}
+	settled := f.decisions(t, uuidToString(run.ID))[0]
+	if settled.Status != issuerelay.StatusResolved || settled.DecisionSource.String != issuerelay.SourceLeadAgent ||
+		settled.ChosenOption.String != "UPDATE_FULL_TEST" || settled.ResolutionNote.String != "narrow to affected pkg" ||
+		settled.ResolvedByActorType.String != "agent" || uuidToString(settled.ResolvedByActorID) != f.leadID {
+		t.Fatalf("settled B1 = %+v", settled)
+	}
+	retest := f.latestTaskFor(t, f.coderID)
+	if uuidToString(retest.ID) != uuidToString(run.ActiveTaskID) {
+		t.Fatalf("active task %s is not the coder's re-test %s", uuidToString(run.ActiveTaskID), uuidToString(retest.ID))
+	}
+	note = retest.HandoffNote.String
+	if !strings.Contains(note, "go test ./internal/issuerelay") || strings.Contains(note, "make check") {
+		t.Fatalf("re-test handoff = %q", note)
+	}
+	if f.relayInboxCount(t) != 0 || f.liveTasks(t) != 1 {
+		t.Fatalf("inbox = %d live tasks = %d", f.relayInboxCount(t), f.liveTasks(t))
+	}
+
+	completeRelayTask(t, uuidToString(retest.ID), "FULL_TEST: PASS\nall green")
+	if run := f.run(t); run.Stage != issuerelay.StageApproved || run.Round != 1 || f.liveTasks(t) != 0 {
+		t.Fatalf("run after PASS = stage %s round %d live tasks %d", run.Stage, run.Round, f.liveTasks(t))
+	}
+}
+
+// The same block settles without another test run when the lead accepts the
+// reviewed work as it stands.
+func TestIssueRelayEnvBlockedFullTestLeadApprovesAsIs(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	reachEnvBlockedLead(t, f)
+	coderTasks := f.taskCountFor(t, f.coderID)
+
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.leadID).ID),
+		"LEAD_DECISION: APPROVE_AS_IS\nRATIONALE: review approved; the host lacks protoc")
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageApproved || run.Round != 1 || run.ActiveTaskID.Valid ||
+		run.PendingHandoffNote.Valid || run.BlockedReason.Valid {
+		t.Fatalf("approved run = %+v", run)
+	}
+	if run.FullTestCmd.String != "make check" || run.LastSummary.String != "review approved; the host lacks protoc" {
+		t.Fatalf("approved run commands/summary = %q / %q", run.FullTestCmd.String, run.LastSummary.String)
+	}
+	settled := f.decisions(t, uuidToString(run.ID))[0]
+	if settled.Category != issuerelay.DecisionB1 || settled.Status != issuerelay.StatusResolved ||
+		settled.DecisionSource.String != issuerelay.SourceLeadAgent || settled.ChosenOption.String != "APPROVE_AS_IS" ||
+		settled.ResolutionNote.String != "review approved; the host lacks protoc" || settled.ResolvedByActorType.String != "agent" {
+		t.Fatalf("settled B1 = %+v", settled)
+	}
+	if n := f.taskCountFor(t, f.coderID); n != coderTasks {
+		t.Fatalf("approving as-is dispatched %d coding tasks", n-coderTasks)
+	}
+	if f.liveTasks(t) != 0 || f.relayInboxCount(t) != 0 {
+		t.Fatalf("live tasks = %d inbox = %d", f.liveTasks(t), f.relayInboxCount(t))
+	}
+}
+
+// A lead that replaces the command without naming one must not send the run
+// back to the command that does not work; the block lands on a person with the
+// stored command untouched.
+func TestIssueRelayEnvBlockedFullTestLeadWithoutACommandBlocks(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	reachEnvBlockedLead(t, f)
+	coderTasks := f.taskCountFor(t, f.coderID)
+
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.leadID).ID),
+		"LEAD_DECISION: UPDATE_FULL_TEST\nRATIONALE: narrow to affected pkg")
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageB2Blocked || run.ActiveTaskID.Valid || run.FullTestCmd.String != "make check" {
+		t.Fatalf("run after a commandless lead answer = %+v", run)
+	}
+	if n := f.taskCountFor(t, f.coderID); n != coderTasks {
+		t.Fatalf("a commandless lead answer dispatched %d coding tasks", n-coderTasks)
+	}
+	decisions := f.decisions(t, uuidToString(run.ID))
+	if len(decisions) != 2 {
+		t.Fatalf("decisions = %+v, want the escalated B1 and a pending B2", decisions)
+	}
+	byCategory := map[string]db.IssueRelayDecision{}
+	for _, d := range decisions {
+		byCategory[d.Category] = d
+	}
+	if b1 := byCategory[issuerelay.DecisionB1]; b1.Status != issuerelay.StatusResolved || b1.ChosenOption.String != "ESCALATE_B2" ||
+		b1.DecisionSource.String != issuerelay.SourceLeadAgent {
+		t.Fatalf("escalated B1 = %+v", b1)
+	}
+	if b2 := byCategory[issuerelay.DecisionB2]; b2.Status != issuerelay.StatusPending || b2.Title != "Full test blocked by environment" {
+		t.Fatalf("pending B2 = %+v", b2)
+	}
+	if f.relayInboxCount(t) != 1 || f.liveTasks(t) != 0 {
+		t.Fatalf("inbox = %d live tasks = %d", f.relayInboxCount(t), f.liveTasks(t))
 	}
 }

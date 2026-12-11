@@ -21,10 +21,11 @@ UPDATE issue_relay_run SET
     pending_handoff_note = $5::text,
     last_summary = COALESCE($6::text, last_summary),
     blocked_reason = $7::text,
+    full_test_cmd = COALESCE($8::text, full_test_cmd),
     paused_from_stage = NULL,
     revision = revision + 1,
     updated_at = now()
-WHERE id = $8 AND revision = $9
+WHERE id = $9 AND revision = $10
 RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at
 `
 
@@ -36,6 +37,7 @@ type AdvanceIssueRelayRunWithRevisionParams struct {
 	PendingHandoffNote  pgtype.Text `json:"pending_handoff_note"`
 	LastSummary         pgtype.Text `json:"last_summary"`
 	BlockedReason       pgtype.Text `json:"blocked_reason"`
+	FullTestCmd         pgtype.Text `json:"full_test_cmd"`
 	ID                  pgtype.UUID `json:"id"`
 	Revision            int32       `json:"revision"`
 }
@@ -53,6 +55,7 @@ func (q *Queries) AdvanceIssueRelayRunWithRevision(ctx context.Context, arg Adva
 		arg.PendingHandoffNote,
 		arg.LastSummary,
 		arg.BlockedReason,
+		arg.FullTestCmd,
 		arg.ID,
 		arg.Revision,
 	)

@@ -65,6 +65,7 @@ func TestMergeStageOutputLead(t *testing.T) {
 		comments      []string
 		raw           string
 		decision      string
+		cmd           string
 		rationale     string
 		wantRationale []string
 	}{
@@ -76,6 +77,17 @@ func TestMergeStageOutputLead(t *testing.T) {
 		{name: "reply and comment conflict", comments: []string{"LEAD_DECISION: B\nRATIONALE: from the comment"}, raw: "LEAD_DECISION: A\nRATIONALE: from the reply", decision: LeadEscalateB2, wantRationale: []string{"A", "B"}},
 		{name: "comments conflict", comments: []string{"LEAD_DECISION: A", "LEAD_DECISION: B"}, raw: "posted", decision: LeadEscalateB2, wantRationale: []string{"A", "B"}},
 		{name: "escalation in one source only", comments: []string{"LEAD_DECISION: ESCALATE_B2\nRATIONALE: touches schema"}, raw: "LEAD_DECISION: A", decision: LeadEscalateB2, wantRationale: []string{"ESCALATE_B2", "A"}},
+		{name: "reply names the command", raw: "LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: go test ./a\nRATIONALE: from the reply",
+			decision: LeadUpdateFullTest, cmd: "go test ./a", rationale: "from the reply"},
+		{name: "comment names the command", comments: []string{"LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: go test ./a\nRATIONALE: from the comment"},
+			raw: "Posted the decision comment", decision: LeadUpdateFullTest, cmd: "go test ./a", rationale: "from the comment"},
+		{name: "same command in both sources agrees", comments: []string{"LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: go test ./a\nRATIONALE: from the comment"},
+			raw:      "LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: go test ./a\nRATIONALE: from the reply",
+			decision: LeadUpdateFullTest, cmd: "go test ./a", rationale: "from the reply"},
+		{name: "conflicting commands escalate", comments: []string{"LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: go test ./b"},
+			raw: "LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: go test ./a", decision: LeadEscalateB2, wantRationale: []string{"go test ./a", "go test ./b"}},
+		{name: "command in one source only escalates", comments: []string{"LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: go test ./b"},
+			raw: "LEAD_DECISION: UPDATE_FULL_TEST", decision: LeadEscalateB2, wantRationale: []string{"go test ./b"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -83,6 +95,9 @@ func TestMergeStageOutputLead(t *testing.T) {
 			got := ParseLeadOutput(merged)
 			if got.Decision != tc.decision {
 				t.Fatalf("decision = %q, want %q (text %q)", got.Decision, tc.decision, merged)
+			}
+			if tc.decision == LeadUpdateFullTest && got.FullTestCmd != tc.cmd {
+				t.Fatalf("full test command = %q, want %q (text %q)", got.FullTestCmd, tc.cmd, merged)
 			}
 			if tc.rationale != "" && got.Rationale != tc.rationale {
 				t.Fatalf("rationale = %q, want %q", got.Rationale, tc.rationale)

@@ -274,25 +274,49 @@ func TestParseLeadOutput(t *testing.T) {
 		name      string
 		raw       string
 		decision  string
+		cmd       string
 		rationale string
 	}{
-		{"A", "LEAD_DECISION: A\nRATIONALE: spec says so", "A", "spec says so"},
-		{"B lowercase", "lead_decision: b\nrationale: cheaper", "B", "cheaper"},
-		{"escalate", "LEAD_DECISION: ESCALATE_B2\nRATIONALE: touches schema", LeadEscalateB2, "touches schema"},
-		{"escalate loose", "LEAD_DECISION: escalate b2", LeadEscalateB2, ""},
-		{"markdown", "**LEAD_DECISION: A**\n**RATIONALE:** because", "A", "because"},
-		{"multiline rationale", "LEAD_DECISION: B\nRATIONALE: first\nsecond line", "B", "first\nsecond line"},
-		{"conflict escalates", "LEAD_DECISION: A\nLEAD_DECISION: B", LeadEscalateB2, ""},
-		{"repeat same", "LEAD_DECISION: A\nLEAD_DECISION: A", "A", ""},
-		{"none", "I would pick A.", "", ""},
-		{"not a letter", "LEAD_DECISION: ALPHA", "", ""},
-		{"empty", "", "", ""},
+		{"A", "LEAD_DECISION: A\nRATIONALE: spec says so", "A", "", "spec says so"},
+		{"B lowercase", "lead_decision: b\nrationale: cheaper", "B", "", "cheaper"},
+		{"escalate", "LEAD_DECISION: ESCALATE_B2\nRATIONALE: touches schema", LeadEscalateB2, "", "touches schema"},
+		{"escalate loose", "LEAD_DECISION: escalate b2", LeadEscalateB2, "", ""},
+		{"markdown", "**LEAD_DECISION: A**\n**RATIONALE:** because", "A", "", "because"},
+		{"multiline rationale", "LEAD_DECISION: B\nRATIONALE: first\nsecond line", "B", "", "first\nsecond line"},
+		{"conflict escalates", "LEAD_DECISION: A\nLEAD_DECISION: B", LeadEscalateB2, "", ""},
+		{"repeat same", "LEAD_DECISION: A\nLEAD_DECISION: A", "A", "", ""},
+		{"none", "I would pick A.", "", "", ""},
+		{"not a letter", "LEAD_DECISION: ALPHA", "", "", ""},
+		{"empty", "", "", "", ""},
+		{"approve as is", "LEAD_DECISION: APPROVE_AS_IS\nRATIONALE: unrelated host environment", LeadApproveAsIs, "", "unrelated host environment"},
+		{"approve as is loose", "lead_decision: approve as-is", LeadApproveAsIs, "", ""},
+		{"approve alone is not a lead decision", "LEAD_DECISION: APPROVE", "", "", ""},
+		{"update full test", "LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: go test ./internal/issuerelay\nRATIONALE: narrow to affected pkg",
+			LeadUpdateFullTest, "go test ./internal/issuerelay", "narrow to affected pkg"},
+		{"update full test loose", "lead_decision: update full-test\nfull_test_cmd：make check", LeadUpdateFullTest, "make check", ""},
+		{"command after the rationale", "LEAD_DECISION: UPDATE_FULL_TEST\nRATIONALE: narrow\nFULL_TEST_CMD: go test ./a\nto the affected package",
+			LeadUpdateFullTest, "go test ./a", "narrow"},
+		{"backtick wrapped command", "LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: `go test -run \"TestFoo\" ./pkg`",
+			LeadUpdateFullTest, `go test -run "TestFoo" ./pkg`, ""},
+		{"two quoted commands stay as written", "LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: `go test ./a` && `go test ./b`",
+			LeadUpdateFullTest, "`go test ./a` && `go test ./b`", ""},
+		{"update without a command escalates", "LEAD_DECISION: UPDATE_FULL_TEST\nRATIONALE: narrow", LeadEscalateB2, "", "narrow"},
+		{"blank command escalates", "LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD:   \nRATIONALE: narrow", LeadEscalateB2, "", "narrow"},
+		{"conflicting commands escalate", "LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: go test ./a\nFULL_TEST_CMD: go test ./b",
+			LeadEscalateB2, "go test ./a", ""},
+		{"repeated command is one command", "LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: go test ./a\nFULL_TEST_CMD: go test ./a",
+			LeadUpdateFullTest, "go test ./a", ""},
+		{"command without a decision", "FULL_TEST_CMD: go test ./a", "", "go test ./a", ""},
+		{"command beside an A decision", "LEAD_DECISION: A\nFULL_TEST_CMD: go test ./a\nRATIONALE: spec", "A", "go test ./a", "spec"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := ParseLeadOutput(tc.raw)
 			if got.Decision != tc.decision {
 				t.Fatalf("decision = %q, want %q", got.Decision, tc.decision)
+			}
+			if got.FullTestCmd != tc.cmd {
+				t.Fatalf("full test command = %q, want %q", got.FullTestCmd, tc.cmd)
 			}
 			if got.Rationale != tc.rationale {
 				t.Fatalf("rationale = %q, want %q", got.Rationale, tc.rationale)
@@ -301,6 +325,22 @@ func TestParseLeadOutput(t *testing.T) {
 				t.Fatalf("Valid() = %v", got.Valid())
 			}
 		})
+	}
+}
+
+// An UPDATE_FULL_TEST that names no command must never reach the dispatcher:
+// the run would re-run the very command the lead meant to replace.
+func TestParseLeadOutputNeverApprovesAnEmptyCommand(t *testing.T) {
+	for _, raw := range []string{
+		"LEAD_DECISION: UPDATE_FULL_TEST",
+		"LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD:",
+		"LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: ` `",
+		"LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD:\nRATIONALE: the suite needs protoc",
+	} {
+		got := ParseLeadOutput(raw)
+		if got.Decision != LeadEscalateB2 || got.FullTestCmd != "" {
+			t.Fatalf("%q parsed as %+v, want an escalation with no command", raw, got)
+		}
 	}
 }
 

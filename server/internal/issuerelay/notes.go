@@ -58,6 +58,7 @@ VERDICT: APPROVE | REVISE | BLOCKED
   Recommended: B
 [D] a finding you are ignoring, with the reason
 Use VERDICT: APPROVE only when there is no [A], [B1] or [B2] item.
+When a Lead agent handles [B1], reserve [B2] strictly for irreversible destructive actions or public/business redlines.
 ` + commentReminder)
 	return b.String()
 }
@@ -72,9 +73,10 @@ func LeadNote(round, maxTotalRounds int, title, context string) string {
 	}
 	b.WriteString(`
 Reply in exactly this format:
-LEAD_DECISION: A | B | ESCALATE_B2
+LEAD_DECISION: A | B | UPDATE_FULL_TEST | APPROVE_AS_IS | ESCALATE_B2
 RATIONALE: why, citing the spec you relied on
-Use ESCALATE_B2 when the choice touches a schema, API contract, another repository, or is ambiguous.
+With UPDATE_FULL_TEST, add a line FULL_TEST_CMD: <command> naming the replacement full test command.
+As Technical Lead, you have final engineering authority over implementation trade-offs and test commands, including overriding an overly broad initial full_test_cmd. Use UPDATE_FULL_TEST to replace a host-blocked test command and re-run full testing; use APPROVE_AS_IS when the review already approved and the failure is purely unrelated host environment. Reserve ESCALATE_B2 strictly for irreversible external or destructive actions, or unresolved business redlines.
 ` + commentReminder)
 	return b.String()
 }

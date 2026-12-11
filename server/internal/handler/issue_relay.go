@@ -1395,6 +1395,7 @@ func (h *Handler) applyRelayPlan(ctx context.Context, task db.AgentTaskQueue, ru
 		PendingHandoffNote:  textOrNull(plan.Handoff),
 		LastSummary:         textOrNull(plan.Summary),
 		BlockedReason:       textOrNull(plan.BlockedReason),
+		FullTestCmd:         textOrNull(plan.FullTestCmd),
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		slog.Info("relay advance: lost the revision swap", "relay_run_id", uuidToString(run.ID), "task_id", uuidToString(task.ID))

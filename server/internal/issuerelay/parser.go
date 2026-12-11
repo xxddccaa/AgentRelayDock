@@ -295,46 +295,80 @@ func reconcileReview(r ReviewResult) ReviewResult {
 
 // Lead decisions.
 const (
-	LeadOptionA     = "A"
-	LeadOptionB     = "B"
-	LeadEscalateB2  = "ESCALATE_B2"
-	leadDecisionNil = ""
+	LeadOptionA        = "A"
+	LeadOptionB        = "B"
+	LeadUpdateFullTest = "UPDATE_FULL_TEST"
+	LeadApproveAsIs    = "APPROVE_AS_IS"
+	LeadEscalateB2     = "ESCALATE_B2"
+	leadDecisionNil    = ""
 )
 
 // LeadResult is the parsed Lead Agent B1 decision.
 type LeadResult struct {
-	// Decision is A, B or ESCALATE_B2; empty when the output had no usable
-	// decision. Callers must escalate on empty.
-	Decision  string
-	Rationale string
+	// Decision is A, B, UPDATE_FULL_TEST, APPROVE_AS_IS or ESCALATE_B2; empty
+	// when the output had no usable decision. Callers must escalate on empty.
+	Decision string
+	// FullTestCmd is the replacement full test command an UPDATE_FULL_TEST
+	// names. It is only ever set together with that decision.
+	FullTestCmd string
+	Rationale   string
 }
 
 // Valid reports whether the output named a decision.
 func (l LeadResult) Valid() bool { return l.Decision != leadDecisionNil }
 
 var (
-	leadDecisionPattern = regexp.MustCompile(`(?i)^LEAD_DECISION\s*[:：]\s*[*_` + "`" + `]*\s*(ESCALATE[_\s-]?B2|ESCALATE|A|B)\b`)
+	leadDecisionPattern = regexp.MustCompile(`(?i)^LEAD_DECISION\s*[:：]\s*[*_` + "`" + `]*\s*(UPDATE[_\s-]?FULL[_\s-]?TEST|APPROVE[_\s-]?AS[_\s-]?IS|ESCALATE[_\s-]?B2|ESCALATE|A|B)\b`)
+	fullTestCmdPattern  = regexp.MustCompile(`(?i)^FULL_TEST_CMD\s*[:：]\s*(.*)$`)
 	rationalePattern    = regexp.MustCompile(`(?i)^RATIONALE\s*[:：]\s*[*_` + "`" + `]*\s*(.*)$`)
 )
 
+// leadDecisionName maps a matched keyword onto its constant. The pattern
+// already fixes the shape, so the prefixes only fold the separator variants
+// ("update full-test") onto one name.
+func leadDecisionName(match string) string {
+	upper := strings.ToUpper(match)
+	switch {
+	case strings.HasPrefix(upper, "UPDATE"):
+		return LeadUpdateFullTest
+	case strings.HasPrefix(upper, "APPROVE"):
+		return LeadApproveAsIs
+	case strings.HasPrefix(upper, "ESCALATE"):
+		return LeadEscalateB2
+	}
+	return upper
+}
+
 // ParseLeadOutput reads the Lead Agent's B1 decision. Conflicting decisions in
-// one output collapse to ESCALATE_B2 so a human settles the ambiguity.
+// one output collapse to ESCALATE_B2 so a human settles the ambiguity, and so
+// does an UPDATE_FULL_TEST that names no command or two different ones.
 func ParseLeadOutput(raw string) LeadResult {
 	var result LeadResult
 	var rationale []string
 	inRationale := false
+	ambiguous := false
 	for _, line := range strings.Split(raw, "\n") {
 		cleaned := cleanLine(line)
 		if m := leadDecisionPattern.FindStringSubmatch(cleaned); m != nil {
-			decision := strings.ToUpper(m[1])
-			if strings.HasPrefix(decision, "ESCALATE") {
-				decision = LeadEscalateB2
-			}
+			decision := leadDecisionName(m[1])
 			switch {
 			case result.Decision == leadDecisionNil:
 				result.Decision = decision
 			case result.Decision != decision:
 				result.Decision = LeadEscalateB2
+			}
+			inRationale = false
+			continue
+		}
+		// The raw line, not the cleaned one: cleanLine trims a trailing
+		// backtick, which would leave a backtick-wrapped command half unwrapped.
+		if m := fullTestCmdPattern.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+			cmd := unwrapCommand(m[1])
+			switch {
+			case result.FullTestCmd == "":
+				result.FullTestCmd = cmd
+			case result.FullTestCmd != cmd:
+				ambiguous = true
 			}
 			inRationale = false
 			continue
@@ -349,7 +383,22 @@ func ParseLeadOutput(raw string) LeadResult {
 		}
 	}
 	result.Rationale = strings.TrimSpace(strings.Join(rationale, "\n"))
+	if ambiguous || (result.Decision == LeadUpdateFullTest && result.FullTestCmd == "") {
+		result.Decision = LeadEscalateB2
+	}
 	return result
+}
+
+// unwrapCommand takes the command off a FULL_TEST_CMD line. Only a value
+// wrapped in exactly one pair of backticks loses them, so two quoted commands
+// joined by && stay as the lead wrote them; inner quotes and flags are never
+// touched.
+func unwrapCommand(raw string) string {
+	cmd := strings.TrimSpace(raw)
+	if strings.Count(cmd, "`") == 2 && strings.HasPrefix(cmd, "`") && strings.HasSuffix(cmd, "`") {
+		cmd = strings.TrimSpace(cmd[1 : len(cmd)-1])
+	}
+	return cmd
 }
 
 // Full-test outcomes.

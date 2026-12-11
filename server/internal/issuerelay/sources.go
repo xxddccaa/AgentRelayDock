@@ -49,27 +49,37 @@ func ReviewSources(comments []string, rawOutput string) []string {
 }
 
 // leadSource picks the lead's answer without letting one source's trailing
-// prose run into another's RATIONALE. Sources naming different decisions
-// escalate, so a person settles the ambiguity.
+// prose run into another's RATIONALE. Sources naming different decisions or
+// different replacement commands escalate, so a person settles the ambiguity.
 func leadSource(comments []string, rawOutput string) string {
-	var decision, source string
+	var first LeadResult
+	var source string
 	for _, text := range replyFirst(comments, rawOutput) {
 		lead := ParseLeadOutput(text)
 		if !lead.Valid() {
 			continue
 		}
 		switch {
-		case decision == "":
-			decision, source = lead.Decision, text
-		case lead.Decision != decision:
+		case source == "":
+			first, source = lead, text
+		case lead.Decision != first.Decision || (first.Decision == LeadUpdateFullTest && lead.FullTestCmd != first.FullTestCmd):
 			return fmt.Sprintf("LEAD_DECISION: %s\nRATIONALE: Conflicting decisions across the task's reply and its issue comments (%s, %s); a person must choose.",
-				LeadEscalateB2, decision, lead.Decision)
+				LeadEscalateB2, describeLeadAnswer(first), describeLeadAnswer(lead))
 		}
 	}
-	if decision == "" {
+	if source == "" {
 		return rawOutput
 	}
 	return source
+}
+
+// describeLeadAnswer names a lead answer in a conflict notice, with the
+// command when the decision is about replacing the full test command.
+func describeLeadAnswer(lead LeadResult) string {
+	if lead.Decision == LeadUpdateFullTest {
+		return fmt.Sprintf("%s %s", lead.Decision, lead.FullTestCmd)
+	}
+	return lead.Decision
 }
 
 // fullTestSource picks the most restrictive report, so a PASS in one place

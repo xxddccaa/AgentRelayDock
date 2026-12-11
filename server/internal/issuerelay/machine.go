@@ -40,6 +40,7 @@ const (
 	StatusResolved     = "resolved"
 	StatusOverridden   = "overridden"
 	exhaustedTitleFmt  = "Limit reached: %d rounds completed"
+	envBlockedTitle    = "Full test blocked by environment"
 	summaryMaxRunes    = 600
 	handoffOutputRunes = 1500
 )
@@ -100,6 +101,8 @@ type Plan struct {
 	NewDecision *DecisionPlan
 	// ResolveB1 settles the pending B1 decision with the lead's call.
 	ResolveB1 *B1Resolution
+	// FullTestCmd replaces the run's stored full test command; empty keeps it.
+	FullTestCmd string
 	// Notify asks the caller to tell the humans the run is blocked.
 	Notify bool
 }
@@ -217,7 +220,10 @@ func nextForB1(in Input, review ReviewResult, b1 []ReviewItem, summary string) P
 
 func nextAfterLead(in Input) Plan {
 	lead := ParseLeadOutput(in.Output)
-	if !lead.Valid() || lead.Decision == LeadEscalateB2 {
+	// ParseLeadOutput already escalates an UPDATE_FULL_TEST that names no
+	// command; the same check here keeps a full test from ever being dispatched
+	// without the command it was meant to run.
+	if !lead.Valid() || lead.Decision == LeadEscalateB2 || (lead.Decision == LeadUpdateFullTest && lead.FullTestCmd == "") {
 		reason := "Lead agent escalated the B1 trade-off to a human"
 		if !lead.Valid() {
 			reason = "Lead agent output had no parseable LEAD_DECISION"
@@ -227,6 +233,25 @@ func nextAfterLead(in Input) Plan {
 		p.ResolveB1 = &B1Resolution{Chosen: LeadEscalateB2, Rationale: lead.Rationale, Escalated: true}
 		p.Summary = clip(lead.Rationale, summaryMaxRunes)
 		return p
+	}
+	switch lead.Decision {
+	case LeadApproveAsIs:
+		return Plan{
+			Stage:     StageApproved,
+			Round:     in.Round,
+			Summary:   clip(lead.Rationale, summaryMaxRunes),
+			ResolveB1: &B1Resolution{Chosen: LeadApproveAsIs, Rationale: lead.Rationale},
+		}
+	case LeadUpdateFullTest:
+		return Plan{
+			Stage:       StageFullTesting,
+			Round:       in.Round,
+			Dispatch:    RoleCoder,
+			FullTestCmd: lead.FullTestCmd,
+			Handoff:     FullTestNote(in.Round, in.MaxTotalRounds, lead.FullTestCmd),
+			Summary:     clip(lead.Rationale, summaryMaxRunes),
+			ResolveB1:   &B1Resolution{Chosen: LeadUpdateFullTest, Rationale: lead.Rationale},
+		}
 	}
 	chosen := optionLabel(in.B1Options, lead.Decision)
 	body := fmt.Sprintf("Lead decision on %q: option %s", in.B1Title, lead.Decision)
@@ -263,11 +288,31 @@ func nextAfterFullTest(in Input) Plan {
 			Summary:    clip(result.Summary, summaryMaxRunes),
 		}
 	case FullTestEnvBlocked:
-		// The suite could not run for reasons the coder cannot fix in a coding
-		// round, so a person decides instead of the run looping back to coding.
-		p := blocked(in, "Full test blocked by environment", "Full test blocked by environment", result.Summary)
-		p.Summary = clip(result.Summary, summaryMaxRunes)
-		return p
+		summary := clip(result.Summary, summaryMaxRunes)
+		if !in.HasLead {
+			// The coder cannot install the missing toolchain by editing the
+			// issue's code, so a person decides instead of the run looping back
+			// to coding.
+			p := blocked(in, envBlockedTitle, envBlockedTitle, result.Summary)
+			p.Summary = summary
+			return p
+		}
+		// A lead can settle it: the review already approved, so the only open
+		// question is the test command and the host it runs on. The decision
+		// offers no A/B options because the lead's answers are the named ones.
+		return Plan{
+			Stage:    StageB1Pending,
+			Round:    in.Round,
+			Dispatch: RoleLead,
+			Handoff: LeadNote(in.Round, in.MaxTotalRounds, envBlockedTitle,
+				fmt.Sprintf("Current full_test_cmd: %s\n\n%s", in.FullTestCmd, result.Summary)),
+			Summary: summary,
+			NewDecision: &DecisionPlan{
+				Category: DecisionB1,
+				Title:    envBlockedTitle,
+				Context:  result.Summary,
+			},
+		}
 	case FullTestFail:
 		return nextCoding(in, CodingNote(in.Round+1, in.MaxTotalRounds, in.FocusedTestCmd, "Full test failed", result.Summary), clip(result.Summary, summaryMaxRunes))
 	}

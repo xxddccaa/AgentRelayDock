@@ -135,6 +135,56 @@ func TestNextLeadDecision(t *testing.T) {
 	}
 }
 
+// The lead owns the test command and the verdict on an environment block, so
+// neither answer costs a coding round.
+func TestNextLeadDecisionOnTestCommand(t *testing.T) {
+	in := base(StageB1Pending, 3)
+	in.B1Title = "Full test blocked by environment"
+	in.B1Context = "protoc is not installed"
+
+	in.Output = "LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: go test ./internal/issuerelay\nRATIONALE: narrow to affected pkg"
+	p := Next(in)
+	if p.Stage != StageFullTesting || p.Round != 3 || p.Dispatch != RoleCoder || p.ForceFresh {
+		t.Fatalf("update: %+v", p)
+	}
+	if p.FullTestCmd != "go test ./internal/issuerelay" {
+		t.Fatalf("update: full test command = %q", p.FullTestCmd)
+	}
+	if !strings.Contains(p.Handoff, "go test ./internal/issuerelay") || !strings.Contains(p.Handoff, "— Full test") {
+		t.Fatalf("update: handoff = %q", p.Handoff)
+	}
+	if p.Summary != "narrow to affected pkg" || p.ResolveB1 == nil || p.ResolveB1.Chosen != LeadUpdateFullTest ||
+		p.ResolveB1.Rationale != "narrow to affected pkg" || p.ResolveB1.Escalated {
+		t.Fatalf("update: %+v", p)
+	}
+
+	in.Output = "LEAD_DECISION: APPROVE_AS_IS\nRATIONALE: unrelated host environment"
+	p = Next(in)
+	if p.Stage != StageApproved || p.Round != 3 || p.Dispatch != RoleNone || p.Handoff != "" || p.Notify {
+		t.Fatalf("approve as is: %+v", p)
+	}
+	if p.FullTestCmd != "" || p.Summary != "unrelated host environment" || p.ResolveB1 == nil ||
+		p.ResolveB1.Chosen != LeadApproveAsIs || p.ResolveB1.Escalated {
+		t.Fatalf("approve as is: %+v", p)
+	}
+}
+
+// A lead that replaces the command without naming one leaves the run with
+// nothing to run, so a person settles it.
+func TestNextLeadDecisionWithoutACommandEscalates(t *testing.T) {
+	in := base(StageB1Pending, 3)
+	in.B1Title = "Full test blocked by environment"
+	in.Output = "LEAD_DECISION: UPDATE_FULL_TEST\nRATIONALE: narrow to affected pkg"
+	p := Next(in)
+	if p.Stage != StageB2Blocked || !p.Notify || p.FullTestCmd != "" || p.Dispatch != RoleNone || p.Handoff != "" {
+		t.Fatalf("%+v", p)
+	}
+	if p.NewDecision == nil || p.NewDecision.Category != DecisionB2 || p.ResolveB1 == nil ||
+		!p.ResolveB1.Escalated || p.ResolveB1.Chosen != LeadEscalateB2 || p.Summary != "narrow to affected pkg" {
+		t.Fatalf("%+v", p)
+	}
+}
+
 func TestNextLeadDecisionAtRoundLimitBlocks(t *testing.T) {
 	in := base(StageB1Pending, 10)
 	in.Output = "LEAD_DECISION: A"
@@ -178,11 +228,13 @@ func TestNextFullTest(t *testing.T) {
 	}
 }
 
-// An environment block is a question for a person, not a coding round: the
-// coder cannot install the missing toolchain by editing the issue's code.
+// An environment block is a question for a person when no lead is configured,
+// not a coding round: the coder cannot install the missing toolchain by
+// editing the issue's code.
 func TestNextFullTestEnvBlockedSurfacesB2(t *testing.T) {
 	for _, round := range []int{1, 10} {
 		in := base(StageFullTesting, round)
+		in.HasLead = false
 		in.FullTestCmd = "make check"
 		in.Output = "FULL_TEST: ENV_BLOCKED\nprotoc is not installed; baseline build fails without it"
 		p := Next(in)
@@ -204,12 +256,47 @@ func TestNextFullTestEnvBlockedSurfacesB2(t *testing.T) {
 	}
 }
 
+// With a lead the same block is the lead's call: the review already approved,
+// so what is left is the test command and the host it runs on.
+func TestNextFullTestEnvBlockedGoesToLead(t *testing.T) {
+	for _, round := range []int{1, 10} {
+		in := base(StageFullTesting, round)
+		in.FullTestCmd = "make check"
+		in.Output = "FULL_TEST: ENV_BLOCKED\nprotoc is not installed; baseline build fails without it"
+		p := Next(in)
+		if p.Stage != StageB1Pending || p.Round != round || p.Dispatch != RoleLead || p.Notify || p.BlockedReason != "" {
+			t.Fatalf("round %d: %+v", round, p)
+		}
+		if p.NewDecision == nil || p.NewDecision.Category != DecisionB1 || p.NewDecision.Title != "Full test blocked by environment" {
+			t.Fatalf("round %d: decision = %+v", round, p.NewDecision)
+		}
+		if p.NewDecision.Context != "protoc is not installed; baseline build fails without it" || len(p.NewDecision.Options) != 0 {
+			t.Fatalf("round %d: decision context = %q options = %+v", round, p.NewDecision.Context, p.NewDecision.Options)
+		}
+		for _, want := range []string{
+			"Current full_test_cmd: make check",
+			"protoc is not installed",
+			"LEAD_DECISION: A | B | UPDATE_FULL_TEST | APPROVE_AS_IS | ESCALATE_B2",
+		} {
+			if !strings.Contains(p.Handoff, want) {
+				t.Fatalf("round %d: handoff = %q, want it to carry %q", round, p.Handoff, want)
+			}
+		}
+		if p.Summary != "protoc is not installed; baseline build fails without it" {
+			t.Fatalf("round %d: summary = %q", round, p.Summary)
+		}
+	}
+}
+
 func TestNextFullTestEnvBlockedClipsSummary(t *testing.T) {
-	in := base(StageFullTesting, 3)
-	in.Output = "FULL_TEST: ENV_BLOCKED\n" + strings.Repeat("é", summaryMaxRunes*2)
-	p := Next(in)
-	if n := len([]rune(p.Summary)); n != summaryMaxRunes+1 {
-		t.Fatalf("summary has %d runes, want %d plus the ellipsis", n, summaryMaxRunes)
+	for _, hasLead := range []bool{true, false} {
+		in := base(StageFullTesting, 3)
+		in.HasLead = hasLead
+		in.Output = "FULL_TEST: ENV_BLOCKED\n" + strings.Repeat("é", summaryMaxRunes*2)
+		p := Next(in)
+		if n := len([]rune(p.Summary)); n != summaryMaxRunes+1 {
+			t.Fatalf("has lead %v: summary has %d runes, want %d plus the ellipsis", hasLead, n, summaryMaxRunes)
+		}
 	}
 }
 

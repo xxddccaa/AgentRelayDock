@@ -55,6 +55,7 @@ UPDATE issue_relay_run SET
     pending_handoff_note = sqlc.narg('pending_handoff_note')::text,
     last_summary = COALESCE(sqlc.narg('last_summary')::text, last_summary),
     blocked_reason = sqlc.narg('blocked_reason')::text,
+    full_test_cmd = COALESCE(sqlc.narg('full_test_cmd')::text, full_test_cmd),
     paused_from_stage = NULL,
     revision = revision + 1,
     updated_at = now()
