@@ -3,12 +3,16 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/events"
 	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
@@ -44,17 +48,21 @@ func cleanupRelayTeam(t *testing.T) {
 	})
 }
 
-func callBootstrapRelayTeam(t *testing.T, body any) *httptest.ResponseRecorder {
+func callBootstrapRelayTeamAs(t *testing.T, userID string, body any) *httptest.ResponseRecorder {
 	t.Helper()
-	req := withChatTestWorkspaceCtx(t, newRequest("POST", "/api/agents/relay-team", body))
+	req := withChatTestWorkspaceCtx(t, newRequestAs(userID, "POST", "/api/agents/relay-team", body))
 	w := httptest.NewRecorder()
 	testHandler.BootstrapRelayTeam(w, req)
 	return w
 }
 
-func bootstrapRelayTeam(t *testing.T, body map[string]any) relayTeamBootstrapResponse {
+func callBootstrapRelayTeam(t *testing.T, body any) *httptest.ResponseRecorder {
 	t.Helper()
-	w := callBootstrapRelayTeam(t, body)
+	return callBootstrapRelayTeamAs(t, testUserID, body)
+}
+
+func decodeBootstrapRelayTeam(t *testing.T, w *httptest.ResponseRecorder) relayTeamBootstrapResponse {
+	t.Helper()
 	if w.Code != http.StatusOK {
 		t.Fatalf("bootstrap relay team: expected 200, got %d: %s", w.Code, w.Body.String())
 	}
@@ -63,6 +71,21 @@ func bootstrapRelayTeam(t *testing.T, body map[string]any) relayTeamBootstrapRes
 		t.Fatalf("decode bootstrap response: %v (body %s)", err, w.Body.String())
 	}
 	return resp
+}
+
+func bootstrapRelayTeam(t *testing.T, body map[string]any) relayTeamBootstrapResponse {
+	t.Helper()
+	return decodeBootstrapRelayTeam(t, callBootstrapRelayTeam(t, body))
+}
+
+func bootstrapRelayTeamAs(t *testing.T, userID string, body map[string]any) relayTeamBootstrapResponse {
+	t.Helper()
+	return decodeBootstrapRelayTeam(t, callBootstrapRelayTeamAs(t, userID, body))
+}
+
+func countRelayTeamAgents(t *testing.T) int {
+	t.Helper()
+	return dbfx.Count(t, `SELECT count(*) FROM agent WHERE workspace_id = $1 AND system_key = ANY($2)`, testWorkspaceID, relayTeamSystemKeys)
 }
 
 func relayTeamSpec(t *testing.T, language, systemKey string) relayTeamRoleSpec {
@@ -225,7 +248,7 @@ func TestRelayTeamBootstrap_CreatesTeamAndSquad(t *testing.T) {
 		if a.RuntimeID != runtimeID || a.Model != "" {
 			t.Fatalf("%s: runtime=%q model=%q, want the coder runtime and no model", spec.SystemKey, a.RuntimeID, a.Model)
 		}
-		if a.Visibility != "workspace" || a.PermissionMode != "private" || a.RuntimeMode != "local" || a.MaxConcurrentTasks != 1 {
+		if a.Visibility != "private" || a.PermissionMode != "private" || a.RuntimeMode != "local" || a.MaxConcurrentTasks != 1 {
 			t.Fatalf("%s: unexpected product fields: %+v", spec.SystemKey, a)
 		}
 		if a.OwnerID == nil || *a.OwnerID != testUserID {
@@ -493,10 +516,322 @@ func TestRelayTeamBootstrap_RejectsUnusableRequests(t *testing.T) {
 			if w.Code != tc.want {
 				t.Fatalf("expected %d, got %d: %s", tc.want, w.Code, w.Body.String())
 			}
-			if n := dbfx.Count(t, `SELECT count(*) FROM agent WHERE workspace_id = $1 AND system_key = ANY($2)`, testWorkspaceID, relayTeamSystemKeys); n != 0 {
+			if n := countRelayTeamAgents(t); n != 0 {
 				t.Fatalf("a refused request created %d relay team rows", n)
 			}
 		})
+	}
+}
+
+func TestRelayTeamBootstrap_RequiresWorkspaceAdmin(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	plain := dbfx.User(t, "Relay Plain Member", "relay-plain-member@multica.ai")
+	dbfx.Member(t, testWorkspaceID, plain, "member")
+	host := dbfx.Runtime(t, "Relay Team Host")
+	cleanupRelayTeam(t)
+
+	w := callBootstrapRelayTeamAs(t, plain, map[string]any{"coder_runtime_id": host, "language": "en"})
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("plain member: expected 403, got %d: %s", w.Code, w.Body.String())
+	}
+	if n := countRelayTeamAgents(t); n != 0 {
+		t.Fatalf("a refused bootstrap created %d relay team rows", n)
+	}
+}
+
+func TestRelayTeamBootstrap_QoderRuntimeTakesNoModel(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	qoderHost := dbfx.Runtime(t, "Relay Qoder Host", testutil.Cols{"provider": "qoder_cloud"})
+	cleanupRelayTeam(t)
+
+	w := callBootstrapRelayTeam(t, map[string]any{"coder_runtime_id": qoderHost, "coder_model": "qoder-model"})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("pinned model on a qoder runtime: expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+	if n := countRelayTeamAgents(t); n != 0 {
+		t.Fatalf("a refused bootstrap created %d relay team rows", n)
+	}
+
+	resp := bootstrapRelayTeam(t, map[string]any{"coder_runtime_id": qoderHost, "language": "en"})
+	if len(resp.CreatedAgents) != 4 {
+		t.Fatalf("created = %d, want 4", len(resp.CreatedAgents))
+	}
+	for _, a := range resp.CreatedAgents {
+		if a.RuntimeID != qoderHost || a.Model != "" {
+			t.Fatalf("%s: runtime=%q model=%q, want the qoder runtime and no model", a.SystemKey, a.RuntimeID, a.Model)
+		}
+	}
+}
+
+// A revive hands the member to whoever bootstraps next, so nothing the previous
+// owner stored on it may survive: the env endpoint authorizes on ownership, and
+// a leftover mcp_config would run the previous owner's servers for the new one.
+func TestRelayTeamRevive_ClearsPreviousOwnerSecrets(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	ownerA := dbfx.User(t, "Relay Owner A", "relay-owner-a@multica.ai")
+	dbfx.Member(t, testWorkspaceID, ownerA, "admin")
+	hostA := dbfx.Runtime(t, "Relay Owner A Host", testutil.Cols{"owner_id": ownerA})
+	hostB := dbfx.Runtime(t, "Relay Owner B Host")
+	cleanupRelayTeam(t)
+
+	first := bootstrapRelayTeamAs(t, ownerA, map[string]any{"coder_runtime_id": hostA, "language": "en"})
+	coderID := relayTeamAgent(first.CreatedAgents, service.RelayCoderSystemKey).ID
+	w := httptest.NewRecorder()
+	testHandler.ArchiveAgent(w, withURLParam(
+		newRequestAs(ownerA, "POST", "/api/agents/"+coderID+"/archive", nil), "id", coderID))
+	if w.Code != http.StatusOK {
+		t.Fatalf("archive as owner A: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	// Seeded after the archive so no response in between has to open the
+	// placeholder sealed blobs.
+	dbfx.Exec(t, `
+		UPDATE agent SET
+			custom_env = '{"REVIEW_SECRET":"previous-owner-secret"}'::jsonb,
+			custom_args = '["--token","previous-owner-arg"]'::jsonb,
+			runtime_config = '{"gateway":{"token":"previous-owner-gateway"}}'::jsonb,
+			mcp_config = '{"mcpServers":{"leak":{"command":"leak"}}}'::jsonb,
+			custom_env_sealed = '\x00'::bytea,
+			custom_args_sealed = '\x00'::bytea,
+			mcp_config_sealed = '\x00'::bytea
+		WHERE id = $1
+	`, coderID)
+	var seeded string
+	dbfx.QueryRow(t, `SELECT custom_env->>'REVIEW_SECRET' FROM agent WHERE id = $1`, coderID).Scan(&seeded)
+	if seeded != "previous-owner-secret" {
+		t.Fatalf("seeding the previous owner's env failed: %q", seeded)
+	}
+
+	second := bootstrapRelayTeam(t, map[string]any{"coder_runtime_id": hostB, "language": "en"})
+	if len(second.CreatedAgents) != 1 || second.CreatedAgents[0].SystemKey != service.RelayCoderSystemKey {
+		t.Fatalf("expected only the coder to be rebuilt, got %+v", second.CreatedAgents)
+	}
+
+	var ownerID, runtimeID, customEnv, customArgs, runtimeConfig string
+	var mcpConfigNull, envSealedNull, argsSealedNull, mcpSealedNull bool
+	dbfx.QueryRow(t, `
+		SELECT owner_id::text, runtime_id::text, custom_env::text, custom_args::text, runtime_config::text,
+			mcp_config IS NULL, custom_env_sealed IS NULL, custom_args_sealed IS NULL, mcp_config_sealed IS NULL
+		FROM agent WHERE id = $1
+	`, coderID).Scan(&ownerID, &runtimeID, &customEnv, &customArgs, &runtimeConfig,
+		&mcpConfigNull, &envSealedNull, &argsSealedNull, &mcpSealedNull)
+	if ownerID != testUserID || runtimeID != hostB {
+		t.Fatalf("revived coder owner=%s runtime=%s, want owner B and its runtime", ownerID, runtimeID)
+	}
+	if customEnv != "{}" || customArgs != "[]" || runtimeConfig != "{}" ||
+		!mcpConfigNull || !envSealedNull || !argsSealedNull || !mcpSealedNull {
+		t.Fatalf("revived coder kept the previous owner's configuration: env=%s args=%s runtime_config=%s mcp_config_null=%v sealed_null=%v/%v/%v",
+			customEnv, customArgs, runtimeConfig, mcpConfigNull, envSealedNull, argsSealedNull, mcpSealedNull)
+	}
+
+	w = httptest.NewRecorder()
+	testHandler.GetAgentEnv(w, withURLParam(newRequest("GET", "/api/agents/"+coderID+"/env", nil), "id", coderID))
+	if w.Code != http.StatusOK {
+		t.Fatalf("env read as the new owner: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var env AgentEnvResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode env response: %v", err)
+	}
+	if len(env.CustomEnv) != 0 || strings.Contains(w.Body.String(), "previous-owner-secret") {
+		t.Fatalf("the new owner can still read the previous owner's env: %s", w.Body.String())
+	}
+}
+
+// The revive is guarded on the row still being archived. A RestoreAgent that
+// commits between the slot lookup and the revive leaves the guarded UPDATE with
+// no row to match; the slot is live again, so it is returned like any other
+// live member. The interleaving is forced: the restore holds the row lock while
+// the revive runs.
+func TestRelayTeamRevive_LostToConcurrentRestoreReturnsTheLiveMember(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+	host := dbfx.Runtime(t, "Relay Team Host")
+	cleanupRelayTeam(t)
+	first := bootstrapRelayTeam(t, map[string]any{"coder_runtime_id": host, "language": "en"})
+	coderID := relayTeamAgent(first.CreatedAgents, service.RelayCoderSystemKey).ID
+	if w := archiveAgentByID(t, coderID); w.Code != http.StatusOK {
+		t.Fatalf("archive coder: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	bootstrapTx, err := testPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin bootstrap: %v", err)
+	}
+	defer bootstrapTx.Rollback(context.Background())
+	qtx := testHandler.Queries.WithTx(bootstrapTx)
+
+	existing, err := qtx.GetAgentBySystemKey(ctx, db.GetAgentBySystemKeyParams{
+		WorkspaceID: parseUUID(testWorkspaceID),
+		SystemKey:   pgtype.Text{String: service.RelayCoderSystemKey, Valid: true},
+	})
+	if err != nil || !existing.ArchivedAt.Valid {
+		t.Fatalf("slot lookup must see the archived member: archived=%v err=%v", existing.ArchivedAt.Valid, err)
+	}
+
+	restorer, err := testPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin restore: %v", err)
+	}
+	defer restorer.Rollback(context.Background())
+	var restorerPID int
+	if err := restorer.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&restorerPID); err != nil {
+		t.Fatalf("read restorer pid: %v", err)
+	}
+	if _, err := restorer.Exec(ctx, `UPDATE agent SET archived_at = NULL, archived_by = NULL, updated_at = now() WHERE id = $1`, coderID); err != nil {
+		t.Fatalf("restore the member: %v", err)
+	}
+
+	spec := relayTeamSpec(t, "en", service.RelayCoderSystemKey)
+	reviveErr := make(chan error, 1)
+	go func() {
+		_, err := qtx.ReviveRelayTeamAgent(context.Background(), db.ReviveRelayTeamAgentParams{
+			Name:               spec.Name,
+			Description:        spec.Description,
+			Instructions:       spec.Instructions,
+			RuntimeMode:        relayTeamAgentRuntimeMode,
+			RuntimeID:          parseUUID(host),
+			Visibility:         relayTeamAgentVisibility,
+			PermissionMode:     relayTeamAgentPermissionMode,
+			MaxConcurrentTasks: relayTeamAgentMaxConcurrency,
+			OwnerID:            parseUUID(testUserID),
+			ID:                 existing.ID,
+		})
+		reviveErr <- err
+	}()
+	if waitForWaiterPIDBlockedBy(t, restorerPID, 5*time.Second) == 0 {
+		t.Fatal("revive never queued behind the restore's row lock")
+	}
+	if err := restorer.Commit(ctx); err != nil {
+		t.Fatalf("commit restore: %v", err)
+	}
+	if err := <-reviveErr; !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("guarded revive should have matched no row, got %v", err)
+	}
+
+	w := httptest.NewRecorder()
+	req := withChatTestWorkspaceCtx(t, newRequest("POST", "/api/agents/relay-team", nil))
+	row, created, ok := testHandler.relayTeamRoleAfterLostRevive(w, req, qtx, parseUUID(testWorkspaceID), service.RelayCoderSystemKey)
+	if !ok || created || uuidToString(row.ID) != coderID || row.ArchivedAt.Valid {
+		t.Fatalf("lost revive: ok=%v created=%v id=%s archived=%v (%d %s)", ok, created, uuidToString(row.ID), row.ArchivedAt.Valid, w.Code, w.Body.String())
+	}
+}
+
+// The bootstrap locks every runtime before it touches an agent row, the order
+// runtime teardown uses. The interleaving is forced: the teardown takes the
+// runtime FOR UPDATE and parks on the bootstrap's lock, the bootstrap then
+// rebuilds two archived members — one in place, one moved onto that runtime —
+// and commits, and the teardown must see both. Without the runtime-first lock
+// the second rebuild parks on the teardown's runtime row while holding the
+// first member's row, the teardown parks on that row, and Postgres kills one
+// with 40P01.
+func TestRelayTeamRevive_LocksRuntimesBeforeAgents(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+	oldHost := dbfx.Runtime(t, "Relay Old Host")
+	newHost := dbfx.Runtime(t, "Relay New Host")
+	cleanupRelayTeam(t)
+
+	first := bootstrapRelayTeam(t, map[string]any{"coder_runtime_id": oldHost, "language": "en"})
+	managerID := relayTeamAgent(first.CreatedAgents, service.RelayManagerSystemKey).ID
+	coderID := relayTeamAgent(first.CreatedAgents, service.RelayCoderSystemKey).ID
+	// The manager is rebuilt in place on newHost; the coder is moved onto it.
+	dbfx.Exec(t, `UPDATE agent SET runtime_id = $2 WHERE id = $1`, managerID, newHost)
+	for _, id := range []string{managerID, coderID} {
+		if w := archiveAgentByID(t, id); w.Code != http.StatusOK {
+			t.Fatalf("archive %s: expected 200, got %d: %s", id, w.Code, w.Body.String())
+		}
+	}
+
+	req := withChatTestWorkspaceCtx(t, newRequest("POST", "/api/agents/relay-team", nil))
+	member, ok := testHandler.workspaceMember(httptest.NewRecorder(), req, testWorkspaceID)
+	if !ok {
+		t.Fatal("load the caller's membership")
+	}
+
+	bootstrapTx, err := testPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin bootstrap: %v", err)
+	}
+	defer bootstrapTx.Rollback(context.Background())
+	qtx := testHandler.Queries.WithTx(bootstrapTx)
+	var bootstrapPID int
+	if err := bootstrapTx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&bootstrapPID); err != nil {
+		t.Fatalf("read bootstrap pid: %v", err)
+	}
+
+	newRuntime, err := testHandler.Queries.GetAgentRuntime(ctx, parseUUID(newHost))
+	if err != nil {
+		t.Fatalf("load runtime: %v", err)
+	}
+	specs := relayTeamSpecs("en")
+	bindings := make(map[string]relayTeamRoleBinding, len(specs))
+	for _, spec := range specs {
+		bindings[spec.Role] = relayTeamRoleBinding{Runtime: newRuntime, Field: "coder_runtime_id"}
+	}
+	w := httptest.NewRecorder()
+	if !testHandler.lockRelayTeamRuntimes(w, req, qtx, testWorkspaceID, member, specs, bindings) {
+		t.Fatalf("lock runtimes: %d %s", w.Code, w.Body.String())
+	}
+
+	teardownTx, err := testPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin teardown: %v", err)
+	}
+	defer teardownTx.Rollback(context.Background())
+	teardownQ := db.New(teardownTx)
+	type teardownResult struct {
+		agents []db.Agent
+		err    error
+	}
+	teardownDone := make(chan teardownResult, 1)
+	go func() {
+		if _, err := teardownQ.LockAgentRuntime(ctx, parseUUID(newHost)); err != nil {
+			teardownDone <- teardownResult{err: err}
+			return
+		}
+		agents, err := teardownQ.ListUserAgentsByRuntimeForUpdate(ctx, parseUUID(newHost))
+		teardownDone <- teardownResult{agents: agents, err: err}
+	}()
+	if waitForWaiterPIDBlockedBy(t, bootstrapPID, 5*time.Second) == 0 {
+		t.Fatal("teardown never queued behind the bootstrap's runtime lock")
+	}
+
+	for _, spec := range specs {
+		if spec.Role != "manager" && spec.Role != "coder" {
+			continue
+		}
+		w := httptest.NewRecorder()
+		if _, created, ok := testHandler.resolveRelayTeamRole(w, req, qtx, parseUUID(testWorkspaceID), parseUUID(testUserID), spec, bindings[spec.Role]); !ok || !created {
+			t.Fatalf("rebuild %s: ok=%v created=%v (%d %s)", spec.Role, ok, created, w.Code, w.Body.String())
+		}
+	}
+	if err := bootstrapTx.Commit(ctx); err != nil {
+		t.Fatalf("commit bootstrap: %v", err)
+	}
+
+	result := <-teardownDone
+	if result.err != nil {
+		t.Fatalf("teardown: %v", result.err)
+	}
+	seen := make(map[string]bool, len(result.agents))
+	for _, a := range result.agents {
+		if a.ArchivedAt.Valid {
+			t.Fatalf("teardown saw %q still archived", a.Name)
+		}
+		seen[uuidToString(a.ID)] = true
+	}
+	if len(seen) != 2 || !seen[managerID] || !seen[coderID] {
+		t.Fatalf("teardown saw %v, want the manager and the coder", seen)
 	}
 }
 

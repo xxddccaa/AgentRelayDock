@@ -3085,9 +3085,14 @@ RETURNING *;
 -- and chat history. The archived_at guard keeps this from ever overwriting a
 -- live agent's customized fields.
 --
--- thinking_level and service_tier are cleared with the model because both are
--- validated against the runtime's provider and the archived values may belong
--- to the provider the agent is being moved off.
+-- Ownership moves to the caller, so every column holding the previous owner's
+-- secrets or runtime configuration is cleared with it: env, args and MCP
+-- config in both plaintext and sealed form, plus runtime_config. Leaving them
+-- would hand one member's credentials to whoever bootstraps next, which no
+-- owner or admin ever consented to. thinking_level and service_tier are
+-- cleared with the model because both are validated against the runtime's
+-- provider and the archived values may belong to the provider the agent is
+-- being moved off.
 UPDATE agent SET
     archived_at = NULL,
     archived_by = NULL,
@@ -3102,6 +3107,13 @@ UPDATE agent SET
     max_concurrent_tasks = @max_concurrent_tasks,
     owner_id = @owner_id,
     management_enabled = @management_enabled,
+    custom_env = '{}'::jsonb,
+    custom_args = '[]'::jsonb,
+    runtime_config = '{}'::jsonb,
+    custom_env_sealed = NULL,
+    custom_args_sealed = NULL,
+    mcp_config = NULL,
+    mcp_config_sealed = NULL,
     thinking_level = NULL,
     service_tier = NULL,
     updated_at = now()

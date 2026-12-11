@@ -22,7 +22,7 @@ import (
 // row (there is no system instruction layer for these agents), so a workspace
 // may edit it and the bootstrap never writes it back over a live agent.
 const (
-	relayTeamAgentVisibility     = "workspace"
+	relayTeamAgentVisibility     = "private"
 	relayTeamAgentPermissionMode = "private"
 	relayTeamAgentRuntimeMode    = "local"
 	relayTeamAgentMaxConcurrency = 1
@@ -51,6 +51,9 @@ type relayTeamBootstrapResponse struct {
 type relayTeamRoleBinding struct {
 	Runtime db.AgentRuntime
 	Model   string
+	// Field names the request field the runtime came from, so a refusal points
+	// at the one the caller sent.
+	Field string
 }
 
 // GetRelayTeamPresets returns the role presets the manual agent creation page
@@ -90,7 +93,11 @@ func (h *Handler) BootstrapRelayTeam(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	member, ok := h.workspaceMember(w, r, workspaceID)
+	// The team carries a management_enabled agent, and every other writer of
+	// that flag is owner/admin-only. The management MCP requires the agent's
+	// owner to be a workspace owner/admin, so a member's Management AI would
+	// answer 403 to every tool call.
+	member, ok := h.requireWorkspaceRole(w, r, workspaceID, "workspace not found", "owner", "admin")
 	if !ok {
 		return
 	}
@@ -120,6 +127,9 @@ func (h *Handler) BootstrapRelayTeam(w http.ResponseWriter, r *http.Request) {
 		"relay-team:"+workspaceID,
 	); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to lock the workspace relay team")
+		return
+	}
+	if !h.lockRelayTeamRuntimes(w, r, qtx, workspaceID, member, relayTeamSpecs(req.Language), bindings) {
 		return
 	}
 
@@ -233,38 +243,95 @@ func (h *Handler) resolveRelayTeamBindings(
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("%s_model: %v", in.role, err))
 			return nil, false
 		}
-		bindings[in.role] = relayTeamRoleBinding{Runtime: runtime, Model: model}
+		bindings[in.role] = relayTeamRoleBinding{Runtime: runtime, Model: model, Field: field}
 	}
 	return bindings, true
 }
 
+// resolveRelayTeamRuntime reads one runtime outside the transaction, to reject
+// a bad request before any lock is taken. The authoritative check is
+// lockRelayTeamRuntimes.
 func (h *Handler) resolveRelayTeamRuntime(
 	w http.ResponseWriter, r *http.Request, workspaceID string, member db.Member, field string, runtimeID pgtype.UUID,
 ) (db.AgentRuntime, bool) {
 	runtime, err := h.getAgentRuntime(r.Context(), obsmetrics.RuntimeLookupSourceRuntimeAPI, runtimeID)
-	if err != nil || uuidToString(runtime.WorkspaceID) != workspaceID {
+	if err != nil {
 		writeError(w, http.StatusBadRequest, field+": runtime not found in this workspace")
 		return db.AgentRuntime{}, false
 	}
+	if !h.acceptRelayTeamRuntime(w, r, member, workspaceID, field, runtime) {
+		return db.AgentRuntime{}, false
+	}
+	return runtime, true
+}
+
+// acceptRelayTeamRuntime writes the refusal and reports false when this runtime
+// cannot carry a relay team member for the caller.
+func (h *Handler) acceptRelayTeamRuntime(
+	w http.ResponseWriter, r *http.Request, member db.Member, workspaceID, field string, runtime db.AgentRuntime,
+) bool {
+	if uuidToString(runtime.WorkspaceID) != workspaceID {
+		writeError(w, http.StatusBadRequest, field+": runtime not found in this workspace")
+		return false
+	}
 	if !h.canUseRuntimeForAgent(r, member, runtime) {
 		writeError(w, http.StatusForbidden, field+": you cannot bind an agent to this runtime")
-		return db.AgentRuntime{}, false
+		return false
 	}
 	// A team provisioned on an offline machine looks provisioned and then
 	// silently never runs, so the caller is told now rather than at the first
 	// relay hand-off.
 	if runtime.Status != "online" {
 		writeError(w, http.StatusBadRequest, field+": runtime is offline")
-		return db.AgentRuntime{}, false
+		return false
 	}
-	return runtime, true
+	return true
 }
 
-// validateAgentModel rejects a pinned model that belongs to another provider
-// family than the runtime it would run on. It is the same check UpdateAgent
-// applies when an agent moves between runtimes; unknown and custom model
-// strings are left alone.
+// lockRelayTeamRuntimes takes the access-change lock on every distinct runtime
+// the team will bind to and re-checks it under that lock, before any agent row
+// is read or written.
+//
+// Access revocation takes the same lock and teardown takes it as FOR UPDATE, so
+// holding it here means a revocation either lands before this read or waits and
+// then finds the new agents in its expected-ID check. Locking the runtimes
+// before the agents also keeps the order runtime -> agent that teardown and
+// revocation use; reviving in the other order deadlocked with a teardown of the
+// runtime the member was being moved onto. FOR NO KEY UPDATE lets the KEY SHARE
+// of a concurrent task insert through.
+func (h *Handler) lockRelayTeamRuntimes(
+	w http.ResponseWriter, r *http.Request, qtx *db.Queries,
+	workspaceID string, member db.Member, specs []relayTeamRoleSpec, bindings map[string]relayTeamRoleBinding,
+) bool {
+	locked := make(map[pgtype.UUID]bool, len(bindings))
+	for _, spec := range specs {
+		binding, known := bindings[spec.Role]
+		if !known || locked[binding.Runtime.ID] {
+			continue
+		}
+		runtime, err := qtx.LockAgentRuntimeForAccessChange(r.Context(), binding.Runtime.ID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, binding.Field+": runtime not found in this workspace")
+			return false
+		}
+		if !h.acceptRelayTeamRuntime(w, r, member, workspaceID, binding.Field, runtime) {
+			return false
+		}
+		locked[binding.Runtime.ID] = true
+	}
+	return true
+}
+
+// validateAgentModel rejects a pinned model the runtime cannot run. A Qoder
+// runtime takes its model from the Qoder Agent and the bridge refuses a pinned
+// one at run time, so saving it would create an agent that fails every task.
+// Otherwise only a model from another provider family is rejected — the same
+// check UpdateAgent applies when an agent moves between runtimes, which leaves
+// unknown and custom model strings alone.
 func (h *Handler) validateAgentModel(provider, model string) error {
+	if provider == "qoder_cloud" {
+		return qoderOverrides{model: model}.validate()
+	}
 	if !agent.ModelKnownIncompatibleWithProvider(provider, model) {
 		return nil
 	}
@@ -310,6 +377,9 @@ func (h *Handler) resolveRelayTeamRole(
 			ManagementEnabled:  spec.ManagementEnabled,
 			ID:                 existing.ID,
 		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return h.relayTeamRoleAfterLostRevive(w, r, qtx, workspaceID, spec.SystemKey)
+		}
 	} else {
 		row, err = qtx.CreateRelayTeamAgent(ctx, db.CreateRelayTeamAgentParams{
 			WorkspaceID:        workspaceID,
@@ -342,6 +412,26 @@ func (h *Handler) resolveRelayTeamRole(
 		return db.Agent{}, false, false
 	}
 	return row, true, true
+}
+
+// relayTeamRoleAfterLostRevive resolves a slot whose guarded revive matched no
+// row. That is what a RestoreAgent committed between the lookup and the revive
+// leaves behind: the member is live again, so it is returned like any other
+// live member instead of failing a bootstrap that did nothing wrong.
+func (h *Handler) relayTeamRoleAfterLostRevive(
+	w http.ResponseWriter, r *http.Request, qtx *db.Queries, workspaceID pgtype.UUID, systemKey string,
+) (db.Agent, bool, bool) {
+	row, err := qtx.GetAgentBySystemKey(r.Context(), db.GetAgentBySystemKeyParams{
+		WorkspaceID: workspaceID,
+		SystemKey:   pgtype.Text{String: systemKey, Valid: true},
+	})
+	if err != nil || row.ArchivedAt.Valid {
+		slog.Warn("relay team slot changed during revive", append(logger.RequestAttrs(r),
+			"error", err, "workspace_id", uuidToString(workspaceID), "system_key", systemKey)...)
+		writeError(w, http.StatusInternalServerError, "failed to create the relay team agent")
+		return db.Agent{}, false, false
+	}
+	return row, false, true
 }
 
 // ensureRelayTeamSquad returns the unarchived squad led by the team's lead,
