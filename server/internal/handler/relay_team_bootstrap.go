@@ -1,11 +1,13 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -270,6 +272,13 @@ func (h *Handler) resolveRelayTeamRuntime(
 func (h *Handler) acceptRelayTeamRuntime(
 	w http.ResponseWriter, r *http.Request, member db.Member, workspaceID, field string, runtime db.AgentRuntime,
 ) bool {
+	// The Qoder bridge takes the agent to run from
+	// runtime_config.qoder_agent_id, and a bootstrap always writes an empty
+	// runtime_config, so every member created here would fail its first run.
+	if runtime.Provider == "qoder_cloud" {
+		writeError(w, http.StatusBadRequest, field+": qoder_cloud runtimes require a qoder_agent_id and cannot be used to bootstrap the relay team")
+		return false
+	}
 	if uuidToString(runtime.WorkspaceID) != workspaceID {
 		writeError(w, http.StatusBadRequest, field+": runtime not found in this workspace")
 		return false
@@ -288,6 +297,41 @@ func (h *Handler) acceptRelayTeamRuntime(
 	return true
 }
 
+// relayTeamRuntimeLock is one distinct runtime to lock, with the request field
+// that named it.
+type relayTeamRuntimeLock struct {
+	ID    pgtype.UUID
+	Field string
+}
+
+// relayTeamRuntimeLocks lists the distinct runtimes the team will bind to, in
+// ascending ID order.
+//
+// The order is the one a profile delete locks its runtimes in
+// (ListAgentRuntimeIDsByProfile, ORDER BY id). Taking two runtimes of one
+// profile in preset order instead let a bootstrap hold the higher ID while a
+// profile delete held the lower one, and Postgres killed one with 40P01.
+func relayTeamRuntimeLocks(specs []relayTeamRoleSpec, bindings map[string]relayTeamRoleBinding) []relayTeamRuntimeLock {
+	fields := make(map[pgtype.UUID]string, len(bindings))
+	for _, spec := range specs {
+		binding, known := bindings[spec.Role]
+		if !known {
+			continue
+		}
+		if _, seen := fields[binding.Runtime.ID]; !seen {
+			fields[binding.Runtime.ID] = binding.Field
+		}
+	}
+	locks := make([]relayTeamRuntimeLock, 0, len(fields))
+	for id, field := range fields {
+		locks = append(locks, relayTeamRuntimeLock{ID: id, Field: field})
+	}
+	slices.SortFunc(locks, func(a, b relayTeamRuntimeLock) int {
+		return bytes.Compare(a.ID.Bytes[:], b.ID.Bytes[:])
+	})
+	return locks
+}
+
 // lockRelayTeamRuntimes takes the access-change lock on every distinct runtime
 // the team will bind to and re-checks it under that lock, before any agent row
 // is read or written.
@@ -303,35 +347,24 @@ func (h *Handler) lockRelayTeamRuntimes(
 	w http.ResponseWriter, r *http.Request, qtx *db.Queries,
 	workspaceID string, member db.Member, specs []relayTeamRoleSpec, bindings map[string]relayTeamRoleBinding,
 ) bool {
-	locked := make(map[pgtype.UUID]bool, len(bindings))
-	for _, spec := range specs {
-		binding, known := bindings[spec.Role]
-		if !known || locked[binding.Runtime.ID] {
-			continue
-		}
-		runtime, err := qtx.LockAgentRuntimeForAccessChange(r.Context(), binding.Runtime.ID)
+	for _, lock := range relayTeamRuntimeLocks(specs, bindings) {
+		runtime, err := qtx.LockAgentRuntimeForAccessChange(r.Context(), lock.ID)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, binding.Field+": runtime not found in this workspace")
+			writeError(w, http.StatusBadRequest, lock.Field+": runtime not found in this workspace")
 			return false
 		}
-		if !h.acceptRelayTeamRuntime(w, r, member, workspaceID, binding.Field, runtime) {
+		if !h.acceptRelayTeamRuntime(w, r, member, workspaceID, lock.Field, runtime) {
 			return false
 		}
-		locked[binding.Runtime.ID] = true
 	}
 	return true
 }
 
-// validateAgentModel rejects a pinned model the runtime cannot run. A Qoder
-// runtime takes its model from the Qoder Agent and the bridge refuses a pinned
-// one at run time, so saving it would create an agent that fails every task.
-// Otherwise only a model from another provider family is rejected — the same
-// check UpdateAgent applies when an agent moves between runtimes, which leaves
-// unknown and custom model strings alone.
+// validateAgentModel rejects a pinned model that belongs to another provider
+// family than the runtime it would run on. It is the same check UpdateAgent
+// applies when an agent moves between runtimes; unknown and custom model
+// strings are left alone.
 func (h *Handler) validateAgentModel(provider, model string) error {
-	if provider == "qoder_cloud" {
-		return qoderOverrides{model: model}.validate()
-	}
 	if !agent.ModelKnownIncompatibleWithProvider(provider, model) {
 		return nil
 	}
@@ -379,6 +412,17 @@ func (h *Handler) resolveRelayTeamRole(
 		})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return h.relayTeamRoleAfterLostRevive(w, r, qtx, workspaceID, spec.SystemKey)
+		}
+		if err == nil {
+			// Skill attachments are rows, not columns, so the revive cannot
+			// reset them; leaving the previous owner's set would run their
+			// instructions under the new owner.
+			if err := qtx.RemoveAllAgentSkills(ctx, existing.ID); err != nil {
+				slog.Warn("clear relay team agent skills failed", append(logger.RequestAttrs(r),
+					"error", err, "workspace_id", uuidToString(workspaceID), "system_key", spec.SystemKey)...)
+				writeError(w, http.StatusInternalServerError, "failed to create the relay team agent")
+				return db.Agent{}, false, false
+			}
 		}
 	} else {
 		row, err = qtx.CreateRelayTeamAgent(ctx, db.CreateRelayTeamAgentParams{

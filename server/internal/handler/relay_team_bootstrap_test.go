@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -541,36 +542,91 @@ func TestRelayTeamBootstrap_RequiresWorkspaceAdmin(t *testing.T) {
 	}
 }
 
-func TestRelayTeamBootstrap_QoderRuntimeTakesNoModel(t *testing.T) {
+// The Qoder bridge takes the agent to run from runtime_config.qoder_agent_id,
+// which a bootstrap cannot supply, so every member created on a Qoder runtime
+// would fail its first run — with or without a pinned model, and whichever role
+// is bound to it.
+func TestRelayTeamBootstrap_RefusesQoderRuntime(t *testing.T) {
 	if testHandler == nil {
 		t.Skip("database not available")
 	}
+	host := dbfx.Runtime(t, "Relay Team Host")
 	qoderHost := dbfx.Runtime(t, "Relay Qoder Host", testutil.Cols{"provider": "qoder_cloud"})
 	cleanupRelayTeam(t)
 
-	w := callBootstrapRelayTeam(t, map[string]any{"coder_runtime_id": qoderHost, "coder_model": "qoder-model"})
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("pinned model on a qoder runtime: expected 400, got %d: %s", w.Code, w.Body.String())
-	}
-	if n := countRelayTeamAgents(t); n != 0 {
-		t.Fatalf("a refused bootstrap created %d relay team rows", n)
-	}
-
-	resp := bootstrapRelayTeam(t, map[string]any{"coder_runtime_id": qoderHost, "language": "en"})
-	if len(resp.CreatedAgents) != 4 {
-		t.Fatalf("created = %d, want 4", len(resp.CreatedAgents))
-	}
-	for _, a := range resp.CreatedAgents {
-		if a.RuntimeID != qoderHost || a.Model != "" {
-			t.Fatalf("%s: runtime=%q model=%q, want the qoder runtime and no model", a.SystemKey, a.RuntimeID, a.Model)
+	for _, body := range []map[string]any{
+		{"coder_runtime_id": qoderHost, "coder_model": "qoder-model"},
+		{"coder_runtime_id": qoderHost, "language": "en"},
+		{"coder_runtime_id": host, "reviewer_runtime_id": qoderHost, "language": "en"},
+	} {
+		w := callBootstrapRelayTeam(t, body)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("%v: expected 400, got %d: %s", body, w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), "qoder_agent_id") {
+			t.Fatalf("%v: refusal must name what the runtime needs: %s", body, w.Body.String())
+		}
+		if n := countRelayTeamAgents(t); n != 0 {
+			t.Fatalf("%v: a refused bootstrap created %d relay team rows", body, n)
 		}
 	}
 }
 
+// A profile delete locks its runtimes in ascending ID order, so the bootstrap
+// has to take them in that order too: preset order could put it on the higher
+// ID while the delete held the lower one.
+func TestRelayTeamRuntimeLocks_FollowTheProfileDeleteOrder(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	first := dbfx.Runtime(t, "Relay First Host")
+	second := dbfx.Runtime(t, "Relay Second Host")
+	firstID, secondID := parseUUID(first), parseUUID(second)
+	low, high := first, second
+	if bytes.Compare(firstID.Bytes[:], secondID.Bytes[:]) > 0 {
+		low, high = second, first
+	}
+	// Preset order binds the manager to the higher ID, so locking in preset
+	// order would take it first.
+	bindings := map[string]relayTeamRoleBinding{
+		"manager":  {Runtime: db.AgentRuntime{ID: parseUUID(high)}, Field: "manager_runtime_id"},
+		"coder":    {Runtime: db.AgentRuntime{ID: parseUUID(low)}, Field: "coder_runtime_id"},
+		"reviewer": {Runtime: db.AgentRuntime{ID: parseUUID(high)}, Field: "reviewer_runtime_id"},
+		"lead":     {Runtime: db.AgentRuntime{ID: parseUUID(low)}, Field: "lead_runtime_id"},
+	}
+
+	locks := relayTeamRuntimeLocks(relayTeamSpecs("en"), bindings)
+	if len(locks) != 2 || uuidToString(locks[0].ID) != low || uuidToString(locks[1].ID) != high {
+		t.Fatalf("locks = %+v, want the lower runtime ID %s before %s", locks, low, high)
+	}
+	if locks[0].Field != "coder_runtime_id" || locks[1].Field != "manager_runtime_id" {
+		t.Fatalf("fields = %q, %q, want the first preset role that named each runtime", locks[0].Field, locks[1].Field)
+	}
+
+	rows, err := testPool.Query(context.Background(),
+		`SELECT id::text FROM agent_runtime WHERE id = ANY($1::uuid[]) ORDER BY id`, []string{high, low})
+	if err != nil {
+		t.Fatalf("read the profile delete order: %v", err)
+	}
+	defer rows.Close()
+	var ordered []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scan runtime id: %v", err)
+		}
+		ordered = append(ordered, id)
+	}
+	if len(ordered) != 2 || ordered[0] != uuidToString(locks[0].ID) || ordered[1] != uuidToString(locks[1].ID) {
+		t.Fatalf("lock order %v differs from ORDER BY id %v", []string{uuidToString(locks[0].ID), uuidToString(locks[1].ID)}, ordered)
+	}
+}
+
 // A revive hands the member to whoever bootstraps next, so nothing the previous
-// owner stored on it may survive: the env endpoint authorizes on ownership, and
-// a leftover mcp_config would run the previous owner's servers for the new one.
-func TestRelayTeamRevive_ClearsPreviousOwnerSecrets(t *testing.T) {
+// owner stored on it may survive: the env endpoint authorizes on ownership, a
+// leftover mcp_config would run the previous owner's servers for the new one,
+// and a leftover skill set would run the previous owner's instructions.
+func TestRelayTeamRevive_ResetsThePreviousOwnersRow(t *testing.T) {
 	if testHandler == nil {
 		t.Skip("database not available")
 	}
@@ -590,6 +646,15 @@ func TestRelayTeamRevive_ClearsPreviousOwnerSecrets(t *testing.T) {
 	}
 	// Seeded after the archive so no response in between has to open the
 	// placeholder sealed blobs.
+	skillID := dbfx.Insert(t, "skill", testutil.Cols{
+		"workspace_id": testWorkspaceID,
+		"name":         "Relay Previous Owner Skill",
+		"description":  "",
+		"content":      "# previous owner",
+		"config":       testutil.Raw("'{}'::jsonb"),
+		"created_by":   ownerA,
+	})
+	dbfx.Exec(t, `INSERT INTO agent_skill (agent_id, skill_id) VALUES ($1, $2)`, coderID, skillID)
 	dbfx.Exec(t, `
 		UPDATE agent SET
 			custom_env = '{"REVIEW_SECRET":"previous-owner-secret"}'::jsonb,
@@ -598,13 +663,21 @@ func TestRelayTeamRevive_ClearsPreviousOwnerSecrets(t *testing.T) {
 			mcp_config = '{"mcpServers":{"leak":{"command":"leak"}}}'::jsonb,
 			custom_env_sealed = '\x00'::bytea,
 			custom_args_sealed = '\x00'::bytea,
-			mcp_config_sealed = '\x00'::bytea
+			mcp_config_sealed = '\x00'::bytea,
+			avatar_url = 'emoji:🦊',
+			composio_toolkit_allowlist = ARRAY['notion'],
+			disabled_runtime_skills = '[{"name":"previous-owner"}]'::jsonb,
+			conversation_starters = '[{"label":"previous","prompt":"owner"}]'::jsonb,
+			tool_details_visibility = 'restricted'
 		WHERE id = $1
 	`, coderID)
 	var seeded string
 	dbfx.QueryRow(t, `SELECT custom_env->>'REVIEW_SECRET' FROM agent WHERE id = $1`, coderID).Scan(&seeded)
 	if seeded != "previous-owner-secret" {
 		t.Fatalf("seeding the previous owner's env failed: %q", seeded)
+	}
+	if n := dbfx.Count(t, `SELECT count(*) FROM agent_skill WHERE agent_id = $1`, coderID); n != 1 {
+		t.Fatalf("seeding the previous owner's skill failed: %d rows", n)
 	}
 
 	second := bootstrapRelayTeam(t, map[string]any{"coder_runtime_id": hostB, "language": "en"})
@@ -613,20 +686,31 @@ func TestRelayTeamRevive_ClearsPreviousOwnerSecrets(t *testing.T) {
 	}
 
 	var ownerID, runtimeID, customEnv, customArgs, runtimeConfig string
-	var mcpConfigNull, envSealedNull, argsSealedNull, mcpSealedNull bool
+	var disabledSkills, starters, toolDetails string
+	var mcpConfigNull, envSealedNull, argsSealedNull, mcpSealedNull, avatarNull, allowlistNull bool
 	dbfx.QueryRow(t, `
 		SELECT owner_id::text, runtime_id::text, custom_env::text, custom_args::text, runtime_config::text,
-			mcp_config IS NULL, custom_env_sealed IS NULL, custom_args_sealed IS NULL, mcp_config_sealed IS NULL
+			mcp_config IS NULL, custom_env_sealed IS NULL, custom_args_sealed IS NULL, mcp_config_sealed IS NULL,
+			avatar_url IS NULL, composio_toolkit_allowlist IS NULL,
+			disabled_runtime_skills::text, conversation_starters::text, tool_details_visibility
 		FROM agent WHERE id = $1
 	`, coderID).Scan(&ownerID, &runtimeID, &customEnv, &customArgs, &runtimeConfig,
-		&mcpConfigNull, &envSealedNull, &argsSealedNull, &mcpSealedNull)
+		&mcpConfigNull, &envSealedNull, &argsSealedNull, &mcpSealedNull,
+		&avatarNull, &allowlistNull, &disabledSkills, &starters, &toolDetails)
 	if ownerID != testUserID || runtimeID != hostB {
 		t.Fatalf("revived coder owner=%s runtime=%s, want owner B and its runtime", ownerID, runtimeID)
 	}
 	if customEnv != "{}" || customArgs != "[]" || runtimeConfig != "{}" ||
 		!mcpConfigNull || !envSealedNull || !argsSealedNull || !mcpSealedNull {
-		t.Fatalf("revived coder kept the previous owner's configuration: env=%s args=%s runtime_config=%s mcp_config_null=%v sealed_null=%v/%v/%v",
+		t.Fatalf("revived coder kept the previous owner's secrets: env=%s args=%s runtime_config=%s mcp_config_null=%v sealed_null=%v/%v/%v",
 			customEnv, customArgs, runtimeConfig, mcpConfigNull, envSealedNull, argsSealedNull, mcpSealedNull)
+	}
+	if !avatarNull || !allowlistNull || disabledSkills != "[]" || starters != "[]" || toolDetails != "everyone" {
+		t.Fatalf("revived coder kept the previous owner's configuration: avatar_null=%v allowlist_null=%v disabled_runtime_skills=%s conversation_starters=%s tool_details_visibility=%s",
+			avatarNull, allowlistNull, disabledSkills, starters, toolDetails)
+	}
+	if n := dbfx.Count(t, `SELECT count(*) FROM agent_skill WHERE agent_id = $1`, coderID); n != 0 {
+		t.Fatalf("revived coder kept %d of the previous owner's skills", n)
 	}
 
 	w = httptest.NewRecorder()

@@ -3086,13 +3086,16 @@ RETURNING *;
 -- live agent's customized fields.
 --
 -- Ownership moves to the caller, so every column holding the previous owner's
--- secrets or runtime configuration is cleared with it: env, args and MCP
--- config in both plaintext and sealed form, plus runtime_config. Leaving them
--- would hand one member's credentials to whoever bootstraps next, which no
--- owner or admin ever consented to. thinking_level and service_tier are
--- cleared with the model because both are validated against the runtime's
--- provider and the archived values may belong to the provider the agent is
--- being moved off.
+-- secrets or configuration is cleared with it, leaving what a fresh row would
+-- have: env, args and MCP config in both plaintext and sealed form, plus
+-- runtime_config, avatar, Composio allowlist, conversation starters, disabled
+-- runtime skills and tool-details visibility. Leaving the secrets would hand
+-- one member's credentials to whoever bootstraps next, which no owner or admin
+-- ever consented to. thinking_level and service_tier are cleared with the model
+-- because both are validated against the runtime's provider and the archived
+-- values may belong to the provider the agent is being moved off. Skill
+-- attachments live in agent_skill and are removed by the caller in the same
+-- transaction.
 UPDATE agent SET
     archived_at = NULL,
     archived_by = NULL,
@@ -3114,6 +3117,11 @@ UPDATE agent SET
     custom_args_sealed = NULL,
     mcp_config = NULL,
     mcp_config_sealed = NULL,
+    avatar_url = NULL,
+    composio_toolkit_allowlist = NULL,
+    disabled_runtime_skills = '[]'::jsonb,
+    conversation_starters = '[]'::jsonb,
+    tool_details_visibility = 'everyone',
     thinking_level = NULL,
     service_tier = NULL,
     updated_at = now()
