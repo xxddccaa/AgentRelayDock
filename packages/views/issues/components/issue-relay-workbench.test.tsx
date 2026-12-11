@@ -905,6 +905,7 @@ describe("relay whitebox", () => {
     expect(contracts).toHaveTextContent("LEAD_DECISION: A | B | ESCALATE_B2");
     expect(contracts).toHaveTextContent("Reserve ESCALATE_B2 strictly for irreversible external or destructive actions, or unresolved business redlines.");
     expect(contracts).toHaveTextContent("LEAD_DECISION: UPDATE_FULL_TEST | APPROVE_AS_IS | ESCALATE_B2");
+    expect(contracts).toHaveTextContent("Decide this trade-off using the project specs: Full test blocked by environment");
     expect(contracts).toHaveTextContent("With UPDATE_FULL_TEST, add a line FULL_TEST_CMD: <command> naming the replacement full test command.");
     expect(contracts).toHaveTextContent("FULL_TEST: PASS | FAIL | ENV_BLOCKED | FIXED_FOR_REVIEW");
     expect(contracts).toHaveTextContent("Use ENV_BLOCKED when missing OS dependencies, toolchains, or unrelated baseline build failures prevent the full suite from running (not code regressions).");
@@ -1017,6 +1018,35 @@ describe("relay whitebox", () => {
     await waitFor(() => expect(api.updateIssueRelayCommands).toHaveBeenCalledWith("issue-1", {
       focused_test_cmd: "pnpm test issues",
     }));
+  });
+
+  it("keeps an untouched command out of the save when it changes underneath the editor", async () => {
+    vi.mocked(api.updateIssueRelayCommands).mockResolvedValue({ run: relayRun(), decisions: [] });
+    const { client } = setup([], {
+      relay: { run: relayRun({ focused_test_cmd: "pnpm test", full_test_cmd: "make check" }), decisions: [] },
+    });
+
+    const details = await openDetails();
+    await userEvent.click(within(details).getByRole("button", { name: "Edit" }));
+    const focused = within(details).getByRole("textbox", { name: "Focused test" });
+    await userEvent.clear(focused);
+    await userEvent.type(focused, "pnpm test issues");
+
+    // The Lead answered UPDATE_FULL_TEST: the backend swapped the command and
+    // started the full test, and the relay event refetched the run.
+    vi.mocked(api.getIssueRelay).mockResolvedValue({
+      run: relayRun({ stage: "full_testing", focused_test_cmd: "pnpm test", full_test_cmd: "make check-fast" }),
+      decisions: [],
+    });
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: issueKeys.relay("issue-1") });
+    });
+    await waitFor(() => expect(within(details).getByRole("textbox", { name: "Full test" })).toBeDisabled());
+
+    await userEvent.click(within(details).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(api.updateIssueRelayCommands).toHaveBeenCalledTimes(1));
+    expect(api.updateIssueRelayCommands).toHaveBeenCalledWith("issue-1", { focused_test_cmd: "pnpm test issues" });
   });
 
   it("surfaces the backend refusal and keeps the command draft", async () => {

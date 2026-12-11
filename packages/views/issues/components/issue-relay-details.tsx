@@ -59,7 +59,7 @@ RATIONALE: why, citing the spec you relied on
 Reserve ESCALATE_B2 strictly for irreversible external or destructive actions, or unresolved business redlines.
 
 Relay round X/Y — B1 decision
-Decide this trade-off using the project specs: <title>
+Decide this trade-off using the project specs: Full test blocked by environment
 
 Reply in exactly this format:
 LEAD_DECISION: UPDATE_FULL_TEST | APPROVE_AS_IS | ESCALATE_B2
@@ -205,6 +205,8 @@ function TestCommands({ run }: { run: RelayRun }) {
   const [editing, setEditing] = useState(false);
   const [focusedDraft, setFocusedDraft] = useState("");
   const [fullDraft, setFullDraft] = useState("");
+  const [focusedSnapshot, setFocusedSnapshot] = useState("");
+  const [fullSnapshot, setFullSnapshot] = useState("");
   const note = run.pending_handoff_note?.trim();
   // A paused run's full-test task can still be live, which the client cannot
   // see; the backend refuses that swap and its message is what gets surfaced.
@@ -221,11 +223,14 @@ function TestCommands({ run }: { run: RelayRun }) {
     }
   };
 
-  // Drafts are seeded when the editor opens, so a command that changes
-  // underneath a closed editor is never written back from stale state.
+  // Drafts and the values they are compared against are both taken when the
+  // editor opens: a command that changes underneath it (the Lead answering
+  // UPDATE_FULL_TEST) is then never written back unless the person edited it.
   const startEditing = () => {
     setFocusedDraft(run.focused_test_cmd ?? "");
     setFullDraft(run.full_test_cmd ?? "");
+    setFocusedSnapshot(run.focused_test_cmd ?? "");
+    setFullSnapshot(run.full_test_cmd ?? "");
     setEditing(true);
   };
 
@@ -234,10 +239,11 @@ function TestCommands({ run }: { run: RelayRun }) {
     const focused = focusedDraft.trim();
     const full = fullDraft.trim();
     const input: UpdateIssueRelayCommandsInput = {};
-    // Only a changed command is sent: the backend rejects the whole request
-    // when full_test_cmd is present while a full test is still running.
-    if (focused !== (run.focused_test_cmd ?? "")) input.focused_test_cmd = focused;
-    if (full !== (run.full_test_cmd ?? "")) input.full_test_cmd = full;
+    // Only a command edited since the editor opened is sent: the backend
+    // rejects the whole request when full_test_cmd is present while a full
+    // test is still running.
+    if (focused !== focusedSnapshot) input.focused_test_cmd = focused;
+    if (full !== fullSnapshot) input.full_test_cmd = full;
     if (Object.keys(input).length === 0) {
       setEditing(false);
       return;
