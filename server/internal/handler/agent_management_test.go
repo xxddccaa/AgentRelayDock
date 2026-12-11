@@ -67,8 +67,17 @@ func TestManagementRunPermissionsAndToolCalls(t *testing.T) {
 	testutil.Call(t, router.ServeHTTP, wrongWorkspace).Want(http.StatusForbidden)
 	var listed managementTestResponse
 	testutil.Call(t, router.ServeHTTP, request(managerToken, "tools/list", nil)).Want(http.StatusOK).JSON(&listed)
-	if len(listed.Result.Tools) != 21 {
-		t.Fatalf("got %d management tools, want 21", len(listed.Result.Tools))
+	if len(listed.Result.Tools) != 26 {
+		t.Fatalf("got %d management tools, want 26", len(listed.Result.Tools))
+	}
+	listedNames := make(map[string]bool, len(listed.Result.Tools))
+	for _, tool := range listed.Result.Tools {
+		listedNames[tool.Name] = true
+	}
+	for _, name := range []string{"project_resources", "issue_get", "comment_list", "task_list", "task_messages"} {
+		if !listedNames[name] {
+			t.Fatalf("management tool %s is not listed", name)
+		}
 	}
 
 	call := func(tool string, args map[string]string) managementTestResponse {
@@ -347,6 +356,161 @@ func TestManagementRelayTools(t *testing.T) {
 	testutil.Call(t, router.ServeHTTP, request(workerToken, "tools/call", map[string]any{
 		"name": "relay_list", "arguments": map[string]string{},
 	})).Want(http.StatusForbidden)
+}
+
+// The management agent has to see what it is managing: a project's bindings,
+// an issue, its comments, its runs and a run's transcript, and it has to be
+// able to set an agent's model. Everything outside the run's workspace, inside
+// a hidden private project, or owned by another person stays unreadable.
+func TestManagementContextTools(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	manager := createHandlerTestAgent(t, "Context management agent", nil)
+	worker := createHandlerTestAgent(t, "Context management worker", nil)
+	outsider := dbfx.User(t, "Context management outsider", "context-management-outsider@example.test")
+	dbfx.Member(t, testWorkspaceID, outsider, "member")
+	project := dbfx.Project(t, "Context management project")
+	issue := dbfx.Issue(t, "Context management issue", testutil.Cols{"project_id": project})
+	foreignWorkspace := dbfx.Workspace(t, "Context foreign workspace", "context-management-foreign")
+	foreignProject := dbfx.Project(t, "Context foreign project", testutil.Cols{"workspace_id": foreignWorkspace})
+	foreignIssue := dbfx.Issue(t, "Context foreign issue", testutil.Cols{"workspace_id": foreignWorkspace, "project_id": foreignProject})
+	privateProject := dbfx.Project(t, "Context private project", testutil.Cols{"visibility": "private"})
+	privateIssue := dbfx.Issue(t, "Context private issue", testutil.Cols{"project_id": privateProject})
+	managerToken := managementTaskToken(t, manager, issue, testUserID)
+	grant := testutil.WithURLParams(newRequest(http.MethodPut, "/api/agents/"+manager+"/management", map[string]bool{"enabled": true}), "id", manager)
+	testutil.Call(t, testHandler.SetAgentManagement, grant).Want(http.StatusOK)
+
+	router := chi.NewRouter()
+	router.Use(middleware.Auth(testHandler.Queries, nil, nil))
+	router.Use(middleware.RequireWorkspaceRole(testHandler.Queries, "owner", "admin"))
+	router.Post("/api/management/mcp", testHandler.AgentManagementMCP)
+	call := func(tool string, args any) managementTestResponse {
+		t.Helper()
+		request := newRequest(http.MethodPost, "/api/management/mcp", map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": tool, "arguments": args},
+		})
+		request.Header.Set("Authorization", "Bearer "+managerToken)
+		var result managementTestResponse
+		testutil.Call(t, router.ServeHTTP, request).Want(http.StatusOK).JSON(&result)
+		return result
+	}
+	success := func(tool string, args any) string {
+		t.Helper()
+		result := call(tool, args)
+		if result.Error != nil || result.Result.IsError || len(result.Result.Content) != 1 {
+			t.Fatalf("%s failed: %+v", tool, result)
+		}
+		return result.Result.Content[0].Text
+	}
+	refused := func(tool string, args any) {
+		t.Helper()
+		if result := call(tool, args); result.Error != nil || !result.Result.IsError {
+			t.Fatalf("%s accepted %v", tool, args)
+		}
+	}
+
+	dbfx.Insert(t, "project_resource", testutil.Cols{
+		"project_id": project, "workspace_id": testWorkspaceID,
+		"resource_type": "local_directory", "resource_ref": `{"local_path":"/srv/context-management","daemon_id":"daemon-1","execution_mode":"in_place"}`, "position": 0,
+	})
+	if got := success("project_resources", map[string]string{"project_id": project}); !strings.Contains(got, "/srv/context-management") {
+		t.Fatalf("project_resources did not return the bound directory: %s", got)
+	}
+	for _, hidden := range []string{foreignProject, privateProject} {
+		refused("project_resources", map[string]string{"project_id": hidden})
+	}
+
+	if got := success("issue_get", map[string]string{"issue_id": issue}); !strings.Contains(got, "Context management issue") {
+		t.Fatalf("issue_get did not return the issue: %s", got)
+	}
+	for _, hidden := range []string{foreignIssue, privateIssue} {
+		refused("issue_get", map[string]string{"issue_id": hidden})
+	}
+
+	dbfx.Comment(t, issue, "first comment", testutil.Cols{"created_at": testutil.Raw("now() - interval '3 minutes'")})
+	dbfx.Comment(t, issue, "second comment", testutil.Cols{"created_at": testutil.Raw("now() - interval '2 minutes'")})
+	dbfx.Comment(t, issue, "third comment", testutil.Cols{"created_at": testutil.Raw("now() - interval '1 minute'")})
+	comments := func(args any) []string {
+		t.Helper()
+		var rows []struct {
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal([]byte(success("comment_list", args)), &rows); err != nil {
+			t.Fatalf("decode comment_list: %v", err)
+		}
+		out := make([]string, len(rows))
+		for i, row := range rows {
+			out[i] = row.Content
+		}
+		return out
+	}
+	if got := comments(map[string]string{"issue_id": issue}); len(got) != 3 || got[0] != "first comment" || got[2] != "third comment" {
+		t.Fatalf("comment_list = %v, want the three comments oldest first", got)
+	}
+	if got := comments(map[string]any{"issue_id": issue, "limit": 1, "offset": 1}); len(got) != 1 || got[0] != "second comment" {
+		t.Fatalf("paged comment_list = %v, want only the second comment", got)
+	}
+	for _, hidden := range []string{foreignIssue, privateIssue} {
+		refused("comment_list", map[string]string{"issue_id": hidden})
+	}
+
+	run := dbfx.Task(t, worker, testutil.Cols{
+		"runtime_id": handlerTestRuntimeID(t), "issue_id": issue, "status": "completed", "completed_at": testutil.Raw("now()"),
+	})
+	if got := success("task_list", map[string]string{"issue_id": issue}); !strings.Contains(got, run) {
+		t.Fatalf("task_list did not return the issue's run: %s", got)
+	}
+	for _, hidden := range []string{foreignIssue, privateIssue} {
+		refused("task_list", map[string]string{"issue_id": hidden})
+	}
+
+	dbfx.Insert(t, "task_message", testutil.Cols{"task_id": run, "seq": 1, "type": "text", "content": "first message"})
+	dbfx.Insert(t, "task_message", testutil.Cols{"task_id": run, "seq": 2, "type": "text", "content": "second message"})
+	if got := success("task_messages", map[string]string{"run_id": run}); !strings.Contains(got, "first message") || !strings.Contains(got, "second message") {
+		t.Fatalf("task_messages did not return the transcript: %s", got)
+	}
+	if got := success("task_messages", map[string]any{"run_id": run, "since": 1}); strings.Contains(got, "first message") || !strings.Contains(got, "second message") {
+		t.Fatalf("task_messages since=1 did not start after the first message: %s", got)
+	}
+	foreignRun := dbfx.Task(t, worker, testutil.Cols{
+		"runtime_id": handlerTestRuntimeID(t), "issue_id": foreignIssue, "status": "completed", "completed_at": testutil.Raw("now()"),
+	})
+	privateRun := dbfx.Task(t, worker, testutil.Cols{
+		"runtime_id": handlerTestRuntimeID(t), "issue_id": privateIssue, "status": "completed", "completed_at": testutil.Raw("now()"),
+	})
+	chatSession := dbfx.ChatSession(t, worker, testutil.Cols{"creator_id": outsider})
+	chatRun := dbfx.Task(t, worker, testutil.Cols{
+		"runtime_id": handlerTestRuntimeID(t), "chat_session_id": chatSession, "status": "completed", "completed_at": testutil.Raw("now()"),
+	})
+	for _, hidden := range []string{foreignRun, privateRun, chatRun} {
+		refused("task_messages", map[string]string{"run_id": hidden})
+	}
+
+	// An agent's model and thinking level are runtime-native settings a person
+	// can change, so the management agent can too; a value the runtime's
+	// provider does not know is refused instead of silently stored.
+	target := createAgentOnRuntime(t, "Context management model agent", createClaudeProviderRuntime(t), "")
+	var updated struct {
+		Model         string `json:"model"`
+		ThinkingLevel string `json:"thinking_level"`
+	}
+	if err := json.Unmarshal([]byte(success("agent_update", map[string]string{
+		"agent_id": target, "model": "claude-opus-5-5", "thinking_level": "high",
+	})), &updated); err != nil {
+		t.Fatalf("decode agent_update: %v", err)
+	}
+	if updated.Model != "claude-opus-5-5" || updated.ThinkingLevel != "high" {
+		t.Fatalf("agent_update stored model %q thinking level %q", updated.Model, updated.ThinkingLevel)
+	}
+	if err := json.Unmarshal([]byte(success("agent_update", map[string]string{"agent_id": target, "thinking_level": ""})), &updated); err != nil {
+		t.Fatalf("decode agent_update clear: %v", err)
+	}
+	if updated.Model != "claude-opus-5-5" || updated.ThinkingLevel != "" {
+		t.Fatalf("clearing the thinking level changed model %q thinking level %q", updated.Model, updated.ThinkingLevel)
+	}
+	refused("agent_update", map[string]string{"agent_id": target, "thinking_level": "warp-speed"})
+	refused("agent_update", map[string]string{"agent_id": manager, "model": "claude-opus-5-5"})
 }
 
 func TestManagementRuntimeModelPricing(t *testing.T) {

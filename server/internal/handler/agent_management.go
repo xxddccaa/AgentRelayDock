@@ -72,16 +72,21 @@ func newManagementTool(name, description string, properties map[string]string, r
 var managementTools = []managementTool{
 	newManagementTool("project_list", "List projects you can see in the current workspace.", map[string]string{"limit": "integer", "offset": "integer"}),
 	newManagementTool("issue_create", "Create an issue with the project's default status.", map[string]string{"title": "string", "description": "string", "project_id": "string"}, "title"),
+	newManagementTool("project_resources", "List the local directories and repositories bound to a project.", map[string]string{"project_id": "string"}, "project_id"),
 	newManagementTool("issue_list", "List visible issues. Filter by project UUID or status.", map[string]string{"project_id": "string", "status": "string", "limit": "integer", "offset": "integer"}),
+	newManagementTool("issue_get", "Read one issue with its description, status and assignee.", map[string]string{"issue_id": "string"}, "issue_id"),
+	newManagementTool("comment_list", "List an issue's comments, oldest first. Use limit and offset to page through them.", map[string]string{"issue_id": "string", "limit": "integer", "offset": "integer"}, "issue_id"),
 	newManagementTool("issue_assign", "Assign an issue without starting a run. Use a UUID for the assignee and a type of agent, member, or squad.", map[string]string{"issue_id": "string", "assignee_id": "string", "assignee_type": "string"}, "issue_id", "assignee_id", "assignee_type"),
 	newManagementTool("comment_post", "Post a comment as this agent. Existing issue mention and notification rules apply.", map[string]string{"issue_id": "string", "content": "string"}, "issue_id", "content"),
 	newManagementTool("agent_list", "List available agents and their runtime IDs.", nil),
 	newManagementTool("agent_create", "Create a workspace agent on an existing runtime UUID.", map[string]string{"name": "string", "description": "string", "instructions": "string", "runtime_id": "string"}, "name", "runtime_id"),
-	newManagementTool("agent_update", "Update an agent's name, description, instructions, or runtime UUID.", map[string]string{"agent_id": "string", "name": "string", "description": "string", "instructions": "string", "runtime_id": "string"}, "agent_id"),
+	newManagementTool("agent_update", "Update an agent's name, description, instructions, runtime UUID, model, or thinking level. An empty model or thinking level clears it.", map[string]string{"agent_id": "string", "name": "string", "description": "string", "instructions": "string", "runtime_id": "string", "model": "string", "thinking_level": "string"}, "agent_id"),
 	newManagementTool("squad_bind_roles", "Bind one agent to a role in an existing squad. Call separately for each agent.", map[string]string{"squad_id": "string", "agent_id": "string", "role": "string"}, "squad_id", "agent_id", "role"),
 	newManagementTool("run_trigger", "Start a run for the issue's current agent or squad assignee.", map[string]string{"issue_id": "string"}, "issue_id"),
 	newManagementTool("run_status", "Read the status of a run for an issue using the Run UUID.", map[string]string{"issue_id": "string", "run_id": "string"}, "issue_id", "run_id"),
 	newManagementTool("run_cancel", "Cancel a run for an issue using the Run UUID.", map[string]string{"issue_id": "string", "run_id": "string"}, "issue_id", "run_id"),
+	newManagementTool("task_list", "List the runs on an issue, newest first.", map[string]string{"issue_id": "string"}, "issue_id"),
+	newManagementTool("task_messages", "Read a run's transcript using the Run UUID, oldest first. Pass since to read only messages after that sequence number.", map[string]string{"run_id": "string", "since": "integer"}, "run_id"),
 	newManagementTool("runtime_list", "List workspace runtimes and their UUIDs.", nil),
 	newManagementTool("runtime_model_pricing_list", "Read saved USD-per-million-token model estimates and their sources for a runtime.", map[string]string{"runtime_id": "string"}, "runtime_id"),
 	newManagementTool("runtime_model_pricing_set", "Save estimate rates for the exact model ID reported by a runtime. Use USD per million tokens. Verify rates for the actual gateway against the source before writing. Supply zero only when the source confirms no charge, or use the input rate for cache writes when the source bills them as input. This affects the runtime's usage estimates.", map[string]string{
@@ -265,19 +270,36 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 			} else {
 				params.URLParams.Add("id", managementString(args, key))
 			}
+		case "project_id":
+			if name == "project_resources" {
+				params.URLParams.Add("id", managementString(args, key))
+			} else {
+				body[key] = value
+			}
 		case "run_id":
 			params.URLParams.Add("taskId", managementString(args, key))
 		default:
 			body[key] = value
 		}
 	}
-	if name == "project_list" || name == "issue_list" || name == "relay_list" {
+	switch name {
+	case "project_list", "issue_list", "relay_list":
 		for key, value := range body {
 			if key == "limit" || key == "offset" {
 				query.Set(key, string(value))
 			} else {
 				query.Set(key, managementString(body, key))
 			}
+		}
+	case "comment_list":
+		for _, key := range []string{"limit", "offset"} {
+			if value, found := body[key]; found {
+				query.Set(key, string(value))
+			}
+		}
+	case "task_messages":
+		if value, found := body["since"]; found {
+			query.Set("since", string(value))
 		}
 	}
 	if name == "relay_list" {
@@ -297,10 +319,17 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 	switch name {
 	case "project_list":
 		h.ListProjects(result, request)
+	case "project_resources":
+		h.ListProjectResources(result, request)
 	case "issue_create":
 		h.CreateIssue(result, request)
 	case "issue_list":
 		h.ListIssues(result, request)
+	case "issue_get":
+		h.GetIssue(result, request)
+	case "comment_list":
+		h.ListComments(result, request)
+		windowManagementComments(result, args)
 	case "issue_assign":
 		h.UpdateIssue(result, request)
 	case "comment_post":
@@ -326,6 +355,10 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 		if _, ok := parseUUIDOrBadRequest(result, chi.URLParam(request, "taskId"), "run id"); ok {
 			h.CancelTask(result, request)
 		}
+	case "task_list":
+		h.ListTasksByIssue(result, request)
+	case "task_messages":
+		h.ListTaskMessagesByUser(result, request)
 	case "runtime_list":
 		h.ListAgentRuntimes(result, request)
 	case "runtime_model_pricing_list", "runtime_model_pricing_set", "runtime_model_pricing_remove":
@@ -345,6 +378,47 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 		"content": []map[string]string{{"type": "text", "text": result.body.String()}},
 		"isError": result.status >= 400,
 	}
+}
+
+// windowManagementComments applies comment_list's limit and offset to the list
+// ListComments returned, oldest first. ListComments takes no such parameters,
+// and a tool that accepted them without acting on them would answer a request
+// for a short page with every comment on the issue.
+func windowManagementComments(result *managementToolResponse, args map[string]json.RawMessage) {
+	limit, hasLimit := args["limit"]
+	offset, hasOffset := args["offset"]
+	if result.status != http.StatusOK || (!hasLimit && !hasOffset) {
+		return
+	}
+	var comments []json.RawMessage
+	if json.Unmarshal(result.body.Bytes(), &comments) != nil {
+		return
+	}
+	start := 0
+	if hasOffset {
+		if json.Unmarshal(offset, &start) != nil || start < 0 {
+			return
+		}
+	}
+	if start > len(comments) {
+		start = len(comments)
+	}
+	end := len(comments)
+	if hasLimit {
+		var count int
+		if json.Unmarshal(limit, &count) != nil || count < 0 {
+			return
+		}
+		if start+count < end {
+			end = start + count
+		}
+	}
+	page, err := json.Marshal(comments[start:end])
+	if err != nil {
+		return
+	}
+	result.body.Reset()
+	result.body.Write(page)
 }
 
 func resetManagementBody(r *http.Request, payload []byte) {
