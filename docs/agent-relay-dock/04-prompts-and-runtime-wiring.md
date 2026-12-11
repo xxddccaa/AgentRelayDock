@@ -127,9 +127,23 @@ Daemon 领到 Relay 任务后，`prompt.go:397-402` 会把 `HandoffNote` 按如�
   Reply in exactly this format:
   LEAD_DECISION: A | B | ESCALATE_B2
   RATIONALE: why, citing the spec you relied on
-  Use ESCALATE_B2 when the choice touches a schema, API contract, another repository, or is ambiguous.
+  Reserve ESCALATE_B2 strictly for irreversible external or destructive actions, or unresolved business redlines.
   ```
-- **为什么可控？**：Lead 哪怕自己拿不准，也能输出 `ESCALATE_B2` 把球交回给人类（`b2_blocked`）；如果选了 A/B，决定理由写入 `issue_relay_decision` 供人随时一键 `Override`。
+- 当全量验收因宿主机环境受阻（`FULL_TEST: ENV_BLOCKED`）且配了 `lead_agent_id` 时，状态机也会转入 `b1_pending` 交由 Lead 技术队长裁决（无 Lead 时才退回 `b2_blocked` 找人）：
+  ```text
+  Relay round <round>/<maxTotalRounds> — B1 decision
+
+  Decide this trade-off using the project specs: Full test blocked by environment
+
+  Current full_test_cmd: <full_test_cmd>
+  <Coder 汇报的环境阻塞原因>
+
+  Reply in exactly this format:
+  LEAD_DECISION: UPDATE_FULL_TEST | APPROVE_AS_IS | ESCALATE_B2
+  RATIONALE: why, citing the spec you relied on
+  With UPDATE_FULL_TEST, add a line FULL_TEST_CMD: <command> naming the replacement full test command.
+  ```
+- **为什么可控？**：Lead 拿不准不可逆/业务红线时仍可输出 `ESCALATE_B2` 交回人类（`b2_blocked`）；常规权衡（`A`/`B`）与环境受阻（`UPDATE_FULL_TEST` / `APPROVE_AS_IS`）由 Lead 直接拍板，决定理由写入 `issue_relay_decision` 供人随时一键 `Override`。
 
 ### 4. 全量验收与回炉轮（`FullTestNote`）
 - 只有当 Reviewer 真正通过了所有 `A`/`B1`/`B2` 检查并给出 `VERDICT: APPROVE` 时，才触发编码 Agent 跑全量：
@@ -138,15 +152,15 @@ Daemon 领到 Relay 任务后，`prompt.go:397-402` 会把 `HandoffNote` 按如�
   The reviewer approved. Run the full acceptance command: <full_test_cmd>
 
   Reply in exactly this format:
-  FULL_TEST: PASS | FAIL | FIXED_FOR_REVIEW
-  Then a short summary. Use FIXED_FOR_REVIEW only if you changed code to fix a failure and the change needs another review; use FAIL if the failure still needs a coding round.
+  FULL_TEST: PASS | FAIL | ENV_BLOCKED | FIXED_FOR_REVIEW
+  Then a short summary. Use FIXED_FOR_REVIEW only if you changed code to fix a failure and the change needs another review; use FAIL if the failure still needs a coding round. Use ENV_BLOCKED when missing OS dependencies, toolchains, or unrelated baseline build failures prevent the full suite from running (not code regressions).
   ```
-- 跑出 `FAIL` 或 `FIXED_FOR_REVIEW` 时，只要还没用完 10 轮上限，状态机自动把它打回 `8+2`（编码修复或直接重审）——比如第 8 轮全量失败打回后，下一轮正好撞上 **第 9 轮清场全量重审**！
+- 跑出 `FAIL` 或 `FIXED_FOR_REVIEW` 时，只要还没用完 10 轮上限，状态机自动把它打回 `8+2`（编码修复或直接重审）——比如第 8 轮全量失败打回后，下一轮正好撞上 **第 9 轮清场全量重审**！跑出 `ENV_BLOCKED` 时则直接交由 Lead（或无 Lead 时由人）调整 `full_test_cmd` 重跑或直接放行。
 
 ### 5. 人类拍板接力轮（`HumanDecisionNote`）
 - 人类在工作台 B2 红线卡或 P3 总览弹窗点下 `Approve & Resume`（或对 B1 点 `Override`）后，服务端立刻拼接：
   `Decision: <标题> / Chosen: <选项> / Instructions from the person: <你的补充指令>`
-  包进 `CodingNote` 重新唤醒 Coder，且如果 10 轮预算原本耗尽，人类这次主动拍板会自动把预算上限同步 +1 放行，不会在点完批准后又立刻被预算门禁卡死。
+  包进 `CodingNote` 重新唤醒 Coder，且如果 10 轮预算原本耗尽，人类这次主动拍板会自动把预算上限同步 +1 放行，不会在点完批准后又立刻被预算门禁卡死；如果直接点 **`Accept & mark approved`**，则立即将 B2 标记为已解决并把接力置为 `approved`（不再触发额外编码轮）。
 
 ---
 
@@ -158,7 +172,7 @@ Daemon 领到 Relay 任务后，`prompt.go:397-402` 会把 `HandoffNote` 按如�
    - **网络代理桥**：在 `127.0.0.1:0` 随机开一个极轻量 HTTP 反向代理，把任务专属的作用域 Bearer Token 写死进 `Authorization` 请求头，并把配置块 `"mcpServers": { "multica-management": { "type": "http", "url": "http://127.0.0.1:<port>/<randomToken>" } }` 注入这轮运行的 MCP 环境（代理只接收无 Origin 的本机精确请求，任务结束自动关闭吊销）。
    - **尾部指令注入**：在系统指令里追加一段明确约束（`daemon.go:8506`）：
      > *"Use the multica-management tools for workspace operations. If the runtime does not expose MCP tools, use `multica management list` and `multica management call <tool> '<JSON arguments>'`. Only report operations acknowledged by the server. Report review and approval decisions only with attribution to their authors."*
-2. 因此无论是 Claude、xdcode 还是普通 CLI，都能通过统一的 `/api/management/mcp` 通道，在严格遵守用户权限的前提下帮你新建 Agent、配置小队角色、创建并指派 Issue、触发或取消 Run，以及用 `relay_list` / `relay_get` / `relay_start` / `relay_pause` / `relay_resume` 起停和巡检 `8+2` 接力——彻底不需要人手工在网页上点几十次表单。
+2. 因此无论是 Claude、xdcode 还是普通 CLI，都能通过统一的 `/api/management/mcp` 通道，在严格遵守用户权限的前提下帮你新建 Agent、配置小队角色、创建/查看/指派 Issue、查看项目目录与历史 Run/评论，以及用 `relay_list` / `relay_get` / `relay_start` / `relay_pause` / `relay_resume` / `relay_update_commands` 起停、调整命令和巡检 `8+2` 接力——彻底不需要人手工在网页上点几十次表单。
 3. **但 B2 不外包给机器人**：工具白名单里没有 `relay_decision_resolve`。管理机器人可以把接力跑到 `b2_blocked` 并把红线问题报给你，但批准/覆盖 B2 或人类 B1 override 仍必须由人在 Issue 工作台或 `Relay Overview` 里完成，服务端人类操作入口也会拒绝机器凭证。
 
 ---
