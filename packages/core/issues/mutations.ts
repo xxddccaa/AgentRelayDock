@@ -38,7 +38,7 @@ import {
   pruneDeletedIssueFromParentChildrenCaches,
 } from "./delete-cache";
 import { useWorkspaceId } from "../hooks";
-import type { IssueRelayState, ResolveIssueRelayDecisionInput, StartIssueRelayInput } from "../types/relay";
+import type { IssueRelayState, ResolveIssueRelayDecisionInput, StartIssueRelayInput, UpdateIssueRelayCommandsInput } from "../types/relay";
 import { refreshSubscribedIssues } from "./subscribed";
 import { getCurrentWsId } from "../platform/workspace-storage";
 import { useRecentContextStore } from "../chat/recent-context-store";
@@ -1420,4 +1420,8 @@ export function useResolveIssueRelayDecision(issueId: string) {
     ({ decisionId, input }: { decisionId: string; input: ResolveIssueRelayDecisionInput }) =>
       api.resolveIssueRelayDecision(issueId, decisionId, input),
   );
+}
+
+export function useUpdateIssueRelayCommands(issueId: string) {
+  return useIssueRelayWrite(issueId, (input: UpdateIssueRelayCommandsInput) => api.updateIssueRelayCommands(issueId, input));
 }

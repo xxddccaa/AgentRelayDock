@@ -2,10 +2,12 @@
 
 import { useMemo, useState, type ReactNode } from "react";
 import { toast } from "sonner";
-import { ChevronDown, ChevronRight, Copy, Sparkles, Terminal, Workflow } from "@multica/ui/icons";
-import type { Agent, AgentRuntime, AgentTask, RelayRun } from "@multica/core/types";
+import { ChevronDown, ChevronRight, Copy, Loader2, Pencil, Save, Sparkles, Terminal, Workflow } from "@multica/ui/icons";
+import type { Agent, AgentRuntime, AgentTask, RelayRun, UpdateIssueRelayCommandsInput } from "@multica/core/types";
+import { useUpdateIssueRelayCommands } from "@multica/core/issues/mutations";
 import { useActorName } from "@multica/core/workspace/hooks";
 import { Button } from "@multica/ui/components/ui/button";
+import { Input } from "@multica/ui/components/ui/input";
 import { cn } from "@multica/ui/lib/utils";
 import { useT } from "../../i18n";
 import {
@@ -23,7 +25,9 @@ import { useStatusLabel } from "./task-run-labels";
 
 /**
  * The exact output contracts the backend injects and parses. Kept as literal
- * English because agents must answer with these tokens verbatim.
+ * English because agents must answer with these tokens verbatim. The B1 lead
+ * note has two forms: a reviewer's trade-off, and a full test the host could
+ * not run.
  */
 const CONTRACTS = {
   coding: `Relay round X/Y — Coding
@@ -44,19 +48,30 @@ VERDICT: APPROVE | REVISE | BLOCKED
   Option B: ...
   Recommended: B
 [D] a finding you are ignoring, with the reason
-Use VERDICT: APPROVE only when there is no [A], [B1] or [B2] item.`,
+Use VERDICT: APPROVE only when there is no [A], [B1] or [B2] item.
+When a Lead agent handles [B1], reserve [B2] strictly for irreversible destructive actions or public/business redlines.`,
   lead: `Relay round X/Y — B1 decision
 Decide this trade-off using the project specs: <title>
+
 Reply in exactly this format:
 LEAD_DECISION: A | B | ESCALATE_B2
 RATIONALE: why, citing the spec you relied on
-Use ESCALATE_B2 when the choice touches a schema, API contract, another repository, or is ambiguous.`,
+Reserve ESCALATE_B2 strictly for irreversible external or destructive actions, or unresolved business redlines.
+
+Relay round X/Y — B1 decision
+Decide this trade-off using the project specs: <title>
+
+Reply in exactly this format:
+LEAD_DECISION: UPDATE_FULL_TEST | APPROVE_AS_IS | ESCALATE_B2
+RATIONALE: why, citing the spec you relied on
+With UPDATE_FULL_TEST, add a line FULL_TEST_CMD: <command> naming the replacement full test command.
+As Technical Lead, you have final engineering authority over the relay's test commands, including overriding an overly broad initial full_test_cmd. The reviewer already approved this work and only the full test could not run. Use UPDATE_FULL_TEST to replace a host-blocked test command and re-run full testing; use APPROVE_AS_IS when the failure is purely unrelated host environment. Reserve ESCALATE_B2 strictly for irreversible external or destructive actions, or unresolved business redlines.`,
   fullTest: `Relay round X/Y — Full test
 The reviewer approved. Run the full acceptance command: <full_test_cmd>
 
 Reply in exactly this format:
-FULL_TEST: PASS | FAIL | FIXED_FOR_REVIEW
-Then a short summary. Use FIXED_FOR_REVIEW only if you changed code to fix a failure and the change needs another review; use FAIL if the failure still needs a coding round.`,
+FULL_TEST: PASS | FAIL | ENV_BLOCKED | FIXED_FOR_REVIEW
+Then a short summary. Use FIXED_FOR_REVIEW only if you changed code to fix a failure and the change needs another review; use FAIL if the failure still needs a coding round. Use ENV_BLOCKED when missing OS dependencies, toolchains, or unrelated baseline build failures prevent the full suite from running (not code regressions).`,
 } as const;
 
 function SectionTitle({ icon, title }: { icon: ReactNode; title: string }) {
@@ -169,18 +184,16 @@ function StatePipeline({ run }: { run: RelayRun }) {
   );
 }
 
-function CommandRow({ label, value, unset, testId }: {
+function CommandField({ label, testId, children }: {
   label: string;
-  value: string | null;
-  unset: string;
   testId: string;
+  children: ReactNode;
 }) {
-  const command = value?.trim();
   return (
     <div className="min-w-0 rounded-md border bg-background/60 px-2 py-1.5">
       <div className="text-caption text-muted-foreground">{label}</div>
       <div data-relay-command={testId} className="mt-0.5 min-w-0 break-words font-mono text-caption">
-        {command || <span className="font-sans text-muted-foreground">{unset}</span>}
+        {children}
       </div>
     </div>
   );
@@ -188,7 +201,14 @@ function CommandRow({ label, value, unset, testId }: {
 
 function TestCommands({ run }: { run: RelayRun }) {
   const { t } = useT("issues");
+  const update = useUpdateIssueRelayCommands(run.issue_id);
+  const [editing, setEditing] = useState(false);
+  const [focusedDraft, setFocusedDraft] = useState("");
+  const [fullDraft, setFullDraft] = useState("");
   const note = run.pending_handoff_note?.trim();
+  // A paused run's full-test task can still be live, which the client cannot
+  // see; the backend refuses that swap and its message is what gets surfaced.
+  const fullLocked = run.stage === "full_testing";
 
   const copy = async () => {
     if (!note) return;
@@ -201,15 +221,86 @@ function TestCommands({ run }: { run: RelayRun }) {
     }
   };
 
+  // Drafts are seeded when the editor opens, so a command that changes
+  // underneath a closed editor is never written back from stale state.
+  const startEditing = () => {
+    setFocusedDraft(run.focused_test_cmd ?? "");
+    setFullDraft(run.full_test_cmd ?? "");
+    setEditing(true);
+  };
+
+  const save = () => {
+    if (update.isPending) return;
+    const focused = focusedDraft.trim();
+    const full = fullDraft.trim();
+    const input: UpdateIssueRelayCommandsInput = {};
+    // Only a changed command is sent: the backend rejects the whole request
+    // when full_test_cmd is present while a full test is still running.
+    if (focused !== (run.focused_test_cmd ?? "")) input.focused_test_cmd = focused;
+    if (full !== (run.full_test_cmd ?? "")) input.full_test_cmd = full;
+    if (Object.keys(input).length === 0) {
+      setEditing(false);
+      return;
+    }
+    update.mutateAsync(input).then(
+      () => setEditing(false),
+      (error: unknown) => toast.error(
+        error instanceof Error && error.message
+          ? error.message
+          : t(($) => $.relay.details.cmd_save_failed),
+      ),
+    );
+  };
+
   return (
     <div className="min-w-0 space-y-1.5">
-      <SectionTitle icon={<Terminal />} title={t(($) => $.relay.details.prompts_title)} />
-      <div className="grid min-w-0 gap-1.5 sm:grid-cols-2">
-        <CommandRow label={t(($) => $.relay.details.focused_cmd)} value={run.focused_test_cmd}
-          unset={t(($) => $.relay.details.focused_cmd_unset)} testId="focused" />
-        <CommandRow label={t(($) => $.relay.details.full_cmd)} value={run.full_test_cmd}
-          unset={t(($) => $.relay.details.full_cmd_unset)} testId="full" />
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <SectionTitle icon={<Terminal />} title={t(($) => $.relay.details.prompts_title)} />
+        {!editing && run.stage !== "approved" && (
+          <Button type="button" size="xs" variant="ghost" data-relay-cmd-edit onClick={startEditing}>
+            <Pencil />{t(($) => $.relay.details.cmd_edit)}
+          </Button>
+        )}
       </div>
+      <div className="grid min-w-0 gap-1.5 sm:grid-cols-2">
+        <CommandField label={t(($) => $.relay.details.focused_cmd)} testId="focused">
+          {editing ? (
+            <Input className="h-7 font-mono text-caption" value={focusedDraft}
+              aria-label={t(($) => $.relay.details.focused_cmd)}
+              onChange={(event) => setFocusedDraft(event.target.value)} />
+          ) : (run.focused_test_cmd?.trim() || (
+            <span className="font-sans text-muted-foreground">{t(($) => $.relay.details.focused_cmd_unset)}</span>
+          ))}
+        </CommandField>
+        <CommandField label={t(($) => $.relay.details.full_cmd)} testId="full">
+          {editing ? (
+            <Input className="h-7 font-mono text-caption" value={fullDraft} disabled={fullLocked}
+              aria-label={t(($) => $.relay.details.full_cmd)}
+              onChange={(event) => setFullDraft(event.target.value)} />
+          ) : (run.full_test_cmd?.trim() || (
+            <span className="font-sans text-muted-foreground">{t(($) => $.relay.details.full_cmd_unset)}</span>
+          ))}
+        </CommandField>
+      </div>
+      {editing && (
+        <div className="min-w-0 space-y-1.5" data-relay-cmd-editor>
+          {fullLocked && (
+            <p data-relay-cmd-full-locked className="min-w-0 break-words text-caption text-muted-foreground">
+              {t(($) => $.relay.details.full_cmd_locked)}
+            </p>
+          )}
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <Button type="button" size="xs" data-relay-cmd-save disabled={update.isPending} onClick={save}>
+              {update.isPending ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : <Save />}
+              {t(($) => $.relay.details.cmd_save)}
+            </Button>
+            <Button type="button" size="xs" variant="outline" data-relay-cmd-cancel disabled={update.isPending}
+              onClick={() => setEditing(false)}>
+              {t(($) => $.relay.details.cmd_cancel)}
+            </Button>
+          </div>
+        </div>
+      )}
       <div className="min-w-0 space-y-1">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <span className="text-caption font-medium">{t(($) => $.relay.details.handoff_title)}</span>

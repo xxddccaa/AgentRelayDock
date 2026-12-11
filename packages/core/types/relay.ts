@@ -87,6 +87,14 @@ export interface ResolveIssueRelayDecisionInput {
   chosen_option: string;
   resolution_note?: string;
   override?: boolean;
+  /** Settles a pending B2 by approving the run where it stands, with no further coding round. */
+  accept_approved?: boolean;
+}
+
+/** An omitted command keeps the stored one; a blank one clears it. */
+export interface UpdateIssueRelayCommandsInput {
+  focused_test_cmd?: string;
+  full_test_cmd?: string;
 }
 
 /**

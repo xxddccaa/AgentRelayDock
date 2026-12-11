@@ -8,6 +8,7 @@ import { useResolveIssueRelayDecision } from "@multica/core/issues/mutations";
 import { useViewStore } from "@multica/core/issues/stores/view-store-context";
 import type {
   RelayDecision,
+  ResolveIssueRelayDecisionInput,
   WorkspaceRelaySummary,
 } from "@multica/core/types";
 import { Button } from "@multica/ui/components/ui/button";
@@ -21,6 +22,7 @@ import {
 } from "@multica/ui/components/ui/dialog";
 import {
   AlertTriangle,
+  Check,
   ListChecks,
   Loader2,
   Play,
@@ -54,13 +56,10 @@ function RelayB2Item({ relay }: { relay: WorkspaceRelaySummary }) {
   const blockedTitle =
     decision?.title || t(($) => $.relay.overview.no_blocked_reason);
 
-  const submit = () => {
-    if (!decision || !chosen || resolve.isPending) return;
+  const submit = (input: ResolveIssueRelayDecisionInput) => {
+    if (!decision || resolve.isPending) return;
     resolve
-      .mutateAsync({
-        decisionId: decision.id,
-        input: { chosen_option: chosen, resolution_note: note.trim(), override: false },
-      })
+      .mutateAsync({ decisionId: decision.id, input })
       .then(
         () => {
           setChoice("");
@@ -150,20 +149,46 @@ function RelayB2Item({ relay }: { relay: WorkspaceRelaySummary }) {
             aria-label={t(($) => $.relay.custom_option_label)}
             placeholder={t(($) => $.relay.custom_option_placeholder)}
           />
-          <Button
-            type="button"
-            size="xs"
-            data-testid="relay-overview-approve"
-            disabled={!chosen || resolve.isPending}
-            onClick={submit}
-          >
-            {resolve.isPending ? (
-              <Loader2 className="animate-spin motion-reduce:animate-none" />
-            ) : (
-              <Play />
-            )}
-            {t(($) => $.relay.approve_and_resume)}
-          </Button>
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <Button
+              type="button"
+              size="xs"
+              data-testid="relay-overview-approve"
+              disabled={!chosen || resolve.isPending}
+              onClick={() =>
+                submit({
+                  chosen_option: chosen,
+                  resolution_note: note.trim(),
+                  override: false,
+                })
+              }
+            >
+              {resolve.isPending ? (
+                <Loader2 className="animate-spin motion-reduce:animate-none" />
+              ) : (
+                <Play />
+              )}
+              {t(($) => $.relay.approve_and_resume)}
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              data-relay-overview-accept-approved
+              disabled={resolve.isPending}
+              onClick={() =>
+                submit({
+                  chosen_option: "approve_as_is",
+                  resolution_note: note.trim(),
+                  override: false,
+                  accept_approved: true,
+                })
+              }
+            >
+              <Check />
+              {t(($) => $.relay.accept_approved)}
+            </Button>
+          </div>
         </>
       )}
     </div>

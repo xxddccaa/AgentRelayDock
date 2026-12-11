@@ -212,6 +212,7 @@ beforeEach(() => {
   relayState.relays = [];
   relayState.b2BlockedFilter = false;
   relayState.toggleB2BlockedFilter.mockClear();
+  resolveMutation.isPending = false;
   resolveMutation.mutateAsync.mockReset().mockResolvedValue(undefined);
 });
 
@@ -287,6 +288,55 @@ describe("relay overview dialog", () => {
         override: false,
       },
     });
+  });
+
+  it("accepts a B2 as approved without picking an option", async () => {
+    relayState.relays = [relay({})];
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+
+    expect(screen.getByTestId("relay-overview-approve")).toBeDisabled();
+    await act(async () => {
+      fireEvent.click(document.querySelector("[data-relay-overview-accept-approved]")!);
+    });
+
+    expect(resolveMutation.mutateAsync).toHaveBeenCalledWith({
+      decisionId: "decision-1",
+      input: {
+        chosen_option: "approve_as_is",
+        resolution_note: "",
+        override: false,
+        accept_approved: true,
+      },
+    });
+  });
+
+  it("keeps the optional note when accepting a B2 as approved", async () => {
+    relayState.relays = [relay({})];
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "  Ship as-is  " } });
+    await act(async () => {
+      fireEvent.click(document.querySelector("[data-relay-overview-accept-approved]")!);
+    });
+
+    expect(resolveMutation.mutateAsync).toHaveBeenCalledWith({
+      decisionId: "decision-1",
+      input: {
+        chosen_option: "approve_as_is",
+        resolution_note: "Ship as-is",
+        override: false,
+        accept_approved: true,
+      },
+    });
+  });
+
+  it("disables both B2 actions while the decision is being resolved", () => {
+    resolveMutation.isPending = true;
+    relayState.relays = [relay({})];
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+
+    expect(screen.getByTestId("relay-overview-approve")).toBeDisabled();
+    expect(document.querySelector("[data-relay-overview-accept-approved]")).toBeDisabled();
   });
 
   it("overrides a Lead B1 decision inline", async () => {

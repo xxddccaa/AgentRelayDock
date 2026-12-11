@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import {
   AlertTriangle,
+  Check,
   ChevronDown,
   ChevronRight,
   ListChecks,
@@ -21,6 +22,7 @@ import type {
   AgentTask,
   RelayDecision,
   RelayRun,
+  ResolveIssueRelayDecisionInput,
 } from "@multica/core/types";
 import {
   usePauseIssueRelay,
@@ -274,12 +276,9 @@ function B2DecisionCard({ issueId, decision }: { issueId: string; decision: Rela
   const [note, setNote] = useState("");
   const chosen = choice || (note.trim() ? "custom" : "");
 
-  const submit = () => {
-    if (!chosen || resolve.isPending) return;
-    resolve.mutateAsync({
-      decisionId: decision.id,
-      input: { chosen_option: chosen, resolution_note: note.trim(), override: false },
-    }).then(
+  const submit = (input: ResolveIssueRelayDecisionInput) => {
+    if (resolve.isPending) return;
+    resolve.mutateAsync({ decisionId: decision.id, input }).then(
       () => { setChoice(""); setNote(""); },
       () => toast.error(t(($) => $.relay.action_failed)),
     );
@@ -299,10 +298,23 @@ function B2DecisionCard({ issueId, decision }: { issueId: string; decision: Rela
         )}
       </div>
       <DecisionOptionPicker decision={decision} choice={choice} onChoice={setChoice} note={note} onNote={setNote} />
-      <Button type="button" size="xs" disabled={!chosen || resolve.isPending} onClick={submit}>
-        {resolve.isPending ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : <Play />}
-        {t(($) => $.relay.approve_and_resume)}
-      </Button>
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+        <Button type="button" size="xs" disabled={!chosen || resolve.isPending}
+          onClick={() => submit({ chosen_option: chosen, resolution_note: note.trim(), override: false })}>
+          {resolve.isPending ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : <Play />}
+          {t(($) => $.relay.approve_and_resume)}
+        </Button>
+        <Button type="button" size="xs" variant="outline" data-relay-accept-approved disabled={resolve.isPending}
+          onClick={() => submit({
+            chosen_option: "approve_as_is",
+            resolution_note: note.trim(),
+            override: false,
+            accept_approved: true,
+          })}>
+          <Check />
+          {t(($) => $.relay.accept_approved)}
+        </Button>
+      </div>
     </div>
   );
 }

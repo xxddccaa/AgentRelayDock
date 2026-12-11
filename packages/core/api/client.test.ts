@@ -3774,6 +3774,43 @@ describe("ApiClient 8+2 relay", () => {
     });
   });
 
+  it("accepts a decision as approved without naming an option", async () => {
+    const fetchMock = stubRelayResponse();
+    const client = new ApiClient("https://api.example.test");
+    await client.resolveIssueRelayDecision("issue-1", "decision-1", {
+      chosen_option: "approve_as_is",
+      resolution_note: "The contract change is fine",
+      override: false,
+      accept_approved: true,
+    });
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.example.test/api/issues/issue-1/relay/decisions/decision-1/resolve");
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("POST");
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      chosen_option: "approve_as_is",
+      resolution_note: "The contract change is fine",
+      override: false,
+      accept_approved: true,
+    });
+  });
+
+  it("updates the relay test commands in place", async () => {
+    const fetchMock = stubRelayResponse();
+    const client = new ApiClient("https://api.example.test");
+    const state = await client.updateIssueRelayCommands("issue-1", {
+      focused_test_cmd: "pnpm test issues",
+      full_test_cmd: "make check",
+    });
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.example.test/api/issues/issue-1/relay/commands");
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("PATCH");
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      focused_test_cmd: "pnpm test issues",
+      full_test_cmd: "make check",
+    });
+    expect(state.run?.id).toBe("run-1");
+  });
+
   it("falls back to an empty relay state on a malformed response", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(
       JSON.stringify({ run: "not-a-run", decisions: "nope" }),

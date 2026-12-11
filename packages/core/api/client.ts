@@ -1,5 +1,5 @@
 import type { ListWeixinInstallationsResponse, WeixinLogin } from "../types/weixin";
-import type { IssueRelayState, ResolveIssueRelayDecisionInput, StartIssueRelayInput, WorkspaceRelaysResponse } from "../types/relay";
+import type { IssueRelayState, ResolveIssueRelayDecisionInput, StartIssueRelayInput, UpdateIssueRelayCommandsInput, WorkspaceRelaysResponse } from "../types/relay";
 import type { AccountDeletionPreflight } from "../types/account-deletion";
 import { ListWeixinInstallationsSchema, WeixinLoginSchema, EMPTY_WEIXIN_INSTALLATIONS, INVALID_WEIXIN_LOGIN } from "../weixin/schema";
 import {
@@ -3729,6 +3729,16 @@ export class ApiClient {
     });
     return parseWithFallback<IssueRelayState>(raw, IssueRelayStateSchema, EMPTY_ISSUE_RELAY_STATE, {
       endpoint: "POST /api/issues/:id/relay/decisions/:decisionId/resolve",
+    });
+  }
+
+  async updateIssueRelayCommands(issueId: string, body: UpdateIssueRelayCommandsInput): Promise<IssueRelayState> {
+    const raw = await this.fetch<unknown>(`/api/issues/${issueId}/relay/commands`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    });
+    return parseWithFallback<IssueRelayState>(raw, IssueRelayStateSchema, EMPTY_ISSUE_RELAY_STATE, {
+      endpoint: "PATCH /api/issues/:id/relay/commands",
     });
   }
 

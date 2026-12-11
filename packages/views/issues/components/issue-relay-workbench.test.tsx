@@ -23,7 +23,7 @@ vi.mock("@multica/core/api", () => ({
     createTaskSupplement: vi.fn(), createComment: vi.fn(), listTaskMessages: vi.fn(),
     listAgents: vi.fn(), getIssueRelay: vi.fn(), startIssueRelay: vi.fn(),
     pauseIssueRelay: vi.fn(), resumeIssueRelay: vi.fn(), resolveIssueRelayDecision: vi.fn(),
-    listRuntimes: vi.fn(),
+    updateIssueRelayCommands: vi.fn(), listRuntimes: vi.fn(),
   },
   dispatchReasonCode: dispatchReasonCodeMock,
   errorCode: errorCodeMock,
@@ -586,6 +586,55 @@ describe("8+2 relay", () => {
     }));
   });
 
+  it("accepts a B2 as approved without picking an option", async () => {
+    vi.mocked(api.resolveIssueRelayDecision).mockResolvedValue({ run: relayRun({ stage: "approved" }), decisions: [] });
+    setup([], {
+      relay: { run: relayRun({ stage: "b2_blocked" }), decisions: [decision()] },
+    });
+
+    const card = await screen.findByTestId("relay-b2-card");
+    expect(within(card).getByRole("button", { name: "Approve & Resume" })).toBeDisabled();
+    await userEvent.click(within(card).getByRole("button", { name: "Accept & mark approved" }));
+
+    await waitFor(() => expect(api.resolveIssueRelayDecision).toHaveBeenCalledWith("issue-1", "decision-1", {
+      chosen_option: "approve_as_is",
+      resolution_note: "",
+      override: false,
+      accept_approved: true,
+    }));
+  });
+
+  it("keeps the optional note when accepting a B2 as approved", async () => {
+    vi.mocked(api.resolveIssueRelayDecision).mockResolvedValue({ run: relayRun({ stage: "approved" }), decisions: [] });
+    setup([], {
+      relay: { run: relayRun({ stage: "b2_blocked" }), decisions: [decision()] },
+    });
+
+    const card = await screen.findByTestId("relay-b2-card");
+    await userEvent.type(within(card).getByRole("textbox", { name: "Custom decision" }), "  Ship as-is  ");
+    await userEvent.click(within(card).getByRole("button", { name: "Accept & mark approved" }));
+
+    await waitFor(() => expect(api.resolveIssueRelayDecision).toHaveBeenCalledWith("issue-1", "decision-1", {
+      chosen_option: "approve_as_is",
+      resolution_note: "Ship as-is",
+      override: false,
+      accept_approved: true,
+    }));
+  });
+
+  it("disables both B2 actions while the decision is being resolved", async () => {
+    vi.mocked(api.resolveIssueRelayDecision).mockReturnValue(new Promise(() => {}));
+    setup([], {
+      relay: { run: relayRun({ stage: "b2_blocked" }), decisions: [decision()] },
+    });
+
+    const card = await screen.findByTestId("relay-b2-card");
+    await userEvent.click(within(card).getByRole("button", { name: "Accept & mark approved" }));
+
+    await waitFor(() => expect(within(card).getByRole("button", { name: "Approve & Resume" })).toBeDisabled());
+    expect(within(card).getByRole("button", { name: "Accept & mark approved" })).toBeDisabled();
+  });
+
   it("logs a lead B1 decision and lets a person override it", async () => {
     vi.mocked(api.resolveIssueRelayDecision).mockResolvedValue({ run: relayRun({ stage: "coding" }), decisions: [] });
     setup([], {
@@ -852,10 +901,152 @@ describe("relay whitebox", () => {
     const contracts = document.querySelector("[data-relay-contracts]");
     expect(contracts).toHaveTextContent("VERDICT: APPROVE | REVISE | BLOCKED");
     expect(contracts).toHaveTextContent("Use VERDICT: APPROVE only when there is no [A], [B1] or [B2] item.");
+    expect(contracts).toHaveTextContent("When a Lead agent handles [B1], reserve [B2] strictly for irreversible destructive actions or public/business redlines.");
     expect(contracts).toHaveTextContent("LEAD_DECISION: A | B | ESCALATE_B2");
-    expect(contracts).toHaveTextContent("Use ESCALATE_B2 when the choice touches a schema, API contract, another repository, or is ambiguous.");
-    expect(contracts).toHaveTextContent("FULL_TEST: PASS | FAIL | FIXED_FOR_REVIEW");
-    expect(contracts).toHaveTextContent("use FAIL if the failure still needs a coding round.");
+    expect(contracts).toHaveTextContent("Reserve ESCALATE_B2 strictly for irreversible external or destructive actions, or unresolved business redlines.");
+    expect(contracts).toHaveTextContent("LEAD_DECISION: UPDATE_FULL_TEST | APPROVE_AS_IS | ESCALATE_B2");
+    expect(contracts).toHaveTextContent("With UPDATE_FULL_TEST, add a line FULL_TEST_CMD: <command> naming the replacement full test command.");
+    expect(contracts).toHaveTextContent("FULL_TEST: PASS | FAIL | ENV_BLOCKED | FIXED_FOR_REVIEW");
+    expect(contracts).toHaveTextContent("Use ENV_BLOCKED when missing OS dependencies, toolchains, or unrelated baseline build failures prevent the full suite from running (not code regressions).");
+  });
+
+  it("edits the test commands in place and saves only the changed one", async () => {
+    const saved: IssueRelayState = {
+      run: relayRun({ focused_test_cmd: "pnpm test issues", full_test_cmd: "make check" }),
+      decisions: [],
+    };
+    vi.mocked(api.updateIssueRelayCommands).mockImplementation(async () => {
+      vi.mocked(api.getIssueRelay).mockResolvedValue(saved);
+      return saved;
+    });
+    setup([], {
+      relay: { run: relayRun({ focused_test_cmd: "pnpm test", full_test_cmd: "make check" }), decisions: [] },
+    });
+
+    const details = await openDetails();
+    await userEvent.click(within(details).getByRole("button", { name: "Edit" }));
+    const focused = within(details).getByRole("textbox", { name: "Focused test" });
+    expect(focused).toHaveValue("pnpm test");
+    expect(within(details).getByRole("textbox", { name: "Full test" })).toHaveValue("make check");
+    await userEvent.clear(focused);
+    await userEvent.type(focused, "pnpm test issues");
+    await userEvent.click(within(details).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(api.updateIssueRelayCommands).toHaveBeenCalledWith("issue-1", {
+      focused_test_cmd: "pnpm test issues",
+    }));
+    await waitFor(() => expect(details.querySelector('[data-relay-command="focused"]')).toHaveTextContent("pnpm test issues"));
+    expect(within(details).queryByRole("textbox", { name: "Focused test" })).not.toBeInTheDocument();
+  });
+
+  it("saves both test commands and clears the one emptied", async () => {
+    vi.mocked(api.updateIssueRelayCommands).mockResolvedValue({ run: relayRun(), decisions: [] });
+    setup([], {
+      relay: { run: relayRun({ stage: "paused", focused_test_cmd: "pnpm test", full_test_cmd: "make check" }), decisions: [] },
+    });
+
+    const details = await openDetails();
+    await userEvent.click(within(details).getByRole("button", { name: "Edit" }));
+    await userEvent.clear(within(details).getByRole("textbox", { name: "Focused test" }));
+    const full = within(details).getByRole("textbox", { name: "Full test" });
+    await userEvent.clear(full);
+    await userEvent.type(full, "make check-fast");
+    await userEvent.click(within(details).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(api.updateIssueRelayCommands).toHaveBeenCalledWith("issue-1", {
+      focused_test_cmd: "",
+      full_test_cmd: "make check-fast",
+    }));
+  });
+
+  it("sends nothing when the command editor is saved unchanged", async () => {
+    setup([], {
+      relay: { run: relayRun({ focused_test_cmd: "pnpm test", full_test_cmd: "make check" }), decisions: [] },
+    });
+
+    const details = await openDetails();
+    await userEvent.click(within(details).getByRole("button", { name: "Edit" }));
+    await userEvent.click(within(details).getByRole("button", { name: "Save" }));
+
+    expect(within(details).queryByRole("textbox", { name: "Focused test" })).not.toBeInTheDocument();
+    expect(api.updateIssueRelayCommands).not.toHaveBeenCalled();
+  });
+
+  it("discards the command draft on cancel", async () => {
+    setup([], {
+      relay: { run: relayRun({ focused_test_cmd: "pnpm test", full_test_cmd: "make check" }), decisions: [] },
+    });
+
+    const details = await openDetails();
+    await userEvent.click(within(details).getByRole("button", { name: "Edit" }));
+    const focused = within(details).getByRole("textbox", { name: "Focused test" });
+    await userEvent.clear(focused);
+    await userEvent.type(focused, "pnpm test issues");
+    await userEvent.click(within(details).getByRole("button", { name: "Cancel" }));
+
+    expect(api.updateIssueRelayCommands).not.toHaveBeenCalled();
+    expect(details.querySelector('[data-relay-command="focused"]')).toHaveTextContent("pnpm test");
+    await userEvent.click(within(details).getByRole("button", { name: "Edit" }));
+    expect(within(details).getByRole("textbox", { name: "Focused test" })).toHaveValue("pnpm test");
+  });
+
+  it("locks the full test command while the full test is running", async () => {
+    vi.mocked(api.updateIssueRelayCommands).mockResolvedValue({
+      run: relayRun({ stage: "full_testing", focused_test_cmd: "pnpm test issues", full_test_cmd: "make check" }),
+      decisions: [],
+    });
+    setup([], {
+      relay: {
+        run: relayRun({ stage: "full_testing", focused_test_cmd: "pnpm test", full_test_cmd: "make check" }),
+        decisions: [],
+      },
+    });
+
+    const details = await openDetails();
+    await userEvent.click(within(details).getByRole("button", { name: "Edit" }));
+    expect(within(details).getByRole("textbox", { name: "Full test" })).toBeDisabled();
+    expect(details.querySelector("[data-relay-cmd-full-locked]"))
+      .toHaveTextContent("Locked while the full test is running");
+
+    const focused = within(details).getByRole("textbox", { name: "Focused test" });
+    await userEvent.clear(focused);
+    await userEvent.type(focused, "pnpm test issues");
+    await userEvent.click(within(details).getByRole("button", { name: "Save" }));
+
+    // The untouched full command stays out of the request: sending it would be refused.
+    await waitFor(() => expect(api.updateIssueRelayCommands).toHaveBeenCalledWith("issue-1", {
+      focused_test_cmd: "pnpm test issues",
+    }));
+  });
+
+  it("surfaces the backend refusal and keeps the command draft", async () => {
+    const refusal = "full_test_cmd cannot be replaced while a full test is running; wait for that task to finish or cancel it";
+    vi.mocked(api.updateIssueRelayCommands).mockRejectedValue(new Error(refusal));
+    setup([], {
+      relay: {
+        run: relayRun({ stage: "paused", paused_from_stage: "full_testing", full_test_cmd: "make check" }),
+        decisions: [],
+      },
+    });
+
+    const details = await openDetails();
+    await userEvent.click(within(details).getByRole("button", { name: "Edit" }));
+    const full = within(details).getByRole("textbox", { name: "Full test" });
+    await userEvent.clear(full);
+    await userEvent.type(full, "make check-fast");
+    await userEvent.click(within(details).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(refusal));
+    expect(full).toHaveValue("make check-fast");
+  });
+
+  it("offers no command editing once the relay is approved", async () => {
+    setup([], { relay: { run: relayRun({ stage: "approved", full_test_cmd: "make check" }), decisions: [] } });
+
+    const details = await openDetails();
+
+    expect(within(details).queryByRole("button", { name: "Edit" })).not.toBeInTheDocument();
+    expect(details.querySelector('[data-relay-command="full"]')).toHaveTextContent("make check");
   });
 
   it("lists only this relay's tasks in chronological order", async () => {
