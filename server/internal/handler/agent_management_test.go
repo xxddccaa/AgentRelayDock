@@ -69,14 +69,17 @@ func TestManagementRunPermissionsAndToolCalls(t *testing.T) {
 	testutil.Call(t, router.ServeHTTP, wrongWorkspace).Want(http.StatusForbidden)
 	var listed managementTestResponse
 	testutil.Call(t, router.ServeHTTP, request(managerToken, "tools/list", nil)).Want(http.StatusOK).JSON(&listed)
-	if len(listed.Result.Tools) != 27 {
-		t.Fatalf("got %d management tools, want 27", len(listed.Result.Tools))
+	if len(listed.Result.Tools) != 31 {
+		t.Fatalf("got %d management tools, want 31", len(listed.Result.Tools))
 	}
 	listedNames := make(map[string]bool, len(listed.Result.Tools))
 	for _, tool := range listed.Result.Tools {
 		listedNames[tool.Name] = true
 	}
-	for _, name := range []string{"project_resources", "issue_get", "comment_list", "task_list", "task_messages", "relay_update_commands"} {
+	for _, name := range []string{
+		"project_resources", "project_resource_add", "project_resource_remove", "issue_get", "issue_update",
+		"comment_list", "squad_list", "task_list", "task_messages", "relay_update_commands",
+	} {
 		if !listedNames[name] {
 			t.Fatalf("management tool %s is not listed", name)
 		}
@@ -513,6 +516,344 @@ func TestManagementContextTools(t *testing.T) {
 	}
 	refused("agent_update", map[string]string{"agent_id": target, "thinking_level": "warp-speed"})
 	refused("agent_update", map[string]string{"agent_id": manager, "model": "claude-opus-5-5"})
+}
+
+// An issue edit changes the fields it names and nothing else: a call that names
+// none is refused instead of writing the unchanged row, an edit never starts a
+// run, and an issue the management run cannot see stays missing.
+func TestManagementIssueUpdate(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	manager := createHandlerTestAgent(t, "Issue update management agent", nil)
+	worker := createHandlerTestAgent(t, "Issue update worker", nil)
+	project := dbfx.Project(t, "Issue update project")
+	otherProject := dbfx.Project(t, "Issue update other project")
+	issue := dbfx.Issue(t, "Issue update issue", testutil.Cols{"project_id": project})
+	assigned := dbfx.Issue(t, "Issue update assigned issue", testutil.Cols{"status": "backlog", "assignee_type": "agent", "assignee_id": worker})
+	tokenIssue := dbfx.Issue(t, "Issue update token issue")
+	foreignWorkspace := dbfx.Workspace(t, "Issue update foreign workspace", "issue-update-foreign")
+	foreignProject := dbfx.Project(t, "Issue update foreign project", testutil.Cols{"workspace_id": foreignWorkspace})
+	foreignIssue := dbfx.Issue(t, "Issue update foreign issue", testutil.Cols{"workspace_id": foreignWorkspace})
+	privateProject := dbfx.Project(t, "Issue update private project", testutil.Cols{"visibility": "private"})
+	privateIssue := dbfx.Issue(t, "Issue update private issue", testutil.Cols{"project_id": privateProject})
+	tools := newManagementToolClient(t, manager, managementTaskToken(t, manager, tokenIssue, testUserID))
+
+	type issueFields struct {
+		Title       string  `json:"title"`
+		Description *string `json:"description"`
+		Status      string  `json:"status"`
+		Priority    string  `json:"priority"`
+		ProjectID   *string `json:"project_id"`
+	}
+	update := func(args map[string]any) issueFields {
+		t.Helper()
+		var out issueFields
+		if err := json.Unmarshal([]byte(tools.success("issue_update", args)), &out); err != nil {
+			t.Fatalf("decode issue_update: %v", err)
+		}
+		return out
+	}
+
+	got := update(map[string]any{
+		"issue_id": issue, "title": "Renamed by management", "description": "Managed description", "priority": "high",
+	})
+	if got.Title != "Renamed by management" || got.Description == nil || *got.Description != "Managed description" || got.Priority != "high" {
+		t.Fatalf("issue_update stored %+v", got)
+	}
+	if got.Status != "todo" || got.ProjectID == nil || *got.ProjectID != project {
+		t.Fatalf("issue_update changed a field it was not given: %+v", got)
+	}
+	for _, status := range []string{"done", "cancelled"} {
+		if got := update(map[string]any{"issue_id": issue, "status": status}); got.Status != status {
+			t.Fatalf("issue_update status = %q, want %q", got.Status, status)
+		}
+	}
+	if got := update(map[string]any{"issue_id": issue, "project_id": otherProject}); got.ProjectID == nil || *got.ProjectID != otherProject {
+		t.Fatalf("issue_update did not move the issue: %+v", got)
+	}
+
+	var revision, after int64
+	dbfx.QueryRow(t, `SELECT revision FROM issue WHERE id = $1`, issue).Scan(&revision)
+	tools.refused("issue_update", map[string]string{"issue_id": issue})
+	dbfx.QueryRow(t, `SELECT revision FROM issue WHERE id = $1`, issue).Scan(&after)
+	if after != revision {
+		t.Fatal("an issue_update that named no field still wrote the issue")
+	}
+
+	for _, args := range []map[string]any{
+		{"issue_id": issue, "status": "not-a-status"},
+		{"issue_id": issue, "priority": "p0"},
+		{"issue_id": issue, "title": ""},
+		{"issue_id": issue, "project_id": "not-a-uuid"},
+		{"issue_id": issue, "project_id": foreignProject},
+		{"issue_id": issue, "project_id": privateProject},
+		{"issue_id": uuid.NewString(), "title": "Missing issue"},
+	} {
+		tools.refused("issue_update", args)
+	}
+	for _, hidden := range []struct{ id, title string }{
+		{foreignIssue, "Issue update foreign issue"},
+		{privateIssue, "Issue update private issue"},
+	} {
+		// A hidden issue answers like a missing one.
+		tools.refusedWith("issue_update", map[string]string{"issue_id": hidden.id, "title": "Reached by management"}, "issue not found")
+		var title string
+		dbfx.QueryRow(t, `SELECT title FROM issue WHERE id = $1`, hidden.id).Scan(&title)
+		if title != hidden.title {
+			t.Fatalf("issue_update renamed a hidden issue to %q", title)
+		}
+	}
+	for _, args := range []map[string]any{
+		{"title": "No issue"},
+		{"issue_id": issue, "assignee_id": worker},
+		{"issue_id": issue, "title": 5},
+		{"issue_id": issue, "title": nil},
+	} {
+		tools.rejected("issue_update", args)
+	}
+
+	// Promoting an assigned issue out of backlog is the one edit that would
+	// start the assignee's run; the management agent starts runs explicitly.
+	if got := update(map[string]any{"issue_id": assigned, "status": "in_progress"}); got.Status != "in_progress" {
+		t.Fatalf("issue_update status = %q, want in_progress", got.Status)
+	}
+	if runs := dbfx.Count(t, `SELECT count(*) FROM agent_task_queue WHERE issue_id = $1`, assigned); runs != 0 {
+		t.Fatalf("issue_update started %d runs", runs)
+	}
+}
+
+// A project workflow bounds a management edit the way it bounds a person's: a
+// status the workflow does not list is refused, and a column that hands the
+// issue to a handler assigns it without starting the handler's run.
+func TestManagementIssueUpdateWorkflowGuards(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	seedTestCatalog(t)
+	manager := createHandlerTestAgent(t, "Issue update workflow agent", nil)
+	worker := createHandlerTestAgent(t, "Issue update workflow worker", nil)
+	tokenIssue := dbfx.Issue(t, "Issue update workflow token issue")
+	tools := newManagementToolClient(t, manager, managementTaskToken(t, manager, tokenIssue, testUserID))
+
+	// The workflow adds todo, done and cancelled around the steps it is given,
+	// which leaves in_review as the built-in status it does not list.
+	workflow := createTestWorkflow(t, "Issue update "+workflowTestSuffix(), "in_progress")
+	named := createWorkflowTestProject(t, "Issue update named workflow project")
+	setProjectWorkflow(t, named, map[string]any{"workflow_id": workflow.ID}).Want(http.StatusOK)
+	namedIssue := dbfx.Issue(t, "Issue update named workflow issue", testutil.Cols{"project_id": named, "status": "backlog"})
+	tools.refused("issue_update", map[string]string{"issue_id": namedIssue, "status": "in_review"})
+	if status, _, _ := issueStatusAndAssignee(t, namedIssue); status != "backlog" {
+		t.Fatalf("a refused status change left the issue at %q", status)
+	}
+
+	delivery := deliveryProject(t, "Issue update delivery project", worker)
+	deliveryIssue := dbfx.Issue(t, "Issue update delivery issue", testutil.Cols{"project_id": delivery})
+	tools.success("issue_update", map[string]string{"issue_id": deliveryIssue, "status": "in_progress"})
+	status, assigneeType, assigneeID := issueStatusAndAssignee(t, deliveryIssue)
+	if status != "in_progress" || assigneeType != "agent" || assigneeID != worker {
+		t.Fatalf("entering the handoff column left the issue at %q assigned to %s %s", status, assigneeType, assigneeID)
+	}
+	if runs := dbfx.Count(t, `SELECT count(*) FROM agent_task_queue WHERE issue_id = $1`, deliveryIssue); runs != 0 {
+		t.Fatalf("entering the handoff column started %d runs", runs)
+	}
+}
+
+// Binding a role takes a squad UUID, so the management agent has to be able to
+// find one: squad_list answers with the workspace's squads, and the id it
+// returns is the one squad_bind_roles takes.
+func TestManagementSquadList(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	manager := createHandlerTestAgent(t, "Squad list management agent", nil)
+	worker := createHandlerTestAgent(t, "Squad list worker", nil)
+	tokenIssue := dbfx.Issue(t, "Squad list token issue")
+	squad := dbfx.Squad(t, "Squad list squad", manager)
+	dbfx.SquadMember(t, squad, "agent", manager, testutil.Cols{"role": "leader"})
+	foreignWorkspace := dbfx.Workspace(t, "Squad list foreign workspace", "squad-list-foreign")
+	dbfx.Squad(t, "Squad list foreign squad", manager, testutil.Cols{"workspace_id": foreignWorkspace})
+	tools := newManagementToolClient(t, manager, managementTaskToken(t, manager, tokenIssue, testUserID))
+	dbfx.Cleanup(t, `DELETE FROM squad_member WHERE squad_id = $1 AND member_id = $2`, squad, worker)
+
+	var listed []struct {
+		ID            string `json:"id"`
+		Name          string `json:"name"`
+		LeaderID      string `json:"leader_id"`
+		MemberCount   int    `json:"member_count"`
+		MemberPreview []struct {
+			MemberID string `json:"member_id"`
+			Role     string `json:"role"`
+		} `json:"member_preview"`
+	}
+	if err := json.Unmarshal([]byte(tools.success("squad_list", nil)), &listed); err != nil {
+		t.Fatalf("decode squad_list: %v", err)
+	}
+	listedID := ""
+	for _, row := range listed {
+		if dbfx.Count(t, `SELECT count(*) FROM squad WHERE id = $1 AND workspace_id = $2`, row.ID, testWorkspaceID) != 1 {
+			t.Fatalf("squad_list returned squad %s from outside the workspace", row.ID)
+		}
+		if row.ID != squad {
+			continue
+		}
+		listedID = row.ID
+		if row.Name != "Squad list squad" || row.LeaderID != manager || row.MemberCount != 1 ||
+			len(row.MemberPreview) != 1 || row.MemberPreview[0].MemberID != manager || row.MemberPreview[0].Role != "leader" {
+			t.Fatalf("squad_list returned %+v", row)
+		}
+	}
+	if listedID == "" {
+		t.Fatalf("squad_list did not return the workspace squad: %+v", listed)
+	}
+
+	var bound struct {
+		SquadID  string `json:"squad_id"`
+		MemberID string `json:"member_id"`
+		Role     string `json:"role"`
+	}
+	if err := json.Unmarshal([]byte(tools.success("squad_bind_roles", map[string]string{
+		"squad_id": listedID, "agent_id": worker, "role": "implementation",
+	})), &bound); err != nil {
+		t.Fatalf("decode squad_bind_roles: %v", err)
+	}
+	if bound.SquadID != squad || bound.MemberID != worker || bound.Role != "implementation" {
+		t.Fatalf("squad_bind_roles bound %+v", bound)
+	}
+	tools.success("squad_bind_roles", map[string]string{"squad_id": listedID, "agent_id": worker, "role": "planning"})
+	if roles := dbfx.Count(t, `SELECT count(*) FROM squad_member WHERE squad_id = $1 AND member_id = $2 AND role = 'planning'`, squad, worker); roles != 1 {
+		t.Fatalf("rebinding the agent left %d planning memberships", roles)
+	}
+	tools.rejected("squad_list", map[string]any{"limit": 1})
+}
+
+// A project's resources decide where its runs work, so both tools act on the
+// project the management run can see and on nothing else: not another
+// workspace's project, not a hidden private one, and not a resource that
+// belongs to a different project.
+func TestManagementProjectResourceTools(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	manager := createHandlerTestAgent(t, "Resource tools management agent", nil)
+	project := dbfx.Project(t, "Resource tools project")
+	otherProject := dbfx.Project(t, "Resource tools other project")
+	tokenIssue := dbfx.Issue(t, "Resource tools token issue")
+	foreignWorkspace := dbfx.Workspace(t, "Resource tools foreign workspace", "resource-tools-foreign")
+	foreignProject := dbfx.Project(t, "Resource tools foreign project", testutil.Cols{"workspace_id": foreignWorkspace})
+	privateProject := dbfx.Project(t, "Resource tools private project", testutil.Cols{"visibility": "private"})
+	tools := newManagementToolClient(t, manager, managementTaskToken(t, manager, tokenIssue, testUserID))
+
+	type resource struct {
+		ID           string          `json:"id"`
+		ProjectID    string          `json:"project_id"`
+		ResourceType string          `json:"resource_type"`
+		ResourceRef  json.RawMessage `json:"resource_ref"`
+		Label        *string         `json:"label"`
+		Position     int32           `json:"position"`
+	}
+	add := func(projectID, resourceType, ref string, extra map[string]any) resource {
+		t.Helper()
+		args := map[string]any{"project_id": projectID, "resource_type": resourceType, "resource_ref": ref}
+		for key, value := range extra {
+			args[key] = value
+		}
+		var out resource
+		if err := json.Unmarshal([]byte(tools.success("project_resource_add", args)), &out); err != nil {
+			t.Fatalf("decode project_resource_add: %v", err)
+		}
+		dbfx.Cleanup(t, `DELETE FROM project_resource WHERE id = $1`, out.ID)
+		return out
+	}
+	listed := func(projectID string) []resource {
+		t.Helper()
+		var out struct {
+			Resources []resource `json:"resources"`
+		}
+		if err := json.Unmarshal([]byte(tools.success("project_resources", map[string]string{"project_id": projectID})), &out); err != nil {
+			t.Fatalf("decode project_resources: %v", err)
+		}
+		return out.Resources
+	}
+	holds := func(projectID, resourceID string) bool {
+		t.Helper()
+		for _, row := range listed(projectID) {
+			if row.ID == resourceID {
+				return true
+			}
+		}
+		return false
+	}
+
+	directory := add(project, "local_directory", `{"local_path":"/srv/resource-tools","daemon_id":"daemon-1","execution_mode":"in_place"}`,
+		map[string]any{"label": "Resource tools", "position": 3})
+	if directory.ProjectID != project || directory.ResourceType != "local_directory" ||
+		!strings.Contains(string(directory.ResourceRef), "/srv/resource-tools") ||
+		directory.Label == nil || *directory.Label != "Resource tools" || directory.Position != 3 {
+		t.Fatalf("project_resource_add stored %+v", directory)
+	}
+	repo := add(project, "github_repo", `{"url":"https://github.com/multica-ai/resource-tools"}`, nil)
+	if !holds(project, directory.ID) || !holds(project, repo.ID) {
+		t.Fatalf("project_resources did not return the bound resources: %+v", listed(project))
+	}
+
+	// One local directory per daemon, whatever its path or label.
+	tools.refused("project_resource_add", map[string]string{
+		"project_id": project, "resource_type": "local_directory",
+		"resource_ref": `{"local_path":"/srv/other","daemon_id":"daemon-1"}`,
+	})
+	// A string that is not an object is named as such: the handler would only
+	// report a body it cannot parse.
+	tools.refusedWith("project_resource_add", map[string]string{
+		"project_id": project, "resource_type": "local_directory", "resource_ref": "not-json",
+	}, "resource_ref must be a JSON object")
+	for _, args := range []map[string]any{
+		{"project_id": project, "resource_type": "local_directory", "resource_ref": `["/srv/resource-tools"]`},
+		{"project_id": project, "resource_type": "local_directory", "resource_ref": `{"local_path":"/srv/resource-tools"}`},
+		{"project_id": project, "resource_type": "local_directory", "resource_ref": `{"local_path":"relative/path","daemon_id":"daemon-2"}`},
+		{"project_id": project, "resource_type": "ftp", "resource_ref": `{"url":"ftp://example.test"}`},
+	} {
+		tools.refused("project_resource_add", args)
+	}
+	// Worktree mode needs a daemon that advertises it, and none is registered
+	// under this id.
+	tools.refusedWith("project_resource_add", map[string]string{
+		"project_id": project, "resource_type": "local_directory",
+		"resource_ref": `{"local_path":"/srv/parallel","daemon_id":"daemon-2","execution_mode":"worktree"}`,
+	}, "daemon_version_unsupported")
+	// A project in another workspace, and a private one the run cannot see,
+	// both answer like a project that does not exist.
+	for _, hidden := range []string{foreignProject, privateProject} {
+		tools.refusedWith("project_resource_add", map[string]string{
+			"project_id": hidden, "resource_type": "github_repo", "resource_ref": `{"url":"https://github.com/multica-ai/hidden"}`,
+		}, "project not found")
+	}
+	for _, args := range []map[string]any{
+		{"project_id": project, "resource_type": "github_repo"},
+		{"project_id": project, "resource_type": "github_repo", "resource_ref": `{"url":"https://github.com/multica-ai/x"}`, "position": -1},
+		{"project_id": project, "resource_type": "github_repo", "resource_ref": `{"url":"https://github.com/multica-ai/x"}`, "position": "1"},
+	} {
+		tools.rejected("project_resource_add", args)
+	}
+
+	if result := tools.call("project_resource_remove", map[string]string{"project_id": project, "resource_id": directory.ID}); result.Error != nil || result.Result.IsError {
+		t.Fatalf("project_resource_remove failed: %+v", result)
+	}
+	if holds(project, directory.ID) || !holds(project, repo.ID) {
+		t.Fatalf("project_resource_remove unbound the wrong resources: %+v", listed(project))
+	}
+	tools.refusedWith("project_resource_remove", map[string]string{"project_id": project, "resource_id": directory.ID}, "project resource not found")
+	tools.refused("project_resource_remove", map[string]string{"project_id": project, "resource_id": "not-a-uuid"})
+	// A resource is removed through the project that holds it, and a hidden
+	// project answers like one that does not exist.
+	tools.refusedWith("project_resource_remove", map[string]string{"project_id": otherProject, "resource_id": repo.ID}, "project resource not found")
+	for _, hidden := range []string{foreignProject, privateProject} {
+		tools.refusedWith("project_resource_remove", map[string]string{"project_id": hidden, "resource_id": repo.ID}, "project not found")
+	}
+	if !holds(project, repo.ID) {
+		t.Fatal("a refused project_resource_remove unbound the resource")
+	}
+	tools.rejected("project_resource_remove", map[string]string{"project_id": project})
 }
 
 // A fixed test command must reach the relay where it stands: the run keeps its
@@ -960,6 +1301,77 @@ func TestManagementRuntimeModelPricing(t *testing.T) {
 	success(removeTool, map[string]string{"runtime_id": runtime, "model": model})
 	if got := success(listTool, map[string]string{"runtime_id": runtime}); strings.TrimSpace(got) != "{}" {
 		t.Fatalf("price was not removed: %s", got)
+	}
+}
+
+// managementToolClient calls the management tools the way the server's router
+// does: through the MCP endpoint, with a management run token.
+type managementToolClient struct {
+	t      *testing.T
+	router chi.Router
+	token  string
+}
+
+// newManagementToolClient grants the agent management access and returns a
+// client that calls tools with the agent's run token.
+func newManagementToolClient(t *testing.T, agent, token string) managementToolClient {
+	t.Helper()
+	grant := testutil.WithURLParams(newRequest(http.MethodPut, "/api/agents/"+agent+"/management", map[string]bool{"enabled": true}), "id", agent)
+	testutil.Call(t, testHandler.SetAgentManagement, grant).Want(http.StatusOK)
+	router := chi.NewRouter()
+	router.Use(middleware.Auth(testHandler.Queries, nil, nil))
+	router.Use(middleware.RequireWorkspaceRole(testHandler.Queries, "owner", "admin"))
+	router.Post("/api/management/mcp", testHandler.AgentManagementMCP)
+	return managementToolClient{t: t, router: router, token: token}
+}
+
+func (c managementToolClient) call(tool string, args any) managementTestResponse {
+	c.t.Helper()
+	request := newRequest(http.MethodPost, "/api/management/mcp", map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": tool, "arguments": args},
+	})
+	request.Header.Set("Authorization", "Bearer "+c.token)
+	var result managementTestResponse
+	testutil.Call(c.t, c.router.ServeHTTP, request).Want(http.StatusOK).JSON(&result)
+	return result
+}
+
+// success returns the body of a call the routed handler answered without an
+// error.
+func (c managementToolClient) success(tool string, args any) string {
+	c.t.Helper()
+	result := c.call(tool, args)
+	if result.Error != nil || result.Result.IsError || len(result.Result.Content) != 1 {
+		c.t.Fatalf("%s failed: %+v", tool, result)
+	}
+	return result.Result.Content[0].Text
+}
+
+// refused asserts the routed handler answered the call with an error.
+func (c managementToolClient) refused(tool string, args any) {
+	c.t.Helper()
+	if result := c.call(tool, args); result.Error != nil || !result.Result.IsError {
+		c.t.Fatalf("%s accepted %v", tool, args)
+	}
+}
+
+// refusedWith asserts the routed handler answered the call with an error whose
+// body names want.
+func (c managementToolClient) refusedWith(tool string, args any, want string) {
+	c.t.Helper()
+	result := c.call(tool, args)
+	if result.Error != nil || !result.Result.IsError || len(result.Result.Content) != 1 ||
+		!strings.Contains(result.Result.Content[0].Text, want) {
+		c.t.Fatalf("%s answered %v with %+v, want an error naming %q", tool, args, result, want)
+	}
+}
+
+// rejected asserts the call never reached a handler: its arguments do not
+// match the tool schema.
+func (c managementToolClient) rejected(tool string, args any) {
+	c.t.Helper()
+	if result := c.call(tool, args); result.Error == nil {
+		c.t.Fatalf("%s accepted %v", tool, args)
 	}
 }
 

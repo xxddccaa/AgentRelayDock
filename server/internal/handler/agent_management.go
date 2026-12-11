@@ -73,14 +73,18 @@ var managementTools = []managementTool{
 	newManagementTool("project_list", "List projects you can see in the current workspace.", map[string]string{"limit": "integer", "offset": "integer"}),
 	newManagementTool("issue_create", "Create an issue with the project's default status.", map[string]string{"title": "string", "description": "string", "project_id": "string"}, "title"),
 	newManagementTool("project_resources", "List the local directories and repositories bound to a project.", map[string]string{"project_id": "string"}, "project_id"),
+	newManagementTool("project_resource_add", `Bind a local directory or repository to a project. resource_ref is a JSON object encoded as a string: {"url":"https://github.com/owner/repo"} for github_repo, or {"local_path":"/absolute/path","daemon_id":"<daemon_id from runtime_list>","execution_mode":"in_place"} for local_directory.`, map[string]string{"project_id": "string", "resource_type": "string", "resource_ref": "string", "label": "string", "position": "integer"}, "project_id", "resource_type", "resource_ref"),
+	newManagementTool("project_resource_remove", "Unbind a resource from a project using the resource UUID from project_resources.", map[string]string{"project_id": "string", "resource_id": "string"}, "project_id", "resource_id"),
 	newManagementTool("issue_list", "List visible issues. Filter by project UUID or status.", map[string]string{"project_id": "string", "status": "string", "limit": "integer", "offset": "integer"}),
 	newManagementTool("issue_get", "Read one issue with its description, status and assignee.", map[string]string{"issue_id": "string"}, "issue_id"),
+	newManagementTool("issue_update", "Update an issue's title, description, status, priority, or project. Send only the fields to change. Never starts a run; use run_trigger for that.", map[string]string{"issue_id": "string", "title": "string", "description": "string", "status": "string", "priority": "string", "project_id": "string"}, "issue_id"),
 	newManagementTool("comment_list", "List an issue's comments, oldest first. Use limit and offset to page through them.", map[string]string{"issue_id": "string", "limit": "integer", "offset": "integer"}, "issue_id"),
 	newManagementTool("issue_assign", "Assign an issue without starting a run. Use a UUID for the assignee and a type of agent, member, or squad.", map[string]string{"issue_id": "string", "assignee_id": "string", "assignee_type": "string"}, "issue_id", "assignee_id", "assignee_type"),
 	newManagementTool("comment_post", "Post a comment as this agent. Existing issue mention and notification rules apply.", map[string]string{"issue_id": "string", "content": "string"}, "issue_id", "content"),
 	newManagementTool("agent_list", "List available agents and their runtime IDs.", nil),
 	newManagementTool("agent_create", "Create a workspace agent on an existing runtime UUID.", map[string]string{"name": "string", "description": "string", "instructions": "string", "runtime_id": "string"}, "name", "runtime_id"),
 	newManagementTool("agent_update", "Update an agent's name, description, instructions, runtime UUID, model, or thinking level. An empty model or thinking level clears it.", map[string]string{"agent_id": "string", "name": "string", "description": "string", "instructions": "string", "runtime_id": "string", "model": "string", "thinking_level": "string"}, "agent_id"),
+	newManagementTool("squad_list", "List squads in the current workspace and their UUIDs.", nil),
 	newManagementTool("squad_bind_roles", "Bind one agent to a role in an existing squad. Call separately for each agent.", map[string]string{"squad_id": "string", "agent_id": "string", "role": "string"}, "squad_id", "agent_id", "role"),
 	newManagementTool("run_trigger", "Start a run for the issue's current agent or squad assignee.", map[string]string{"issue_id": "string"}, "issue_id"),
 	newManagementTool("run_status", "Read the status of a run for an issue using the Run UUID.", map[string]string{"issue_id": "string", "run_id": "string"}, "issue_id", "run_id"),
@@ -282,11 +286,14 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 				params.URLParams.Add("id", managementString(args, key))
 			}
 		case "project_id":
-			if name == "project_resources" {
+			switch name {
+			case "project_resources", "project_resource_add", "project_resource_remove":
 				params.URLParams.Add("id", managementString(args, key))
-			} else {
+			default:
 				body[key] = value
 			}
+		case "resource_id":
+			params.URLParams.Add("resourceId", managementString(args, key))
 		case "run_id":
 			params.URLParams.Add("taskId", managementString(args, key))
 		default:
@@ -319,9 +326,36 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 	if name == "issue_assign" {
 		body["suppress_run"] = json.RawMessage("true")
 	}
+	if name == "issue_update" {
+		// Every other argument of this tool goes into the body, so an empty body
+		// is a call that names no field to change. UpdateIssue would still write
+		// the unchanged row and broadcast an update for it.
+		if len(body) == 0 {
+			return managementToolRefusal("issue_update needs at least one of title, description, status, priority, project_id")
+		}
+		// An edit that happens to move an issue out of backlog, or into a
+		// workflow step with a handler, would otherwise start that assignee's
+		// run. Starting runs stays an explicit run_trigger call.
+		body["suppress_run"] = json.RawMessage("true")
+	}
 	if name == "squad_bind_roles" {
 		params.URLParams.Add("workspaceId", h.resolveWorkspaceID(r))
 		body["member_type"] = json.RawMessage(`"agent"`)
+	}
+	if name == "squad_list" {
+		params.URLParams.Add("workspaceId", h.resolveWorkspaceID(r))
+	}
+	if name == "project_resource_add" {
+		// The handler reads resource_ref as a JSON object while the tool schema
+		// types it as a string, so the object arrives JSON-encoded and is
+		// embedded as raw JSON here. A string that is not an object would
+		// otherwise reach the handler as a body it cannot parse.
+		ref := json.RawMessage(managementString(args, "resource_ref"))
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(ref, &fields) != nil || fields == nil {
+			return managementToolRefusal(`resource_ref must be a JSON object encoded as a string, for example {"url":"https://github.com/owner/repo"}`)
+		}
+		body["resource_ref"] = ref
 	}
 	request.URL.RawQuery = query.Encode()
 	payload, _ := json.Marshal(body)
@@ -332,12 +366,18 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 		h.ListProjects(result, request)
 	case "project_resources":
 		h.ListProjectResources(result, request)
+	case "project_resource_add":
+		h.CreateProjectResource(result, request)
+	case "project_resource_remove":
+		h.DeleteProjectResource(result, request)
 	case "issue_create":
 		h.CreateIssue(result, request)
 	case "issue_list":
 		h.ListIssues(result, request)
 	case "issue_get":
 		h.GetIssue(result, request)
+	case "issue_update":
+		h.UpdateIssue(result, request)
 	case "comment_list":
 		h.ListComments(result, request)
 		windowManagementList(result, args, 0, 0)
@@ -351,6 +391,8 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 		h.CreateAgent(result, request)
 	case "agent_update":
 		h.UpdateAgent(result, request)
+	case "squad_list":
+		h.ListSquads(result, request)
 	case "squad_bind_roles":
 		h.AddSquadMember(result, request)
 		if result.status == http.StatusConflict {
@@ -389,10 +431,26 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 	case "relay_update_commands":
 		h.UpdateIssueRelayCommands(result, request)
 	}
+	return managementToolResult(result)
+}
+
+// managementToolResult is the tools/call result a routed handler's response
+// becomes.
+func managementToolResult(result *managementToolResponse) any {
 	return map[string]any{
 		"content": []map[string]string{{"type": "text", "text": result.body.String()}},
 		"isError": result.status >= 400,
 	}
+}
+
+// managementToolRefusal answers a call whose arguments match the tool schema
+// but leave the routed handler nothing to act on, or a body it cannot parse.
+// It answers in the shape a handler's own 400 has, so a caller reads one error
+// format.
+func managementToolRefusal(message string) any {
+	result := &managementToolResponse{headers: make(http.Header), status: http.StatusBadRequest}
+	writeError(result, http.StatusBadRequest, message)
+	return managementToolResult(result)
 }
 
 // windowManagementList applies a tool's limit and offset to the JSON array a
