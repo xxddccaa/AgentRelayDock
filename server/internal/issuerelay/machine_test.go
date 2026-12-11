@@ -202,6 +202,32 @@ func TestNextLeadDecisionOnReviewerB1RejectsTestCommandAnswers(t *testing.T) {
 	}
 }
 
+// A reviewer's finding whose first line happens to read like a blocked full
+// test is still a trade-off: it carries options, and the test-command answers
+// would approve or re-test code the reviewer asked to revise.
+func TestNextLeadDecisionOnReviewerB1TitledLikeABlockedFullTest(t *testing.T) {
+	for _, output := range []string{
+		"LEAD_DECISION: APPROVE_AS_IS\nRATIONALE: the host lacks protoc",
+		"LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: go test ./internal/issuerelay\nRATIONALE: the host lacks protoc",
+	} {
+		in := base(StageB1Pending, 3)
+		in.B1Title = "Full test blocked by environment"
+		in.B1Options = []Option{{ID: "A", Label: "in-memory map"}, {ID: "B", Label: "no cache"}}
+		in.Output = output
+		lead := ParseLeadOutput(output)
+		p := Next(in)
+		if p.Stage != StageB2Blocked || p.Dispatch != RoleNone || !p.Notify || p.FullTestCmd != "" {
+			t.Fatalf("%s: %+v", lead.Decision, p)
+		}
+		if p.NewDecision == nil || p.NewDecision.Category != DecisionB2 || len(p.NewDecision.Options) != 2 {
+			t.Fatalf("%s: decision = %+v", lead.Decision, p.NewDecision)
+		}
+		if p.ResolveB1 == nil || p.ResolveB1.Chosen != lead.Decision || !p.ResolveB1.Escalated {
+			t.Fatalf("%s: %+v", lead.Decision, p)
+		}
+	}
+}
+
 // A blocked host and a lead that keeps proposing commands must reach the
 // budget: every re-test costs a round, so the loop ends on a person.
 func TestNextFullTestEnvBlockedLeadCyclesEndAtTheBudget(t *testing.T) {

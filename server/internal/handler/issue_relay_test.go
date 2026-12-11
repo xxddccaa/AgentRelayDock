@@ -1677,6 +1677,60 @@ func TestIssueRelayCommandUpdateRefusesALiveFullTest(t *testing.T) {
 	}
 }
 
+// Pausing does not stop the full-test task and a resume keeps it, so a paused
+// run is refused for as long as that task is live. Once it has ended, nothing
+// will report for the old command and the stored one can change.
+func TestIssueRelayCommandUpdateRefusesAPausedLiveFullTest(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	for _, ended := range []string{"cancelled", "completed"} {
+		t.Run(ended, func(t *testing.T) {
+			f := newRelayFixture(t)
+			f.start(t, false, "make check")
+			completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+			completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID), "VERDICT: APPROVE")
+			fullTest := f.latestTaskFor(t, f.coderID)
+
+			w := httptest.NewRecorder()
+			testHandler.PauseIssueRelay(w, relayURLParam("POST", nil, map[string]string{"id": f.issueID}))
+			paused := f.run(t)
+			if w.Code != http.StatusOK || paused.Stage != issuerelay.StagePaused || paused.PausedFromStage.String != issuerelay.StageFullTesting {
+				t.Fatalf("pause during full testing: %d %s, run %+v", w.Code, w.Body.String(), paused)
+			}
+
+			w = patchRelayCommands(f.issueID, map[string]any{"full_test_cmd": "cargo test -p relay"})
+			if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "full test is running") {
+				t.Fatalf("replacing the command of a paused live full test: %d %s", w.Code, w.Body.String())
+			}
+			if run := f.run(t); run.FullTestCmd.String != "make check" || run.Revision != paused.Revision || f.liveTasks(t) != 1 {
+				t.Fatalf("a refused update changed the run: %+v", run)
+			}
+
+			dbfx.Exec(t, `UPDATE agent_task_queue SET status = $2, completed_at = now() WHERE id = $1`, fullTest.ID, ended)
+			w = patchRelayCommands(f.issueID, map[string]any{"full_test_cmd": "cargo test -p relay"})
+			if w.Code != http.StatusOK {
+				t.Fatalf("replacing the command after the task %s: %d %s", ended, w.Code, w.Body.String())
+			}
+			if run := f.run(t); run.FullTestCmd.String != "cargo test -p relay" || run.Stage != issuerelay.StagePaused {
+				t.Fatalf("run after the command fix = %+v", run)
+			}
+			// Resuming dispatches a new full test, and it is the fixed command
+			// that runs: the ended task never reported for the old one.
+			if w := resumeRelay(t, f.issueID); w.Code != http.StatusOK {
+				t.Fatalf("resume: %d %s", w.Code, w.Body.String())
+			}
+			if run := f.run(t); run.Stage != issuerelay.StageFullTesting {
+				t.Fatalf("resumed stage = %s, want full_testing", run.Stage)
+			}
+			note := f.latestTaskFor(t, f.coderID).HandoffNote.String
+			if !strings.Contains(note, "cargo test -p relay") || strings.Contains(note, "make check") {
+				t.Fatalf("resumed full-test handoff = %q", note)
+			}
+		})
+	}
+}
+
 // A command update that lands after the callback read the run bumps the
 // revision. The transition must not be dropped for that: it is recomputed
 // against the reloaded run, which here is what turns the approval into a

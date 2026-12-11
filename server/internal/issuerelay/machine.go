@@ -235,11 +235,13 @@ func nextAfterLead(in Input) Plan {
 		return p
 	}
 	if lead.Decision == LeadApproveAsIs || lead.Decision == LeadUpdateFullTest {
-		// Both answers settle a full test the host could not run. On a
-		// reviewer's B1 they would approve or re-test code the reviewer asked to
-		// revise, so there they end on a person like any answer the question
-		// does not offer.
-		if in.B1Title != envBlockedTitle {
+		// Both answers settle a full test the host could not run: its B1 names
+		// that block and offers no options. A reviewer's B1 carries the options
+		// of the trade-off it asks about, even one whose first line happens to
+		// read like a blocked test, and there these answers would approve or
+		// re-test code the reviewer asked to revise. They end on a person like
+		// any answer the question does not offer.
+		if in.B1Title != envBlockedTitle || len(in.B1Options) != 0 {
 			p := blocked(in, fmt.Sprintf("Lead agent answered %s to a reviewer's B1; only A, B or ESCALATE_B2 settle it", lead.Decision), in.B1Title, in.B1Context)
 			p.NewDecision.Options = in.B1Options
 			p.ResolveB1 = &B1Resolution{Chosen: lead.Decision, Rationale: lead.Rationale, Escalated: true}

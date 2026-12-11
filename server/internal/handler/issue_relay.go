@@ -535,9 +535,19 @@ func (h *Handler) UpdateIssueRelayCommands(w http.ResponseWriter, r *http.Reques
 	}
 	// A full-test task still running was started with the stored command, so
 	// its PASS or ENV_BLOCKED would be counted for a command that never ran.
-	if req.FullTestCmd != nil && run.Stage == issuerelay.StageFullTesting && run.ActiveTaskID.Valid {
-		writeError(w, http.StatusConflict, "full_test_cmd cannot be replaced while a full test is running; wait for it to finish or pause the relay first")
-		return
+	// Pausing does not stop that task and a resume keeps it, so a paused run is
+	// refused for as long as its full-test task is live. The working stage
+	// refuses on the active task alone, which also covers a task that is
+	// terminal but whose result the relay has not read yet.
+	if req.FullTestCmd != nil {
+		fullTestRunning := run.Stage == issuerelay.StageFullTesting && run.ActiveTaskID.Valid
+		pausedFullTestRunning := run.Stage == issuerelay.StagePaused &&
+			run.PausedFromStage.String == issuerelay.StageFullTesting &&
+			h.relayTaskLive(r.Context(), run.ActiveTaskID)
+		if fullTestRunning || pausedFullTestRunning {
+			writeError(w, http.StatusConflict, "full_test_cmd cannot be replaced while a full test is running; wait for that task to finish or cancel it")
+			return
+		}
 	}
 	if isMachineCredentialActor(r) {
 		// A pending red line is a question only a person can answer; a machine
