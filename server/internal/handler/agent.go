@@ -3149,10 +3149,11 @@ func (h *Handler) ArchiveAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Mika is the one product-defined agent a workspace may archive; the Mika
-	// bootstrap refuses to provision past an archived one. Other system agents
-	// are runtime infrastructure with no lifecycle of their own.
-	if agent.SystemKey.Valid && agent.SystemKey.String != "" && agent.SystemKey.String != service.MikaSystemKey {
+	// Mika and the relay team are the product-defined agents a workspace may
+	// archive; the relay team bootstrap re-creates an archived slot, while the
+	// Mika bootstrap refuses to provision past an archived one. Other system
+	// agents are runtime infrastructure with no lifecycle of their own.
+	if agent.SystemKey.Valid && agent.SystemKey.String != "" && !service.IsArchiveableSystemKey(agent.SystemKey.String) {
 		writeError(w, http.StatusBadRequest, "this agent is built into Multica and cannot be archived")
 		return
 	}

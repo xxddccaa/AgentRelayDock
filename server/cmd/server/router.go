@@ -2724,6 +2724,12 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 				// cannot mint an agent carrying `system_key` and thereby claim
 				// the system instruction layer. Idempotent per workspace.
 				r.Post("/mika", h.CreateMikaAgent)
+				// The built-in 8+2 relay team. The presets are readable by
+				// any member so the manual agent page can offer the same
+				// prompts; the bootstrap is server-owned for the same reason
+				// as Mika's.
+				r.Get("/relay-team/presets", h.GetRelayTeamPresets)
+				r.Post("/relay-team", h.BootstrapRelayTeam)
 				r.Route("/{id}", func(r chi.Router) {
 					r.Get("/", h.GetAgent)
 					r.Put("/", h.UpdateAgent)

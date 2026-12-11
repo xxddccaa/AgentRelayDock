@@ -475,6 +475,7 @@ func profileDeleteBlockedByAgents(profileName string, agents []db.ListActiveAgen
 	classes := map[blockingAgentClass]bool{
 		blockingAgentUser:        summary.UserCount > 0,
 		blockingAgentMika:        summary.MikaCount > 0,
+		blockingAgentRelayTeam:   summary.RelayTeamCount > 0,
 		blockingAgentOtherSystem: summary.OtherSystemCount > 0,
 	}
 

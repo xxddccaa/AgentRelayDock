@@ -3175,6 +3175,102 @@ func (q *Queries) CreateQuickCreateTask(ctx context.Context, arg CreateQuickCrea
 	return i, err
 }
 
+const createRelayTeamAgent = `-- name: CreateRelayTeamAgent :one
+INSERT INTO agent (
+    workspace_id, name, description, runtime_mode, runtime_config,
+    runtime_id, model, visibility, permission_mode, max_concurrent_tasks,
+    owner_id, instructions, custom_env, custom_args, kind, system_key,
+    management_enabled
+) VALUES (
+    $1, $2, $3, $4, '{}'::jsonb,
+    $5, $6, $7, $8, $9,
+    $10, $11, '{}'::jsonb, '[]'::jsonb, 'user', $12,
+    $13
+)
+RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, management_enabled
+`
+
+type CreateRelayTeamAgentParams struct {
+	WorkspaceID        pgtype.UUID `json:"workspace_id"`
+	Name               string      `json:"name"`
+	Description        string      `json:"description"`
+	RuntimeMode        string      `json:"runtime_mode"`
+	RuntimeID          pgtype.UUID `json:"runtime_id"`
+	Model              pgtype.Text `json:"model"`
+	Visibility         string      `json:"visibility"`
+	PermissionMode     string      `json:"permission_mode"`
+	MaxConcurrentTasks int32       `json:"max_concurrent_tasks"`
+	OwnerID            pgtype.UUID `json:"owner_id"`
+	Instructions       string      `json:"instructions"`
+	SystemKey          pgtype.Text `json:"system_key"`
+	ManagementEnabled  bool        `json:"management_enabled"`
+}
+
+// Creates one member of the built-in 8+2 relay team. Unlike
+// CreateSystemUserAgent, the prompt is stored on the row: these agents have no
+// product-owned instruction layer, so instructions is the whole prompt and a
+// workspace may edit it.
+//
+// CONTRACT: call only while holding the per-workspace "relay-team:" advisory
+// lock. agent_system_identity_unique keys on (workspace_id, owner_id,
+// runtime_id, system_key), so two owners or two runtimes are distinct tuples
+// and the one-slot-per-role invariant rests on a check inside that lock.
+func (q *Queries) CreateRelayTeamAgent(ctx context.Context, arg CreateRelayTeamAgentParams) (Agent, error) {
+	row := q.db.QueryRow(ctx, createRelayTeamAgent,
+		arg.WorkspaceID,
+		arg.Name,
+		arg.Description,
+		arg.RuntimeMode,
+		arg.RuntimeID,
+		arg.Model,
+		arg.Visibility,
+		arg.PermissionMode,
+		arg.MaxConcurrentTasks,
+		arg.OwnerID,
+		arg.Instructions,
+		arg.SystemKey,
+		arg.ManagementEnabled,
+	)
+	var i Agent
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.AvatarUrl,
+		&i.RuntimeMode,
+		&i.RuntimeConfig,
+		&i.Visibility,
+		&i.Status,
+		&i.MaxConcurrentTasks,
+		&i.OwnerID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Description,
+		&i.RuntimeID,
+		&i.Instructions,
+		&i.ArchivedAt,
+		&i.ArchivedBy,
+		&i.CustomEnv,
+		&i.CustomArgs,
+		&i.McpConfig,
+		&i.Model,
+		&i.ThinkingLevel,
+		&i.ComposioToolkitAllowlist,
+		&i.PermissionMode,
+		&i.Kind,
+		&i.SystemKey,
+		&i.DisabledRuntimeSkills,
+		&i.ServiceTier,
+		&i.ConversationStarters,
+		&i.CustomEnvSealed,
+		&i.CustomArgsSealed,
+		&i.McpConfigSealed,
+		&i.ToolDetailsVisibility,
+		&i.ManagementEnabled,
+	)
+	return i, err
+}
+
 const createRetryTask = `-- name: CreateRetryTask :one
 INSERT INTO agent_task_queue (
     agent_id, runtime_id, issue_id, chat_session_id, autopilot_run_id,
@@ -9685,6 +9781,111 @@ RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visi
 
 func (q *Queries) RestoreAgent(ctx context.Context, id pgtype.UUID) (Agent, error) {
 	row := q.db.QueryRow(ctx, restoreAgent, id)
+	var i Agent
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.Name,
+		&i.AvatarUrl,
+		&i.RuntimeMode,
+		&i.RuntimeConfig,
+		&i.Visibility,
+		&i.Status,
+		&i.MaxConcurrentTasks,
+		&i.OwnerID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Description,
+		&i.RuntimeID,
+		&i.Instructions,
+		&i.ArchivedAt,
+		&i.ArchivedBy,
+		&i.CustomEnv,
+		&i.CustomArgs,
+		&i.McpConfig,
+		&i.Model,
+		&i.ThinkingLevel,
+		&i.ComposioToolkitAllowlist,
+		&i.PermissionMode,
+		&i.Kind,
+		&i.SystemKey,
+		&i.DisabledRuntimeSkills,
+		&i.ServiceTier,
+		&i.ConversationStarters,
+		&i.CustomEnvSealed,
+		&i.CustomArgsSealed,
+		&i.McpConfigSealed,
+		&i.ToolDetailsVisibility,
+		&i.ManagementEnabled,
+	)
+	return i, err
+}
+
+const reviveRelayTeamAgent = `-- name: ReviveRelayTeamAgent :one
+UPDATE agent SET
+    archived_at = NULL,
+    archived_by = NULL,
+    name = $1,
+    description = $2,
+    instructions = $3,
+    runtime_mode = $4,
+    runtime_id = $5,
+    model = $6,
+    visibility = $7,
+    permission_mode = $8,
+    max_concurrent_tasks = $9,
+    owner_id = $10,
+    management_enabled = $11,
+    thinking_level = NULL,
+    service_tier = NULL,
+    updated_at = now()
+WHERE id = $12 AND archived_at IS NOT NULL
+RETURNING id, workspace_id, name, avatar_url, runtime_mode, runtime_config, visibility, status, max_concurrent_tasks, owner_id, created_at, updated_at, description, runtime_id, instructions, archived_at, archived_by, custom_env, custom_args, mcp_config, model, thinking_level, composio_toolkit_allowlist, permission_mode, kind, system_key, disabled_runtime_skills, service_tier, conversation_starters, custom_env_sealed, custom_args_sealed, mcp_config_sealed, tool_details_visibility, management_enabled
+`
+
+type ReviveRelayTeamAgentParams struct {
+	Name               string      `json:"name"`
+	Description        string      `json:"description"`
+	Instructions       string      `json:"instructions"`
+	RuntimeMode        string      `json:"runtime_mode"`
+	RuntimeID          pgtype.UUID `json:"runtime_id"`
+	Model              pgtype.Text `json:"model"`
+	Visibility         string      `json:"visibility"`
+	PermissionMode     string      `json:"permission_mode"`
+	MaxConcurrentTasks int32       `json:"max_concurrent_tasks"`
+	OwnerID            pgtype.UUID `json:"owner_id"`
+	ManagementEnabled  bool        `json:"management_enabled"`
+	ID                 pgtype.UUID `json:"id"`
+}
+
+// Re-creates an archived relay team slot in place: the row is un-archived and
+// reset to the preset the caller asked for.
+//
+// It reuses the archived row rather than inserting a new one because both
+// agent_workspace_name_unique and agent_system_identity_unique cover archived
+// rows, so a second row with this role's name and identity cannot be inserted
+// while the archived one exists, and deleting it would cascade away its task
+// and chat history. The archived_at guard keeps this from ever overwriting a
+// live agent's customized fields.
+//
+// thinking_level and service_tier are cleared with the model because both are
+// validated against the runtime's provider and the archived values may belong
+// to the provider the agent is being moved off.
+func (q *Queries) ReviveRelayTeamAgent(ctx context.Context, arg ReviveRelayTeamAgentParams) (Agent, error) {
+	row := q.db.QueryRow(ctx, reviveRelayTeamAgent,
+		arg.Name,
+		arg.Description,
+		arg.Instructions,
+		arg.RuntimeMode,
+		arg.RuntimeID,
+		arg.Model,
+		arg.Visibility,
+		arg.PermissionMode,
+		arg.MaxConcurrentTasks,
+		arg.OwnerID,
+		arg.ManagementEnabled,
+		arg.ID,
+	)
 	var i Agent
 	err := row.Scan(
 		&i.ID,

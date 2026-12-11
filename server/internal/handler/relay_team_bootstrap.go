@@ -1,0 +1,411 @@
+package handler
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/logger"
+	obsmetrics "github.com/multica-ai/multica/server/internal/metrics"
+	"github.com/multica-ai/multica/server/pkg/agent"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/protocol"
+)
+
+// Product-owned fields of a relay team member. The prompt itself lives on the
+// row (there is no system instruction layer for these agents), so a workspace
+// may edit it and the bootstrap never writes it back over a live agent.
+const (
+	relayTeamAgentVisibility     = "workspace"
+	relayTeamAgentPermissionMode = "private"
+	relayTeamAgentRuntimeMode    = "local"
+	relayTeamAgentMaxConcurrency = 1
+)
+
+type relayTeamBootstrapRequest struct {
+	CoderRuntimeID    string `json:"coder_runtime_id"`
+	ReviewerRuntimeID string `json:"reviewer_runtime_id"`
+	LeadRuntimeID     string `json:"lead_runtime_id"`
+	ManagerRuntimeID  string `json:"manager_runtime_id"`
+	CoderModel        string `json:"coder_model"`
+	ReviewerModel     string `json:"reviewer_model"`
+	LeadModel         string `json:"lead_model"`
+	ManagerModel      string `json:"manager_model"`
+	Language          string `json:"language"`
+}
+
+type relayTeamBootstrapResponse struct {
+	CreatedAgents  []AgentResponse `json:"created_agents"`
+	ExistingAgents []AgentResponse `json:"existing_agents"`
+	Squad          SquadResponse   `json:"squad"`
+	SquadCreated   bool            `json:"squad_created"`
+}
+
+// relayTeamRoleBinding is the runtime and model one preset role is bound to.
+type relayTeamRoleBinding struct {
+	Runtime db.AgentRuntime
+	Model   string
+}
+
+// GetRelayTeamPresets returns the role presets the manual agent creation page
+// offers, so the prompts exist in exactly one place.
+func (h *Handler) GetRelayTeamPresets(w http.ResponseWriter, r *http.Request) {
+	workspaceID := ctxWorkspaceID(r.Context())
+	if _, ok := h.workspaceMember(w, r, workspaceID); !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"presets": relayTeamSpecs(r.URL.Query().Get("language")),
+	})
+}
+
+// BootstrapRelayTeam provisions the built-in 8+2 relay team and its default
+// squad, filling only the slots that are missing.
+//
+// Every role is keyed by system_key, so the call is idempotent per workspace:
+// a live member is returned untouched, with whatever instructions, runtime and
+// model its workspace gave it. An archived member is re-created from the
+// preset — unlike Mika, whose bootstrap refuses to provision past an archived
+// row.
+func (h *Handler) BootstrapRelayTeam(w http.ResponseWriter, r *http.Request) {
+	userID, ok := requireUserID(w, r)
+	if !ok {
+		return
+	}
+	if isMachineCredentialActor(r) {
+		writeError(w, http.StatusForbidden, humanActorOnlyMessage)
+		return
+	}
+	workspaceID := ctxWorkspaceID(r.Context())
+
+	var req relayTeamBootstrapRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	member, ok := h.workspaceMember(w, r, workspaceID)
+	if !ok {
+		return
+	}
+	bindings, ok := h.resolveRelayTeamBindings(w, r, workspaceID, member, req)
+	if !ok {
+		return
+	}
+
+	wsUUID := parseUUID(workspaceID)
+	ownerUUID := parseUUID(userID)
+	ctx := r.Context()
+
+	tx, err := h.TxStarter.Begin(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to start relay team transaction")
+		return
+	}
+	defer tx.Rollback(ctx)
+	qtx := h.Queries.WithTx(tx)
+
+	// Serialize provisioning per workspace. The slot check below is not
+	// protected by a unique index — agent_system_identity_unique keys on
+	// (workspace_id, owner_id, runtime_id, system_key) — so two members
+	// bootstrapping at the same moment would both insert every role.
+	if _, err := tx.Exec(ctx,
+		"SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+		"relay-team:"+workspaceID,
+	); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to lock the workspace relay team")
+		return
+	}
+
+	var created, existing []db.Agent
+	byRole := make(map[string]db.Agent, 4)
+	for _, spec := range relayTeamSpecs(req.Language) {
+		binding, known := bindings[spec.Role]
+		if !known {
+			// The preset table gained a role this handler has no request
+			// fields for; binding it to a zero UUID would fail the insert
+			// with a foreign key error instead of naming the cause.
+			writeError(w, http.StatusInternalServerError, "relay team role "+spec.Role+" has no runtime binding")
+			return
+		}
+		row, wasCreated, ok := h.resolveRelayTeamRole(w, r, qtx, wsUUID, ownerUUID, spec, binding)
+		if !ok {
+			return
+		}
+		byRole[spec.Role] = row
+		if wasCreated {
+			created = append(created, row)
+		} else {
+			existing = append(existing, row)
+		}
+	}
+
+	squad, squadCreated, ok := h.ensureRelayTeamSquad(w, r, qtx, wsUUID, ownerUUID, req.Language, byRole)
+	if !ok {
+		return
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to commit relay team")
+		return
+	}
+	slog.Info("relay team bootstrapped", append(logger.RequestAttrs(r),
+		"workspace_id", workspaceID,
+		"created_agents", len(created),
+		"squad_created", squadCreated,
+	)...)
+
+	actorType, actorID := h.resolveActor(r, userID, workspaceID)
+	resp := relayTeamBootstrapResponse{
+		CreatedAgents:  h.relayTeamAgentResponses(r, created, actorType, userID),
+		ExistingAgents: h.relayTeamAgentResponses(r, existing, actorType, userID),
+		SquadCreated:   squadCreated,
+	}
+	squadResp, err := h.squadToResponseWithPreview(ctx, squad)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load squad member preview")
+		return
+	}
+	resp.Squad = squadResp
+
+	// Announced only after the commit: every client-visible agent list is
+	// stale until it hears about the new rows, and a rolled-back attempt must
+	// not leave subscribers holding agents that do not exist.
+	for _, row := range created {
+		h.publish(protocol.EventAgentCreated, workspaceID, actorType, actorID, map[string]any{
+			"agent": broadcastAgentResponse(h.agentToResponse(row)),
+		})
+	}
+	if squadCreated {
+		h.publish(protocol.EventSquadCreated, workspaceID, actorType, actorID, map[string]any{"squad": squadResp})
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// resolveRelayTeamBindings turns the request into one validated runtime and
+// model per preset role. The coder runtime is the only required one; the other
+// roles run on it unless the caller names another.
+func (h *Handler) resolveRelayTeamBindings(
+	w http.ResponseWriter, r *http.Request, workspaceID string, member db.Member, req relayTeamBootstrapRequest,
+) (map[string]relayTeamRoleBinding, bool) {
+	coderRuntimeID, ok := parseUUIDOrBadRequest(w, req.CoderRuntimeID, "coder_runtime_id")
+	if !ok {
+		return nil, false
+	}
+	inputs := []struct {
+		role      string
+		field     string
+		runtimeID string
+		model     string
+	}{
+		{"manager", "manager_runtime_id", req.ManagerRuntimeID, req.ManagerModel},
+		{"coder", "coder_runtime_id", req.CoderRuntimeID, req.CoderModel},
+		{"reviewer", "reviewer_runtime_id", req.ReviewerRuntimeID, req.ReviewerModel},
+		{"lead", "lead_runtime_id", req.LeadRuntimeID, req.LeadModel},
+	}
+
+	bindings := make(map[string]relayTeamRoleBinding, len(inputs))
+	runtimes := make(map[pgtype.UUID]db.AgentRuntime, len(inputs))
+	for _, in := range inputs {
+		runtimeID, field := coderRuntimeID, "coder_runtime_id"
+		if strings.TrimSpace(in.runtimeID) != "" {
+			field = in.field
+			if runtimeID, ok = parseUUIDOrBadRequest(w, in.runtimeID, in.field); !ok {
+				return nil, false
+			}
+		}
+		runtime, cached := runtimes[runtimeID]
+		if !cached {
+			var ok bool
+			if runtime, ok = h.resolveRelayTeamRuntime(w, r, workspaceID, member, field, runtimeID); !ok {
+				return nil, false
+			}
+			runtimes[runtimeID] = runtime
+		}
+		model := strings.TrimSpace(in.model)
+		if err := h.validateAgentModel(runtime.Provider, model); err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("%s_model: %v", in.role, err))
+			return nil, false
+		}
+		bindings[in.role] = relayTeamRoleBinding{Runtime: runtime, Model: model}
+	}
+	return bindings, true
+}
+
+func (h *Handler) resolveRelayTeamRuntime(
+	w http.ResponseWriter, r *http.Request, workspaceID string, member db.Member, field string, runtimeID pgtype.UUID,
+) (db.AgentRuntime, bool) {
+	runtime, err := h.getAgentRuntime(r.Context(), obsmetrics.RuntimeLookupSourceRuntimeAPI, runtimeID)
+	if err != nil || uuidToString(runtime.WorkspaceID) != workspaceID {
+		writeError(w, http.StatusBadRequest, field+": runtime not found in this workspace")
+		return db.AgentRuntime{}, false
+	}
+	if !h.canUseRuntimeForAgent(r, member, runtime) {
+		writeError(w, http.StatusForbidden, field+": you cannot bind an agent to this runtime")
+		return db.AgentRuntime{}, false
+	}
+	// A team provisioned on an offline machine looks provisioned and then
+	// silently never runs, so the caller is told now rather than at the first
+	// relay hand-off.
+	if runtime.Status != "online" {
+		writeError(w, http.StatusBadRequest, field+": runtime is offline")
+		return db.AgentRuntime{}, false
+	}
+	return runtime, true
+}
+
+// validateAgentModel rejects a pinned model that belongs to another provider
+// family than the runtime it would run on. It is the same check UpdateAgent
+// applies when an agent moves between runtimes; unknown and custom model
+// strings are left alone.
+func (h *Handler) validateAgentModel(provider, model string) error {
+	if !agent.ModelKnownIncompatibleWithProvider(provider, model) {
+		return nil
+	}
+	return fmt.Errorf("model %q is not valid for a %q runtime", model, provider)
+}
+
+// resolveRelayTeamRole returns the workspace's agent for one role: the live
+// one if it exists, otherwise the preset written into the slot — a new row, or
+// the archived row revived and reset. The bool pair is (created, ok); when ok
+// is false the error response is already written.
+func (h *Handler) resolveRelayTeamRole(
+	w http.ResponseWriter, r *http.Request, qtx *db.Queries,
+	workspaceID, ownerID pgtype.UUID, spec relayTeamRoleSpec, binding relayTeamRoleBinding,
+) (db.Agent, bool, bool) {
+	ctx := r.Context()
+	model := pgtype.Text{String: binding.Model, Valid: binding.Model != ""}
+
+	existing, err := qtx.GetAgentBySystemKey(ctx, db.GetAgentBySystemKeyParams{
+		WorkspaceID: workspaceID,
+		SystemKey:   pgtype.Text{String: spec.SystemKey, Valid: true},
+	})
+	switch {
+	case err == nil && !existing.ArchivedAt.Valid:
+		return existing, false, true
+	case err != nil && !errors.Is(err, pgx.ErrNoRows):
+		writeError(w, http.StatusInternalServerError, "failed to look up the workspace relay team")
+		return db.Agent{}, false, false
+	}
+
+	var row db.Agent
+	if err == nil {
+		row, err = qtx.ReviveRelayTeamAgent(ctx, db.ReviveRelayTeamAgentParams{
+			Name:               spec.Name,
+			Description:        spec.Description,
+			Instructions:       spec.Instructions,
+			RuntimeMode:        relayTeamAgentRuntimeMode,
+			RuntimeID:          binding.Runtime.ID,
+			Model:              model,
+			Visibility:         relayTeamAgentVisibility,
+			PermissionMode:     relayTeamAgentPermissionMode,
+			MaxConcurrentTasks: relayTeamAgentMaxConcurrency,
+			OwnerID:            ownerID,
+			ManagementEnabled:  spec.ManagementEnabled,
+			ID:                 existing.ID,
+		})
+	} else {
+		row, err = qtx.CreateRelayTeamAgent(ctx, db.CreateRelayTeamAgentParams{
+			WorkspaceID:        workspaceID,
+			Name:               spec.Name,
+			Description:        spec.Description,
+			RuntimeMode:        relayTeamAgentRuntimeMode,
+			RuntimeID:          binding.Runtime.ID,
+			Model:              model,
+			Visibility:         relayTeamAgentVisibility,
+			PermissionMode:     relayTeamAgentPermissionMode,
+			MaxConcurrentTasks: relayTeamAgentMaxConcurrency,
+			OwnerID:            ownerID,
+			Instructions:       spec.Instructions,
+			SystemKey:          pgtype.Text{String: spec.SystemKey, Valid: true},
+			ManagementEnabled:  spec.ManagementEnabled,
+		})
+	}
+	if err != nil {
+		// The role names are product-owned, so a collision means a workspace
+		// agent already holds the name; say which one instead of failing with
+		// a bare constraint error.
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "agent_workspace_name_unique" {
+			writeError(w, http.StatusConflict, fmt.Sprintf("an agent named %q already exists in this workspace", spec.Name))
+			return db.Agent{}, false, false
+		}
+		slog.Warn("create relay team agent failed", append(logger.RequestAttrs(r),
+			"error", err, "workspace_id", uuidToString(workspaceID), "system_key", spec.SystemKey)...)
+		writeError(w, http.StatusInternalServerError, "failed to create the relay team agent")
+		return db.Agent{}, false, false
+	}
+	return row, true, true
+}
+
+// ensureRelayTeamSquad returns the unarchived squad led by the team's lead,
+// creating it with the coder and reviewer as members when there is none.
+func (h *Handler) ensureRelayTeamSquad(
+	w http.ResponseWriter, r *http.Request, qtx *db.Queries,
+	workspaceID, creatorID pgtype.UUID, language string, byRole map[string]db.Agent,
+) (db.Squad, bool, bool) {
+	ctx := r.Context()
+	lead := byRole["lead"]
+
+	squads, err := qtx.ListSquads(ctx, workspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list squads")
+		return db.Squad{}, false, false
+	}
+	for _, squad := range squads {
+		if squad.LeaderID == lead.ID {
+			return squad, false, true
+		}
+	}
+
+	squad, err := qtx.CreateSquad(ctx, db.CreateSquadParams{
+		WorkspaceID: workspaceID,
+		Name:        relayTeamSquadName(language),
+		Description: relayTeamSquadDescription(language),
+		LeaderID:    lead.ID,
+		CreatorID:   creatorID,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create the relay team squad")
+		return db.Squad{}, false, false
+	}
+	for _, member := range []struct {
+		role  string
+		agent db.Agent
+	}{
+		{"leader", lead},
+		{"coder", byRole["coder"]},
+		{"reviewer", byRole["reviewer"]},
+	} {
+		_, err := qtx.AddSquadMember(ctx, db.AddSquadMemberParams{
+			SquadID:    squad.ID,
+			MemberType: "agent",
+			MemberID:   member.agent.ID,
+			Role:       member.role,
+		})
+		// A membership that is already there is the state this call wants.
+		if err != nil && !isUniqueViolation(err) {
+			writeError(w, http.StatusInternalServerError, "failed to add the relay team squad member")
+			return db.Squad{}, false, false
+		}
+	}
+	return squad, true, true
+}
+
+func (h *Handler) relayTeamAgentResponses(r *http.Request, rows []db.Agent, actorType, userID string) []AgentResponse {
+	out := make([]AgentResponse, 0, len(rows))
+	for _, row := range rows {
+		resp := h.agentToResponse(row)
+		// A live member may belong to another member, so the response carries
+		// the same read rules as GET /api/agents/{id}.
+		h.redactAgentMutationResponse(r, row, actorType, userID, &resp)
+		out = append(out, resp)
+	}
+	return out
+}

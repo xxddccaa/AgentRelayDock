@@ -3051,6 +3051,63 @@ INSERT INTO agent (
 )
 RETURNING *;
 
+-- name: CreateRelayTeamAgent :one
+-- Creates one member of the built-in 8+2 relay team. Unlike
+-- CreateSystemUserAgent, the prompt is stored on the row: these agents have no
+-- product-owned instruction layer, so instructions is the whole prompt and a
+-- workspace may edit it.
+--
+-- CONTRACT: call only while holding the per-workspace "relay-team:" advisory
+-- lock. agent_system_identity_unique keys on (workspace_id, owner_id,
+-- runtime_id, system_key), so two owners or two runtimes are distinct tuples
+-- and the one-slot-per-role invariant rests on a check inside that lock.
+INSERT INTO agent (
+    workspace_id, name, description, runtime_mode, runtime_config,
+    runtime_id, model, visibility, permission_mode, max_concurrent_tasks,
+    owner_id, instructions, custom_env, custom_args, kind, system_key,
+    management_enabled
+) VALUES (
+    @workspace_id, @name, @description, @runtime_mode, '{}'::jsonb,
+    @runtime_id, @model, @visibility, @permission_mode, @max_concurrent_tasks,
+    @owner_id, @instructions, '{}'::jsonb, '[]'::jsonb, 'user', @system_key,
+    @management_enabled
+)
+RETURNING *;
+
+-- name: ReviveRelayTeamAgent :one
+-- Re-creates an archived relay team slot in place: the row is un-archived and
+-- reset to the preset the caller asked for.
+--
+-- It reuses the archived row rather than inserting a new one because both
+-- agent_workspace_name_unique and agent_system_identity_unique cover archived
+-- rows, so a second row with this role's name and identity cannot be inserted
+-- while the archived one exists, and deleting it would cascade away its task
+-- and chat history. The archived_at guard keeps this from ever overwriting a
+-- live agent's customized fields.
+--
+-- thinking_level and service_tier are cleared with the model because both are
+-- validated against the runtime's provider and the archived values may belong
+-- to the provider the agent is being moved off.
+UPDATE agent SET
+    archived_at = NULL,
+    archived_by = NULL,
+    name = @name,
+    description = @description,
+    instructions = @instructions,
+    runtime_mode = @runtime_mode,
+    runtime_id = @runtime_id,
+    model = @model,
+    visibility = @visibility,
+    permission_mode = @permission_mode,
+    max_concurrent_tasks = @max_concurrent_tasks,
+    owner_id = @owner_id,
+    management_enabled = @management_enabled,
+    thinking_level = NULL,
+    service_tier = NULL,
+    updated_at = now()
+WHERE id = @id AND archived_at IS NOT NULL
+RETURNING *;
+
 -- name: GetCommentThreadRootID :one
 SELECT comment_thread_root_id(@comment_id::uuid)::uuid AS id;
 

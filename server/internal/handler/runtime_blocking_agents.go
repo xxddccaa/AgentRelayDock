@@ -12,9 +12,10 @@ import (
 // A runtime or profile delete is refused while user agents are still bound.
 // Telling the user to "reassign or archive them" is only true for agents they
 // can actually reach: the archive endpoint rejects every system_key except
-// Mika's. Naming one remedy for every blocker therefore hands some users an
-// instruction that cannot be carried out — the same class of defect this whole
-// change set exists to remove, so the refusals classify their blockers instead.
+// Mika's and the relay team's. Naming one remedy for every blocker therefore
+// hands some users an instruction that cannot be carried out — the same class
+// of defect this whole change set exists to remove, so the refusals classify
+// their blockers instead.
 //
 // Hidden kind='system' agents (the Agent Builder carriers) are never blockers:
 // both delete guards list kind='user' only, and TeardownRuntime deletes the
@@ -31,6 +32,10 @@ const (
 	// rebound like any manageable agent, but a profile refusal only clears if
 	// the new runtime is outside that profile, so it gets its own clause.
 	blockingAgentMika
+	// blockingAgentRelayTeam is a member of the built-in 8+2 relay team. It can
+	// be archived or rebound exactly like Mika, but a clause that names Mika
+	// would point at the wrong agent's page.
+	blockingAgentRelayTeam
 	// blockingAgentOtherSystem is any future product-owned agent. Unarchivable
 	// like the rest, with no remedy this code can name specifically.
 	blockingAgentOtherSystem
@@ -44,6 +49,7 @@ const (
 const (
 	blockingAgentClassKeyUser        = "user"
 	blockingAgentClassKeyMika        = "mika"
+	blockingAgentClassKeyRelayTeam   = "relay_team"
 	blockingAgentClassKeyOtherSystem = "other_system"
 )
 
@@ -58,9 +64,22 @@ func blockingAgentClassFromKey(key string) blockingAgentClass {
 		return blockingAgentUser
 	case blockingAgentClassKeyMika:
 		return blockingAgentMika
+	case blockingAgentClassKeyRelayTeam:
+		return blockingAgentRelayTeam
 	default:
 		return blockingAgentOtherSystem
 	}
+}
+
+func isRelayTeamSystemKey(key string) bool {
+	switch key {
+	case service.RelayManagerSystemKey,
+		service.RelayCoderSystemKey,
+		service.RelayReviewerSystemKey,
+		service.RelayLeadSystemKey:
+		return true
+	}
+	return false
 }
 
 func classifyBlockingAgent(systemKey pgtype.Text) blockingAgentClass {
@@ -71,6 +90,9 @@ func classifyBlockingAgent(systemKey pgtype.Text) blockingAgentClass {
 	if key == service.MikaSystemKey {
 		return blockingAgentMika
 	}
+	if isRelayTeamSystemKey(key) {
+		return blockingAgentRelayTeam
+	}
 	return blockingAgentOtherSystem
 }
 
@@ -79,7 +101,7 @@ func classifyBlockingAgent(systemKey pgtype.Text) blockingAgentClass {
 // does not apply to them.
 func blockingAgentLabel(name, runtimeName, runtimeStatus string, class blockingAgentClass) string {
 	switch class {
-	case blockingAgentMika, blockingAgentOtherSystem:
+	case blockingAgentMika, blockingAgentRelayTeam, blockingAgentOtherSystem:
 		return fmt.Sprintf("%q on %q (%s, built into Multica)", name, runtimeName, runtimeStatus)
 	default:
 		return fmt.Sprintf("%q on %q (%s)", name, runtimeName, runtimeStatus)
@@ -87,9 +109,9 @@ func blockingAgentLabel(name, runtimeName, runtimeStatus string, class blockingA
 }
 
 // blockingAgentScope distinguishes the two refusals, because one remedy differs
-// between them: moving Mika off this runtime clears an instance refusal, but a
-// profile refusal only clears if the destination is not another runtime of the
-// same profile.
+// between them: moving a built-in agent off this runtime clears an instance
+// refusal, but a profile refusal only clears if the destination is not another
+// runtime of the same profile.
 type blockingAgentScope int
 
 const (
@@ -113,15 +135,23 @@ func blockingAgentRemedies(classes map[blockingAgentClass]bool, scope blockingAg
 	} else if classes[blockingAgentUser] {
 		out = append(out, "Reassign or archive them first.")
 	}
+	// Both clauses are exercised against the real endpoints
+	// (TestMikaRemedyMatchesWhatMikaCanDo,
+	// TestRelayTeamRemedyMatchesWhatRelayTeamCanDo) so the claims cannot drift
+	// from the product.
+	target := "another runtime"
+	if scope == blockingAgentScopeProfile {
+		target = "a runtime that this profile does not provide"
+	}
 	if classes[blockingAgentMika] {
-		// TestMikaRemedyMatchesWhatMikaCanDo exercises both remedies against
-		// the real endpoints so the claim cannot drift from the product again.
-		target := "another runtime"
-		if scope == blockingAgentScopeProfile {
-			target = "a runtime that this profile does not provide"
-		}
 		out = append(out, fmt.Sprintf(
 			"Mika can be archived, or moved: open Mika's agent page and bind it to %s.",
+			target,
+		))
+	}
+	if classes[blockingAgentRelayTeam] {
+		out = append(out, fmt.Sprintf(
+			"The built-in relay team agents can be archived, or moved: open the agent's page and bind it to %s.",
 			target,
 		))
 	}
@@ -134,7 +164,7 @@ func blockingAgentRemedies(classes map[blockingAgentClass]bool, scope blockingAg
 // blockingAgentClassesFromAgents collects the classes present on a plain agent
 // set, for the callers that already hold db.Agent rows.
 func blockingAgentClassesFromAgents(agents []db.Agent) map[blockingAgentClass]bool {
-	classes := make(map[blockingAgentClass]bool, 2)
+	classes := make(map[blockingAgentClass]bool, 4)
 	for _, a := range agents {
 		classes[classifyBlockingAgent(a.SystemKey)] = true
 	}

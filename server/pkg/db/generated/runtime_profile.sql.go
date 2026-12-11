@@ -224,6 +224,7 @@ WITH blockers AS (
         CASE
             WHEN a.system_key IS NULL OR btrim(a.system_key) = '' THEN 'user'
             WHEN btrim(a.system_key) = 'mika' THEN 'mika'
+            WHEN btrim(a.system_key) IN ('relay_manager', 'relay_coder', 'relay_reviewer', 'relay_lead') THEN 'relay_team'
             ELSE 'other_system'
         END AS blocker_class
     FROM agent a
@@ -244,6 +245,7 @@ SELECT
     count(*) OVER () AS total_count,
     count(*) FILTER (WHERE blocker_class = 'user') OVER () AS user_count,
     count(*) FILTER (WHERE blocker_class = 'mika') OVER () AS mika_count,
+    count(*) FILTER (WHERE blocker_class = 'relay_team') OVER () AS relay_team_count,
     count(*) FILTER (WHERE blocker_class = 'other_system') OVER () AS other_system_count
 FROM blockers
 ORDER BY runtime_name ASC, name ASC
@@ -269,6 +271,7 @@ type ListActiveAgentsByProfileRow struct {
 	TotalCount        int64       `json:"total_count"`
 	UserCount         int64       `json:"user_count"`
 	MikaCount         int64       `json:"mika_count"`
+	RelayTeamCount    int64       `json:"relay_team_count"`
 	OtherSystemCount  int64       `json:"other_system_count"`
 }
 
@@ -293,7 +296,7 @@ type ListActiveAgentsByProfileRow struct {
 //
 // system_key rides along because it, not kind, decides what the user can
 // actually do about a blocker. Mika is kind='user' with system_key='mika' and
-// gets its own remedy clause.
+// gets its own remedy clause; the built-in relay team members get theirs.
 //
 // Bounded on purpose. The caller only needs to know that blockers exist, name a
 // few, and report how many there are — it never needs every row. This runs
@@ -336,6 +339,7 @@ func (q *Queries) ListActiveAgentsByProfile(ctx context.Context, arg ListActiveA
 			&i.TotalCount,
 			&i.UserCount,
 			&i.MikaCount,
+			&i.RelayTeamCount,
 			&i.OtherSystemCount,
 		); err != nil {
 			return nil, err

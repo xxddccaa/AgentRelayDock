@@ -15,10 +15,45 @@ import (
 // three.
 const MikaSystemKey = "mika"
 
+// System keys of the built-in 8+2 relay team. Like Mika's, the row stays
+// kind='user' so members can see, assign and archive it; the key, never the
+// display name, is what server-side decisions read.
+const (
+	RelayManagerSystemKey  = "relay_manager"
+	RelayCoderSystemKey    = "relay_coder"
+	RelayReviewerSystemKey = "relay_reviewer"
+	RelayLeadSystemKey     = "relay_lead"
+)
+
+// The relay team prompt table is keyed off these names.
+const (
+	SystemKeyRelayManager  = RelayManagerSystemKey
+	SystemKeyRelayCoder    = RelayCoderSystemKey
+	SystemKeyRelayReviewer = RelayReviewerSystemKey
+	SystemKeyRelayLead     = RelayLeadSystemKey
+)
+
 // MikaDefaultName is the name the agent is created with. Owners may rename it;
 // nothing server-side keys off the name, and the prompt is templated on
 // whatever the current name is.
 const MikaDefaultName = "Mika"
+
+// IsArchiveableSystemKey reports whether a workspace may archive the built-in
+// agent with this system key. The relay team is archiveable for the same reason
+// Mika is: its slots are re-creatable, so archiving one is a reversible way to
+// take it out of service. Every other system_key is runtime infrastructure with
+// no lifecycle of its own.
+func IsArchiveableSystemKey(key string) bool {
+	switch key {
+	case MikaSystemKey,
+		RelayManagerSystemKey,
+		RelayCoderSystemKey,
+		RelayReviewerSystemKey,
+		RelayLeadSystemKey:
+		return true
+	}
+	return false
+}
 
 // mikaNamePlaceholder is substituted in the embedded prompt with the agent's
 // current display name.
