@@ -136,7 +136,8 @@ func TestNextLeadDecision(t *testing.T) {
 }
 
 // The lead owns the test command and the verdict on an environment block, so
-// neither answer costs a coding round.
+// neither answer sends the coder back for a coding round; the re-test spends a
+// round of the budget instead.
 func TestNextLeadDecisionOnTestCommand(t *testing.T) {
 	in := base(StageB1Pending, 3)
 	in.B1Title = "Full test blocked by environment"
@@ -144,13 +145,13 @@ func TestNextLeadDecisionOnTestCommand(t *testing.T) {
 
 	in.Output = "LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: go test ./internal/issuerelay\nRATIONALE: narrow to affected pkg"
 	p := Next(in)
-	if p.Stage != StageFullTesting || p.Round != 3 || p.Dispatch != RoleCoder || p.ForceFresh {
+	if p.Stage != StageFullTesting || p.Round != 4 || p.Dispatch != RoleCoder || p.ForceFresh {
 		t.Fatalf("update: %+v", p)
 	}
 	if p.FullTestCmd != "go test ./internal/issuerelay" {
 		t.Fatalf("update: full test command = %q", p.FullTestCmd)
 	}
-	if !strings.Contains(p.Handoff, "go test ./internal/issuerelay") || !strings.Contains(p.Handoff, "— Full test") {
+	if !strings.Contains(p.Handoff, "go test ./internal/issuerelay") || !strings.Contains(p.Handoff, "Relay round 4/10 — Full test") {
 		t.Fatalf("update: handoff = %q", p.Handoff)
 	}
 	if p.Summary != "narrow to affected pkg" || p.ResolveB1 == nil || p.ResolveB1.Chosen != LeadUpdateFullTest ||
@@ -166,6 +167,77 @@ func TestNextLeadDecisionOnTestCommand(t *testing.T) {
 	if p.FullTestCmd != "" || p.Summary != "unrelated host environment" || p.ResolveB1 == nil ||
 		p.ResolveB1.Chosen != LeadApproveAsIs || p.ResolveB1.Escalated {
 		t.Fatalf("approve as is: %+v", p)
+	}
+}
+
+// The two test-command answers settle a full test the host could not run. On a
+// reviewer's B1 they would approve or re-test code the reviewer asked to
+// revise, so a person settles it instead.
+func TestNextLeadDecisionOnReviewerB1RejectsTestCommandAnswers(t *testing.T) {
+	for _, output := range []string{
+		"LEAD_DECISION: APPROVE_AS_IS\nRATIONALE: the trade-off is not worth a round",
+		"LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: go test ./internal/issuerelay\nRATIONALE: the trade-off is not worth a round",
+	} {
+		in := base(StageB1Pending, 3)
+		in.B1Title = "cache the lookup?"
+		in.B1Context = "[B1] cache the lookup?\n  Option A: in-memory map\n  Option B: no cache"
+		in.B1Options = []Option{{ID: "A", Label: "in-memory map"}, {ID: "B", Label: "no cache"}}
+		in.Output = output
+		lead := ParseLeadOutput(output)
+		p := Next(in)
+		if p.Stage != StageB2Blocked || p.Dispatch != RoleNone || !p.Notify || p.FullTestCmd != "" || p.Round != 3 {
+			t.Fatalf("%s: %+v", lead.Decision, p)
+		}
+		if !strings.Contains(p.BlockedReason, lead.Decision) || !strings.Contains(p.BlockedReason, "reviewer's B1") {
+			t.Fatalf("%s: blocked reason = %q", lead.Decision, p.BlockedReason)
+		}
+		if p.NewDecision == nil || p.NewDecision.Category != DecisionB2 || p.NewDecision.Title != in.B1Title ||
+			len(p.NewDecision.Options) != 2 {
+			t.Fatalf("%s: decision = %+v", lead.Decision, p.NewDecision)
+		}
+		if p.ResolveB1 == nil || p.ResolveB1.Chosen != lead.Decision || !p.ResolveB1.Escalated ||
+			p.ResolveB1.Rationale != "the trade-off is not worth a round" || p.Summary != "the trade-off is not worth a round" {
+			t.Fatalf("%s: %+v", lead.Decision, p)
+		}
+	}
+}
+
+// A blocked host and a lead that keeps proposing commands must reach the
+// budget: every re-test costs a round, so the loop ends on a person.
+func TestNextFullTestEnvBlockedLeadCyclesEndAtTheBudget(t *testing.T) {
+	in := base(StageFullTesting, 1)
+	in.FullTestCmd = "make check"
+	in.Output = "FULL_TEST: ENV_BLOCKED\nprotoc is not installed"
+	cycles := 0
+	for {
+		p := Next(in)
+		if p.Stage == StageB1Pending {
+			if p.Round != in.Round || p.Dispatch != RoleLead {
+				t.Fatalf("cycle %d: %+v", cycles, p)
+			}
+			in.Stage, in.Round, in.B1Title = StageB1Pending, p.Round, p.NewDecision.Title
+			in.Output = "LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: go test ./internal/issuerelay\nRATIONALE: narrow to affected pkg"
+			continue
+		}
+		if p.Stage == StageFullTesting {
+			cycles++
+			if p.Round != in.Round+1 || cycles > in.MaxTotalRounds {
+				t.Fatalf("cycle %d: %+v", cycles, p)
+			}
+			in.Stage, in.Round, in.FullTestCmd = StageFullTesting, p.Round, p.FullTestCmd
+			in.Output = "FULL_TEST: ENV_BLOCKED\nprotoc is not installed"
+			continue
+		}
+		if p.Stage != StageB2Blocked || !p.Notify || cycles != in.MaxTotalRounds-1 || in.Round != in.MaxTotalRounds {
+			t.Fatalf("cycle %d at round %d: %+v", cycles, in.Round, p)
+		}
+		if p.BlockedReason != "Limit reached: 10 rounds completed" || p.NewDecision == nil || p.NewDecision.Category != DecisionB2 {
+			t.Fatalf("cycle %d: %+v", cycles, p)
+		}
+		if p.ResolveB1 == nil || p.ResolveB1.Chosen != LeadUpdateFullTest || p.ResolveB1.Escalated || p.FullTestCmd != "" {
+			t.Fatalf("cycle %d: %+v", cycles, p)
+		}
+		return
 	}
 }
 
@@ -189,6 +261,21 @@ func TestNextLeadDecisionAtRoundLimitBlocks(t *testing.T) {
 	in := base(StageB1Pending, 10)
 	in.Output = "LEAD_DECISION: A"
 	if p := Next(in); p.Stage != StageB2Blocked {
+		t.Fatalf("%+v", p)
+	}
+
+	// The re-test spends the round that is left, so the last round has none to
+	// give: the lead's command is recorded and a person takes over.
+	in.B1Title = "Full test blocked by environment"
+	in.Output = "LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: go test ./internal/issuerelay\nRATIONALE: narrow to affected pkg"
+	p := Next(in)
+	if p.Stage != StageB2Blocked || p.Dispatch != RoleNone || !p.Notify || p.FullTestCmd != "" {
+		t.Fatalf("%+v", p)
+	}
+	if p.BlockedReason != "Limit reached: 10 rounds completed" || p.NewDecision == nil || p.NewDecision.Category != DecisionB2 {
+		t.Fatalf("%+v", p)
+	}
+	if p.ResolveB1 == nil || p.ResolveB1.Chosen != LeadUpdateFullTest || p.ResolveB1.Escalated {
 		t.Fatalf("%+v", p)
 	}
 }
@@ -276,7 +363,7 @@ func TestNextFullTestEnvBlockedGoesToLead(t *testing.T) {
 		for _, want := range []string{
 			"Current full_test_cmd: make check",
 			"protoc is not installed",
-			"LEAD_DECISION: A | B | UPDATE_FULL_TEST | APPROVE_AS_IS | ESCALATE_B2",
+			"LEAD_DECISION: UPDATE_FULL_TEST | APPROVE_AS_IS | ESCALATE_B2",
 		} {
 			if !strings.Contains(p.Handoff, want) {
 				t.Fatalf("round %d: handoff = %q, want it to carry %q", round, p.Handoff, want)

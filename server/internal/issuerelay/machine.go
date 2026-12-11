@@ -234,21 +234,40 @@ func nextAfterLead(in Input) Plan {
 		p.Summary = clip(lead.Rationale, summaryMaxRunes)
 		return p
 	}
-	switch lead.Decision {
-	case LeadApproveAsIs:
-		return Plan{
-			Stage:     StageApproved,
-			Round:     in.Round,
-			Summary:   clip(lead.Rationale, summaryMaxRunes),
-			ResolveB1: &B1Resolution{Chosen: LeadApproveAsIs, Rationale: lead.Rationale},
+	if lead.Decision == LeadApproveAsIs || lead.Decision == LeadUpdateFullTest {
+		// Both answers settle a full test the host could not run. On a
+		// reviewer's B1 they would approve or re-test code the reviewer asked to
+		// revise, so there they end on a person like any answer the question
+		// does not offer.
+		if in.B1Title != envBlockedTitle {
+			p := blocked(in, fmt.Sprintf("Lead agent answered %s to a reviewer's B1; only A, B or ESCALATE_B2 settle it", lead.Decision), in.B1Title, in.B1Context)
+			p.NewDecision.Options = in.B1Options
+			p.ResolveB1 = &B1Resolution{Chosen: lead.Decision, Rationale: lead.Rationale, Escalated: true}
+			p.Summary = clip(lead.Rationale, summaryMaxRunes)
+			return p
 		}
-	case LeadUpdateFullTest:
+		if lead.Decision == LeadApproveAsIs {
+			return Plan{
+				Stage:     StageApproved,
+				Round:     in.Round,
+				Summary:   clip(lead.Rationale, summaryMaxRunes),
+				ResolveB1: &B1Resolution{Chosen: LeadApproveAsIs, Rationale: lead.Rationale},
+			}
+		}
+		// The re-test costs a round, so a blocked host and a lead that keeps
+		// proposing commands reach the budget instead of looping at one round.
+		next := in.Round + 1
+		if next > in.MaxTotalRounds {
+			p := exhausted(in, lead.Rationale)
+			p.ResolveB1 = &B1Resolution{Chosen: LeadUpdateFullTest, Rationale: lead.Rationale}
+			return p
+		}
 		return Plan{
 			Stage:       StageFullTesting,
-			Round:       in.Round,
+			Round:       next,
 			Dispatch:    RoleCoder,
 			FullTestCmd: lead.FullTestCmd,
-			Handoff:     FullTestNote(in.Round, in.MaxTotalRounds, lead.FullTestCmd),
+			Handoff:     FullTestNote(next, in.MaxTotalRounds, lead.FullTestCmd),
 			Summary:     clip(lead.Rationale, summaryMaxRunes),
 			ResolveB1:   &B1Resolution{Chosen: LeadUpdateFullTest, Rationale: lead.Rationale},
 		}

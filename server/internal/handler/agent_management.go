@@ -85,8 +85,8 @@ var managementTools = []managementTool{
 	newManagementTool("run_trigger", "Start a run for the issue's current agent or squad assignee.", map[string]string{"issue_id": "string"}, "issue_id"),
 	newManagementTool("run_status", "Read the status of a run for an issue using the Run UUID.", map[string]string{"issue_id": "string", "run_id": "string"}, "issue_id", "run_id"),
 	newManagementTool("run_cancel", "Cancel a run for an issue using the Run UUID.", map[string]string{"issue_id": "string", "run_id": "string"}, "issue_id", "run_id"),
-	newManagementTool("task_list", "List the runs on an issue, newest first.", map[string]string{"issue_id": "string"}, "issue_id"),
-	newManagementTool("task_messages", "Read a run's transcript using the Run UUID, oldest first. Pass since to read only messages after that sequence number.", map[string]string{"run_id": "string", "since": "integer"}, "run_id"),
+	newManagementTool("task_list", "List the runs on an issue, newest first. Use limit and offset to page through them.", map[string]string{"issue_id": "string", "limit": "integer", "offset": "integer"}, "issue_id"),
+	newManagementTool("task_messages", "Read a run's transcript using the Run UUID, oldest first. Pass since to read only messages after that sequence number, and limit to cap how many are returned.", map[string]string{"run_id": "string", "since": "integer", "limit": "integer"}, "run_id"),
 	newManagementTool("runtime_list", "List workspace runtimes and their UUIDs.", nil),
 	newManagementTool("runtime_model_pricing_list", "Read saved USD-per-million-token model estimates and their sources for a runtime.", map[string]string{"runtime_id": "string"}, "runtime_id"),
 	newManagementTool("runtime_model_pricing_set", "Save estimate rates for the exact model ID reported by a runtime. Use USD per million tokens. Verify rates for the actual gateway against the source before writing. Supply zero only when the source confirms no charge, or use the input rate for cache writes when the source bills them as input. This affects the runtime's usage estimates.", map[string]string{
@@ -98,8 +98,18 @@ var managementTools = []managementTool{
 	newManagementTool("relay_start", "Start or reconfigure an 8+2 relay on an issue with coder, reviewer, optional lead, and test commands. Omit a test command when restarting to keep the stored one; a restart is refused while a human B2 decision is pending.", map[string]string{"issue_id": "string", "coder_agent_id": "string", "reviewer_agent_id": "string", "lead_agent_id": "string", "focused_test_cmd": "string", "full_test_cmd": "string"}, "issue_id", "coder_agent_id", "reviewer_agent_id"),
 	newManagementTool("relay_pause", "Pause an active 8+2 relay on an issue.", map[string]string{"issue_id": "string"}, "issue_id"),
 	newManagementTool("relay_resume", "Resume a paused or unblocked 8+2 relay on an issue (refuses while a B2 human redline decision is pending).", map[string]string{"issue_id": "string"}, "issue_id"),
-	newManagementTool("relay_update_commands", "Change an 8+2 relay's test commands without restarting it, keeping its round and stage. Omit a command to keep the stored one; send an empty string to clear it. Refused once the relay is approved.", map[string]string{"issue_id": "string", "focused_test_cmd": "string", "full_test_cmd": "string"}, "issue_id"),
+	newManagementTool("relay_update_commands", "Change an 8+2 relay's test commands without restarting it, keeping its round and stage. Omit a command to keep the stored one; send an empty string to clear it. Refused once the relay is approved, while a full test is running, or while a human B2 decision is pending.", map[string]string{"issue_id": "string", "focused_test_cmd": "string", "full_test_cmd": "string"}, "issue_id"),
 }
+
+// Page sizes for the run tools. An issue's run history and a run's transcript
+// grow with the work, so a call that names no page still answers with a bounded
+// one.
+const (
+	managementTaskListDefaultLimit     = 50
+	managementTaskListMaxLimit         = 200
+	managementTaskMessagesDefaultLimit = 100
+	managementTaskMessagesMaxLimit     = 500
+)
 
 func (tool managementTool) validArguments(args map[string]json.RawMessage) bool {
 	for field, value := range args {
@@ -330,7 +340,7 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 		h.GetIssue(result, request)
 	case "comment_list":
 		h.ListComments(result, request)
-		windowManagementComments(result, args)
+		windowManagementList(result, args, 0, 0)
 	case "issue_assign":
 		h.UpdateIssue(result, request)
 	case "comment_post":
@@ -358,8 +368,10 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 		}
 	case "task_list":
 		h.ListTasksByIssue(result, request)
+		windowManagementList(result, args, managementTaskListDefaultLimit, managementTaskListMaxLimit)
 	case "task_messages":
 		h.ListTaskMessagesByUser(result, request)
+		windowManagementList(result, args, managementTaskMessagesDefaultLimit, managementTaskMessagesMaxLimit)
 	case "runtime_list":
 		h.ListAgentRuntimes(result, request)
 	case "runtime_model_pricing_list", "runtime_model_pricing_set", "runtime_model_pricing_remove":
@@ -383,18 +395,20 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 	}
 }
 
-// windowManagementComments applies comment_list's limit and offset to the list
-// ListComments returned, oldest first. ListComments takes no such parameters,
-// and a tool that accepted them without acting on them would answer a request
-// for a short page with every comment on the issue.
-func windowManagementComments(result *managementToolResponse, args map[string]json.RawMessage) {
+// windowManagementList applies a tool's limit and offset to the JSON array a
+// list handler returned. Handlers such as ListComments and ListTasksByIssue
+// take no such parameters, and a tool that accepted them without acting on
+// them would answer a request for a short page with everything the issue has.
+// A zero defaultLimit leaves an absent limit unlimited; a zero maxLimit leaves
+// an oversized one alone.
+func windowManagementList(result *managementToolResponse, args map[string]json.RawMessage, defaultLimit, maxLimit int) {
 	limit, hasLimit := args["limit"]
 	offset, hasOffset := args["offset"]
-	if result.status != http.StatusOK || (!hasLimit && !hasOffset) {
+	if result.status != http.StatusOK || (!hasLimit && !hasOffset && defaultLimit == 0) {
 		return
 	}
-	var comments []json.RawMessage
-	if json.Unmarshal(result.body.Bytes(), &comments) != nil {
+	var rows []json.RawMessage
+	if json.Unmarshal(result.body.Bytes(), &rows) != nil {
 		return
 	}
 	start := 0
@@ -403,20 +417,25 @@ func windowManagementComments(result *managementToolResponse, args map[string]js
 			return
 		}
 	}
-	if start > len(comments) {
-		start = len(comments)
+	if start > len(rows) {
+		start = len(rows)
 	}
-	end := len(comments)
-	if hasLimit {
-		var count int
-		if json.Unmarshal(limit, &count) != nil || count < 0 {
-			return
+	end := len(rows)
+	if hasLimit || defaultLimit > 0 {
+		count := defaultLimit
+		if hasLimit {
+			if json.Unmarshal(limit, &count) != nil || count < 0 {
+				return
+			}
+		}
+		if maxLimit > 0 && count > maxLimit {
+			count = maxLimit
 		}
 		if start+count < end {
 			end = start + count
 		}
 	}
-	page, err := json.Marshal(comments[start:end])
+	page, err := json.Marshal(rows[start:end])
 	if err != nil {
 		return
 	}

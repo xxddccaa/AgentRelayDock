@@ -15,7 +15,9 @@ func TestProtocolNotesKeepTheReplyReminder(t *testing.T) {
 		marker string
 	}{
 		{"review", ReviewNote(1, 10, 8, "coder summary"), "VERDICT: APPROVE | REVISE | BLOCKED"},
-		{"lead", LeadNote(1, 10, "cache the lookup?", "Option A / Option B"), "LEAD_DECISION: A | B | UPDATE_FULL_TEST | APPROVE_AS_IS | ESCALATE_B2"},
+		{"lead", LeadNote(1, 10, "cache the lookup?", "Option A / Option B"), "LEAD_DECISION: A | B | ESCALATE_B2"},
+		{"lead on a blocked full test", LeadNote(1, 10, "Full test blocked by environment", "Current full_test_cmd: make check"),
+			"LEAD_DECISION: UPDATE_FULL_TEST | APPROVE_AS_IS | ESCALATE_B2"},
 		{"full test", FullTestNote(1, 10, "make check"), "FULL_TEST: PASS | FAIL | ENV_BLOCKED | FIXED_FOR_REVIEW"},
 	}
 	for _, tc := range cases {
@@ -30,21 +32,34 @@ func TestProtocolNotesKeepTheReplyReminder(t *testing.T) {
 	}
 }
 
-// The lead settles test commands itself, so its note has to name the answers
-// the parser reads and say when each one applies.
+// The lead settles a blocked full test itself, so that note has to name the
+// answers the parser reads and say when each one applies. A reviewer's B1
+// offers neither answer, and the machine escalates a lead that gives one, so
+// that note must not invite them.
 func TestLeadNoteExplainsTestCommandAuthority(t *testing.T) {
 	note := LeadNote(1, 10, "Full test blocked by environment", "Current full_test_cmd: make check\n\nprotoc is not installed")
 	for _, want := range []string{
-		"LEAD_DECISION: A | B | UPDATE_FULL_TEST | APPROVE_AS_IS | ESCALATE_B2",
+		"LEAD_DECISION: UPDATE_FULL_TEST | APPROVE_AS_IS | ESCALATE_B2",
 		"FULL_TEST_CMD: <command>",
-		"final engineering authority over implementation trade-offs and test commands",
+		"final engineering authority over the relay's test commands",
+		"The reviewer already approved this work and only the full test could not run.",
 		"Use UPDATE_FULL_TEST to replace a host-blocked test command and re-run full testing",
-		"use APPROVE_AS_IS when the review already approved and the failure is purely unrelated host environment",
+		"use APPROVE_AS_IS when the failure is purely unrelated host environment",
 		"Reserve ESCALATE_B2 strictly for irreversible external or destructive actions, or unresolved business redlines",
 	} {
 		if !strings.Contains(note, want) {
 			t.Fatalf("note lost %q:\n%s", want, note)
 		}
+	}
+
+	review := LeadNote(1, 10, "cache the lookup?", "Option A: in-memory map\nOption B: no cache")
+	for _, unwanted := range []string{"UPDATE_FULL_TEST", "APPROVE_AS_IS", "FULL_TEST_CMD"} {
+		if strings.Contains(review, unwanted) {
+			t.Fatalf("a reviewer's B1 note offers %q:\n%s", unwanted, review)
+		}
+	}
+	if !strings.Contains(review, "Reserve ESCALATE_B2 strictly for irreversible external or destructive actions, or unresolved business redlines.") {
+		t.Fatalf("a reviewer's B1 note lost its escalation rule:\n%s", review)
 	}
 }
 

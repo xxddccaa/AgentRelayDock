@@ -1520,6 +1520,236 @@ func TestIssueRelayResumeAfterCommandFixRunsTheNewFullTestCommand(t *testing.T) 
 	}
 }
 
+// A blocked host and a lead that keeps proposing commands must reach the
+// budget: every re-test spends a round, and the round after the last one ends
+// on a person with the lead's answer recorded and no task dispatched.
+func TestIssueRelayEnvBlockedFullTestLeadReTestsEndAtTheBudget(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	reachEnvBlockedLead(t, f)
+	// Start from the last two rounds: the bound is what is under test, not the
+	// eight re-tests before it.
+	dbfx.Exec(t, `UPDATE issue_relay_run SET round = 8 WHERE issue_id = $1`, f.issueID)
+	const answer = "LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: go test ./internal/issuerelay\nRATIONALE: narrow to affected pkg"
+
+	for _, round := range []int32{9, 10} {
+		if run := f.run(t); run.Stage != issuerelay.StageB1Pending || run.Round != round-1 {
+			t.Fatalf("run before the lead's answer = stage %s round %d, want b1_pending round %d", run.Stage, run.Round, round-1)
+		}
+		completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.leadID).ID), answer)
+		run := f.run(t)
+		if run.Stage != issuerelay.StageFullTesting || run.Round != round || run.FullTestCmd.String != "go test ./internal/issuerelay" {
+			t.Fatalf("re-test = stage %s round %d command %q", run.Stage, run.Round, run.FullTestCmd.String)
+		}
+		completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "FULL_TEST: ENV_BLOCKED\nprotoc is not installed")
+	}
+
+	if run := f.run(t); run.Stage != issuerelay.StageB1Pending || run.Round != 10 {
+		t.Fatalf("run after the second block = stage %s round %d", run.Stage, run.Round)
+	}
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.leadID).ID), answer)
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageB2Blocked || run.Round != 10 || run.ActiveTaskID.Valid ||
+		run.BlockedReason.String != "Limit reached: 10 rounds completed" || run.FullTestCmd.String != "go test ./internal/issuerelay" {
+		t.Fatalf("run at the budget = %+v", run)
+	}
+	resolved, pending := 0, 0
+	for _, d := range f.decisions(t, uuidToString(run.ID)) {
+		switch {
+		case d.Category == issuerelay.DecisionB1 && d.Status == issuerelay.StatusResolved &&
+			d.ChosenOption.String == "UPDATE_FULL_TEST" && d.DecisionSource.String == issuerelay.SourceLeadAgent:
+			resolved++
+		case d.Category == issuerelay.DecisionB2 && d.Status == issuerelay.StatusPending && d.Title == "Limit reached: 10 rounds completed":
+			pending++
+		default:
+			t.Fatalf("unexpected decision = %+v", d)
+		}
+	}
+	if resolved != 3 || pending != 1 {
+		t.Fatalf("decisions = %d settled B1 and %d pending B2, want 3 and 1", resolved, pending)
+	}
+	if f.relayInboxCount(t) != 1 || f.liveTasks(t) != 0 {
+		t.Fatalf("inbox = %d live tasks = %d", f.relayInboxCount(t), f.liveTasks(t))
+	}
+}
+
+// The two test-command answers settle a full test the host could not run. On a
+// reviewer's B1 they would approve or re-test code the reviewer asked to
+// revise, so the run blocks on a person with the reviewer's options instead.
+func TestIssueRelayReviewerB1RejectsLeadTestCommandAnswers(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	for _, tc := range []struct{ name, answer, chosen string }{
+		{"approve as is", "LEAD_DECISION: APPROVE_AS_IS\nRATIONALE: not worth a round", "APPROVE_AS_IS"},
+		{"update full test", "LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: go test ./internal/issuerelay\nRATIONALE: not worth a round", "UPDATE_FULL_TEST"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRelayFixture(t)
+			f.start(t, true, "make check")
+			completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+			completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID),
+				"VERDICT: REVISE\n[B1] cache the lookup?\nOption A: in-memory map\nOption B: no cache\nRecommended: B")
+			if run := f.run(t); run.Stage != issuerelay.StageB1Pending {
+				t.Fatalf("stage = %s, want b1_pending", run.Stage)
+			}
+			coderTasks := f.taskCountFor(t, f.coderID)
+
+			completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.leadID).ID), tc.answer)
+
+			run := f.run(t)
+			if run.Stage != issuerelay.StageB2Blocked || run.Round != 1 || run.ActiveTaskID.Valid || run.FullTestCmd.String != "make check" {
+				t.Fatalf("run after %s = %+v", tc.chosen, run)
+			}
+			if !strings.Contains(run.BlockedReason.String, tc.chosen) || !strings.Contains(run.BlockedReason.String, "reviewer's B1") {
+				t.Fatalf("blocked_reason = %q", run.BlockedReason.String)
+			}
+			if n := f.taskCountFor(t, f.coderID); n != coderTasks {
+				t.Fatalf("%s dispatched %d coding tasks", tc.chosen, n-coderTasks)
+			}
+			byCategory := map[string]db.IssueRelayDecision{}
+			for _, d := range f.decisions(t, uuidToString(run.ID)) {
+				byCategory[d.Category] = d
+			}
+			b1, b2 := byCategory[issuerelay.DecisionB1], byCategory[issuerelay.DecisionB2]
+			if b1.Status != issuerelay.StatusResolved || b1.ChosenOption.String != tc.chosen || b1.DecisionSource.String != issuerelay.SourceLeadAgent {
+				t.Fatalf("settled B1 = %+v", b1)
+			}
+			if b2.Status != issuerelay.StatusPending || b2.Title != "cache the lookup?" || len(decodeRelayOptions(b2.OptionsJson)) != 2 {
+				t.Fatalf("pending B2 = %+v", b2)
+			}
+			if f.relayInboxCount(t) != 1 || f.liveTasks(t) != 0 {
+				t.Fatalf("inbox = %d live tasks = %d", f.relayInboxCount(t), f.liveTasks(t))
+			}
+		})
+	}
+}
+
+// A full-test task still running was started with the stored command, so
+// replacing it now would count that task's verdict for a command that never
+// ran. The focused command is none of its business, and once the task is
+// terminal the stored command can change again — for a person even while the
+// B2 a failed test raised is pending.
+func TestIssueRelayCommandUpdateRefusesALiveFullTest(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, false, "make check")
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.reviewerID).ID), "VERDICT: APPROVE")
+	fullTest := f.latestTaskFor(t, f.coderID)
+	before := f.run(t)
+	if before.Stage != issuerelay.StageFullTesting || uuidToString(before.ActiveTaskID) != uuidToString(fullTest.ID) {
+		t.Fatalf("run before the update = %+v", fullTest)
+	}
+
+	w := patchRelayCommands(f.issueID, map[string]any{"full_test_cmd": "cargo test -p relay"})
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "full test is running") {
+		t.Fatalf("replacing the command of a live full test: %d %s", w.Code, w.Body.String())
+	}
+	if run := f.run(t); run.FullTestCmd.String != "make check" || run.Revision != before.Revision || f.liveTasks(t) != 1 {
+		t.Fatalf("a refused update changed the run: %+v", run)
+	}
+
+	w = patchRelayCommands(f.issueID, map[string]any{"focused_test_cmd": "go test ./internal/handler"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("updating the focused command: %d %s", w.Code, w.Body.String())
+	}
+	if run := f.run(t); run.FocusedTestCmd.String != "go test ./internal/handler" || run.FullTestCmd.String != "make check" {
+		t.Fatalf("run after the focused update = %+v", run)
+	}
+
+	failRelayTask(t, uuidToString(fullTest.ID), "make: command not found")
+	blocked := f.run(t)
+	if blocked.Stage != issuerelay.StageB2Blocked {
+		t.Fatalf("stage after the failed full test = %s, want b2_blocked", blocked.Stage)
+	}
+	w = patchRelayCommands(f.issueID, map[string]any{"full_test_cmd": "cargo test -p relay"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("replacing the command after the task ended: %d %s", w.Code, w.Body.String())
+	}
+	if run := f.run(t); run.FullTestCmd.String != "cargo test -p relay" || run.Stage != issuerelay.StageB2Blocked {
+		t.Fatalf("run after the command fix = %+v", run)
+	}
+}
+
+// A command update that lands after the callback read the run bumps the
+// revision. The transition must not be dropped for that: it is recomputed
+// against the reloaded run, which here is what turns the approval into a
+// finished run — the person cleared the full test command, so none is due.
+func TestIssueRelayCommandUpdateBetweenReadAndAdvanceIsNotDropped(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, false, "make check")
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	review := uuidToString(f.latestTaskFor(t, f.reviewerID).ID)
+	markRelayTaskRunning(t, review)
+	stale := f.run(t)
+	// The task's terminal transaction commits, then a person clears the full
+	// test command before the relay's half of the callback runs.
+	dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'completed', completed_at = now() WHERE id = $1`, review)
+	if w := patchRelayCommands(f.issueID, map[string]any{"full_test_cmd": ""}); w.Code != http.StatusOK {
+		t.Fatalf("clear the full test command: %d %s", w.Code, w.Body.String())
+	}
+	if f.run(t).Revision == stale.Revision {
+		t.Fatal("the command update did not bump the revision the callback read")
+	}
+	task, err := testHandler.Queries.GetAgentTask(context.Background(), parseUUID(review))
+	if err != nil {
+		t.Fatalf("load the review task: %v", err)
+	}
+
+	testHandler.advanceRelayFrom(context.Background(), task, stale, true, "VERDICT: APPROVE", "")
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageApproved || uuidToString(run.LastProcessedTaskID) != review || run.ActiveTaskID.Valid {
+		t.Fatalf("run after the interleaved update = %+v", run)
+	}
+	if f.liveTasks(t) != 0 {
+		t.Fatalf("the dropped transition left %d live tasks", f.liveTasks(t))
+	}
+}
+
+// The same interleaving must not advance a run that stopped waiting on the
+// task: a pause wins, and the callback's stale transition is dropped for good.
+func TestIssueRelayCommandUpdateThenPauseDropsTheStaleTransition(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, false, "make check")
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	review := uuidToString(f.latestTaskFor(t, f.reviewerID).ID)
+	markRelayTaskRunning(t, review)
+	stale := f.run(t)
+	dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'completed', completed_at = now() WHERE id = $1`, review)
+	if w := patchRelayCommands(f.issueID, map[string]any{"focused_test_cmd": "go test ./internal/handler"}); w.Code != http.StatusOK {
+		t.Fatalf("update the focused command: %d %s", w.Code, w.Body.String())
+	}
+	w := httptest.NewRecorder()
+	testHandler.PauseIssueRelay(w, relayURLParam("POST", nil, map[string]string{"id": f.issueID}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("pause: %d %s", w.Code, w.Body.String())
+	}
+	task, err := testHandler.Queries.GetAgentTask(context.Background(), parseUUID(review))
+	if err != nil {
+		t.Fatalf("load the review task: %v", err)
+	}
+
+	testHandler.advanceRelayFrom(context.Background(), task, stale, true, "VERDICT: APPROVE", "")
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StagePaused || run.PausedFromStage.String != issuerelay.StageReviewing || f.liveTasks(t) != 0 {
+		t.Fatalf("a paused run was advanced by a stale callback: %+v", run)
+	}
+}
+
 // reachEnvBlockedLead drives a lead-backed relay from start to the B1 the lead
 // answers: the review approved, and the full suite could not run on the host.
 func reachEnvBlockedLead(t *testing.T, f relayFixture) {
@@ -1570,8 +1800,9 @@ func TestIssueRelayEnvBlockedFullTestLeadUpdatesTheCommand(t *testing.T) {
 	completeRelayTask(t, uuidToString(leadTask.ID),
 		"LEAD_DECISION: UPDATE_FULL_TEST\nFULL_TEST_CMD: go test ./internal/issuerelay\nRATIONALE: narrow to affected pkg")
 
+	// The re-test spends a round, so repeated blocks cannot loop at one round.
 	run = f.run(t)
-	if run.Stage != issuerelay.StageFullTesting || run.Round != 1 || run.FullTestCmd.String != "go test ./internal/issuerelay" {
+	if run.Stage != issuerelay.StageFullTesting || run.Round != 2 || run.FullTestCmd.String != "go test ./internal/issuerelay" {
 		t.Fatalf("run after the lead = %+v", run)
 	}
 	settled := f.decisions(t, uuidToString(run.ID))[0]
@@ -1585,7 +1816,7 @@ func TestIssueRelayEnvBlockedFullTestLeadUpdatesTheCommand(t *testing.T) {
 		t.Fatalf("active task %s is not the coder's re-test %s", uuidToString(run.ActiveTaskID), uuidToString(retest.ID))
 	}
 	note = retest.HandoffNote.String
-	if !strings.Contains(note, "go test ./internal/issuerelay") || strings.Contains(note, "make check") {
+	if !strings.Contains(note, "Relay round 2/10 — Full test") || !strings.Contains(note, "go test ./internal/issuerelay") || strings.Contains(note, "make check") {
 		t.Fatalf("re-test handoff = %q", note)
 	}
 	if f.relayInboxCount(t) != 0 || f.liveTasks(t) != 1 {
@@ -1593,7 +1824,7 @@ func TestIssueRelayEnvBlockedFullTestLeadUpdatesTheCommand(t *testing.T) {
 	}
 
 	completeRelayTask(t, uuidToString(retest.ID), "FULL_TEST: PASS\nall green")
-	if run := f.run(t); run.Stage != issuerelay.StageApproved || run.Round != 1 || f.liveTasks(t) != 0 {
+	if run := f.run(t); run.Stage != issuerelay.StageApproved || run.Round != 2 || f.liveTasks(t) != 0 {
 		t.Fatalf("run after PASS = stage %s round %d live tasks %d", run.Stage, run.Round, f.liveTasks(t))
 	}
 }

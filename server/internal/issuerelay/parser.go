@@ -308,8 +308,9 @@ type LeadResult struct {
 	// Decision is A, B, UPDATE_FULL_TEST, APPROVE_AS_IS or ESCALATE_B2; empty
 	// when the output had no usable decision. Callers must escalate on empty.
 	Decision string
-	// FullTestCmd is the replacement full test command an UPDATE_FULL_TEST
-	// names. It is only ever set together with that decision.
+	// FullTestCmd is what a FULL_TEST_CMD line names, whatever decision sits
+	// beside it. Only UPDATE_FULL_TEST acts on it, and that decision escalates
+	// when the line names nothing.
 	FullTestCmd string
 	Rationale   string
 }
@@ -319,8 +320,11 @@ func (l LeadResult) Valid() bool { return l.Decision != leadDecisionNil }
 
 var (
 	leadDecisionPattern = regexp.MustCompile(`(?i)^LEAD_DECISION\s*[:：]\s*[*_` + "`" + `]*\s*(UPDATE[_\s-]?FULL[_\s-]?TEST|APPROVE[_\s-]?AS[_\s-]?IS|ESCALATE[_\s-]?B2|ESCALATE|A|B)\b`)
-	fullTestCmdPattern  = regexp.MustCompile(`(?i)^FULL_TEST_CMD\s*[:：]\s*(.*)$`)
-	rationalePattern    = regexp.MustCompile(`(?i)^RATIONALE\s*[:：]\s*[*_` + "`" + `]*\s*(.*)$`)
+	// The decoration before the label, the label up to its colon, and the value
+	// are kept apart so the markdown around the label can be told from the
+	// markdown around the value.
+	fullTestCmdPattern = regexp.MustCompile(`(?i)^([\s>*_` + "`" + `#\-•]*)(FULL_TEST_CMD[*_` + "`" + `\s]*[:：])\s*(.*)$`)
+	rationalePattern   = regexp.MustCompile(`(?i)^RATIONALE\s*[:：]\s*[*_` + "`" + `]*\s*(.*)$`)
 )
 
 // leadDecisionName maps a matched keyword onto its constant. The pattern
@@ -360,10 +364,10 @@ func ParseLeadOutput(raw string) LeadResult {
 			inRationale = false
 			continue
 		}
-		// The raw line, not the cleaned one: cleanLine trims a trailing
+		// The trimmed line, not the cleaned one: cleanLine trims a trailing
 		// backtick, which would leave a backtick-wrapped command half unwrapped.
 		if m := fullTestCmdPattern.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
-			cmd := unwrapCommand(m[1])
+			cmd := unwrapCommand(closeLabelMarks(m[1]+m[2], m[3]))
 			switch {
 			case result.FullTestCmd == "":
 				result.FullTestCmd = cmd
@@ -389,16 +393,46 @@ func ParseLeadOutput(raw string) LeadResult {
 	return result
 }
 
-// unwrapCommand takes the command off a FULL_TEST_CMD line. Only a value
-// wrapped in exactly one pair of backticks loses them, so two quoted commands
-// joined by && stay as the lead wrote them; inner quotes and flags are never
-// touched.
+// closeLabelMarks removes a wrapper the label opened and did not close before
+// its colon. "**FULL_TEST_CMD:** `make check`" closes right after the colon
+// and "`FULL_TEST_CMD: make check`" at the end of the line. Only a mark the
+// label leaves unbalanced is removed, so the bold that wraps a value
+// ("FULL_TEST_CMD: **`make check`**") stays for unwrapCommand.
+func closeLabelMarks(label, value string) string {
+	for _, mark := range []string{"**", "__", "`", "*", "_"} {
+		if strings.Count(label, mark)%2 == 0 {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(value, mark):
+			value = strings.TrimPrefix(value, mark)
+		case strings.HasSuffix(value, mark):
+			value = strings.TrimSuffix(value, mark)
+		}
+	}
+	return value
+}
+
+// unwrapCommand takes the command off a FULL_TEST_CMD line. A bold or code
+// wrapper comes off only when it wraps the whole value and occurs as exactly
+// one pair, so two bold or quoted commands joined by && stay as the lead wrote
+// them; inner quotes and flags are never touched.
 func unwrapCommand(raw string) string {
 	cmd := strings.TrimSpace(raw)
-	if strings.Count(cmd, "`") == 2 && strings.HasPrefix(cmd, "`") && strings.HasSuffix(cmd, "`") {
-		cmd = strings.TrimSpace(cmd[1 : len(cmd)-1])
+	for {
+		inner, wrapped := "", false
+		for _, mark := range []string{"**", "__", "`"} {
+			if len(cmd) >= 2*len(mark) && strings.Count(cmd, mark) == 2 &&
+				strings.HasPrefix(cmd, mark) && strings.HasSuffix(cmd, mark) {
+				inner, wrapped = cmd[len(mark):len(cmd)-len(mark)], true
+				break
+			}
+		}
+		if !wrapped {
+			return cmd
+		}
+		cmd = strings.TrimSpace(inner)
 	}
-	return cmd
 }
 
 // Full-test outcomes.

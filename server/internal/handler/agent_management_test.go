@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -593,9 +595,259 @@ func TestManagementRelayUpdateCommands(t *testing.T) {
 		}
 	}
 
+	// A pending red line is a question only a person can answer. A management
+	// agent must not change the commands under it — the person is being asked
+	// about a run whose full-test gate could quietly disappear — while a person
+	// still fixes the command where the run stands.
+	failRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "coder failed")
+	if run := f.run(t); run.Stage != "b2_blocked" {
+		t.Fatalf("failed relay stage = %q, want b2_blocked", run.Stage)
+	}
+	if result := call("relay_update_commands", map[string]string{"issue_id": f.issueID, "full_test_cmd": "make check"}); !result.Result.IsError {
+		t.Fatal("relay_update_commands must refuse while a B2 decision is pending")
+	}
+	if stored := f.run(t); stored.FullTestCmd.String != "cargo test -p relay" || stored.Stage != "b2_blocked" {
+		t.Fatalf("a refused management update changed the run: %+v", stored)
+	}
+	if w := patchRelayCommands(f.issueID, map[string]any{"full_test_cmd": "make check"}); w.Code != http.StatusOK {
+		t.Fatalf("a person replacing the command under a pending B2: %d %s", w.Code, w.Body.String())
+	}
+	if stored := f.run(t); stored.FullTestCmd.String != "make check" {
+		t.Fatalf("the person's update was not stored: %+v", stored)
+	}
+
 	dbfx.Exec(t, `UPDATE issue_relay_run SET stage = 'approved' WHERE issue_id = $1`, f.issueID)
 	if result := call("relay_update_commands", map[string]string{"issue_id": f.issueID, "full_test_cmd": "make check"}); !result.Result.IsError {
 		t.Fatal("relay_update_commands must refuse an approved relay")
+	}
+}
+
+// An issue's run history and a run's transcript grow with the work, so both
+// tools answer with a bounded page. A transcript whose agent restricts its tool
+// details stays restricted for a management agent, which is a machine
+// credential like any other.
+func TestManagementRunToolsPageAndHideRestrictedDetails(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	manager := createHandlerTestAgent(t, "Run tools management agent", nil)
+	worker := createHandlerTestAgent(t, "Run tools management worker", nil)
+	issue := dbfx.Issue(t, "Run tools management issue")
+	tokenIssue := dbfx.Issue(t, "Run tools token issue")
+	managerToken := managementTaskToken(t, manager, tokenIssue, testUserID)
+	grant := testutil.WithURLParams(newRequest(http.MethodPut, "/api/agents/"+manager+"/management", map[string]bool{"enabled": true}), "id", manager)
+	testutil.Call(t, testHandler.SetAgentManagement, grant).Want(http.StatusOK)
+
+	router := chi.NewRouter()
+	router.Use(middleware.Auth(testHandler.Queries, nil, nil))
+	router.Use(middleware.RequireWorkspaceRole(testHandler.Queries, "owner", "admin"))
+	router.Post("/api/management/mcp", testHandler.AgentManagementMCP)
+	call := func(tool string, args any) managementTestResponse {
+		t.Helper()
+		request := newRequest(http.MethodPost, "/api/management/mcp", map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": tool, "arguments": args},
+		})
+		request.Header.Set("Authorization", "Bearer "+managerToken)
+		var result managementTestResponse
+		testutil.Call(t, router.ServeHTTP, request).Want(http.StatusOK).JSON(&result)
+		return result
+	}
+	success := func(tool string, args any) string {
+		t.Helper()
+		result := call(tool, args)
+		if result.Error != nil || result.Result.IsError || len(result.Result.Content) != 1 {
+			t.Fatalf("%s failed: %+v", tool, result)
+		}
+		return result.Result.Content[0].Text
+	}
+
+	completedRun := func(age string) string {
+		t.Helper()
+		return dbfx.Task(t, worker, testutil.Cols{
+			"runtime_id": handlerTestRuntimeID(t), "issue_id": issue, "status": "completed",
+			"completed_at": testutil.Raw("now()"), "created_at": testutil.Raw("now() - interval '" + age + "'"),
+		})
+	}
+	oldest, middle, newest := completedRun("3 minutes"), completedRun("2 minutes"), completedRun("1 minute")
+	runIDs := func(args any) []string {
+		t.Helper()
+		var rows []struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(success("task_list", args)), &rows); err != nil {
+			t.Fatalf("decode task_list: %v", err)
+		}
+		out := make([]string, len(rows))
+		for i, row := range rows {
+			out[i] = row.ID
+		}
+		return out
+	}
+	if got := runIDs(map[string]string{"issue_id": issue}); !reflect.DeepEqual(got, []string{newest, middle, oldest}) {
+		t.Fatalf("task_list = %v, want the three runs newest first", got)
+	}
+	if got := runIDs(map[string]any{"issue_id": issue, "limit": 1, "offset": 1}); !reflect.DeepEqual(got, []string{middle}) {
+		t.Fatalf("paged task_list = %v, want only the second run", got)
+	}
+	for _, args := range []map[string]any{
+		{"issue_id": issue, "offset": 5},
+		{"issue_id": issue, "limit": 0},
+	} {
+		if got := runIDs(args); len(got) != 0 {
+			t.Fatalf("task_list %v = %v, want an empty page", args, got)
+		}
+	}
+	if got := runIDs(map[string]any{"issue_id": issue, "limit": 1000}); len(got) != 3 {
+		t.Fatalf("task_list with an oversized limit = %v, want every run on the page", got)
+	}
+	for _, invalid := range []any{-1, "2", 1.5} {
+		if result := call("task_list", map[string]any{"issue_id": issue, "limit": invalid}); result.Error == nil {
+			t.Fatalf("task_list accepted limit %v", invalid)
+		}
+	}
+
+	for seq := 1; seq <= 5; seq++ {
+		dbfx.Insert(t, "task_message", testutil.Cols{"task_id": middle, "seq": seq, "type": "text", "content": "message " + strconv.Itoa(seq)})
+	}
+	type message struct {
+		Seq           int            `json:"seq"`
+		Type          string         `json:"type"`
+		Content       string         `json:"content"`
+		Input         map[string]any `json:"input"`
+		Output        string         `json:"output"`
+		DetailsHidden bool           `json:"details_hidden"`
+	}
+	messages := func(args any) []message {
+		t.Helper()
+		var rows []message
+		if err := json.Unmarshal([]byte(success("task_messages", args)), &rows); err != nil {
+			t.Fatalf("decode task_messages: %v", err)
+		}
+		return rows
+	}
+	seqs := func(rows []message) []int {
+		out := make([]int, len(rows))
+		for i, row := range rows {
+			out[i] = row.Seq
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+		want []int
+	}{
+		{"no page", map[string]any{"run_id": middle}, []int{1, 2, 3, 4, 5}},
+		{"limit", map[string]any{"run_id": middle, "limit": 2}, []int{1, 2}},
+		{"since and limit", map[string]any{"run_id": middle, "since": 2, "limit": 2}, []int{3, 4}},
+		{"since past the end", map[string]any{"run_id": middle, "since": 9}, []int{}},
+		{"oversized limit", map[string]any{"run_id": middle, "limit": 1000}, []int{1, 2, 3, 4, 5}},
+	} {
+		if got := seqs(messages(tc.args)); !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("task_messages %s = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	if result := call("task_messages", map[string]any{"run_id": middle, "offset": 1}); result.Error == nil {
+		t.Fatal("task_messages accepted an offset it does not page with")
+	}
+
+	dbfx.Insert(t, "task_message", testutil.Cols{
+		"task_id": newest, "seq": 1, "type": "tool_use", "tool": "shell", "content": "run the suite",
+		"input": testutil.Raw(`'{"cmd":"make check"}'::jsonb`),
+	})
+	dbfx.Insert(t, "task_message", testutil.Cols{
+		"task_id": newest, "seq": 2, "type": "tool_result", "tool": "shell", "output": "secret tool output",
+	})
+	dbfx.Insert(t, "task_message", testutil.Cols{"task_id": newest, "seq": 3, "type": "text", "content": "visible prose"})
+
+	dbfx.Exec(t, `UPDATE agent SET tool_details_visibility = 'restricted' WHERE id = $1`, worker)
+	hidden := messages(map[string]string{"run_id": newest})
+	if len(hidden) != 3 || hidden[0].Type != "tool_use" || hidden[1].Type != "tool_result" || hidden[2].Type != "text" {
+		t.Fatalf("restricted transcript = %+v, want the three messages", hidden)
+	}
+	if !hidden[0].DetailsHidden || len(hidden[0].Input) != 0 || hidden[0].Content != "" ||
+		!hidden[1].DetailsHidden || hidden[1].Output != "" {
+		t.Fatalf("restricted tool details were not hidden: %+v", hidden)
+	}
+	if hidden[2].DetailsHidden || hidden[2].Content != "visible prose" {
+		t.Fatalf("prose is not a tool detail: %+v", hidden[2])
+	}
+	raw := success("task_messages", map[string]string{"run_id": newest})
+	for _, secret := range []string{"make check", "run the suite", "secret tool output"} {
+		if strings.Contains(raw, secret) {
+			t.Fatalf("restricted transcript leaked %q: %s", secret, raw)
+		}
+	}
+
+	dbfx.Exec(t, `UPDATE agent SET tool_details_visibility = 'everyone' WHERE id = $1`, worker)
+	shown := messages(map[string]string{"run_id": newest})
+	if shown[0].DetailsHidden || shown[0].Input["cmd"] != "make check" || shown[0].Content != "run the suite" ||
+		shown[1].DetailsHidden || shown[1].Output != "secret tool output" {
+		t.Fatalf("an unrestricted agent's tool details were not returned: %+v", shown)
+	}
+}
+
+// The page sizes are what keeps a call that names no page bounded; the tools
+// cannot show that with the few rows a fixture holds.
+func TestWindowManagementListBounds(t *testing.T) {
+	rows := func(n int) *managementToolResponse {
+		items := make([]int, n)
+		for i := range items {
+			items[i] = i
+		}
+		body, err := json.Marshal(items)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := &managementToolResponse{headers: make(http.Header), status: http.StatusOK}
+		result.body.Write(body)
+		return result
+	}
+	count := func(result *managementToolResponse) int {
+		var items []int
+		if err := json.Unmarshal(result.body.Bytes(), &items); err != nil {
+			t.Fatalf("decode windowed body %q: %v", result.body.String(), err)
+		}
+		return len(items)
+	}
+	args := func(pairs ...any) map[string]json.RawMessage {
+		out := map[string]json.RawMessage{}
+		for i := 0; i < len(pairs); i += 2 {
+			out[pairs[i].(string)] = json.RawMessage(pairs[i+1].(string))
+		}
+		return out
+	}
+
+	for _, tc := range []struct {
+		name                   string
+		rows                   int
+		defaultLimit, maxLimit int
+		args                   map[string]json.RawMessage
+		want                   int
+	}{
+		{"default page", 60, 50, 200, nil, 50},
+		{"default page under the limit", 3, 50, 200, nil, 3},
+		{"oversized limit is capped", 250, 50, 200, args("limit", "1000"), 200},
+		{"limit and offset", 10, 50, 200, args("limit", "3", "offset", "2"), 3},
+		{"offset past the end", 10, 50, 200, args("offset", "20"), 0},
+		{"limit zero", 10, 50, 200, args("limit", "0"), 0},
+		{"unbounded tool keeps every row", 10, 0, 0, nil, 10},
+		{"unbounded tool honours the limit", 10, 0, 0, args("limit", "4"), 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := rows(tc.rows)
+			windowManagementList(result, tc.args, tc.defaultLimit, tc.maxLimit)
+			if got := count(result); got != tc.want {
+				t.Fatalf("windowed %d rows to %d, want %d", tc.rows, got, tc.want)
+			}
+		})
+	}
+
+	failed := rows(10)
+	failed.status = http.StatusBadRequest
+	windowManagementList(failed, args("limit", "1"), 50, 200)
+	if count(failed) != 10 {
+		t.Fatal("an error response was windowed")
 	}
 }
 

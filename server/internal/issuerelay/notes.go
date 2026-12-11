@@ -63,8 +63,14 @@ When a Lead agent handles [B1], reserve [B2] strictly for irreversible destructi
 	return b.String()
 }
 
-// LeadNote is the lead agent's handoff for a B1 trade-off.
+// LeadNote is the lead agent's handoff for a B1. The answers it asks for
+// depend on the question: a reviewer's trade-off is settled with A or B, a
+// full test the host could not run with the two test-command decisions.
+// nextAfterLead accepts each only on its own question.
 func LeadNote(round, maxTotalRounds int, title, context string) string {
+	if title == envBlockedTitle {
+		return envBlockedLeadNote(round, maxTotalRounds, context)
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Relay round %d/%d — B1 decision\n", round, maxTotalRounds)
 	fmt.Fprintf(&b, "\nDecide this trade-off using the project specs: %s\n", title)
@@ -73,10 +79,28 @@ func LeadNote(round, maxTotalRounds int, title, context string) string {
 	}
 	b.WriteString(`
 Reply in exactly this format:
-LEAD_DECISION: A | B | UPDATE_FULL_TEST | APPROVE_AS_IS | ESCALATE_B2
+LEAD_DECISION: A | B | ESCALATE_B2
+RATIONALE: why, citing the spec you relied on
+Reserve ESCALATE_B2 strictly for irreversible external or destructive actions, or unresolved business redlines.
+` + commentReminder)
+	return b.String()
+}
+
+// envBlockedLeadNote asks the lead to settle a full test the host could not
+// run. context carries the blocked command and the coder's report.
+func envBlockedLeadNote(round, maxTotalRounds int, context string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Relay round %d/%d — B1 decision\n", round, maxTotalRounds)
+	fmt.Fprintf(&b, "\nDecide this trade-off using the project specs: %s\n", envBlockedTitle)
+	if context != "" {
+		fmt.Fprintf(&b, "\n%s\n", clip(context, 3000))
+	}
+	b.WriteString(`
+Reply in exactly this format:
+LEAD_DECISION: UPDATE_FULL_TEST | APPROVE_AS_IS | ESCALATE_B2
 RATIONALE: why, citing the spec you relied on
 With UPDATE_FULL_TEST, add a line FULL_TEST_CMD: <command> naming the replacement full test command.
-As Technical Lead, you have final engineering authority over implementation trade-offs and test commands, including overriding an overly broad initial full_test_cmd. Use UPDATE_FULL_TEST to replace a host-blocked test command and re-run full testing; use APPROVE_AS_IS when the review already approved and the failure is purely unrelated host environment. Reserve ESCALATE_B2 strictly for irreversible external or destructive actions, or unresolved business redlines.
+As Technical Lead, you have final engineering authority over the relay's test commands, including overriding an overly broad initial full_test_cmd. The reviewer already approved this work and only the full test could not run. Use UPDATE_FULL_TEST to replace a host-blocked test command and re-run full testing; use APPROVE_AS_IS when the failure is purely unrelated host environment. Reserve ESCALATE_B2 strictly for irreversible external or destructive actions, or unresolved business redlines.
 ` + commentReminder)
 	return b.String()
 }

@@ -533,6 +533,27 @@ func (h *Handler) UpdateIssueRelayCommands(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusConflict, "the relay is approved; its commands can no longer change")
 		return
 	}
+	// A full-test task still running was started with the stored command, so
+	// its PASS or ENV_BLOCKED would be counted for a command that never ran.
+	if req.FullTestCmd != nil && run.Stage == issuerelay.StageFullTesting && run.ActiveTaskID.Valid {
+		writeError(w, http.StatusConflict, "full_test_cmd cannot be replaced while a full test is running; wait for it to finish or pause the relay first")
+		return
+	}
+	if isMachineCredentialActor(r) {
+		// A pending red line is a question only a person can answer; a machine
+		// changing the commands under it would quietly remove the full-test
+		// gate the person is being asked about.
+		pending, err := h.Queries.GetLatestPendingIssueRelayDecision(r.Context(), run.ID)
+		switch {
+		case err == nil && pending.Category == issuerelay.DecisionB2:
+			writeError(w, http.StatusConflict, "resolve the pending B2 decision before changing the relay's commands")
+			return
+		case err != nil && !errors.Is(err, pgx.ErrNoRows):
+			slog.Warn("update issue relay commands: load pending decision failed", "relay_run_id", uuidToString(run.ID), "error", err)
+			writeError(w, http.StatusInternalServerError, "failed to verify pending B2 decisions")
+			return
+		}
+	}
 	updated, err := h.Queries.UpdateIssueRelayCommands(r.Context(), db.UpdateIssueRelayCommandsParams{
 		ID:             run.ID,
 		SetFocused:     req.FocusedTestCmd != nil,
@@ -1223,7 +1244,19 @@ func (h *Handler) advanceIssueRelayOnTaskTerminal(ctx context.Context, task db.A
 		slog.Warn("relay advance: load run failed", "task_id", uuidToString(task.ID), "error", err)
 		return
 	}
-	if !found || !relayShouldProcess(run, task) {
+	if !found {
+		return
+	}
+	h.advanceRelayFrom(ctx, task, run, succeeded, rawOutput, failureReason)
+}
+
+// advanceRelayFrom moves the run on from a terminal task, given the run as the
+// callback read it. A command update bumps the revision without moving a stage,
+// so a transition that read the run just before one loses the swap although the
+// run still waits on this task; it is recomputed once against the reloaded run.
+// The ownership guards decide whether it still applies.
+func (h *Handler) advanceRelayFrom(ctx context.Context, task db.AgentTaskQueue, run db.IssueRelayRun, succeeded bool, rawOutput, failureReason string) {
+	if !relayShouldProcess(run, task) {
 		return
 	}
 	// A failed task is surfaced to a person, but first the relay follows the
@@ -1243,41 +1276,16 @@ func (h *Handler) advanceIssueRelayOnTaskTerminal(ctx context.Context, task db.A
 		return
 	}
 
-	in := issuerelay.Input{
-		Stage:            run.Stage,
-		Round:            int(run.Round),
-		MaxContextRounds: int(run.MaxContextRounds),
-		MaxTotalRounds:   int(run.MaxTotalRounds),
-		HasLead:          run.LeadAgentID.Valid,
-		FocusedTestCmd:   textToPtrValue(run.FocusedTestCmd),
-		FullTestCmd:      textToPtrValue(run.FullTestCmd),
-		Succeeded:        succeeded,
-		Output:           rawOutput,
-	}
-	if succeeded {
-		comments := h.relayTaskComments(ctx, task)
-		in.Output = issuerelay.MergeStageOutput(run.Stage, comments, rawOutput)
-		in.ReviewSources = issuerelay.ReviewSources(comments, rawOutput)
-	}
-	var pending db.IssueRelayDecision
-	if run.Stage == issuerelay.StageB1Pending {
-		pending, err = h.Queries.GetLatestPendingIssueRelayDecision(ctx, run.ID)
-		if err == nil {
-			in.B1Title = pending.Title
-			in.B1Context = pending.ContextSummary
-			in.B1Options = decodeRelayOptions(pending.OptionsJson)
+	advanced, plan, err := h.planAndApplyRelay(ctx, task, run, succeeded, rawOutput)
+	if errors.Is(err, errRelayRevisionLost) {
+		if reloaded, found, loadErr := h.loadIssueRelayRun(ctx, task.IssueID); loadErr == nil && found && relayShouldProcess(reloaded, task) {
+			advanced, plan, err = h.planAndApplyRelay(ctx, task, reloaded, succeeded, rawOutput)
 		}
 	}
-	plan := issuerelay.Next(in)
-
-	// The lead answers the B1 that put it to work, so that is the row its
-	// decision settles — inside the same transaction as the transition.
-	var resolveDecisionID pgtype.UUID
-	if run.Stage == issuerelay.StageB1Pending && plan.ResolveB1 != nil {
-		resolveDecisionID = pending.ID
-	}
-	advanced, ok := h.applyRelayPlan(ctx, task, run, plan, resolveDecisionID)
-	if !ok {
+	if err != nil {
+		if errors.Is(err, errRelayRevisionLost) {
+			slog.Info("relay advance: lost the revision swap", "relay_run_id", uuidToString(run.ID), "task_id", uuidToString(task.ID))
+		}
 		return
 	}
 	if plan.Dispatch == issuerelay.RoleNone {
@@ -1296,6 +1304,46 @@ func (h *Handler) advanceIssueRelayOnTaskTerminal(ctx context.Context, task db.A
 		return
 	}
 	h.publishRelayUpdated(ctx, issue, dispatched)
+}
+
+// planAndApplyRelay computes the transition for a terminal task of the run's
+// active stage and applies it with the decision writes it implies.
+func (h *Handler) planAndApplyRelay(ctx context.Context, task db.AgentTaskQueue, run db.IssueRelayRun, succeeded bool, rawOutput string) (db.IssueRelayRun, issuerelay.Plan, error) {
+	in := issuerelay.Input{
+		Stage:            run.Stage,
+		Round:            int(run.Round),
+		MaxContextRounds: int(run.MaxContextRounds),
+		MaxTotalRounds:   int(run.MaxTotalRounds),
+		HasLead:          run.LeadAgentID.Valid,
+		FocusedTestCmd:   textToPtrValue(run.FocusedTestCmd),
+		FullTestCmd:      textToPtrValue(run.FullTestCmd),
+		Succeeded:        succeeded,
+		Output:           rawOutput,
+	}
+	if succeeded {
+		comments := h.relayTaskComments(ctx, task)
+		in.Output = issuerelay.MergeStageOutput(run.Stage, comments, rawOutput)
+		in.ReviewSources = issuerelay.ReviewSources(comments, rawOutput)
+	}
+	var pending db.IssueRelayDecision
+	if run.Stage == issuerelay.StageB1Pending {
+		if latest, err := h.Queries.GetLatestPendingIssueRelayDecision(ctx, run.ID); err == nil {
+			pending = latest
+			in.B1Title = pending.Title
+			in.B1Context = pending.ContextSummary
+			in.B1Options = decodeRelayOptions(pending.OptionsJson)
+		}
+	}
+	plan := issuerelay.Next(in)
+
+	// The lead answers the B1 that put it to work, so that is the row its
+	// decision settles — inside the same transaction as the transition.
+	var resolveDecisionID pgtype.UUID
+	if run.Stage == issuerelay.StageB1Pending && plan.ResolveB1 != nil {
+		resolveDecisionID = pending.ID
+	}
+	advanced, err := h.applyRelayPlan(ctx, task, run, plan, resolveDecisionID)
+	return advanced, plan, err
 }
 
 // relayTaskComments returns what a successful task wrote on its own issue, the
@@ -1353,13 +1401,17 @@ func (h *Handler) relayRetryChild(ctx context.Context, task db.AgentTaskQueue) (
 	return child, true
 }
 
+// errRelayRevisionLost reports that the run's revision changed between reading
+// it and applying a transition, so the swap matched no row.
+var errRelayRevisionLost = errors.New("relay revision changed")
+
 // applyRelayPlan performs the plan's transition and decision writes in one
 // transaction under the revision CAS.
-func (h *Handler) applyRelayPlan(ctx context.Context, task db.AgentTaskQueue, run db.IssueRelayRun, plan issuerelay.Plan, resolveDecisionID pgtype.UUID) (db.IssueRelayRun, bool) {
+func (h *Handler) applyRelayPlan(ctx context.Context, task db.AgentTaskQueue, run db.IssueRelayRun, plan issuerelay.Plan, resolveDecisionID pgtype.UUID) (db.IssueRelayRun, error) {
 	tx, err := h.TxStarter.Begin(ctx)
 	if err != nil {
 		slog.Warn("relay advance: begin failed", "relay_run_id", uuidToString(run.ID), "error", err)
-		return run, false
+		return run, err
 	}
 	defer tx.Rollback(ctx)
 	qtx := h.Queries.WithTx(tx)
@@ -1382,7 +1434,7 @@ func (h *Handler) applyRelayPlan(ctx context.Context, task db.AgentTaskQueue, ru
 			Status:         issuerelay.StatusPending,
 		}); err != nil {
 			slog.Warn("relay advance: create decision failed", "relay_run_id", uuidToString(run.ID), "error", err)
-			return run, false
+			return run, err
 		}
 	}
 
@@ -1398,24 +1450,23 @@ func (h *Handler) applyRelayPlan(ctx context.Context, task db.AgentTaskQueue, ru
 		FullTestCmd:         textOrNull(plan.FullTestCmd),
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		slog.Info("relay advance: lost the revision swap", "relay_run_id", uuidToString(run.ID), "task_id", uuidToString(task.ID))
-		return run, false
+		return run, errRelayRevisionLost
 	}
 	if err != nil {
 		slog.Warn("relay advance: swap failed", "relay_run_id", uuidToString(run.ID), "error", err)
-		return run, false
+		return run, err
 	}
 	if plan.ResolveB1 != nil && resolveDecisionID.Valid {
 		if err := resolveRelayDecisionInTx(ctx, qtx, resolveDecisionID, run, plan.ResolveB1); err != nil {
 			slog.Warn("relay advance: record lead decision failed", "relay_run_id", uuidToString(run.ID), "error", err)
-			return run, false
+			return run, err
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		slog.Warn("relay advance: commit failed", "relay_run_id", uuidToString(run.ID), "error", err)
-		return run, false
+		return run, err
 	}
-	return advanced, true
+	return advanced, nil
 }
 
 // resolveRelayDecisionInTx records the lead agent's B1 answer on its decision
