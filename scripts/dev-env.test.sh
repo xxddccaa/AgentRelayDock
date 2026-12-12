@@ -1417,4 +1417,76 @@ require_contains "$out" "Cancelled."
   [ "$PORT" = 18083 ] || fail "relative env loading changed"
 )
 
+# ---------------------------------------------------------------------------
+# An env file another checkout's environment owns is never rewritten. The shell
+# of the stable environment exports ENV_FILE (and DESKTOP_ENV_FILE), so `up`
+# run from another checkout used to adopt that file, allocate a new slot and
+# rewrite the stable environment's ports and database name in place.
+# ---------------------------------------------------------------------------
+ownership_home="$tmp_dir/dev-ownership"
+ownership_config="$tmp_dir/ownership-config"
+mkdir -p "$ownership_config"
+ln -s "$ownership_config" "$tmp_dir/ownership-config-link"
+ownership_env="$ownership_config/development.env"
+ownership_desktop_env="$ownership_config/desktop.env"
+ownership_stable_checkout="$tmp_dir/ownership-stable-checkout"
+mkdir -p "$ownership_stable_checkout"
+printf 'PORT=18349\nFRONTEND_PORT=13349\nPOSTGRES_DB=multica_stable_349\nDATABASE_URL=%s\nJWT_SECRET=stable-only\n' \
+  "$(slot_url multica_stable_349)" > "$ownership_env"
+printf '# Managed by scripts/dev-env.sh for environment stable-960.\nVITE_API_URL=http://localhost:18349\n' > "$ownership_desktop_env"
+ownership_env_sum="$(cksum < "$ownership_env")"
+ownership_desktop_sum="$(cksum < "$ownership_desktop_env")"
+(
+  export MULTICA_DEV_HOME="$ownership_home"
+  write_manifest stable-960 "$ownership_stable_checkout" 960
+  printf 'ENV_FILE=%q\nDESKTOP_ENV_FILE=%q\n' "$ownership_env" "$ownership_desktop_env" \
+    >> "$ownership_home/envs/stable-960/manifest.env"
+  # Registered before ENV_FILE and DESKTOP_ENV_FILE existed or with a path
+  # relative to its checkout.
+  write_manifest relative-961 "$ownership_stable_checkout" 961
+  printf 'ENV_FILE=.env.stable-relative\n' >> "$ownership_home/envs/relative-961/manifest.env"
+  printf 'PORT=18350\n' > "$ownership_stable_checkout/.env.stable-relative"
+)
+assert_up_refused() {
+  local label=$1 want=$2
+  shift 2
+  local status=0
+  oneline_up "$tmp_dir/ownership-checkout" MULTICA_DEV_HOME="$ownership_home" "$@" > "$out" 2>&1 || status=$?
+  [ "$status" -ne 0 ] || fail "$label: up accepted a file another environment owns"
+  require_contains "$out" "Refusing to use"
+  require_contains "$out" "$want"
+  ! grep -Fq "Migrations failed" "$out" || fail "$label: up got past the ownership check"
+  [ "$(cksum < "$ownership_env")" = "$ownership_env_sum" ] || fail "$label: the stable env file was rewritten"
+  [ "$(cksum < "$ownership_desktop_env")" = "$ownership_desktop_sum" ] || fail "$label: the stable Desktop env file was rewritten"
+  [ "$(ls "$ownership_home/envs" | wc -l | tr -d ' ')" = 2 ] || fail "$label: up registered a new environment"
+}
+assert_up_refused "exported ENV_FILE" "belongs to environment stable-960" ENV_FILE="$ownership_env"
+assert_up_refused "ENV_FILE through a symlinked directory" "belongs to environment stable-960" \
+  ENV_FILE="$tmp_dir/ownership-config-link/development.env"
+assert_up_refused "ENV_FILE recorded relative to its checkout" "belongs to environment relative-961" \
+  ENV_FILE="$ownership_stable_checkout/.env.stable-relative"
+assert_up_refused "exported DESKTOP_ENV_FILE" "DESKTOP_ENV_FILE=$ownership_desktop_env" \
+  DESKTOP_ENV_FILE="$ownership_desktop_env"
+
+# The checkout that owns the file keeps using it, and an unrelated explicit
+# file is still accepted.
+own_checkout="$tmp_dir/ownership-own-checkout"
+(
+  export MULTICA_DEV_HOME="$ownership_home"
+  write_manifest own-962 "$own_checkout" 962
+  printf 'ENV_FILE=%q\n' "$own_checkout/.env" >> "$ownership_home/envs/own-962/manifest.env"
+)
+status=0
+oneline_up "$own_checkout" MULTICA_DEV_HOME="$ownership_home" ENV_FILE="$own_checkout/.env" > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "owner fixture unexpectedly started a backend"
+require_contains "$out" "Reusing environment own-962"
+require_contains "$out" "Migrations failed"
+
+unrelated_env="$tmp_dir/ownership-unrelated.env"
+printf 'PORT=18351\n' > "$unrelated_env"
+status=0
+oneline_up "$tmp_dir/ownership-unrelated-checkout" MULTICA_DEV_HOME="$ownership_home" ENV_FILE="$unrelated_env" > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "unrelated-file fixture unexpectedly started a backend"
+require_contains "$out" "Migrations failed"
+
 echo "✓ dev-env.sh registry behaviour verified"

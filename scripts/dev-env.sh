@@ -186,12 +186,17 @@ manifest_field() {
   file="$(manifest_of "$1")"
   [ -f "$file" ] || return 0
   (
+    # A manifest written before a key existed must not inherit the shell's value
+    # of it: the shell's ENV_FILE is exactly what the ownership check inspects.
+    unset ENV_FILE DESKTOP_ENV_FILE
     # shellcheck disable=SC1090
     . "$file"
     case "$key" in
       DIR) printf '%s' "$DIR" ;;
       OFFSET) printf '%s' "$OFFSET" ;;
       DESKTOP_CDP_PORT) printf '%s' "${DESKTOP_CDP_PORT:-}" ;;
+      ENV_FILE) printf '%s' "${ENV_FILE:-}" ;;
+      DESKTOP_ENV_FILE) printf '%s' "${DESKTOP_ENV_FILE:-}" ;;
       *) return 1 ;;
     esac
   )
@@ -215,6 +220,54 @@ env_name_for_dir() {
 $(list_env_names)
 EOF
   return 1
+}
+
+# Directory-normalised absolute path; the file itself may not exist yet.
+normalize_file_path() {
+  local dir
+  dir="$(cd "$(dirname "$1")" 2>/dev/null && pwd -P)" || { printf '%s' "$1"; return 0; }
+  printf '%s/%s' "${dir%/}" "$(basename "$1")"
+}
+
+# Prints the registered environment of ANOTHER checkout whose manifest records
+# $2 as its $1 (ENV_FILE or DESKTOP_ENV_FILE), or nothing.
+file_owner_elsewhere() {
+  local field=$1 want name dir owned
+  want="$(normalize_file_path "$2")"
+  while read -r name; do
+    [ -n "$name" ] || continue
+    dir="$(manifest_field "$name" DIR)"
+    [ "$dir" != "$REPO_ROOT" ] || continue
+    owned="$(manifest_field "$name" "$field")"
+    [ -n "$owned" ] || continue
+    case "$owned" in /*) ;; *) owned="$dir/$owned" ;; esac
+    if [ "$(normalize_file_path "$owned")" = "$want" ]; then
+      printf '%s' "$name"
+      return 0
+    fi
+  done <<EOF
+$(list_env_names)
+EOF
+  return 0
+}
+
+# `up` rewrites the env file in place (ports, database name, URLs) when it
+# allocates a slot, and rewrites the Desktop env file when the backend moves. A
+# shell that exported another environment's file (activate.sh exports the stable
+# one) would otherwise have this checkout silently reconfigure that environment.
+require_env_files_not_owned_elsewhere() {
+  local file owner
+  file="$(env_file_path "$1")"
+  owner="$(file_owner_elsewhere ENV_FILE "$file")"
+  if [ -n "$owner" ]; then
+    die "Refusing to use $file for $REPO_ROOT: it belongs to environment $owner ($(manifest_field "$owner" DIR)), and 'up' rewrites ports and the database name in it. Unset ENV_FILE (a shell that sourced another environment's activate script exports it) or point it at this checkout's own file."
+  fi
+  if [ -n "${DESKTOP_ENV_FILE:-}" ]; then
+    owner="$(file_owner_elsewhere DESKTOP_ENV_FILE "$DESKTOP_ENV_FILE")"
+    [ -z "$owner" ] \
+      || die "Refusing to use DESKTOP_ENV_FILE=$DESKTOP_ENV_FILE for $REPO_ROOT: it belongs to environment $owner ($(manifest_field "$owner" DIR)). Unset DESKTOP_ENV_FILE or point it at this checkout's own file."
+  fi
+  return 0
 }
 
 # ------------------------------------------------------------------- ports ---
@@ -1823,6 +1876,10 @@ cmd_up() {
   # without api would produce an environment that cannot serve a single request.
   case " $requested " in *" api "*) ;; *) requested="api $requested" ;; esac
   COMPONENTS="$requested"
+
+  # First, before gc or any write: nothing below may touch a file that another
+  # checkout's environment owns.
+  require_env_files_not_owned_elsewhere "$(detect_env_file)"
 
   # No resident cleanup service is required: every future environment start is
   # a safe opportunity to collect expired or directory-less environments.
