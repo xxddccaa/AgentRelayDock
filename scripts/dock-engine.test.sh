@@ -368,7 +368,13 @@ cat > "$tmp_dir/bin/pg_restore" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 printf 'pg_restore %s\n' "$*" >> "$STUB_STATE/pg_tools.log"
-if [ "$1" = --list ]; then head -1 "$2" | grep -qx STUBDUMP; exit $?; fi
+if [ "$1" = --list ]; then
+  # Mirrors postgresql-common's pg_wrapper, which falls back to an older
+  # default cluster when pg_restore is invoked without the target PGPORT.
+  [ "${PGPORT:-}" = 5999 ] || { echo "pg_restore: wrong PGPORT (${PGPORT:-unset})" >&2; exit 1; }
+  head -1 "$2" | grep -qx STUBDUMP
+  exit $?
+fi
 dump="${*: -1}"
 db=""
 while [ $# -gt 0 ]; do

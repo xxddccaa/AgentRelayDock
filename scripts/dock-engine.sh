@@ -311,8 +311,11 @@ backup_database() {
     return 1
   fi
   [ -s "$file" ] || { rm -f "$file"; return 1; }
-  if command -v pg_restore >/dev/null 2>&1 && ! pg_restore --list "$file" >/dev/null 2>&1; then
+  if command -v pg_restore >/dev/null 2>&1 && ! pg_with "$DATABASE_URL" "" pg_restore --list "$file" >/dev/null 2>&1; then
+    # Pass the target server's PG* variables so Debian/Ubuntu pg_wrapper picks
+    # the same PostgreSQL major version that ran pg_dump instead of the default cluster.
     warn "pg_restore cannot read $file."
+    rm -f "$file"
     return 1
   fi
   (umask 077; db_versions > "$file.migrations") || { rm -f "$file" "$file.migrations"; return 1; }
@@ -970,7 +973,7 @@ cmd_release_rollback() {
   if [ -n "$restore" ]; then
     [ -s "$restore" ] || die "Backup $restore does not exist."
     if command -v pg_restore >/dev/null 2>&1; then
-      pg_restore --list "$restore" >/dev/null 2>&1 || die "$restore is not a readable pg_dump archive."
+      pg_with "$DATABASE_URL" "" pg_restore --list "$restore" >/dev/null 2>&1 || die "$restore is not a readable pg_dump archive."
     fi
   fi
 
