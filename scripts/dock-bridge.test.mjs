@@ -607,6 +607,27 @@ describe("metrics", () => {
   });
 });
 
+describe("closed stdout", () => {
+  it("exits quietly when the reader of a pipe goes away", async () => {
+    const metricsPath = `/api/workspaces/${WS.id}/relays/metrics`;
+    await withMock(healthyRoutes({ [`GET ${metricsPath}`]: { metrics: { total_runs: 1 } } }), async (mock) => {
+      const code = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [BRIDGE, "metrics", ...connect(mock)], {
+          env: cleanEnv(),
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stderr = "";
+        child.stdout.destroy();
+        child.stderr.on("data", (d) => (stderr += d));
+        child.on("error", reject);
+        child.on("close", (exit) => resolve({ exit, stderr }));
+      });
+      assert.equal(code.exit, 0, code.stderr);
+      assert.doesNotMatch(code.stderr, /EPIPE/);
+    });
+  });
+});
+
 describe("resolve-b2", () => {
   const decision = (overrides = {}) => ({
     id: B2_ID,

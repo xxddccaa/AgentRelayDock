@@ -20,7 +20,7 @@
 | **Squad（小队）** | 多 Agent 组织单元，含 1 名 `Squad Leader` 与多名绑定不同角色（如 coder/reviewer/qa）的成员。 | Squad 指派先交给 Leader 做拆解/委派；而 **8+2 Relay** 则是针对单 Issue 写死的强确定性状态机闭环 |
 | **8+2 Relay Run** | 附着在某张 Issue 上的研发接力实例（表 `issue_relay_run`，`revision` 乐观锁保护）。 | 一张 Issue 同时最多 1 条唯一接力记录（由并发唯一索引 `idx_issue_relay_run_issue_id` 保证） |
 | **A / B1 / B2 / D 分级** | 评审输出的四类动作级别：`[A]` 直接改、`[B1]` 模块内取舍交 Lead、`[B2]` 人类红线挂起、`[D]` 跳过说明。 | 只要出现哪怕 1 个 `[B2]`，即使正文写了 `VERDICT: REVISE` 或 `APPROVE`，解析器也会强行升级为 `BLOCKED` |
-| **Management Bot** | 在普通 Agent 上开启 `management_enabled=true` 后赋予的工作区管理代理能力。 | 它通过本地代理暴露的 `multica-management` MCP（或 CLI）调用 31 个管理工具操作平台（含 `relay_list` / `relay_get` / `relay_start` / `relay_pause` / `relay_resume` / `relay_update_commands` 管理 8+2 接力），仍严格受你的权限与审批门禁限制；`relay_decision_resolve` 刻意缺失，B2 人类红线只能由人拍板 |
+| **Management Bot** | 在普通 Agent 上开启 `management_enabled=true` 后赋予的工作区管理代理能力。 | 它通过本地代理暴露的 `multica-management` MCP（或 CLI）调用 32 个管理工具操作平台（含 `relay_metrics` / `relay_list` / `relay_get` / `relay_start` / `relay_pause` / `relay_resume` / `relay_update_commands` 管理 8+2 接力），仍严格受你的权限与审批门禁限制；`relay_decision_resolve` 刻意缺失，B2 人类红线只能由人拍板 |
 
 ---
 

@@ -342,6 +342,19 @@ func TestManagementRelayTools(t *testing.T) {
 	// A private project neither the run's originator nor the agent's owner
 	// belongs to stays hidden: its relay must vanish from the list and its
 	// issue must read as missing.
+	totalRuns := func() int {
+		t.Helper()
+		var body struct {
+			Metrics struct {
+				TotalRuns int `json:"total_runs"`
+			} `json:"metrics"`
+		}
+		if err := json.Unmarshal([]byte(success("relay_metrics", nil)), &body); err != nil {
+			t.Fatalf("relay_metrics body is not JSON: %v", err)
+		}
+		return body.Metrics.TotalRuns
+	}
+	runsBeforePrivate := totalRuns()
 	privateProject := dbfx.Project(t, "Relay management private project", testutil.Cols{"visibility": "private"})
 	privateIssue := dbfx.Issue(t, "Relay management private issue", testutil.Cols{"project_id": privateProject})
 	dbfx.Insert(t, "issue_relay_run", testutil.Cols{
@@ -356,6 +369,9 @@ func TestManagementRelayTools(t *testing.T) {
 	})
 	if got := success("relay_list", map[string]string{}); strings.Contains(got, privateIssue) {
 		t.Fatalf("relay_list exposed a private project's relay: %s", got)
+	}
+	if after := totalRuns(); after != runsBeforePrivate {
+		t.Fatalf("relay_metrics counted a hidden private relay: total_runs %d -> %d", runsBeforePrivate, after)
 	}
 	if result := call(managerToken, "relay_get", map[string]string{"issue_id": privateIssue}); !result.Result.IsError {
 		t.Fatal("relay_get must not read an issue in a hidden private project")

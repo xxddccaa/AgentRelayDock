@@ -58,14 +58,14 @@ multica management revoke <agent-id>
 - **对不支持 MCP 的运行时**，Daemon 会在指令中提示它改用 CLI：`multica management list` 和 `multica management call <tool> '<JSON>'`。
 - **它的权限边界与人类安全护栏**：该机器人使用你的 Workpsace Run Token，遵循你当前的权限，并且服务端写入了强制约束——它 **只能报告服务端明确返回成功的操作**，**不能代替绑定好的 Reviewer 擅自宣布评审通过，也不能跳过既定人类审批门槛**。
 
-#### 3. Management Bot 目前拥有的全部 31 个内置工具
+#### 3. Management Bot 目前拥有的全部 32 个内置工具
 来自 `server/internal/handler/agent_management.go` 的真实工具白名单：
 
 - **项目与 Issue**：`project_list`、`project_resources`（查看项目绑定的本地目录与仓库）、`project_resource_add`（为项目绑定本地目录或仓库）、`project_resource_remove`（解绑项目资源）、`issue_create`、`issue_list`、`issue_get`（查看单条 Issue 详情）、`issue_update`（更新已有 Issue 的标题、描述、状态、优先级或所属项目，不自动发 Run）、`comment_list`（分页查看评论）、`issue_assign`（只指派不立即发 Run）、`comment_post`（发评论，会正常触发 @ 路由）
 - **Agent 与小队管理**：`agent_list`、`agent_create`、`agent_update`（含更新 `model` 与 `thinking_level`）、`squad_list`（列出工作区小队及成员摘要）、`squad_bind_roles`
 - **执行控制**：`run_trigger`（为 Issue 当前负责人触发 Run）、`run_status`、`run_cancel`、`task_list`（分页查看 Issue 历史 Run）、`task_messages`（分页读取 Run 执行记录）
 - **Runtime 与成本模型定价**：`runtime_list`、`runtime_model_pricing_list`、`runtime_model_pricing_set`、`runtime_model_pricing_remove`
-- **8+2 接力控制**：`relay_list`（按阶段筛选、B2 阻塞优先）、`relay_get`、`relay_start`（指定 Coder / Reviewer / 可选 Lead 与测试命令；重跑时省略测试命令会保留原值）、`relay_pause`、`relay_resume`、`relay_update_commands`（在 `approved` 前原地修改测试命令而不重置轮次；若正处于活跃全量测试或有待决 B2 红线则拒绝修改）
+- **8+2 接力控制**：`relay_metrics`（只读工作区级观测汇总：各阶段 run 数、首轮一次通过率、第 9 轮清场挽救率、B1 人类推翻率、结构化 MCP 提交数、累计耗时与 Token/Cost；未加入的私有项目不计入）、`relay_list`（按阶段筛选、B2 阻塞优先）、`relay_get`、`relay_start`（指定 Coder / Reviewer / 可选 Lead 与测试命令；重跑时省略测试命令会保留原值）、`relay_pause`、`relay_resume`、`relay_update_commands`（在 `approved` 前原地修改测试命令而不重置轮次；若正处于活跃全量测试或有待决 B2 红线则拒绝修改）
 
 > `relay_decision_resolve` 故意不在清单里：B2 人类红线（改 DDL/迁移、公开 API 或跨模块契约、跨仓/不可逆操作、需求歧义、轮次或全量测试耗尽）必须由人拍板。管理机器人可以启动、暂停、恢复接力，但不能替人批准红线决定。
 >
@@ -129,10 +129,10 @@ multica management revoke <agent-id>
    - 蓝亮 **`Full test · R8/10`**：已拿 `APPROVE`，正在跑全量终验；
    - 绿框 **`8+2 Approved`**：全量通过，研发闭环已完结。
 2. **顶部一键筛选「待我拍板」**：当有任意任务卡在 B2 时，顶部筛选栏会出现 **`B2 Decisions (N)`** 按钮。点一下，**Board / List / Swimlane / Table 全部视图**会瞬间只保留等你批准的任务（甚至重刷页面也能安全恢复不误闪空页）；点 Filter 里的 Reset 或再次点击即可还原。
-3. **一屏跨单总览与直接审批（`Relay Overview`）**：点顶部 **`Relay Overview`** 打开全局总览弹窗，三段一目了然：
+3. **一屏跨单总览与直接审批（`Relay Overview`）**：点顶部 **`Relay Overview`** 打开全局总览弹窗，顶部是一条紧凑观测栏（run 总数与通过/失败、首轮一次通过率、第 9 轮清场挽救率、B1 人类推翻率、MCP 结构化提交数、累计耗时与 Token/Cost），往下三段一目了然：
    - **等待人类红线（B2 Queue）**：不用切出看板，**直接在这个弹窗里选 Option A/B 或写指令点 `Approve & Resume`** 就能把卡住的 Issue 立刻放行，或点 **`Accept & mark approved`** 直接结束接力并标记通过；
    - **Lead B1 决策审计日志**：集中看一遍总控机器人最近替你做了哪些决定和依据，不满意就在弹窗里直接 **`Override`**；
-   - **全部 8+2 任务列表**：点击任意一条的任务编号或标题可直接跳转进入该 Issue 详情工作台。
+   - **全部 8+2 任务列表**：点击任意一条的任务编号或标题可直接跳转进入该 Issue 详情工作台；正在跑的任务会在标题旁显示状态与分支名徽标（悬停可看工作目录），不用再翻日志找它落在哪个 worktree。
 
 ---
 
