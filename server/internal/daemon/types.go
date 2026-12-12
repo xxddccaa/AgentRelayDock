@@ -91,6 +91,11 @@ type Task struct {
 	IssueIdentifier      string                 `json:"issue_identifier,omitempty"`
 	RemoteMCPConnections []remotemcp.Connection `json:"remote_mcp_connections,omitempty"`
 	ManagementEnabled    bool                   `json:"management_enabled,omitempty"`
+	// RelayRunID and RelayStage mark a task dispatched by the 8+2 relay. Only
+	// the stages that accept a structured submission get the task-level
+	// multica-relay MCP server.
+	RelayRunID string `json:"relay_run_id,omitempty"`
+	RelayStage string `json:"relay_stage,omitempty"`
 	// RemoteMCPDaemonToken stays inside the daemon and authenticates the local
 	// broker's credential-resolution calls. It must never enter agent env/config.
 	RemoteMCPDaemonToken string `json:"remote_mcp_daemon_token,omitempty"`

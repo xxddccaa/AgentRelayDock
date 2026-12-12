@@ -2354,6 +2354,10 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 			// Assignee frequency
 			r.Get("/api/assignee-frequency", h.GetAssigneeFrequency)
 			r.With(middleware.RequireWorkspaceRole(queries, "owner", "admin")).HandleFunc("/api/management/mcp", h.AgentManagementMCP)
+			// Task-level relay MCP. Authorization is the task token plus the
+			// active-task/stage check inside the handler; a relay task belongs to
+			// the run's creator, who need not be an owner or admin.
+			r.HandleFunc("/api/relay/mcp", h.RelayMCP)
 
 			// Local search index sync for Web/Desktop (MUL-7754). Human clients
 			// only: agents search through /api/issues/search.

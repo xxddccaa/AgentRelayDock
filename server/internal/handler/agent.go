@@ -420,6 +420,11 @@ type AgentTaskResponse struct {
 	IssueTitle           string                 `json:"issue_title,omitempty"`
 	RemoteMCPConnections []remotemcp.Connection `json:"remote_mcp_connections,omitempty"`
 	ManagementEnabled    bool                   `json:"management_enabled,omitempty"`
+	// RelayRunID and RelayStage mark a task the 8+2 relay dispatched. The
+	// daemon exposes the task-level multica-relay MCP server only for the
+	// stages that accept a structured submission.
+	RelayRunID string `json:"relay_run_id,omitempty"`
+	RelayStage string `json:"relay_stage,omitempty"`
 	// PluginHookTools are the workspace's agent-trigger plugin hooks, which the
 	// daemon renders as MCP tools for this task. Resolved at claim time so
 	// disabling or uninstalling a plugin takes effect on the next task rather

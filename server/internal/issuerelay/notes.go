@@ -45,7 +45,7 @@ func ReviewNote(round, maxTotalRounds, maxContextRounds int, coderOutput string)
 		fmt.Fprintf(&b, "\nCoder summary:\n%s\n", coderOutput)
 	}
 	b.WriteString(`
-Reply in exactly this format:
+Submit this review by calling the multica-relay MCP tool relay_submit_review with the verdict, a short summary, and the items. If that tool is unavailable, reply in exactly this format:
 VERDICT: APPROVE | REVISE | BLOCKED
 [A] a change the coder can just make
 [B1] an engineering trade-off inside one module
@@ -78,7 +78,7 @@ func LeadNote(round, maxTotalRounds int, title, context string) string {
 		fmt.Fprintf(&b, "\n%s\n", clip(context, 3000))
 	}
 	b.WriteString(`
-Reply in exactly this format:
+Submit this decision by calling the multica-relay MCP tool relay_submit_lead_decision with the decision and rationale. If that tool is unavailable, reply in exactly this format:
 LEAD_DECISION: A | B | ESCALATE_B2
 RATIONALE: why, citing the spec you relied on
 Reserve ESCALATE_B2 strictly for irreversible external or destructive actions, or unresolved business redlines.
@@ -96,7 +96,7 @@ func envBlockedLeadNote(round, maxTotalRounds int, context string) string {
 		fmt.Fprintf(&b, "\n%s\n", clip(context, 3000))
 	}
 	b.WriteString(`
-Reply in exactly this format:
+Submit this decision by calling the multica-relay MCP tool relay_submit_lead_decision with the decision, rationale and, for UPDATE_FULL_TEST, full_test_cmd. If that tool is unavailable, reply in exactly this format:
 LEAD_DECISION: UPDATE_FULL_TEST | APPROVE_AS_IS | ESCALATE_B2
 RATIONALE: why, citing the spec you relied on
 With UPDATE_FULL_TEST, add a line FULL_TEST_CMD: <command> naming the replacement full test command.
@@ -110,7 +110,7 @@ func FullTestNote(round, maxTotalRounds int, fullTestCmd string) string {
 	return fmt.Sprintf(`Relay round %d/%d — Full test
 The reviewer approved. Run the full acceptance command: %s
 
-Reply in exactly this format:
+Submit the result by calling the multica-relay MCP tool relay_submit_full_test with the status and a short summary. If that tool is unavailable, reply in exactly this format:
 FULL_TEST: PASS | FAIL | ENV_BLOCKED | FIXED_FOR_REVIEW
 Then a short summary. Use FIXED_FOR_REVIEW only if you changed code to fix a failure and the change needs another review; use FAIL if the failure still needs a coding round. Use ENV_BLOCKED when missing OS dependencies, toolchains, or unrelated baseline build failures prevent the full suite from running (not code regressions).
 `+commentReminder, round, maxTotalRounds, fullTestCmd)

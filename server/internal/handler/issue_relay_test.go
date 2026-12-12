@@ -39,6 +39,7 @@ func newRelayFixture(t *testing.T) relayFixture {
 	}
 	t.Cleanup(func() {
 		dbfx.Exec(t, `DELETE FROM inbox_item WHERE issue_id = $1`, f.issueID)
+		dbfx.Exec(t, `DELETE FROM issue_relay_submission WHERE issue_id = $1`, f.issueID)
 		dbfx.Exec(t, `DELETE FROM issue_relay_decision WHERE issue_id = $1`, f.issueID)
 		dbfx.Exec(t, `DELETE FROM issue_relay_run WHERE issue_id = $1`, f.issueID)
 		dbfx.Exec(t, `DELETE FROM agent_task_queue WHERE issue_id = $1`, f.issueID)
@@ -959,13 +960,15 @@ func TestIssueRelayIsRemovedWithItsIssue(t *testing.T) {
 	run := f.run(t)
 	dbfx.Exec(t, `INSERT INTO issue_relay_decision (id, relay_run_id, workspace_id, issue_id, round, category, title) VALUES (gen_random_uuid(), $1, $2, $3, 1, 'b2', 'cleanup probe')`,
 		run.ID, run.WorkspaceID, run.IssueID)
+	dbfx.Exec(t, `INSERT INTO issue_relay_submission (id, workspace_id, issue_id, relay_run_id, task_id, stage, tool, payload_json) VALUES (gen_random_uuid(), $1, $2, $3, gen_random_uuid(), 'reviewing', 'relay_submit_review', '{}'::jsonb)`,
+		run.WorkspaceID, run.IssueID, run.ID)
 
 	w := httptest.NewRecorder()
 	testHandler.DeleteIssue(w, relayURLParam("DELETE", nil, map[string]string{"id": f.issueID}))
 	if w.Code != http.StatusOK && w.Code != http.StatusNoContent {
 		t.Fatalf("delete issue: %d %s", w.Code, w.Body.String())
 	}
-	for _, table := range []string{"issue_relay_run", "issue_relay_decision"} {
+	for _, table := range []string{"issue_relay_run", "issue_relay_decision", "issue_relay_submission"} {
 		var n int
 		dbfx.QueryRow(t, `SELECT count(*) FROM `+table+` WHERE issue_id = $1`, f.issueID).Scan(&n)
 		if n != 0 {
@@ -992,6 +995,7 @@ func newWorkspaceRelayFixture(t *testing.T) workspaceRelayFixture {
 	t.Cleanup(func() {
 		ctx := context.Background()
 		for _, stmt := range []string{
+			`DELETE FROM issue_relay_submission WHERE workspace_id = $1`,
 			`DELETE FROM issue_relay_decision WHERE workspace_id = $1`,
 			`DELETE FROM issue_relay_run WHERE workspace_id = $1`,
 			`DELETE FROM issue WHERE workspace_id = $1`,

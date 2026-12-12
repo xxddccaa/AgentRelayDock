@@ -1422,6 +1422,19 @@ type IssueRelayRun struct {
 	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
 }
 
+type IssueRelaySubmission struct {
+	ID          pgtype.UUID        `json:"id"`
+	WorkspaceID pgtype.UUID        `json:"workspace_id"`
+	IssueID     pgtype.UUID        `json:"issue_id"`
+	RelayRunID  pgtype.UUID        `json:"relay_run_id"`
+	TaskID      pgtype.UUID        `json:"task_id"`
+	Stage       string             `json:"stage"`
+	Tool        string             `json:"tool"`
+	PayloadJson []byte             `json:"payload_json"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
+}
+
 type IssueSourceContext struct {
 	ID               pgtype.UUID        `json:"id"`
 	WorkspaceID      pgtype.UUID        `json:"workspace_id"`

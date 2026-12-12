@@ -526,6 +526,9 @@ cleared_task_context_receipts AS (
 cleared_relay_decisions AS (
     DELETE FROM issue_relay_decision WHERE issue_id IN (SELECT target.id FROM target)
 ),
+cleared_relay_submissions AS (
+    DELETE FROM issue_relay_submission WHERE issue_id IN (SELECT target.id FROM target)
+),
 cleared_relay_runs AS (
     DELETE FROM issue_relay_run WHERE issue_id IN (SELECT target.id FROM target)
 ),

@@ -261,6 +261,42 @@ func (q *Queries) GetIssueRelayRetryChildTask(ctx context.Context, parentTaskID 
 	return id, err
 }
 
+const getIssueRelayRunByActiveTask = `-- name: GetIssueRelayRunByActiveTask :one
+SELECT id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at FROM issue_relay_run WHERE active_task_id = $1
+`
+
+// The claim path reads the stage this task was dispatched for, so the daemon
+// can expose only the submission tool that stage accepts.
+func (q *Queries) GetIssueRelayRunByActiveTask(ctx context.Context, activeTaskID pgtype.UUID) (IssueRelayRun, error) {
+	row := q.db.QueryRow(ctx, getIssueRelayRunByActiveTask, activeTaskID)
+	var i IssueRelayRun
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.IssueID,
+		&i.CoderAgentID,
+		&i.ReviewerAgentID,
+		&i.LeadAgentID,
+		&i.Stage,
+		&i.Round,
+		&i.MaxContextRounds,
+		&i.MaxTotalRounds,
+		&i.FocusedTestCmd,
+		&i.FullTestCmd,
+		&i.ActiveTaskID,
+		&i.LastProcessedTaskID,
+		&i.PendingHandoffNote,
+		&i.LastSummary,
+		&i.BlockedReason,
+		&i.PausedFromStage,
+		&i.Revision,
+		&i.CreatedByUserID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getIssueRelayRunByID = `-- name: GetIssueRelayRunByID :one
 SELECT id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at FROM issue_relay_run WHERE id = $1
 `
@@ -323,6 +359,28 @@ func (q *Queries) GetIssueRelayRunByIssue(ctx context.Context, issueID pgtype.UU
 		&i.PausedFromStage,
 		&i.Revision,
 		&i.CreatedByUserID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getIssueRelaySubmissionByTask = `-- name: GetIssueRelaySubmissionByTask :one
+SELECT id, workspace_id, issue_id, relay_run_id, task_id, stage, tool, payload_json, created_at, updated_at FROM issue_relay_submission WHERE task_id = $1
+`
+
+func (q *Queries) GetIssueRelaySubmissionByTask(ctx context.Context, taskID pgtype.UUID) (IssueRelaySubmission, error) {
+	row := q.db.QueryRow(ctx, getIssueRelaySubmissionByTask, taskID)
+	var i IssueRelaySubmission
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.IssueID,
+		&i.RelayRunID,
+		&i.TaskID,
+		&i.Stage,
+		&i.Tool,
+		&i.PayloadJson,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -1095,6 +1153,60 @@ func (q *Queries) UpdateIssueRelayCommands(ctx context.Context, arg UpdateIssueR
 		&i.PausedFromStage,
 		&i.Revision,
 		&i.CreatedByUserID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const upsertIssueRelaySubmission = `-- name: UpsertIssueRelaySubmission :one
+INSERT INTO issue_relay_submission (
+    id, workspace_id, issue_id, relay_run_id, task_id, stage, tool, payload_json
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8
+)
+ON CONFLICT (task_id) DO UPDATE SET
+    stage = EXCLUDED.stage,
+    tool = EXCLUDED.tool,
+    payload_json = EXCLUDED.payload_json,
+    updated_at = now()
+RETURNING id, workspace_id, issue_id, relay_run_id, task_id, stage, tool, payload_json, created_at, updated_at
+`
+
+type UpsertIssueRelaySubmissionParams struct {
+	ID          pgtype.UUID `json:"id"`
+	WorkspaceID pgtype.UUID `json:"workspace_id"`
+	IssueID     pgtype.UUID `json:"issue_id"`
+	RelayRunID  pgtype.UUID `json:"relay_run_id"`
+	TaskID      pgtype.UUID `json:"task_id"`
+	Stage       string      `json:"stage"`
+	Tool        string      `json:"tool"`
+	PayloadJson []byte      `json:"payload_json"`
+}
+
+// One row per task. A retried call from the same task overwrites the earlier
+// submission, so the stage reads the latest valid answer.
+func (q *Queries) UpsertIssueRelaySubmission(ctx context.Context, arg UpsertIssueRelaySubmissionParams) (IssueRelaySubmission, error) {
+	row := q.db.QueryRow(ctx, upsertIssueRelaySubmission,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.IssueID,
+		arg.RelayRunID,
+		arg.TaskID,
+		arg.Stage,
+		arg.Tool,
+		arg.PayloadJson,
+	)
+	var i IssueRelaySubmission
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.IssueID,
+		&i.RelayRunID,
+		&i.TaskID,
+		&i.Stage,
+		&i.Tool,
+		&i.PayloadJson,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)

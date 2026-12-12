@@ -348,6 +348,9 @@ deleted_unread AS (
 deleted_relay_decisions AS (
  DELETE FROM issue_relay_decision WHERE workspace_id=$1
 ),
+deleted_relay_submissions AS (
+ DELETE FROM issue_relay_submission WHERE workspace_id=$1
+),
 deleted_relay_runs AS (
  DELETE FROM issue_relay_run WHERE workspace_id=$1
 ),

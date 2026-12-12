@@ -34,6 +34,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/daemon/execenv"
 	"github.com/multica-ai/multica/server/internal/daemon/localenv"
 	"github.com/multica-ai/multica/server/internal/daemon/repocache"
+	"github.com/multica-ai/multica/server/internal/issuerelay"
 	"github.com/multica-ai/multica/server/internal/selfexec"
 	"github.com/multica-ai/multica/server/internal/util"
 	"github.com/multica-ai/multica/server/pkg/agent"
@@ -8689,6 +8690,24 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		remoteMCPConfig, brokerErr = mergeTaskRemoteMCPConfig(remoteMCPConfig, managementConfig)
 		if brokerErr != nil {
 			return TaskResult{}, fmt.Errorf("merge management MCP: %w", brokerErr)
+		}
+	}
+	// A relay stage with a structured submission tool gets its own task-scoped
+	// MCP server. It is separate from the management server on purpose: a
+	// coder, reviewer or lead must never see the workspace management tools.
+	if issuerelay.StageAcceptsSubmission(task.RelayStage) && providerSupportsRemoteMCPBroker(provider) {
+		relayToken, tokenErr := taskScopedAuthToken(task)
+		if tokenErr != nil {
+			return TaskResult{}, tokenErr
+		}
+		relayConfig, broker, brokerErr := startRelayMCP(d.cfg.ServerBaseURL, relayToken)
+		if brokerErr != nil {
+			return TaskResult{}, fmt.Errorf("prepare relay MCP: %w", brokerErr)
+		}
+		defer broker.Close()
+		remoteMCPConfig, brokerErr = mergeTaskRemoteMCPConfig(remoteMCPConfig, relayConfig)
+		if brokerErr != nil {
+			return TaskResult{}, fmt.Errorf("merge relay MCP: %w", brokerErr)
 		}
 	}
 	for _, diagnostic := range remoteMCPDiagnostics {

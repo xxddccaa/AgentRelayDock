@@ -274,3 +274,26 @@ UPDATE issue_relay_run SET
     updated_at = now()
 WHERE id = sqlc.arg('id') AND stage <> 'approved'
 RETURNING *;
+
+-- name: GetIssueRelayRunByActiveTask :one
+-- The claim path reads the stage this task was dispatched for, so the daemon
+-- can expose only the submission tool that stage accepts.
+SELECT * FROM issue_relay_run WHERE active_task_id = $1;
+
+-- name: UpsertIssueRelaySubmission :one
+-- One row per task. A retried call from the same task overwrites the earlier
+-- submission, so the stage reads the latest valid answer.
+INSERT INTO issue_relay_submission (
+    id, workspace_id, issue_id, relay_run_id, task_id, stage, tool, payload_json
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8
+)
+ON CONFLICT (task_id) DO UPDATE SET
+    stage = EXCLUDED.stage,
+    tool = EXCLUDED.tool,
+    payload_json = EXCLUDED.payload_json,
+    updated_at = now()
+RETURNING *;
+
+-- name: GetIssueRelaySubmissionByTask :one
+SELECT * FROM issue_relay_submission WHERE task_id = $1;

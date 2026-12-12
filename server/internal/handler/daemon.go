@@ -3261,6 +3261,10 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 		)
 	}
 	resp.ManagementEnabled = agent.ManagementEnabled
+	if relayRun, relayErr := h.Queries.GetIssueRelayRunByActiveTask(r.Context(), task.ID); relayErr == nil {
+		resp.RelayRunID = uuidToString(relayRun.ID)
+		resp.RelayStage = relayRun.Stage
+	}
 	if runtime.Visibility == "private" && runtime.OwnerID.Valid && !service.RuntimeAllowsUser(runtime, agent.OwnerID) {
 		userMessage := "This private runtime cannot run the assigned agent because the agent and runtime have different owners."
 		if !agent.OwnerID.Valid {

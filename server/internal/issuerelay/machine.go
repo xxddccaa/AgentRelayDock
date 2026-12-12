@@ -83,6 +83,20 @@ type Input struct {
 	// in: the issue comments it posted and its final reply. Empty means Output
 	// alone.
 	ReviewSources []string
+	// Structured is the validated submission the active task wrote through the
+	// task-level MCP server. When set it replaces the matching stage's text
+	// parse; an absent submission keeps the text fallback.
+	Structured *Submission
+}
+
+// Submission carries at most one stage's validated structured answer.
+type Submission struct {
+	Review   *ReviewResult
+	Lead     *LeadResult
+	FullTest *FullTestResult
+	// Summary is the reviewer's own wrap-up, used for the plan summary when
+	// present. The lead and full-test results carry their own summary text.
+	Summary string
 }
 
 // Plan is the outcome of one terminal task.
@@ -149,9 +163,18 @@ func Next(in Input) Plan {
 }
 
 func nextAfterReview(in Input) Plan {
-	sources := in.reviewSources()
-	review := ParseReviewOutputs(sources...)
+	var sources []string
+	var review ReviewResult
+	if in.Structured != nil && in.Structured.Review != nil {
+		review = *in.Structured.Review
+	} else {
+		sources = in.reviewSources()
+		review = ParseReviewOutputs(sources...)
+	}
 	summary := clip(reviewSummary(review), summaryMaxRunes)
+	if in.Structured != nil && strings.TrimSpace(in.Structured.Summary) != "" {
+		summary = clip(in.Structured.Summary, summaryMaxRunes)
+	}
 	switch review.Verdict {
 	case VerdictBlocked:
 		b2 := review.ItemsOf(CategoryB2)
@@ -219,7 +242,12 @@ func nextForB1(in Input, review ReviewResult, b1 []ReviewItem, summary string) P
 }
 
 func nextAfterLead(in Input) Plan {
-	lead := ParseLeadOutput(in.Output)
+	var lead LeadResult
+	if in.Structured != nil && in.Structured.Lead != nil {
+		lead = *in.Structured.Lead
+	} else {
+		lead = ParseLeadOutput(in.Output)
+	}
 	// ParseLeadOutput already escalates an UPDATE_FULL_TEST that names no
 	// command; the same check here keeps a full test from ever being dispatched
 	// without the command it was meant to run.
@@ -291,7 +319,12 @@ func nextAfterLead(in Input) Plan {
 }
 
 func nextAfterFullTest(in Input) Plan {
-	result := ParseFullTestOutput(in.Output)
+	var result FullTestResult
+	if in.Structured != nil && in.Structured.FullTest != nil {
+		result = *in.Structured.FullTest
+	} else {
+		result = ParseFullTestOutput(in.Output)
+	}
 	switch result.Status {
 	case FullTestPass:
 		return Plan{Stage: StageApproved, Round: in.Round, Summary: clip(result.Summary, summaryMaxRunes)}

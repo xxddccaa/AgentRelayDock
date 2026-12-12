@@ -1331,9 +1331,13 @@ func (h *Handler) planAndApplyRelay(ctx context.Context, task db.AgentTaskQueue,
 		Output:           rawOutput,
 	}
 	if succeeded {
-		comments := h.relayTaskComments(ctx, task)
-		in.Output = issuerelay.MergeStageOutput(run.Stage, comments, rawOutput)
-		in.ReviewSources = issuerelay.ReviewSources(comments, rawOutput)
+		// The validated submission drives the stage; the text parsers are the
+		// fallback for a task that never called the relay tool.
+		if !h.applyStructuredRelaySubmission(ctx, task, run, &in) {
+			comments := h.relayTaskComments(ctx, task)
+			in.Output = issuerelay.MergeStageOutput(run.Stage, comments, rawOutput)
+			in.ReviewSources = issuerelay.ReviewSources(comments, rawOutput)
+		}
 	}
 	var pending db.IssueRelayDecision
 	if run.Stage == issuerelay.StageB1Pending {
@@ -1354,6 +1358,71 @@ func (h *Handler) planAndApplyRelay(ctx context.Context, task db.AgentTaskQueue,
 	}
 	advanced, err := h.applyRelayPlan(ctx, task, run, plan, resolveDecisionID)
 	return advanced, plan, err
+}
+
+// applyStructuredRelaySubmission loads the validated submission the run's
+// active task wrote through the task-level MCP server. A missing row is the
+// normal fallback path; a row that fails to decode or no longer belongs to this
+// run and stage is ignored the same way, so a stale or corrupt submission can
+// never wedge the transition.
+func (h *Handler) applyStructuredRelaySubmission(ctx context.Context, task db.AgentTaskQueue, run db.IssueRelayRun, in *issuerelay.Input) bool {
+	if !issuerelay.StageAcceptsSubmission(run.Stage) {
+		return false
+	}
+	submission, err := h.Queries.GetIssueRelaySubmissionByTask(ctx, task.ID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false
+	}
+	if err != nil {
+		slog.Warn("relay advance: load submission failed", "task_id", uuidToString(task.ID), "error", err)
+		return false
+	}
+	if submission.Stage != run.Stage || !sameUUID(submission.RelayRunID, run.ID) {
+		slog.Warn("relay advance: ignoring a submission that does not match the run's stage",
+			"task_id", uuidToString(task.ID), "submission_stage", submission.Stage, "run_stage", run.Stage)
+		return false
+	}
+	switch run.Stage {
+	case issuerelay.StageReviewing:
+		var payload issuerelay.ReviewSubmission
+		if json.Unmarshal(submission.PayloadJson, &payload) != nil {
+			return false
+		}
+		normalized, err := payload.Normalize()
+		if err != nil {
+			slog.Warn("relay advance: stored review submission is invalid", "task_id", uuidToString(task.ID), "error", err)
+			return false
+		}
+		result := normalized.Result()
+		in.Structured = &issuerelay.Submission{Review: &result, Summary: normalized.Summary}
+	case issuerelay.StageB1Pending:
+		var payload issuerelay.LeadDecisionSubmission
+		if json.Unmarshal(submission.PayloadJson, &payload) != nil {
+			return false
+		}
+		normalized, err := payload.Normalize()
+		if err != nil {
+			slog.Warn("relay advance: stored lead submission is invalid", "task_id", uuidToString(task.ID), "error", err)
+			return false
+		}
+		result := normalized.Result()
+		in.Structured = &issuerelay.Submission{Lead: &result}
+	case issuerelay.StageFullTesting:
+		var payload issuerelay.FullTestSubmission
+		if json.Unmarshal(submission.PayloadJson, &payload) != nil {
+			return false
+		}
+		normalized, err := payload.Normalize()
+		if err != nil {
+			slog.Warn("relay advance: stored full-test submission is invalid", "task_id", uuidToString(task.ID), "error", err)
+			return false
+		}
+		result := normalized.Result()
+		in.Structured = &issuerelay.Submission{FullTest: &result}
+	default:
+		return false
+	}
+	return true
 }
 
 // relayTaskComments returns what a successful task wrote on its own issue, the
