@@ -401,6 +401,13 @@ func closingChangePending(ctx context.Context, tx pgx.Tx, w db.IssueWakeup) (boo
 // record (a start the blocker gate refused, or a queue that never released)
 // leaves the ordinary dependency admission in charge.
 func relayOwnsBlockers(run db.IssueRelayRun) bool {
+	// Cancelling the relay's task pauses the run and clears active_task_id;
+	// a released first round has no last_processed_task_id yet. The pause
+	// itself is then the record that the relay dispatched, so it keeps owning
+	// the issue until a person resumes or restarts it.
+	if run.Stage == issuerelay.StagePaused && relayWorkedStage(run.PausedFromStage) {
+		return true
+	}
 	if !run.ActiveTaskID.Valid && !run.LastProcessedTaskID.Valid {
 		return false
 	}
@@ -408,6 +415,20 @@ func relayOwnsBlockers(run db.IssueRelayRun) bool {
 	case issuerelay.StageCoding, issuerelay.StageReviewing, issuerelay.StageB1Pending,
 		issuerelay.StageFullTesting, issuerelay.StagePaused, issuerelay.StageFailed,
 		issuerelay.StageB2Blocked:
+		return true
+	}
+	return false
+}
+
+// relayWorkedStage reports whether a pause was taken from a stage that has an
+// agent working the issue.
+func relayWorkedStage(stage pgtype.Text) bool {
+	if !stage.Valid {
+		return false
+	}
+	switch stage.String {
+	case issuerelay.StageCoding, issuerelay.StageReviewing, issuerelay.StageB1Pending,
+		issuerelay.StageFullTesting:
 		return true
 	}
 	return false

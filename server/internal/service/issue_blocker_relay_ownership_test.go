@@ -10,6 +10,14 @@ import (
 	"github.com/multica-ai/multica/server/internal/testutil"
 )
 
+// How the relay's dispatch is recorded on the run: a bound live task, a
+// processed round, or nothing at all.
+const (
+	dispatchNone      = ""
+	dispatchActive    = "active"
+	dispatchProcessed = "processed"
+)
+
 // A relay run that dispatched for the prerequisites keeps the blockers_done
 // wakeup from starting a second ordinary run — but only while it still owns
 // the issue's follow-up work. An approved run, a run still queued, and a start
@@ -18,19 +26,26 @@ func TestIssueBlockerReleaseRelayOwnershipControlsOrdinaryAdmission(t *testing.T
 	cases := []struct {
 		name       string
 		stage      string
-		dispatched bool
+		pausedFrom string
+		dispatch   string
 		wantRun    bool
 	}{
-		{"coding with a dispatched round acknowledges", issuerelay.StageCoding, true, false},
-		{"reviewing with a dispatched round acknowledges", issuerelay.StageReviewing, true, false},
-		{"b1_pending with a dispatched round acknowledges", issuerelay.StageB1Pending, true, false},
-		{"full_testing with a dispatched round acknowledges", issuerelay.StageFullTesting, true, false},
-		{"paused with a dispatched round acknowledges", issuerelay.StagePaused, true, false},
-		{"failed with a dispatched round acknowledges", issuerelay.StageFailed, true, false},
-		{"b2_blocked with a dispatched round acknowledges", issuerelay.StageB2Blocked, true, false},
-		{"approved hands the issue back to ordinary admission", issuerelay.StageApproved, true, true},
-		{"queued_dependency hands the issue back to ordinary admission", issuerelay.StageQueuedDependency, true, true},
-		{"a start the blocker gate refused hands the issue back", issuerelay.StageCoding, false, true},
+		{"coding with a live task acknowledges", issuerelay.StageCoding, "", dispatchActive, false},
+		{"coding after a processed round acknowledges", issuerelay.StageCoding, "", dispatchProcessed, false},
+		{"reviewing with a live task acknowledges", issuerelay.StageReviewing, "", dispatchActive, false},
+		{"reviewing after a processed round acknowledges", issuerelay.StageReviewing, "", dispatchProcessed, false},
+		{"b1_pending after a processed round acknowledges", issuerelay.StageB1Pending, "", dispatchProcessed, false},
+		{"full_testing with a live task acknowledges", issuerelay.StageFullTesting, "", dispatchActive, false},
+		{"failed after a processed round acknowledges", issuerelay.StageFailed, "", dispatchProcessed, false},
+		{"b2_blocked after a processed round acknowledges", issuerelay.StageB2Blocked, "", dispatchProcessed, false},
+		// Cancelling the released coding task pauses the run and clears both
+		// task columns; the pause is the only dispatch record left.
+		{"paused from coding after a cancelled task acknowledges", issuerelay.StagePaused, issuerelay.StageCoding, dispatchNone, false},
+		{"paused from reviewing after a cancelled task acknowledges", issuerelay.StagePaused, issuerelay.StageReviewing, dispatchNone, false},
+		{"paused from queued_dependency without a dispatch hands back", issuerelay.StagePaused, issuerelay.StageQueuedDependency, dispatchNone, true},
+		{"approved hands the issue back to ordinary admission", issuerelay.StageApproved, "", dispatchProcessed, true},
+		{"queued_dependency hands the issue back to ordinary admission", issuerelay.StageQueuedDependency, "", dispatchProcessed, true},
+		{"a start the blocker gate refused hands the issue back", issuerelay.StageCoding, "", dispatchNone, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -53,7 +68,13 @@ func TestIssueBlockerReleaseRelayOwnershipControlsOrdinaryAdmission(t *testing.T
 				"round":              1,
 				"created_by_user_id": f.UserID,
 			}
-			if tc.dispatched {
+			if tc.pausedFrom != "" {
+				run["paused_from_stage"] = tc.pausedFrom
+			}
+			switch tc.dispatch {
+			case dispatchActive:
+				run["active_task_id"] = uuid.NewString()
+			case dispatchProcessed:
 				run["last_processed_task_id"] = uuid.NewString()
 			}
 			f.Insert(t, "issue_relay_run", run)
