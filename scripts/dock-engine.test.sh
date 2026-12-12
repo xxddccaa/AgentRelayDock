@@ -1,0 +1,843 @@
+#!/usr/bin/env bash
+# Behaviour of scripts/dock-engine.sh against stub toolchains and stub services.
+#
+# Nothing here touches a real runtime: HOME and every DOCK_* path point into a
+# throwaway directory, `go`, `pnpm`, `psql`, `pg_dump` and `pg_restore` are stubs
+# that keep their "database" in files, and the api / web / daemon are small node
+# processes. The release flow (build, promote, health gates, automatic
+# rollback, manual rollback) and the sandbox flow run end to end on those.
+set -euo pipefail
+
+root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+for tool in git node curl make tar lsof; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "skipping dock-engine tests: $tool is not installed"; exit 0; }
+done
+
+tmp_dir="$(mktemp -d)"
+cleanup() {
+  pkill -f -- "$tmp_dir/stubs/" 2>/dev/null || true
+  # A release's web is `node apps/web/server.js` from its own directory, so the
+  # process is found by the working directory it was started in.
+  local pid cwd
+  for pid in $(pgrep -f 'node apps/web/server.js' 2>/dev/null || true); do
+    cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+    case "$cwd" in "$tmp_dir"/*) kill "$pid" 2>/dev/null || true ;; esac
+  done
+  rm -rf "$tmp_dir"
+}
+trap cleanup EXIT
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+require_contains() {
+  local file=$1 expected=$2
+  if ! grep -Fq -- "$expected" "$file"; then
+    echo "Expected output to contain: $expected" >&2
+    echo "Observed:" >&2
+    sed 's/^/  /' "$file" >&2
+    exit 1
+  fi
+}
+
+require_absent() {
+  local file=$1 unexpected=$2
+  if grep -Fq -- "$unexpected" "$file"; then
+    echo "Unexpected text in output: $unexpected" >&2
+    sed 's/^/  /' "$file" >&2
+    exit 1
+  fi
+}
+
+# --------------------------------------------------------------- environment ---
+
+# A shell that sourced the stable activate script exports all of this; the
+# engine and its tests must be immune to it.
+unset ENV_FILE DESKTOP_ENV_FILE AGENTRELAYDOCK_RUNTIME_HOME MULTICA_DEV_HOME MULTICA_DEV_PROFILES_HOME \
+  MULTICA_DEV_WORKSPACES_PARENT MULTICA_DEV_TMPDIR MULTICA_DEV_WORKSPACE_NAME MULTICA_DEV_WORKSPACE_SLUG \
+  MULTICA_DEV_DESKTOP_APP_DATA MULTICA_DEV_EMAIL WEB_MODE DOCK_STABLE_DIR DOCK_STABLE_ENV DOCK_COLLAB DOCK_DAEMON \
+  GOFLAGS GOPROXY npm_config_virtual_store_dir MULTICA_TRUSTED_PROXIES
+export HOME="$tmp_dir/home"
+mkdir -p "$HOME"
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.test GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.test
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+
+runtime="$tmp_dir/runtime"
+export DOCK_RUNTIME_HOME="$runtime"
+# A developer shell that exports a proxy sends even loopback traffic through it;
+# the engine must exempt loopback or every health gate fails on a dead proxy.
+export http_proxy="http://127.0.0.1:9/" https_proxy="http://127.0.0.1:9/"
+unset no_proxy NO_PROXY
+local_curl() { curl --noproxy '*' "$@"; }
+export DOCK_POLL_INTERVAL=1 DOCK_GATE_TIMEOUT=8
+export STUB_STATE="$tmp_dir/state" STUBS_DIR="$tmp_dir/stubs"
+mkdir -p "$STUB_STATE/pg" "$STUB_STATE/daemon" "$STUBS_DIR" "$runtime/config" "$tmp_dir/bin"
+
+# -------------------------------------------------------------------- stubs ---
+
+cat > "$STUBS_DIR/server.js" <<'EOF'
+const http = require("node:http");
+const fs = require("node:fs");
+const state = process.env.STUB_STATE;
+const args = process.argv.slice(2);
+const commit = args[args.indexOf("--commit") + 1] || "unknown";
+const startedAt = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+let database = "";
+try { database = decodeURIComponent(new URL(process.env.DATABASE_URL).pathname.slice(1)); } catch {}
+fs.appendFileSync(`${state}/api-starts.log`, JSON.stringify({
+  commit, pid: process.pid, cwd: process.cwd(), port: process.env.PORT, database,
+  upload_dir: process.env.LOCAL_UPLOAD_DIR || "", collab: process.env.COLLAB_INTERNAL_URL ?? null,
+  jwt_secret_set: Boolean(process.env.JWT_SECRET),
+}) + "\n");
+http.createServer((req, res) => {
+  const url = new URL(req.url, "http://localhost");
+  const send = (code, body) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
+  if (url.pathname === "/health") {
+    const lieFile = `${state}/api_lie_${commit}`;
+    const lie = fs.existsSync(lieFile) ? fs.readFileSync(lieFile, "utf8").trim() : null;
+    return send(200, { status: "ok", pid: process.pid, commit: lie || commit, started_at: startedAt });
+  }
+  if (req.method === "POST" && url.pathname === "/auth/send-code") return send(200, {});
+  if (req.method === "POST" && url.pathname === "/auth/verify-code") return send(200, { token: "stub-jwt" });
+  if (req.method === "POST" && url.pathname === "/api/tokens") return send(200, { token: "stub-pat" });
+  if (req.method === "POST" && url.pathname === "/api/workspaces") return send(200, { id: "ws-stub" });
+  if (req.method === "POST" && url.pathname === "/api/me/onboarding/complete") return send(200, {});
+  if (url.pathname === "/api/me") return send(200, {});
+  if (url.pathname === "/api/issues") return send(200, { total: 2, issues: [] });
+  send(404, {});
+}).listen(Number(process.env.PORT));
+EOF
+
+cat > "$STUBS_DIR/web.js" <<'EOF'
+const http = require("node:http");
+const fs = require("node:fs");
+const state = process.env.STUB_STATE;
+const tag = process.env.WEB_TAG || "";
+fs.appendFileSync(`${state}/web-starts.log`, JSON.stringify({
+  tag, pid: process.pid, cwd: process.cwd(), port: process.env.PORT, remote_api_url: process.env.REMOTE_API_URL ?? null,
+  hostname: process.env.HOSTNAME ?? null, node_env: process.env.NODE_ENV ?? null,
+}) + "\n");
+http.createServer((req, res) => {
+  const file = `${state}/web_status_${tag}`;
+  res.writeHead(fs.existsSync(file) ? Number(fs.readFileSync(file, "utf8")) : 200);
+  res.end("ok");
+}).listen(Number(process.env.PORT));
+EOF
+
+cat > "$STUBS_DIR/idle.js" <<'EOF'
+setInterval(() => {}, 1 << 30);
+EOF
+
+cat > "$STUBS_DIR/migrate.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "${1:-}" = up ] || { echo "usage: migrate up" >&2; exit 2; }
+db="$(node -e 'process.stdout.write(decodeURIComponent(new URL(process.env.DATABASE_URL).pathname.slice(1)))')"
+dir=""
+for candidate in ./migrations ./server/migrations "$(dirname "$0")/../migrations"; do
+  [ -d "$candidate" ] && { dir="$candidate"; break; }
+done
+[ -n "$dir" ] || { echo "migrations directory not found" >&2; exit 1; }
+versions="$STUB_STATE/pg/$db.versions"
+mkdir -p "$STUB_STATE/pg"
+touch "$versions"
+printf '%s db=%s exe=%s dir=%s\n' "$(date +%s)" "$db" "$0" "$(cd "$dir" && pwd -P)" >> "$STUB_STATE/migrate.log"
+fail_after=-1
+[ ! -f "$STUB_STATE/migrate_fail_after" ] || fail_after="$(cat "$STUB_STATE/migrate_fail_after")"
+applied=0
+for file in "$dir"/*.up.sql; do
+  version="$(basename "$file" .up.sql)"
+  grep -qx "$version" "$versions" && continue
+  if [ "$fail_after" -ge 0 ] && [ "$applied" -ge "$fail_after" ]; then
+    echo "migration $version failed" >&2
+    exit 1
+  fi
+  echo "$version" >> "$versions"
+  echo "row-from-$version" >> "$STUB_STATE/pg/$db.rows"
+  applied=$((applied + 1))
+done
+echo Done.
+EOF
+
+cat > "$STUBS_DIR/multica.sh" <<'EOF'
+#!/usr/bin/env bash
+# usage: multica.sh <buildCommit> daemon <start|stop|status> [--profile P] ...
+set -euo pipefail
+commit=$1
+shift
+[ "${1:-}" = daemon ] || exit 0
+sub=$2
+shift 2
+profile=default
+while [ $# -gt 0 ]; do
+  case "$1" in --profile) profile=$2; shift 2 ;; *) shift ;; esac
+done
+state="$STUB_STATE/daemon/$profile"
+active() { cat "$STUB_STATE/active_tasks" 2>/dev/null || echo 0; }
+case "$sub" in
+  start)
+    if [ -f "$state" ]; then exit 0; fi
+    setsid nohup node "$STUBS_DIR/idle.js" >/dev/null 2>&1 < /dev/null &
+    printf '%s %s\n' "$!" "$commit" > "$state"
+    printf 'start commit=%s %s\n' "$commit" "$(env | grep -E '^(MULTICA_[A-Z0-9_]+_PATH|CODEX_HOME)=' | sort | tr '\n' ' ')" >> "$STUB_STATE/daemon-starts.log"
+    echo "daemon started"
+    ;;
+  stop)
+    if [ -f "$state" ]; then
+      read -r pid _ < "$state"
+      kill "$pid" 2>/dev/null || true
+      rm -f "$state"
+    fi
+    ;;
+  status)
+    if [ -f "$state" ]; then
+      read -r pid recorded < "$state"
+      printf '{"status":"running","pid":%s,"cli_commit":"%s","active_task_count":%s}\n' "$pid" "$recorded" "$(active)"
+    else
+      printf '{"status":"stopped"}\n'
+    fi
+    ;;
+esac
+EOF
+
+cat > "$tmp_dir/bin/go" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'go %s | GOPROXY=%s GOFLAGS=%s cwd=%s\n' "$*" "${GOPROXY-<unset>}" "${GOFLAGS-<unset>}" "$PWD" >> "$STUB_STATE/go.log"
+flag_value() { local key=$1 flags=$2; sed -n "s/.*-X main\\.$key=\\([^ ]*\\).*/\\1/p" <<<"$flags"; }
+case "${1:-}" in
+  env) echo linux ;;
+  build)
+    shift
+    ldflags="" out="" pkg=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -ldflags) ldflags=$2; shift 2 ;;
+        -o) out=$2; shift 2 ;;
+        -trimpath) shift ;;
+        *) pkg=$1; shift ;;
+      esac
+    done
+    if [ -e "$STUB_STATE/go_build_fail" ]; then echo "stub compile error in $pkg" >&2; exit 1; fi
+    mkdir -p "$(dirname "$out")"
+    case "$pkg" in
+      ./cmd/server) printf '#!/bin/sh\nexec node "%s/server.js" --commit "%s" "$@"\n' "$STUBS_DIR" "$(flag_value commit "$ldflags")" > "$out" ;;
+      ./cmd/multica) printf '#!/bin/sh\nexec "%s/multica.sh" "%s" "$@"\n' "$STUBS_DIR" "$(flag_value buildCommit "$ldflags")" > "$out" ;;
+      ./cmd/migrate) cp "$STUBS_DIR/migrate.sh" "$out" ;;
+      *) echo "unexpected package $pkg" >&2; exit 1 ;;
+    esac
+    chmod +x "$out"
+    ;;
+  run)
+    shift
+    ldflags=""
+    while [ $# -gt 0 ]; do
+      case "$1" in -ldflags) ldflags=$2; shift 2 ;; *) break ;; esac
+    done
+    pkg=$1
+    shift
+    case "$pkg" in
+      ./cmd/migrate) exec bash "$STUBS_DIR/migrate.sh" "$@" ;;
+      ./cmd/server) exec node "$STUBS_DIR/server.js" --commit "$(flag_value commit "$ldflags")" ;;
+      *) echo "unexpected package $pkg" >&2; exit 1 ;;
+    esac
+    ;;
+  *) echo "unexpected go command: $*" >&2; exit 1 ;;
+esac
+EOF
+
+cat > "$tmp_dir/bin/pnpm" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'pnpm %s | cwd=%s STANDALONE=%s ENV_FILE=%s DESKTOP_ENV_FILE=%s VSD=%s\n' "$*" "$PWD" "${STANDALONE:-}" \
+  "${ENV_FILE-<unset>}" "${DESKTOP_ENV_FILE-<unset>}" "${npm_config_virtual_store_dir-<unset>}" >> "$STUB_STATE/pnpm.log"
+case " $* " in
+  *" install "*)
+    if [ -e "$STUB_STATE/pnpm_install_fail" ]; then echo "ERR_PNPM_NO_OFFLINE_TARBALL" >&2; exit 1; fi
+    mkdir -p node_modules
+    ;;
+  *" build "*)
+    if [ "${STANDALONE:-}" = true ]; then
+      tag="$(cat marker 2>/dev/null || true)"
+      mkdir -p apps/web/.next/standalone/apps/web apps/web/.next/standalone/node_modules apps/web/.next/static/chunks
+      printf 'process.env.WEB_TAG = "%s";\nrequire("%s/web.js");\n' "$tag" "$STUBS_DIR" > apps/web/.next/standalone/apps/web/server.js
+      echo chunk > apps/web/.next/static/chunks/a.js
+      echo dep > apps/web/.next/standalone/node_modules/dep.txt
+    else
+      mkdir -p apps/web/.next
+      echo production > apps/web/.next/BUILD_ID
+    fi
+    ;;
+  *" start "*)
+    port=""
+    while [ $# -gt 0 ]; do
+      case "$1" in --port) port=$2; shift 2 ;; *) shift ;; esac
+    done
+    exec env PORT="$port" node "$STUBS_DIR/web.js"
+    ;;
+esac
+EOF
+
+cat > "$tmp_dir/bin/psql" <<'EOF'
+#!/usr/bin/env bash
+# Keeps databases as files under $STUB_STATE/pg; understands only the statements the tooling sends.
+set -euo pipefail
+sql=""
+while [ $# -gt 0 ]; do
+  case "$1" in -c|-tAc) sql=$2; shift 2 ;; *) shift ;; esac
+done
+pg="$STUB_STATE/pg"
+printf '%s\n' "$sql" >> "$STUB_STATE/psql.log"
+case "$sql" in
+  *"FROM schema_migrations"*)
+    [ -f "$pg/${PGDATABASE:-}.versions" ] || { echo "database ${PGDATABASE:-} does not exist" >&2; exit 2; }
+    sort "$pg/$PGDATABASE.versions" ;;
+  *"FROM pg_database"*)
+    name="$(sed -n "s/.*datname='\\([^']*\\)'.*/\\1/p" <<<"$sql")"
+    [ ! -f "$pg/$name.versions" ] || echo 1 ;;
+  "CREATE DATABASE "*)
+    name="$(sed -n 's/CREATE DATABASE "\([^"]*\)".*/\1/p' <<<"$sql")"
+    : > "$pg/$name.versions"; : > "$pg/$name.rows" ;;
+  "DROP DATABASE IF EXISTS "*)
+    name="$(sed -n 's/DROP DATABASE IF EXISTS "\([^"]*\)".*/\1/p' <<<"$sql")"
+    rm -f "$pg/$name.versions" "$pg/$name.rows" ;;
+  *"RENAME TO"*)
+    while IFS= read -r statement; do
+      from="$(sed -n 's/ALTER DATABASE "\([^"]*\)" RENAME TO "\([^"]*\)"/\1/p' <<<"$statement")"
+      to="$(sed -n 's/ALTER DATABASE "\([^"]*\)" RENAME TO "\([^"]*\)"/\2/p' <<<"$statement")"
+      mv "$pg/$from.versions" "$pg/$to.versions"
+      mv "$pg/$from.rows" "$pg/$to.rows"
+    done < <(grep -oE 'ALTER DATABASE "[^"]+" RENAME TO "[^"]+"' <<<"$sql") ;;
+  "SELECT 1") echo 1 ;;
+esac
+EOF
+
+cat > "$tmp_dir/bin/pg_dump" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'pg_dump %s\n' "$*" >> "$STUB_STATE/pg_tools.log"
+[ ! -e "$STUB_STATE/pg_dump_fail" ] || { echo "pg_dump: server version mismatch" >&2; exit 1; }
+file=""
+while [ $# -gt 0 ]; do
+  case "$1" in --file) file=$2; shift 2 ;; *) shift ;; esac
+done
+pg="$STUB_STATE/pg"
+{ echo STUBDUMP; echo "--versions"; cat "$pg/$PGDATABASE.versions"; echo "--rows"; cat "$pg/$PGDATABASE.rows" 2>/dev/null || true; } > "$file"
+EOF
+
+cat > "$tmp_dir/bin/pg_restore" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'pg_restore %s\n' "$*" >> "$STUB_STATE/pg_tools.log"
+if [ "$1" = --list ]; then head -1 "$2" | grep -qx STUBDUMP; exit $?; fi
+dump="${*: -1}"
+db=""
+while [ $# -gt 0 ]; do
+  case "$1" in --dbname) db=$2; shift 2 ;; *) shift ;; esac
+done
+pg="$STUB_STATE/pg"
+sed -n '/^--versions$/,/^--rows$/p' "$dump" | sed '1d;$d' > "$pg/$db.versions"
+sed -n '/^--rows$/,$p' "$dump" | sed '1d' > "$pg/$db.rows"
+EOF
+chmod +x "$tmp_dir"/bin/* "$STUBS_DIR"/*.sh
+export PATH="$tmp_dir/bin:$PATH"
+
+# --------------------------------------------------------------- fixtures ---
+
+free_port() { node -e 'const s=require("net").createServer();s.listen(0,()=>{console.log(s.address().port);s.close()})'; }
+
+backend_port="$(free_port)"
+frontend_port="$(free_port)"
+stable_db=multica_stable_test
+stable_env="$runtime/config/development.env"
+stable_checkout="$tmp_dir/stable"
+mkdir -p "$stable_checkout/scripts"
+cp "$root_dir/scripts/dev-env.sh" "$root_dir/scripts/local-env.sh" "$root_dir/scripts/init-worktree-env.sh" "$stable_checkout/scripts/"
+cp "$root_dir/Makefile" "$stable_checkout/Makefile"
+cat > "$stable_env" <<EOF
+APP_ENV=development
+POSTGRES_DB=$stable_db
+DATABASE_URL=postgres://stable_user:secretpw@127.0.0.1:5999/$stable_db?sslmode=disable
+PORT=$backend_port
+FRONTEND_PORT=$frontend_port
+JWT_SECRET=stable-jwt-secret-value
+LOCAL_UPLOAD_DIR=\${AGENTRELAYDOCK_RUNTIME_HOME}/data/uploads
+LOCAL_UPLOAD_BASE_URL=http://localhost:\${PORT}
+EOF
+chmod 600 "$stable_env"
+printf '001_init\n002_users\n' > "$STUB_STATE/pg/$stable_db.versions"
+echo row-seed > "$STUB_STATE/pg/$stable_db.rows"
+
+mkdir -p "$runtime/dev/envs/stable-960/logs"
+{
+  printf 'NAME=stable-960\n'
+  printf 'DIR=%q\n' "$stable_checkout"
+  printf 'CREATED_AT=2026-01-01T00:00:00Z\nOWNER=human\nTTL_HOURS=0\nEXPIRES_AT=\n'
+  printf 'ENV_FILE=%q\n' "$stable_env"
+  printf 'OFFSET=960\nBACKEND_PORT=%s\nFRONTEND_PORT=%s\nCOLLAB_PORT=%s\n' "$backend_port" "$frontend_port" "$(free_port)"
+  printf 'DB_NAME=%s\n' "$stable_db"
+  printf 'DATABASE_URL=%q\n' "postgres://stable_user:secretpw@127.0.0.1:5999/$stable_db?sslmode=disable"
+  printf 'PROFILE=stable-test\n'
+  printf 'WORKSPACES_ROOT=%q\n' "$runtime/workspaces/stable-test"
+  printf 'DESKTOP_RENDERER_PORT=%s\nDESKTOP_APP_SUFFIX=stable-960\n' "$(free_port)"
+} > "$runtime/dev/envs/stable-960/manifest.env"
+manifest_sum="$(cksum < "$runtime/dev/envs/stable-960/manifest.env")"
+stable_env_sum="$(cksum < "$stable_env")"
+
+src="$tmp_dir/src"
+mkdir -p "$src/server/migrations" "$src/scripts" "$src/apps/web/public"
+cp "$root_dir/scripts/local-env.sh" "$src/scripts/local-env.sh"
+printf 'lock\n' > "$src/pnpm-lock.yaml"
+printf 'sum\n' > "$src/server/go.sum"
+printf 'licence\n' > "$src/LICENSE"
+printf 'notice\n' > "$src/NOTICE"
+printf 'asset\n' > "$src/apps/web/public/x.txt"
+git -C "$src" init -q -b main
+
+# commit_src LABEL [VERSION...]: one commit that adds the migrations and tags the web build.
+commit_src() {
+  local label=$1 version
+  shift
+  printf '%s\n' "$label" > "$src/marker"
+  for version in "$@"; do
+    printf 'SELECT 1;\n' > "$src/server/migrations/$version.up.sql"
+    printf 'SELECT 1;\n' > "$src/server/migrations/$version.down.sql"
+  done
+  git -C "$src" add -A
+  git -C "$src" commit -q -m "release $label"
+}
+
+out="$tmp_dir/out"
+engine() { bash "$root_dir/scripts/dock-engine.sh" "$@"; }
+
+state_versions() { sort "$STUB_STATE/pg/$1.versions" | tr '\n' ' ' | sed 's/ $//'; }
+api_commit_now() { json_get "$(local_curl -sf --max-time 3 "http://localhost:$backend_port/health")" commit; }
+json_get() { node -e 'let v=JSON.parse(process.argv[1]);for(const k of process.argv[2].split("."))v=v?.[k];process.stdout.write(v===undefined||v===null?"":String(v))' "$1" "$2"; }
+manifest_value() { json_get "$(cat "$1/manifest.json")" "$2"; }
+current_id() { basename "$(readlink "$runtime/releases/current")"; }
+previous_id() { basename "$(readlink "$runtime/releases/previous" 2>/dev/null)" 2>/dev/null || true; }
+daemon_json() { cat "$STUB_STATE/daemon/stable-test" 2>/dev/null; }
+daemon_commit_now() { awk '{print $2}' "$STUB_STATE/daemon/stable-test"; }
+release_dir_of() { printf '%s/releases/%s' "$runtime" "$1"; }
+backup_count() { ls "$runtime/backups"/*.dump 2>/dev/null | wc -l | tr -d ' '; }
+latest_backup() { ls -t "$runtime/backups"/*.dump | head -1; }
+assert_stable_files_untouched() {
+  [ "$(cksum < "$stable_env")" = "$stable_env_sum" ] || fail "$1: the stable env file was rewritten"
+  [ "$(cksum < "$runtime/dev/envs/stable-960/manifest.env")" = "$manifest_sum" ] || fail "$1: the stable manifest was rewritten"
+}
+assert_no_secret() {
+  ! grep -rFq -- secretpw "$out" || fail "$1: the database password reached the output"
+  ! grep -Fq -- secretpw "$STUB_STATE/pg_tools.log" 2>/dev/null || fail "$1: the database password reached a tool's argv"
+}
+
+# ------------------------------------------------------------- release build ---
+
+commit_src A 001_init 002_users 003_teams
+commit_a="$(git -C "$src" rev-parse HEAD)"
+short_a="$(git -C "$src" rev-parse --short HEAD)"
+
+# A build error leaves nothing behind: no release directory, no half-built tree.
+touch "$STUB_STATE/go_build_fail"
+status=0
+engine release build --source "$src" > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "release build succeeded although go build failed"
+require_contains "$out" "go build server failed"
+[ -z "$(ls -A "$runtime/releases" 2>/dev/null | grep -v '^\.engine' || true)" ] || fail "a failed build left $(ls -A "$runtime/releases")"
+rm -f "$STUB_STATE/go_build_fail"
+
+# A release comes from a commit, not from whatever is in the working tree.
+printf 'edit\n' >> "$src/marker"
+status=0
+engine release build --source "$src" > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "release build accepted a dirty checkout"
+require_contains "$out" "uncommitted changes"
+git -C "$src" checkout -q -- marker
+
+: > "$STUB_STATE/go.log"
+engine release build --source "$src" > "$out" 2>&1 || { sed 's/^/  /' "$out" >&2; fail "release build failed"; }
+release_a="$(tail -1 "$out")"
+[ -d "$release_a" ] || fail "release build did not print the release directory"
+[ "$(dirname "$release_a")" = "$runtime/releases" ] || fail "release $release_a is outside the releases directory"
+for binary in server multica migrate; do
+  [ -x "$release_a/bin/$binary" ] || fail "release has no executable bin/$binary"
+done
+[ "$(manifest_value "$release_a" commit)" = "$commit_a" ] || fail "manifest commit is not the built commit"
+[ "$(manifest_value "$release_a" short_commit)" = "$short_a" ] || fail "manifest short_commit is wrong"
+[ "$(manifest_value "$release_a" migration_head)" = 003_teams ] || fail "manifest migration_head = $(manifest_value "$release_a" migration_head)"
+[ "$(manifest_value "$release_a" source_dir)" = "$src" ] || fail "manifest source_dir is wrong"
+[ -n "$(manifest_value "$release_a" version)" ] && [ -n "$(manifest_value "$release_a" built_at)" ] || fail "manifest lacks version or built_at"
+[[ "$(manifest_value "$release_a" lock_hash)" =~ ^[0-9a-f]{64}$ ]] || fail "manifest lock_hash is not a sha256"
+for version in 001_init 002_users 003_teams; do
+  [ -f "$release_a/migrations/$version.up.sql" ] || fail "release lacks migrations/$version.up.sql"
+done
+[ -f "$release_a/web/apps/web/server.js" ] || fail "release has no web/apps/web/server.js"
+[ -f "$release_a/web/apps/web/.next/static/chunks/a.js" ] || fail "release web lacks .next/static"
+[ -f "$release_a/web/apps/web/public/x.txt" ] || fail "release web lacks public/"
+[ -f "$release_a/web/LICENSE" ] && [ -f "$release_a/web/NOTICE" ] || fail "release web lacks LICENSE/NOTICE"
+[ -f "$release_a/web/node_modules/dep.txt" ] || fail "release web lacks the traced node_modules"
+for flag in "-X main.commit=$short_a" "-X main.buildCommit=$commit_a" "-X main.version=" "-X main.date="; do
+  grep -Fq -- "$flag" "$STUB_STATE/go.log" || fail "go build was not given $flag"
+done
+grep -Fq 'GOPROXY=off' "$STUB_STATE/go.log" || fail "go build was allowed to download modules"
+grep -Fq 'install --offline --frozen-lockfile' "$STUB_STATE/pnpm.log" || fail "web dependencies were not installed offline from the lockfile"
+grep -Fq 'STANDALONE=true' "$STUB_STATE/pnpm.log" || fail "web was not built with STANDALONE=true"
+grep -q 'VSD=<unset>' "$STUB_STATE/pnpm.log" || fail "the web build inherited the stable pnpm virtual store"
+[ ! -e "$runtime/releases/current" ] || fail "building a release moved the current link"
+ls -d "$runtime/releases"/.build-* >/dev/null 2>&1 && fail "a finished build left its work directory"
+echo "✓ release build produces a self-contained release and fails closed"
+
+# -------------------------------------------------------- first promotion (A) ---
+
+printf 'MULTICA_CLAUDE_PATH=%s/fake-claude\n' "$tmp_dir" > "$tmp_dir/daemon.env"
+export DOCK_DAEMON_ENV_FILE="$tmp_dir/daemon.env"
+export ENV_FILE="$stable_env"
+DOCK_DAEMON=on engine release promote "$(basename "$release_a")" > "$out" 2>&1 \
+  || { sed 's/^/  /' "$out" >&2; fail "first promote failed"; }
+require_contains "$out" "$(basename "$release_a") is the current release"
+assert_no_secret "first promote"
+assert_stable_files_untouched "first promote"
+[ "$(current_id)" = "$(basename "$release_a")" ] || fail "current does not point at the promoted release"
+[ -z "$(previous_id)" ] || fail "the first promote created a previous link"
+[ "$(api_commit_now)" = "$short_a" ] || fail "api reports $(api_commit_now), want $short_a"
+[ "$(daemon_commit_now)" = "$commit_a" ] || fail "daemon runs $(daemon_commit_now), want $commit_a"
+[ "$(local_curl -s -o /dev/null -w '%{http_code}' "http://localhost:$frontend_port/")" = 200 ] || fail "web does not answer 200"
+[ "$(state_versions "$stable_db")" = "001_init 002_users 003_teams" ] || fail "migrations were not applied: $(state_versions "$stable_db")"
+[ "$(backup_count)" = 1 ] || fail "promote took $(backup_count) backups, want 1"
+backup_a="$(latest_backup)"
+[ "$(tr '\n' ' ' < "$backup_a.migrations" | sed 's/ $//')" = "001_init 002_users" ] || fail "backup recorded $(cat "$backup_a.migrations")"
+[ "$(stat -c %a "$backup_a")" = 600 ] || fail "backup is readable beyond its owner"
+grep -Fq "exe=$release_a/bin/migrate" "$STUB_STATE/migrate.log" || fail "migrations ran from $(tail -1 "$STUB_STATE/migrate.log"), not the new release's bin/migrate"
+grep -Fq "dir=$release_a/migrations" "$STUB_STATE/migrate.log" || fail "migrate used a migrations directory other than the release's"
+api_start="$(tail -1 "$STUB_STATE/api-starts.log")"
+[ "$(json_get "$api_start" cwd)" = "$release_a" ] || fail "api runs in $(json_get "$api_start" cwd), not its release"
+[ "$(json_get "$api_start" port)" = "$backend_port" ] || fail "api listens on the wrong port"
+[ "$(json_get "$api_start" database)" = "$stable_db" ] || fail "api uses database $(json_get "$api_start" database)"
+[ "$(json_get "$api_start" upload_dir)" = "$runtime/data/uploads" ] || fail "api upload dir is $(json_get "$api_start" upload_dir)"
+[ "$(json_get "$api_start" jwt_secret_set)" = true ] || fail "api did not receive the stable env file"
+web_start="$(tail -1 "$STUB_STATE/web-starts.log")"
+[ "$(json_get "$web_start" cwd)" = "$release_a/web" ] || fail "web runs in $(json_get "$web_start" cwd)"
+[ "$(json_get "$web_start" remote_api_url)" = "http://localhost:$backend_port" ] || fail "web proxies to $(json_get "$web_start" remote_api_url)"
+[ "$(json_get "$web_start" port)" = "$frontend_port" ] || fail "web listens on the wrong port"
+[ "$(json_get "$web_start" node_env)" = production ] || fail "web is not in production mode"
+grep -Fq "MULTICA_CLAUDE_PATH=$tmp_dir/fake-claude" "$STUB_STATE/daemon-starts.log" || fail "the daemon env file was not applied"
+grep -Fq " ok " "$runtime/releases/promotions.log" || fail "promotions.log lacks the promotion"
+
+engine release status > "$out" 2>&1 || fail "release status failed"
+require_contains "$out" "current   $(basename "$release_a")"
+require_contains "$out" "drift     none"
+engine release status --json > "$out" 2>&1 || fail "release status --json failed"
+[ "$(json_get "$(cat "$out")" current.commit)" = "$commit_a" ] || fail "status json current.commit is wrong"
+[ "$(json_get "$(cat "$out")" components.api.commit)" = "$short_a" ] || fail "status json api commit is wrong"
+[ "$(json_get "$(cat "$out")" components.daemon.commit)" = "$commit_a" ] || fail "status json daemon commit is wrong"
+[ "$(json_get "$(cat "$out")" drift.detected)" = false ] || fail "status reports drift on a clean promote"
+[ -n "$(json_get "$(cat "$out")" components.api.pid)" ] && [ -n "$(json_get "$(cat "$out")" components.web.pid)" ] || fail "status lacks pids"
+assert_no_secret "status"
+echo "✓ promote runs the new release end to end and release status agrees"
+
+# ------------------------------------------------------ promote B: the drain ---
+
+commit_src B 004_billing
+commit_b="$(git -C "$src" rev-parse HEAD)"
+short_b="$(git -C "$src" rev-parse --short HEAD)"
+engine release build --source "$src" > "$out" 2>&1 || fail "build of B failed"
+release_b="$(tail -1 "$out")"
+id_b="$(basename "$release_b")"
+
+# Active tasks that never finish stop the promote before anything is touched.
+echo 2 > "$STUB_STATE/active_tasks"
+backups_before="$(backup_count)"
+status=0
+engine release promote "$id_b" --drain-timeout 2 > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "promote went ahead with active tasks"
+require_contains "$out" "active task(s) did not finish"
+require_contains "$out" "Aborted before touching anything"
+[ "$(current_id)" = "$(basename "$release_a")" ] || fail "an aborted drain moved current"
+[ "$(api_commit_now)" = "$short_a" ] || fail "an aborted drain restarted the api"
+[ "$(backup_count)" = "$backups_before" ] || fail "an aborted drain took a backup"
+[ "$(state_versions "$stable_db")" = "001_init 002_users 003_teams" ] || fail "an aborted drain migrated"
+
+# Tasks that finish while it waits let it proceed; the carried daemon env must
+# survive the restart although the operator file is gone.
+rm -f "$DOCK_DAEMON_ENV_FILE"
+(sleep 2; echo 0 > "$STUB_STATE/active_tasks") &
+engine release promote "$id_b" --drain-timeout 20 > "$out" 2>&1 || { sed 's/^/  /' "$out" >&2; fail "promote after the drain failed"; }
+wait
+require_contains "$out" "waiting for"
+require_contains "$out" "$id_b is the current release"
+[ "$(current_id)" = "$id_b" ] && [ "$(previous_id)" = "$(basename "$release_a")" ] || fail "links are $(current_id)/$(previous_id) after promoting B"
+[ "$(api_commit_now)" = "$short_b" ] || fail "api reports $(api_commit_now), want $short_b"
+[ "$(daemon_commit_now)" = "$commit_b" ] || fail "daemon runs $(daemon_commit_now), want $commit_b"
+[ "$(state_versions "$stable_db")" = "001_init 002_users 003_teams 004_billing" ] || fail "B's migration was not applied"
+[ "$(backup_count)" = 2 ] || fail "promote B took $(( $(backup_count) - 1 )) new backups, want 1"
+backup_b="$(latest_backup)"
+[ "$(tr '\n' ' ' < "$backup_b.migrations" | sed 's/ $//')" = "001_init 002_users 003_teams" ] || fail "B's backup recorded $(cat "$backup_b.migrations")"
+[ "$(tail -1 "$STUB_STATE/daemon-starts.log" | grep -c "MULTICA_CLAUDE_PATH=$tmp_dir/fake-claude")" = 1 ] || fail "the daemon lost its runtime selection across the restart"
+! pgrep -f "$release_a/web" >/dev/null 2>&1 || true
+assert_no_secret "promote B"
+assert_stable_files_untouched "promote B"
+echo "✓ promote waits for the daemon to drain and keeps its runtime selection"
+
+# --------------------------------------------- failure: gate, schema changed ---
+
+commit_src C 005_audit
+short_c="$(git -C "$src" rev-parse --short HEAD)"
+engine release build --source "$src" > "$out" 2>&1 || fail "build of C failed"
+id_c="$(basename "$(tail -1 "$out")")"
+echo "deadbee" > "$STUB_STATE/api_lie_$short_c"
+before_rows="$(cat "$STUB_STATE/pg/$stable_db.rows")"
+status=0
+engine release promote "$id_c" > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "promote succeeded although the api reported another commit"
+require_contains "$out" "gate failed: api /health reports commit $short_c"
+require_contains "$out" "restoring the pre-upgrade backup"
+require_contains "$out" "failed and was rolled back"
+assert_no_secret "failed gate"
+[ "$(current_id)" = "$id_b" ] && [ "$(previous_id)" = "$(basename "$release_a")" ] || fail "links are $(current_id)/$(previous_id) after the failed promote of C"
+[ "$(state_versions "$stable_db")" = "001_init 002_users 003_teams 004_billing" ] || fail "the database was not restored: $(state_versions "$stable_db")"
+[ "$(cat "$STUB_STATE/pg/$stable_db.rows")" = "$before_rows" ] || fail "the restored database lost or gained rows"
+ls "$STUB_STATE/pg"/"${stable_db}"_aside_*.versions >/dev/null 2>&1 || fail "the replaced database was not kept aside"
+grep -Fq '005_audit' "$STUB_STATE"/pg/"${stable_db}"_aside_*.versions || fail "the aside database is not the failed upgrade's"
+[ "$(api_commit_now)" = "$short_b" ] || fail "the old api was not restarted (reports $(api_commit_now))"
+[ "$(daemon_commit_now)" = "$commit_b" ] || fail "the old daemon was not restarted"
+[ "$(local_curl -s -o /dev/null -w '%{http_code}' "http://localhost:$frontend_port/")" = 200 ] || fail "the old web was not restarted"
+grep -Fq " failed " "$runtime/releases/promotions.log" || fail "promotions.log does not record the failure"
+engine release status --json > "$out" 2>&1
+[ "$(json_get "$(cat "$out")" drift.detected)" = false ] || fail "drift after a rolled-back promote: $(json_get "$(cat "$out")" drift.reason)"
+rm -f "$STUB_STATE/api_lie_$short_c"
+echo "✓ a failed health gate rolls back the stack and restores the pre-upgrade database"
+
+# ------------------------------- failure: migration dies half way, with --force ---
+
+commit_src D 006_reports 007_exports
+short_d="$(git -C "$src" rev-parse --short HEAD)"
+engine release build --source "$src" > "$out" 2>&1 || fail "build of D failed"
+id_d="$(basename "$(tail -1 "$out")")"
+echo 1 > "$STUB_STATE/migrate_fail_after"
+echo 2 > "$STUB_STATE/active_tasks"
+status=0
+engine release promote "$id_d" --force --drain-timeout 1 > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "promote succeeded although a migration failed"
+require_contains "$out" "--force interrupts them"
+require_contains "$out" "Migration failed"
+require_contains "$out" "restoring the pre-upgrade backup"
+[ "$(current_id)" = "$id_b" ] || fail "current moved although the migration failed"
+[ "$(state_versions "$stable_db")" = "001_init 002_users 003_teams 004_billing" ] || fail "a half-applied migration was not undone: $(state_versions "$stable_db")"
+[ "$(api_commit_now)" = "$short_b" ] || fail "the old api was not restarted after the migration failure"
+rm -f "$STUB_STATE/migrate_fail_after"
+echo 0 > "$STUB_STATE/active_tasks"
+echo "✓ a half-applied migration is undone from the backup, and --force proceeds past active tasks"
+
+# ------------------- failure: web gate with an unchanged schema keeps the data ---
+
+# E is built from B's commit on a side branch, so its migrations are the ones the
+# database already has: the only thing that can fail is code.
+git -C "$src" checkout -q -b code-only "$commit_b"
+commit_src E
+short_e="$(git -C "$src" rev-parse --short HEAD)"
+engine release build --source "$src" > "$out" 2>&1 || fail "build of E failed"
+git -C "$src" checkout -q main
+id_e="$(basename "$(tail -1 "$out")")"
+[ "$(manifest_value "$(tail -1 "$out")" migration_head)" = 004_billing ] || fail "E was supposed to change code only"
+echo 503 > "$STUB_STATE/web_status_E"
+psql_before="$(wc -l < "$STUB_STATE/psql.log")"
+status=0
+engine release promote "$id_e" > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "promote succeeded although web answered 503"
+require_contains "$out" "gate failed: web answers HTTP 200"
+require_contains "$out" "schema_migrations is unchanged"
+! tail -n +"$((psql_before + 1))" "$STUB_STATE/psql.log" | grep -q 'CREATE DATABASE' || fail "a code-only failure restored the database"
+[ "$(current_id)" = "$id_b" ] && [ "$(api_commit_now)" = "$short_b" ] || fail "the old release was not brought back after the web failure"
+[ "$(local_curl -s -o /dev/null -w '%{http_code}' "http://localhost:$frontend_port/")" = 200 ] || fail "the old web is not serving after the rollback"
+rm -f "$STUB_STATE/web_status_E"
+echo "✓ a failed gate with an unchanged schema leaves the database alone"
+
+# ------------------------------------------------------------ manual rollback ---
+
+# An unreadable backup is refused before anything is stopped.
+status=0
+engine release rollback --restore-db "$tmp_dir/missing.dump" > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "rollback accepted a missing backup"
+require_contains "$out" "does not exist"
+[ "$(api_commit_now)" = "$short_b" ] || fail "a refused rollback stopped the stack"
+
+engine release rollback > "$out" 2>&1 || { sed 's/^/  /' "$out" >&2; fail "rollback failed"; }
+require_contains "$out" "Only the code goes back"
+require_contains "$out" "$(basename "$release_a") is the current release again"
+[ "$(current_id)" = "$(basename "$release_a")" ] && [ "$(previous_id)" = "$id_b" ] || fail "rollback links are $(current_id)/$(previous_id)"
+[ "$(api_commit_now)" = "$short_a" ] || fail "rollback left the api on $(api_commit_now)"
+[ "$(daemon_commit_now)" = "$commit_a" ] || fail "rollback left the daemon on $(daemon_commit_now)"
+[ "$(state_versions "$stable_db")" = "001_init 002_users 003_teams 004_billing" ] || fail "a code-only rollback touched the database"
+assert_no_secret "rollback"
+
+# Going forward again, then back with the snapshot taken before B.
+DOCK_DAEMON=auto engine release promote "$id_b" > "$out" 2>&1 || { sed 's/^/  /' "$out" >&2; fail "re-promote of B failed"; }
+[ "$(current_id)" = "$id_b" ] || fail "re-promote did not select B"
+engine release rollback --restore-db "$backup_b" > "$out" 2>&1 || { sed 's/^/  /' "$out" >&2; fail "rollback with --restore-db failed"; }
+require_contains "$out" "restored $stable_db from $backup_b"
+[ "$(state_versions "$stable_db")" = "001_init 002_users 003_teams" ] || fail "--restore-db left $(state_versions "$stable_db")"
+[ "$(api_commit_now)" = "$short_a" ] || fail "rollback with --restore-db left the api on $(api_commit_now)"
+echo "✓ rollback returns to the previous release and restores data only when asked"
+
+# ----------------------------------------------------- drift and mutual exclusion ---
+
+web_pid="$(lsof -nP -iTCP:"$frontend_port" -sTCP:LISTEN -t | head -1)"
+kill "$web_pid"
+sleep 1
+engine release status --json > "$out" 2>&1
+[ "$(json_get "$(cat "$out")" drift.detected)" = true ] || fail "status did not report the stopped web as drift"
+require_contains "$out" "web answers HTTP"
+
+mkdir "$runtime/releases/.engine.lock"
+sleep 30 &
+holder=$!
+echo "$holder" > "$runtime/releases/.engine.lock/pid"
+status=0
+engine release promote "$id_b" > "$out" 2>&1 || status=$?
+kill "$holder" 2>/dev/null || true
+rm -rf "$runtime/releases/.engine.lock"
+[ "$status" -ne 0 ] || fail "promote ran while another release operation held the lock"
+require_contains "$out" "Another release operation"
+echo "✓ status reports drift and promote is mutually exclusive"
+
+# --------------------------------------------------------------- the engine in a hostile shell ---
+
+# Every call above ran with ENV_FILE exported. The stable files must be exactly as they were.
+assert_stable_files_untouched "engine runs"
+status=0
+DOCK_STABLE_ENV="$tmp_dir/not-the-stable.env" engine release status > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "the engine managed an environment that does not own DOCK_STABLE_ENV"
+require_contains "$out" "No registered environment owns the stable env file"
+echo "✓ the engine ignores an exported ENV_FILE and refuses unknown stable env files"
+
+# -------------------------------------------------------------------- sandbox ---
+
+sandbox_repo="$tmp_dir/sandbox-repo"
+mkdir -p "$sandbox_repo/scripts" "$sandbox_repo/server/migrations" "$sandbox_repo/apps/desktop"
+cp "$root_dir/Makefile" "$sandbox_repo/Makefile"
+cp "$root_dir/scripts/dev-env.sh" "$root_dir/scripts/local-env.sh" "$root_dir/scripts/init-worktree-env.sh" "$sandbox_repo/scripts/"
+for version in 001_init 002_users; do printf 'SELECT 1;\n' > "$sandbox_repo/server/migrations/$version.up.sql"; done
+touch "$sandbox_repo/apps/desktop/.gitkeep"
+printf '.env*\nnode_modules/\n.next/\n' > "$sandbox_repo/.gitignore"
+git -C "$sandbox_repo" init -q -b main
+git -C "$sandbox_repo" add -A
+git -C "$sandbox_repo" commit -q -m base
+export DOCK_SANDBOX_REPO="$sandbox_repo"
+sandbox_wt="$runtime/selfdev/worktrees/probe"
+
+for bad in "../escape" "Upper" "-flag" ""; do
+  status=0
+  engine sandbox create "$bad" > "$out" 2>&1 || status=$?
+  [ "$status" -ne 0 ] || fail "sandbox create accepted the name '$bad'"
+done
+
+: > "$STUB_STATE/pnpm.log"
+export DESKTOP_ENV_FILE="$runtime/config/desktop.env" npm_config_virtual_store_dir="$runtime/dependencies"
+engine sandbox create probe > "$out" 2>&1 || { sed 's/^/  /' "$out" >&2; fail "sandbox create failed"; }
+unset DESKTOP_ENV_FILE npm_config_virtual_store_dir
+[ -d "$sandbox_wt" ] || fail "no worktree at $sandbox_wt"
+[ "$(git -C "$sandbox_wt" rev-parse --abbrev-ref HEAD)" = selfdev/probe ] || fail "the sandbox is on $(git -C "$sandbox_wt" rev-parse --abbrev-ref HEAD)"
+[ "$(git -C "$sandbox_wt" rev-parse HEAD)" = "$(git -C "$sandbox_repo" rev-parse main)" ] || fail "the sandbox did not start at main"
+install_line="$(grep 'pnpm install' "$STUB_STATE/pnpm.log" | tail -1)"
+for expected in "--offline" "--frozen-lockfile" "cwd=$sandbox_wt" "ENV_FILE=<unset>" "DESKTOP_ENV_FILE=<unset>" "VSD=<unset>"; do
+  case "$install_line" in *"$expected"*) ;; *) fail "pnpm install ran as '$install_line', missing $expected" ;; esac
+done
+sandbox_env="$sandbox_wt/.env.worktree"
+[ -f "$sandbox_env" ] && [ "$(stat -c %a "$sandbox_env")" = 600 ] || fail "the sandbox env file is missing or readable beyond its owner"
+sandbox_db="$(sed -n 's/^POSTGRES_DB=//p' "$sandbox_env")"
+[ -n "$sandbox_db" ] && [ "$sandbox_db" != "$stable_db" ] || fail "the sandbox database is '$sandbox_db'"
+grep -Fq "/$sandbox_db?" "$sandbox_env" || fail "the sandbox DATABASE_URL does not name its own database"
+! grep -Fq "$stable_db" "$sandbox_env" || fail "the sandbox env names the stable database"
+! grep -Fq stable-jwt-secret-value "$sandbox_env" || fail "the sandbox env carries the stable JWT secret"
+[ -z "$(git -C "$sandbox_wt" status --porcelain)" ] || fail "creating a sandbox dirtied its worktree"
+
+status=0
+engine sandbox create probe > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "sandbox create replaced an existing sandbox"
+require_contains "$out" "already exists"
+
+# The stable shell exports its env file; the sandbox must not adopt it.
+engine sandbox up probe --components api,web > "$out" 2>&1 || { sed 's/^/  /' "$out" >&2; fail "sandbox up failed"; }
+assert_no_secret "sandbox up"
+assert_stable_files_untouched "sandbox up"
+# Probed directly, with the test's own hostile proxy removed: this reads the
+# registry, it does not exercise the engine's loopback exemption.
+sandbox_status="$(cd "$sandbox_wt" && env -u ENV_FILE -u http_proxy -u https_proxy -u all_proxy \
+  -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+  MULTICA_DEV_HOME="$runtime/dev" MULTICA_DEV_PROFILES_HOME="$runtime/profiles" bash scripts/dev-env.sh status --json)"
+[ "$(json_get "$sandbox_status" database)" = "$sandbox_db" ] || fail "the sandbox registered database $(json_get "$sandbox_status" database)"
+[ "$(json_get "$sandbox_status" backend_port)" != "$backend_port" ] || fail "the sandbox took the stable backend port"
+[ "$(json_get "$sandbox_status" frontend_port)" != "$frontend_port" ] || fail "the sandbox took the stable frontend port"
+[ "$(json_get "$sandbox_status" profile)" != stable-test ] || fail "the sandbox took the stable profile"
+[ "$(json_get "$sandbox_status" env_file)" = .env.worktree ] || fail "the sandbox env file is $(json_get "$sandbox_status" env_file)"
+[ "$(json_get "$sandbox_status" components.api.state)" = running ] || fail "the sandbox api is not running"
+[ "$(json_get "$sandbox_status" components.web.state)" = running ] || fail "the sandbox web is not running"
+[ "$(state_versions "$sandbox_db")" = "001_init 002_users" ] || fail "the sandbox database is not freshly migrated: $(state_versions "$sandbox_db")"
+[ "$(state_versions "$stable_db")" = "001_init 002_users 003_teams" ] || fail "the sandbox changed the stable database"
+[ "$(api_commit_now)" = "$short_a" ] || fail "the sandbox disturbed the stable api"
+
+engine sandbox status probe > "$out" 2>&1 || fail "sandbox status failed"
+require_contains "$out" "selfdev/probe"
+engine sandbox test probe > "$out" 2>&1 || { sed 's/^/  /' "$out" >&2; fail "sandbox test failed"; }
+require_contains "$out" "is not the stable one"
+require_contains "$out" "passed its smoke checks"
+engine sandbox test probe -- sh -c 'printf "%s" "$PORT"' > "$out" 2>&1 || fail "sandbox test -- failed"
+[ "$(cat "$out")" = "$(json_get "$sandbox_status" backend_port)" ] || fail "sandbox test -- ran with PORT=$(cat "$out"), not the sandbox's"
+
+engine sandbox down probe > "$out" 2>&1 || fail "sandbox down failed"
+[ "$(local_curl -s -o /dev/null -w '%{http_code}' "http://localhost:$(json_get "$sandbox_status" backend_port)/health" || true)" != 200 ] || fail "sandbox down left the api running"
+[ "$(api_commit_now)" = "$short_a" ] || fail "sandbox down stopped the stable api"
+
+# merge: refuses a dirty or diverged sandbox, never pushes.
+echo change > "$sandbox_wt/feature.txt"
+status=0
+engine sandbox merge probe > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "merge accepted a dirty sandbox"
+require_contains "$out" "uncommitted changes"
+git -C "$sandbox_wt" add feature.txt
+git -C "$sandbox_wt" commit -q -m "add feature"
+main_before="$(git -C "$sandbox_repo" rev-parse main)"
+git -C "$sandbox_repo" commit -q --allow-empty -m "main moves"
+status=0
+engine sandbox merge probe > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "merge accepted a sandbox that is not a fast-forward of main"
+require_contains "$out" "Rebase it first"
+git -C "$sandbox_wt" rebase -q main
+engine sandbox merge probe > "$out" 2>&1 || { sed 's/^/  /' "$out" >&2; fail "merge failed"; }
+[ "$(git -C "$sandbox_repo" rev-parse main)" = "$(git -C "$sandbox_wt" rev-parse HEAD)" ] || fail "main did not advance to the sandbox's commit"
+[ -f "$sandbox_repo/feature.txt" ] || fail "the merge did not reach main's working tree"
+[ -z "$(git -C "$sandbox_repo" remote)" ] || fail "the test repository unexpectedly has a remote"
+# `push` as a git subcommand, not the word inside a message: "(not pushed)" is
+# exactly the reassurance the merge prints.
+if grep -En '^[^#]*\bgit\b[^#]*[[:space:]]push([[:space:];]|$)' "$root_dir/scripts/dock-engine.sh" >/dev/null; then
+  fail "dock-engine.sh contains a git push"
+fi
+
+# destroy: environment, database, profile and worktree go; the stable ones stay.
+engine sandbox destroy probe > "$out" 2>&1 || { sed 's/^/  /' "$out" >&2; fail "sandbox destroy failed"; }
+[ ! -e "$sandbox_wt" ] || fail "destroy left the worktree"
+[ ! -f "$STUB_STATE/pg/$sandbox_db.versions" ] || fail "destroy left the sandbox database"
+[ -f "$STUB_STATE/pg/$stable_db.versions" ] || fail "destroy dropped the stable database"
+[ -z "$(ls "$runtime/dev/envs" | grep -v '^stable-960$')" ] || fail "destroy left a registry entry: $(ls "$runtime/dev/envs")"
+git -C "$sandbox_repo" show-ref --verify --quiet refs/heads/selfdev/probe && fail "destroy kept a merged branch"
+assert_stable_files_untouched "sandbox destroy"
+
+# An install that cannot be satisfied offline removes the half-made sandbox.
+touch "$STUB_STATE/pnpm_install_fail"
+status=0
+engine sandbox create broken > "$out" 2>&1 || status=$?
+rm -f "$STUB_STATE/pnpm_install_fail"
+[ "$status" -ne 0 ] || fail "sandbox create succeeded although the offline install failed"
+require_contains "$out" "Offline dependency install failed"
+[ ! -e "$runtime/selfdev/worktrees/broken" ] || fail "a failed create left its worktree"
+git -C "$sandbox_repo" show-ref --verify --quiet refs/heads/selfdev/broken && fail "a failed create left its branch"
+echo "✓ sandboxes get their own worktree, database, ports and profile, and cannot reach the stable ones"
+
+# ----------------------------------------------------------- nothing leaked out ---
+
+[ ! -e "$HOME/.local/share/agentrelaydock" ] || fail "something wrote the default runtime home under HOME"
+assert_stable_files_untouched "end of run"
+
+echo "✓ dock-engine.sh release and sandbox behaviour verified"

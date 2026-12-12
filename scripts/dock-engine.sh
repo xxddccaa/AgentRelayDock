@@ -1,0 +1,1271 @@
+#!/usr/bin/env bash
+# Release slots, atomic engine upgrades and candidate-worktree sandboxes for
+# AgentRelayDock self-development.
+#
+#   dock-engine.sh release build    [--source DIR]
+#   dock-engine.sh release promote  [RELEASE] [--drain-timeout SEC] [--force]
+#   dock-engine.sh release rollback [--restore-db BACKUP]
+#   dock-engine.sh release status   [--json]
+#   dock-engine.sh sandbox create|up|down|status|test|destroy|merge SLUG ...
+#
+# Why this exists next to dev-env.sh: dev-env.sh runs an environment from its
+# checkout, so editing the checkout changes what "stable" means and a web build
+# there overwrites the .next the running web serves. A release is a finished,
+# self-contained copy of one commit; promote swaps what the stable environment
+# runs in one step and can swap it back. A sandbox is the opposite half: a
+# worktree with its own ports, database and dependencies in which a candidate
+# change is exercised before it can reach stable.
+set -euo pipefail
+
+ENGINE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+DOCK_RUNTIME_HOME="${DOCK_RUNTIME_HOME:-${AGENTRELAYDOCK_RUNTIME_HOME:-$HOME/.local/share/agentrelaydock}}"
+
+# Env files reference ${AGENTRELAYDOCK_RUNTIME_HOME} (upload dir, caches); a shell
+# that never sourced activate.sh would expand it to an empty string.
+export AGENTRELAYDOCK_RUNTIME_HOME="$DOCK_RUNTIME_HOME"
+
+# The engine acts only on the registry under its own runtime home, whatever the
+# calling shell exported: a shell that sourced another runtime's activate script
+# must not make a test, or a second install, manage that runtime's environments.
+export MULTICA_DEV_HOME="${DOCK_DEV_HOME:-$DOCK_RUNTIME_HOME/dev}"
+export MULTICA_DEV_PROFILES_HOME="${DOCK_PROFILES_HOME:-$DOCK_RUNTIME_HOME/profiles}"
+export MULTICA_DEV_WORKSPACES_PARENT="${DOCK_WORKSPACES_PARENT:-$DOCK_RUNTIME_HOME/workspaces}"
+export MULTICA_DEV_TMPDIR="${DOCK_TMPDIR:-$DOCK_RUNTIME_HOME/tmp}"
+# Every call below names its env file explicitly; an inherited one belongs to
+# whichever environment the caller's shell was activated for.
+unset ENV_FILE DESKTOP_ENV_FILE
+
+# A shell with http_proxy set sends even 127.0.0.1 traffic through that proxy,
+# where the answer is a 502 from the proxy rather than the local listener; every
+# health gate would then fail on a stack that is actually healthy. The engine and
+# the dev-env.sh it sources make loopback probes only, so loopback must bypass it.
+for _proxy_var in no_proxy NO_PROXY; do
+  _proxy_current="${!_proxy_var:-}"
+  case ",$_proxy_current," in
+    *,localhost,*|*,127.0.0.1,*) ;;
+    *) export "$_proxy_var=${_proxy_current:+$_proxy_current,}localhost,127.0.0.1,::1" ;;
+  esac
+done
+unset _proxy_var _proxy_current
+
+# shellcheck source=scripts/dev-env.sh
+. "$ENGINE_ROOT/scripts/dev-env.sh"
+
+RELEASES_DIR="$DOCK_RUNTIME_HOME/releases"
+BACKUPS_DIR="$DOCK_RUNTIME_HOME/backups"
+SELFDEV_DIR="$DOCK_RUNTIME_HOME/selfdev"
+ENGINE_LOG_DIR="$DOCK_RUNTIME_HOME/logs/dock-engine"
+POLL_INTERVAL="${DOCK_POLL_INTERVAL:-2}"
+GATE_TIMEOUT="${DOCK_GATE_TIMEOUT:-120}"
+MAIN_BRANCH="${DOCK_MAIN_BRANCH:-main}"
+SANDBOX_REPO="${DOCK_SANDBOX_REPO:-$ENGINE_ROOT}"
+SANDBOX_TTL_HOURS="${DOCK_SANDBOX_TTL_HOURS:-72}"
+
+# ------------------------------------------------------------------ helpers ---
+
+need_tool() { command -v "$1" >/dev/null 2>&1 || die "Missing required tool: $1"; }
+
+valid_release_id() {
+  case "$1" in ""|*[!A-Za-z0-9._-]*|.*|-*) return 1 ;; *) return 0 ;; esac
+}
+
+valid_slug() {
+  case "$1" in ""|*[!a-z0-9-]*|-*) return 1 ;; *) [ "${#1}" -le 40 ] ;; esac
+}
+
+# Repointing needs rename(2) over the old link; `ln -sfn` unlinks first and
+# leaves a window in which the link does not exist.
+atomic_link() {
+  local target=$1 link=$2 tmp="$2.tmp.$$"
+  rm -f "$tmp"
+  ln -s "$target" "$tmp"
+  if ! mv -fT "$tmp" "$link" 2>/dev/null; then
+    rm -f "$tmp"
+    ln -sfn "$target" "$link"
+  fi
+}
+
+link_id() {
+  local target
+  target="$(readlink "$RELEASES_DIR/$1" 2>/dev/null)" || return 0
+  basename "$target"
+}
+
+# Whether pid runs a file from release directory release. The launch stamps
+# DOCK_RELEASE_DIR into the process environment: a wrapper script, or a launcher
+# that execs node, leaves /proc/pid/exe pointing at the interpreter, so the
+# environment is the one signal that survives every way a release can start.
+# exe and argv are checked too, as absolute paths, so a symlinked runtime home
+# cannot be mistaken for drift.
+process_belongs_to_release() {
+  local pid=$1 release=$2 arg want
+  [ -n "$pid" ] && [ -r "/proc/$pid/environ" ] || return 0
+  # The stamped value is compared after resolution: a run through a symlinked
+  # runtime home stamps the path it was given, not the resolved one.
+  while IFS= read -r -d '' arg; do
+    case "$arg" in
+      DOCK_RELEASE_DIR=*) [ "$(readlink -f "${arg#DOCK_RELEASE_DIR=}")" = "$release" ] && return 0 ;;
+    esac
+  done < "/proc/$pid/environ" 2>/dev/null || true
+  for want in "$release"; do
+    [ "$(readlink -f "/proc/$pid/exe" 2>/dev/null)" = "$want/bin/server" ] && return 0
+    [ "$(readlink -f "/proc/$pid/cwd" 2>/dev/null)" = "$want/web" ] && return 0
+  done
+  while IFS= read -r -d '' arg; do
+    case "$arg" in
+      /*) [ "$(readlink -f "$arg" 2>/dev/null)" = "$release/bin/server" ] && return 0 ;;
+    esac
+  done < "/proc/$pid/cmdline" 2>/dev/null || true
+  return 1
+}
+
+release_field() { json_field "$(cat "$1/manifest.json")" "$2"; }
+
+release_problem() {
+  local dir=$1 file
+  for file in manifest.json bin/server bin/multica bin/migrate web/apps/web/server.js scripts/local-env.sh; do
+    [ -f "$dir/$file" ] || { printf 'missing %s' "$file"; return 0; }
+  done
+  for file in bin/server bin/multica bin/migrate; do
+    [ -x "$dir/$file" ] || { printf '%s is not executable' "$file"; return 0; }
+  done
+  ls "$dir"/migrations/*.up.sql >/dev/null 2>&1 || printf 'no migrations/*.up.sql'
+  return 0
+}
+
+resolve_release_dir() {
+  local ref=$1 dir parent
+  case "$ref" in
+    /*) dir="$ref" ;;
+    current|previous) dir="$RELEASES_DIR/$ref" ;;
+    *) valid_release_id "$ref" || die "Invalid release id '$ref'."; dir="$RELEASES_DIR/$ref" ;;
+  esac
+  [ -d "$dir" ] || die "Release '$ref' was not found ($dir)."
+  dir="$(cd "$dir" && pwd -P)"
+  parent="$(cd "$RELEASES_DIR" && pwd -P)"
+  [ "$(dirname "$dir")" = "$parent" ] || die "Release $dir is not inside $RELEASES_DIR."
+  printf '%s' "$dir"
+}
+
+latest_release_dir() {
+  local dir newest=""
+  for dir in "$RELEASES_DIR"/*/; do
+    [ ! -L "${dir%/}" ] || continue
+    [ -f "${dir}manifest.json" ] || continue
+    newest="${dir%/}"
+  done
+  printf '%s' "$newest"
+}
+
+# Same-host mutual exclusion for promote and rollback: two of them interleaving
+# stop/start/migrate steps would corrupt each other's rollback state.
+ENGINE_LOCK="$RELEASES_DIR/.engine.lock"
+engine_lock() {
+  mkdir -p "$RELEASES_DIR"
+  local holder
+  while ! { mkdir "$ENGINE_LOCK" 2>/dev/null && (set -o noclobber; printf '%s\n' "$$" > "$ENGINE_LOCK/pid") 2>/dev/null; }; do
+    holder="$(cat "$ENGINE_LOCK/pid" 2>/dev/null || true)"
+    if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
+      rm -rf "$ENGINE_LOCK"
+      continue
+    fi
+    die "Another release operation holds $ENGINE_LOCK${holder:+ (pid $holder)}."
+  done
+  trap engine_unlock EXIT
+}
+
+engine_unlock() {
+  rm -f "$ENGINE_LOCK/pid"
+  rmdir "$ENGINE_LOCK" 2>/dev/null || true
+}
+
+# Builds nested JSON from "dotted.key value" argument pairs. A value of the
+# form n:<number> or b:<bool> keeps its type; everything else is a string.
+json_object() {
+  node -e '
+    const out = {};
+    const args = process.argv.slice(1);
+    for (let i = 0; i < args.length; i += 2) {
+      let value = args[i + 1];
+      if (value === "null") value = null;
+      else if (value.startsWith("n:")) value = Number(value.slice(2));
+      else if (value.startsWith("b:")) value = value.slice(2) === "true";
+      const path = args[i].split(".");
+      let node = out;
+      for (const key of path.slice(0, -1)) node = node[key] ??= {};
+      node[path[path.length - 1]] = value;
+    }
+    process.stdout.write(JSON.stringify(out) + "\n");
+  ' "$@"
+}
+
+# ------------------------------------------------------------ stable context ---
+
+STABLE_NAME="" STABLE_DIR="" STABLE_ENV=""
+DAEMON_ENV_FILE="${DOCK_DAEMON_ENV_FILE:-$DOCK_RUNTIME_HOME/config/daemon.env}"
+
+# Prints the registered environment that is "stable": the one that owns
+# DOCK_STABLE_ENV, or the one registered for DOCK_STABLE_DIR.
+stable_find() {
+  local want name dir owned
+  if [ -n "${DOCK_STABLE_DIR:-}" ]; then
+    env_name_for_dir "$DOCK_STABLE_DIR" || true
+    return 0
+  fi
+  want="$(normalize_file_path "${DOCK_STABLE_ENV:-$DOCK_RUNTIME_HOME/config/development.env}")"
+  while read -r name; do
+    [ -n "$name" ] || continue
+    dir="$(manifest_field "$name" DIR)"
+    owned="$(manifest_field "$name" ENV_FILE)"
+    [ -n "$owned" ] || continue
+    case "$owned" in /*) ;; *) owned="$dir/$owned" ;; esac
+    if [ "$(normalize_file_path "$owned")" = "$want" ]; then
+      printf '%s' "$name"
+      return 0
+    fi
+  done <<EOF
+$(list_env_names)
+EOF
+  return 0
+}
+
+# Loads the stable environment's registry record into dev-env.sh's globals
+# (NAME, DIR, BACKEND_PORT, DATABASE_URL, STATE_DIR, ...). Everything the engine
+# starts or stops is addressed through that record, never through a path guess.
+stable_load() {
+  local name
+  name="$(stable_find)"
+  [ -n "$name" ] \
+    || die "No registered environment owns the stable env file (${DOCK_STABLE_ENV:-$DOCK_RUNTIME_HOME/config/development.env}). Run 'make up' in the stable checkout once, or set DOCK_STABLE_DIR / DOCK_STABLE_ENV."
+  load_manifest "$name"
+  NAME="$name"
+  bind_paths
+  STABLE_NAME="$name"
+  STABLE_DIR="$DIR"
+  case "$ENV_FILE" in /*) STABLE_ENV="$ENV_FILE" ;; *) STABLE_ENV="$DIR/$ENV_FILE" ;; esac
+  [ -f "$STABLE_ENV" ] || die "The stable env file $STABLE_ENV does not exist."
+  if [ -n "${DOCK_STABLE_ENV:-}" ] \
+    && [ "$(normalize_file_path "$DOCK_STABLE_ENV")" != "$(normalize_file_path "$STABLE_ENV")" ]; then
+    die "DOCK_STABLE_ENV=$DOCK_STABLE_ENV is not the env file environment $name records ($STABLE_ENV)."
+  fi
+  # Status and stop queries run through the binary of the running release, so a
+  # daemon is never asked about itself through a binary of another version.
+  if [ -x "$RELEASES_DIR/current/bin/multica" ]; then
+    MULTICA_BIN="$RELEASES_DIR/current/bin/multica"
+  fi
+  return 0
+}
+
+# ----------------------------------------------------------------- database ---
+
+# The connection goes through PG* variables, not the URL, so the password never
+# appears in a process listing.
+pg_conn_env() {
+  node -e '
+    const url = new URL(process.argv[1]);
+    const out = {
+      PGHOST: url.hostname.replace(/^\[|\]$/g, ""),
+      PGPORT: url.port || "5432",
+      PGUSER: decodeURIComponent(url.username),
+      PGPASSWORD: decodeURIComponent(url.password),
+      PGDATABASE: process.argv[2] || decodeURIComponent(url.pathname.replace(/^\//, "")),
+    };
+    const ssl = url.searchParams.get("sslmode");
+    if (ssl) out.PGSSLMODE = ssl;
+    process.stdout.write(Object.entries(out).map(([key, value]) => key + "=" + value).join("\0") + "\0");
+  ' "$1" "${2:-}" 2>/dev/null
+}
+
+# pg_with URL DBNAME-OR-EMPTY command... runs the command against that server.
+pg_with() {
+  local url=$1 db=$2 kv args=()
+  shift 2
+  while IFS= read -r -d '' kv; do args+=("$kv"); done < <(pg_conn_env "$url" "$db")
+  # Without a parsed target libpq would fall back to a local socket and the
+  # current user's default database.
+  [ "${#args[@]}" -ge 4 ] || { warn "DATABASE_URL could not be parsed."; return 1; }
+  env "${args[@]}" "$@"
+}
+
+db_versions() {
+  pg_with "$DATABASE_URL" "" psql -v ON_ERROR_STOP=1 -qAt -c 'SELECT version FROM schema_migrations ORDER BY version'
+}
+
+# Writes the dump and the applied-migration list next to it; sets BACKUP_FILE.
+backup_database() {
+  local release_id=$1 stamp file
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  need_tool pg_dump
+  need_tool psql
+  (umask 077; mkdir -p "$BACKUPS_DIR")
+  file="$BACKUPS_DIR/$stamp-$DB_NAME-pre-$release_id.dump"
+  if ! (umask 077; pg_with "$DATABASE_URL" "" pg_dump --format=custom --no-owner --file "$file"); then
+    rm -f "$file"
+    return 1
+  fi
+  [ -s "$file" ] || { rm -f "$file"; return 1; }
+  if command -v pg_restore >/dev/null 2>&1 && ! pg_restore --list "$file" >/dev/null 2>&1; then
+    warn "pg_restore cannot read $file."
+    return 1
+  fi
+  (umask 077; db_versions > "$file.migrations") || { rm -f "$file" "$file.migrations"; return 1; }
+  BACKUP_FILE="$file"
+  return 0
+}
+
+# Restores into a fresh database and renames it into place, so a restore that
+# fails half way leaves the current database untouched, and the contents being
+# replaced are kept under an _aside_ name instead of being dropped.
+restore_database() {
+  local dump=$1 db=$DB_NAME stamp tmp aside
+  case "$db" in ""|*[!A-Za-z0-9_]*) warn "Refusing to restore into database name '$db'."; return 1 ;; esac
+  [ -s "$dump" ] || { warn "Backup $dump is missing or empty."; return 1; }
+  stamp="$(now_epoch)"
+  tmp="${db}_restore_${stamp}"
+  aside="${db}_aside_${stamp}"
+  pg_with "$DATABASE_URL" postgres psql -v ON_ERROR_STOP=1 -qAt -c "CREATE DATABASE \"$tmp\"" >/dev/null || return 1
+  if ! pg_with "$DATABASE_URL" "$tmp" pg_restore --no-owner --exit-on-error --dbname "$tmp" "$dump"; then
+    pg_with "$DATABASE_URL" postgres psql -qAt -c "DROP DATABASE IF EXISTS \"$tmp\"" >/dev/null || true
+    return 1
+  fi
+  if ! pg_with "$DATABASE_URL" postgres psql -v ON_ERROR_STOP=1 -qAt -c \
+    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$db' AND pid <> pg_backend_pid(); ALTER DATABASE \"$db\" RENAME TO \"$aside\"; ALTER DATABASE \"$tmp\" RENAME TO \"$db\";" >/dev/null; then
+    pg_with "$DATABASE_URL" postgres psql -qAt -c "DROP DATABASE IF EXISTS \"$tmp\"" >/dev/null || true
+    return 1
+  fi
+  ok "restored $db from $dump; the replaced contents are kept as $aside"
+  return 0
+}
+
+# ------------------------------------------------------------ release: build ---
+
+cmd_release_build() {
+  local source="" full short version built_at id final work out src log_dir ldflags mig_head
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --source) source="${2:-}"; [ -n "$source" ] || die "--source needs a directory."; shift 2 ;;
+      *) die "Unknown flag for release build: $1" ;;
+    esac
+  done
+  need_tool git; need_tool go; need_tool node; need_tool pnpm; need_tool tar
+  source="$(git -C "${source:-$ENGINE_ROOT}" rev-parse --show-toplevel 2>/dev/null)" \
+    || die "${source:-$ENGINE_ROOT} is not a git checkout."
+  [ -z "$(git -C "$source" status --porcelain)" ] \
+    || die "The source checkout $source has uncommitted changes; a release is built from a commit."
+
+  full="$(git -C "$source" rev-parse HEAD)"
+  short="$(git -C "$source" rev-parse --short HEAD)"
+  version="$(git -C "$source" describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || printf 'dev')"
+  built_at="$(now_iso)"
+  id="$(date -u +%Y%m%dT%H%M%SZ)-$short"
+  final="$RELEASES_DIR/$id"
+  [ ! -e "$final" ] || die "Release $id already exists."
+
+  # Built beside the final location, so publishing is one rename, and a failed
+  # build leaves nothing a promote could pick up.
+  mkdir -p "$RELEASES_DIR"
+  work="$RELEASES_DIR/.build-$id"
+  log_dir="$ENGINE_LOG_DIR/build-$id"
+  rm -rf "$work"
+  mkdir -p "$work/src" "$work/out/bin" "$work/out/migrations" "$work/out/scripts" "$log_dir"
+  src="$work/src"
+  out="$work/out"
+
+  step "Building release $id"
+  # A build copy keeps this away from the source checkout, whose .next may be the
+  # directory the running web is serving from.
+  git -C "$source" archive --format=tar "$full" | tar -x -C "$src" \
+    || { rm -rf "$work"; die "Could not export $short from $source."; }
+
+  # The Go toolchain runs offline: a module missing from the local cache is a
+  # build failure here, not a download from whatever the network offers.
+  ldflags="-X main.version=$version -X main.commit=$short -X main.buildCommit=$full -X main.date=$built_at"
+  local binary
+  for binary in server multica migrate; do
+    info "go build $binary"
+    if ! (cd "$src/server" && GOFLAGS="${GOFLAGS:+$GOFLAGS }-buildvcs=false" GOPROXY="${DOCK_GOPROXY:-off}" \
+      go build -trimpath -ldflags "$ldflags" -o "$out/bin/$binary" "./cmd/$binary") > "$log_dir/go-$binary.log" 2>&1; then
+      tail -20 "$log_dir/go-$binary.log" | sed 's/^/    /' >&2
+      rm -rf "$work"
+      die "go build $binary failed. Log: $log_dir/go-$binary.log"
+    fi
+  done
+
+  cp -R "$src/server/migrations/." "$out/migrations/"
+  ls "$out"/migrations/*.up.sql >/dev/null 2>&1 || { rm -rf "$work"; die "$short has no server/migrations/*.up.sql."; }
+  mig_head="$(basename "$(ls "$out"/migrations/*.up.sql | sort | tail -1)" .up.sql)"
+  cp "$src/scripts/local-env.sh" "$out/scripts/local-env.sh"
+
+  info "web: standalone production build"
+  # Same switches as `make web-build`, plus STANDALONE so Next traces a runnable
+  # server.js. The install keeps devDependencies (NODE_ENV is set only for the
+  # build) and uses the shared offline store.
+  if ! (cd "$src" && env -u npm_config_virtual_store_dir CI=true \
+      pnpm install --offline --frozen-lockfile --filter "@multica/web..." \
+    && env STANDALONE=true NODE_ENV=production NEXT_PUBLIC_API_URL= NEXT_PUBLIC_WS_URL= REMOTE_API_URL= NEXT_TELEMETRY_DISABLED=1 \
+      pnpm --filter @multica/web build --webpack) > "$log_dir/web.log" 2>&1; then
+    tail -20 "$log_dir/web.log" | sed 's/^/    /' >&2
+    rm -rf "$work"
+    die "Web build failed. Log: $log_dir/web.log"
+  fi
+  local standalone="$src/apps/web/.next/standalone"
+  [ -f "$standalone/apps/web/server.js" ] \
+    || { rm -rf "$work"; die "The web build produced no standalone apps/web/server.js. Log: $log_dir/web.log"; }
+  # Mirrors docker/Dockerfile.web: standalone tree, then the static files and
+  # public assets Next leaves out of it, then the licence notices.
+  mkdir -p "$out/web"
+  cp -a "$standalone/." "$out/web/"
+  mkdir -p "$out/web/apps/web/.next"
+  cp -a "$src/apps/web/.next/static" "$out/web/apps/web/.next/static"
+  [ ! -d "$src/apps/web/public" ] || cp -a "$src/apps/web/public" "$out/web/apps/web/public"
+  cp "$src/LICENSE" "$src/NOTICE" "$out/web/"
+
+  # lock_hash fingerprints the dependency inputs the binaries and web bundle were
+  # built from, so two releases can be told apart when the commit alone is not
+  # the question.
+  local lock_hash
+  lock_hash="$(cat "$src/pnpm-lock.yaml" "$src/server/go.sum" | stream_sha256)"
+  json_object release_id "$id" commit "$full" short_commit "$short" version "$version" \
+    built_at "$built_at" migration_head "$mig_head" source_dir "$source" lock_hash "$lock_hash" > "$out/manifest.json"
+
+  local problem
+  problem="$(release_problem "$out")"
+  [ -z "$problem" ] || { rm -rf "$work"; die "The built release is incomplete: $problem."; }
+
+  mv "$out" "$final"
+  rm -rf "$work"
+  ok "release $id built at $final"
+  info "commit $short, migrations up to $mig_head"
+  printf '%s\n' "$final"
+}
+
+# ----------------------------------------------------------- stack lifecycle ---
+
+# Every process the engine starts runs this wrapper: it loads the stable env file
+# the way `make` includes it, then re-asserts what the registry says (the
+# manifest is the source of truth for ports and database) before exec'ing the
+# real command. Values travel through exported DOCK_X_* variables, not argv.
+STACK_LAUNCH_SH='
+set -a
+. "$DOCK_X_ENV_FILE"
+. "$DOCK_X_LOCAL_ENV"
+set +a
+export PORT="$DOCK_X_PORT" FRONTEND_PORT="$DOCK_X_FRONTEND_PORT" DATABASE_URL="$DOCK_X_DATABASE_URL" POSTGRES_DB="$DOCK_X_DB_NAME" LOCAL_UPLOAD_DIR="$DOCK_X_UPLOAD_DIR"
+unset DOCK_X_ENV_FILE DOCK_X_LOCAL_ENV DOCK_X_PORT DOCK_X_FRONTEND_PORT DOCK_X_DATABASE_URL DOCK_X_DB_NAME DOCK_X_UPLOAD_DIR
+exec "$@"
+'
+
+# The legacy api ran with the server/ directory as its working directory, so a
+# relative upload directory (or the ./data/uploads default) lives there. A
+# release runs from its own directory; pin the same absolute location.
+stable_upload_dir() {
+  local configured
+  configured="$(set +u; set -a; . "$STABLE_ENV" >/dev/null 2>&1; printf '%s' "${LOCAL_UPLOAD_DIR:-}")"
+  case "$configured" in
+    "") printf '%s/server/data/uploads' "$STABLE_DIR" ;;
+    /*) printf '%s' "$configured" ;;
+    *) printf '%s/server/%s' "$STABLE_DIR" "${configured#./}" ;;
+  esac
+}
+
+export_stack_env() {
+  local release=$1
+  export DOCK_RELEASE_DIR="$release"
+  export DOCK_X_ENV_FILE="$STABLE_ENV" DOCK_X_LOCAL_ENV="$release/scripts/local-env.sh"
+  export DOCK_X_PORT="$BACKEND_PORT" DOCK_X_FRONTEND_PORT="$FRONTEND_PORT"
+  export DOCK_X_DATABASE_URL="$DATABASE_URL" DOCK_X_DB_NAME="$DB_NAME" DOCK_X_UPLOAD_DIR="$(stable_upload_dir)"
+}
+
+rotate_log() {
+  local file
+  file="$(log_file "$1")"
+  [ ! -s "$file" ] || mv -f "$file" "$file.prev"
+}
+
+# Runtime selection (probe paths that point agents at fake or real CLIs, config
+# homes) is a property of the daemon process, not of its profile. Restarting
+# without it would silently re-probe whatever real CLIs the machine has.
+DAEMON_CARRY_ENV=()
+capture_daemon_env() {
+  local pid=$1 kv
+  DAEMON_CARRY_ENV=()
+  [ -n "$pid" ] && [ -r "/proc/$pid/environ" ] || return 0
+  while IFS= read -r -d '' kv; do
+    case "$kv" in
+      MULTICA_*_PATH=*|MULTICA_*_ARGS=*|MULTICA_*_MODEL=*|MULTICA_*_ENDPOINT=*|MULTICA_ALLOW_PROCESS_DUMP=*|CODEX_HOME=*|XDCODE_HOME=*)
+        DAEMON_CARRY_ENV+=("$kv") ;;
+    esac
+  done < "/proc/$pid/environ"
+  return 0
+}
+
+# Which optional components the running stack has, so the new stack comes back
+# with the same shape.
+capture_stack_state() {
+  local status
+  RUN_COLLAB=0
+  RUN_DAEMON=0
+  if listener_belongs_to_component collab "$COLLAB_PORT"; then RUN_COLLAB=1; fi
+  status="$(daemon_status_json)"
+  case "$(json_field "$status" status || true)" in
+    running|starting)
+      RUN_DAEMON=1
+      capture_daemon_env "$(json_field "$status" pid || true)" ;;
+  esac
+  case "${DOCK_COLLAB:-auto}" in on) WANT_COLLAB=1 ;; off) WANT_COLLAB=0 ;; *) WANT_COLLAB=$RUN_COLLAB ;; esac
+  case "${DOCK_DAEMON:-auto}" in on) WANT_DAEMON=1 ;; off) WANT_DAEMON=0 ;; *) WANT_DAEMON=$RUN_DAEMON ;; esac
+  return 0
+}
+
+# --force waits for the profile lock and confirms cleanup, which the plain stop
+# does not: a daemon still finishing a run would otherwise keep answering as the
+# old version and make `daemon start` a no-op.
+stop_daemon_forced() {
+  local status
+  [ -x "$MULTICA_BIN" ] || { stop_component daemon; return; }
+  status="$(daemon_status_json)"
+  case "$(json_field "$status" status || true)" in
+    running|starting) ;;
+    *) info "daemon was not running"; return 0 ;;
+  esac
+  if "${CLEAN_ENV[@]}" MULTICA_WORKSPACES_ROOT="$WORKSPACES_ROOT" \
+    "$MULTICA_BIN" daemon stop --force --profile "$PROFILE" >/dev/null 2>&1; then
+    ok "daemon stopped"
+  else
+    warn "daemon for profile $PROFILE did not stop"
+    return 1
+  fi
+}
+
+# daemon, web, collab, api: collab saves open documents through the api on its
+# way out, so it goes before the api.
+stop_stack() {
+  local comp rc=0
+  stop_daemon_forced || rc=1
+  for comp in web collab api; do
+    stop_component "$comp" || rc=1
+  done
+  return $rc
+}
+
+start_api_release() {
+  local release=$1 short=$2 collab_url=""
+  API_LAUNCHED_AT="$(now_epoch)"
+  [ "$WANT_COLLAB" != 1 ] || collab_url="http://localhost:$COLLAB_PORT"
+  rotate_log api
+  (
+    cd "$release"
+    export_stack_env "$release"
+    if [ -n "$collab_url" ]; then
+      launch_detached api env COLLAB_INTERNAL_URL="$collab_url" COLLAB_SECRET="$(collab_secret)" \
+        COLLAB_CALLBACK_ADDR="127.0.0.1:$(collab_callback_port)" \
+        bash -c "$STACK_LAUNCH_SH" _ "$release/bin/server"
+    else
+      launch_detached api env COLLAB_INTERNAL_URL= bash -c "$STACK_LAUNCH_SH" _ "$release/bin/server"
+    fi
+  )
+  printf '%s %s\n' "$(cat "$(pid_file api)")" "release:$short" > "$(api_build_file)"
+  printf '%s\n' "$collab_url" > "$(api_collab_file)"
+  info "api launching from $release (pid $(cat "$(pid_file api)")), log: $(log_file api)"
+}
+
+start_web_release() {
+  local release=$1
+  rotate_log web
+  (
+    cd "$release/web"
+    export_stack_env "$release"
+    # HOSTNAME is spelled out because the shell often exports the machine name,
+    # which the standalone server would then try to bind to.
+    launch_detached web bash -c "$STACK_LAUNCH_SH" _ env NODE_ENV=production PORT="$FRONTEND_PORT" \
+      HOSTNAME=0.0.0.0 REMOTE_API_URL="http://localhost:$BACKEND_PORT" NEXT_PUBLIC_API_URL= \
+      NEXT_PUBLIC_WS_URL= NEXT_TELEMETRY_DISABLED=1 node apps/web/server.js
+  )
+  printf 'production\n' > "$STATE_DIR/web.mode"
+  info "web launching from $release/web (pid $(cat "$(pid_file web)")), log: $(log_file web)"
+}
+
+# collab is the one component a release does not carry (it runs from source
+# under tsx), so it is restarted from the stable checkout by dev-env's own code.
+start_collab_stable() {
+  (
+    REPO_ROOT="$STABLE_DIR"
+    ENV_FILE="$STABLE_ENV"
+    load_env_file "$STABLE_ENV" "$STABLE_DIR"
+    export PORT="$BACKEND_PORT" FRONTEND_PORT DATABASE_URL POSTGRES_DB="$DB_NAME"
+    start_collab
+  )
+}
+
+start_daemon_release() {
+  local release=$1
+  MULTICA_BIN="$release/bin/multica"
+  (
+    # What the previous daemon ran with, then the operator's file on top of it.
+    if [ "${#DAEMON_CARRY_ENV[@]}" -gt 0 ]; then export "${DAEMON_CARRY_ENV[@]}"; fi
+    if [ -f "$DAEMON_ENV_FILE" ]; then
+      set -a
+      # shellcheck disable=SC1090
+      . "$DAEMON_ENV_FILE"
+      set +a
+    fi
+    "${CLEAN_ENV[@]}" MULTICA_WORKSPACES_ROOT="$WORKSPACES_ROOT" \
+      "$MULTICA_BIN" daemon start --profile "$PROFILE" 2>&1 | sed 's/^/    /' || true
+  )
+}
+
+start_release_stack() {
+  local release=$1 short
+  short="$(release_field "$release" short_commit)"
+  mkdir -p "$STATE_DIR" "$LOG_DIR"
+  start_api_release "$release" "$short"
+  if [ "$WANT_COLLAB" = 1 ]; then start_collab_stable || return 1; fi
+  start_web_release "$release"
+  if [ "$WANT_DAEMON" = 1 ]; then start_daemon_release "$release"; fi
+  return 0
+}
+
+# Used when there is no earlier release to return to: the stack that ran from
+# the stable checkout before the first promote comes back through dev-env.sh.
+start_legacy_stack() {
+  local comps="api,web"
+  [ "$WANT_COLLAB" != 1 ] || comps="api,collab,web"
+  [ "$WANT_DAEMON" != 1 ] || comps="$comps,daemon"
+  (
+    if [ "${#DAEMON_CARRY_ENV[@]}" -gt 0 ]; then export "${DAEMON_CARRY_ENV[@]}"; fi
+    if [ -f "$DAEMON_ENV_FILE" ]; then
+      set -a
+      # shellcheck disable=SC1090
+      . "$DAEMON_ENV_FILE"
+      set +a
+    fi
+    cd "$STABLE_DIR"
+    ENV_FILE="$STABLE_ENV" DESKTOP_ENV_FILE="${DESKTOP_ENV_FILE:-}" \
+      bash "$STABLE_DIR/scripts/dev-env.sh" up --components "$comps"
+  )
+}
+
+# ------------------------------------------------------------- health gates ---
+
+web_http_code() {
+  curl -sL --max-redirs 3 --max-time 15 -o /dev/null -w '%{http_code}' "http://localhost:${FRONTEND_PORT}/" 2>/dev/null || true
+}
+
+gate_api() {
+  local short=$1 launched_at=${2:-0} health
+  health="$(health_json || true)"
+  [ -n "$health" ] || return 1
+  api_identity_matches "$health" "$short" "$launched_at"
+}
+
+gate_web() {
+  [ "$(web_http_code)" = 200 ] && listener_belongs_to_component web "$FRONTEND_PORT"
+}
+
+gate_daemon() {
+  local status
+  status="$(daemon_status_json)"
+  [ "$(json_field "$status" status || true)" = running ] \
+    && [ "$(json_field "$status" cli_commit || true)" = "$1" ]
+}
+
+gate_collab() {
+  collab_healthy && listener_belongs_to_component collab "$COLLAB_PORT"
+}
+
+wait_gate() {
+  local label=$1 deadline
+  shift
+  deadline=$(($(now_epoch) + GATE_TIMEOUT))
+  while :; do
+    if "$@"; then
+      ok "$label"
+      return 0
+    fi
+    [ "$(now_epoch)" -lt "$deadline" ] || break
+    sleep "$POLL_INTERVAL"
+  done
+  warn "gate failed: $label"
+  GATE_FAILURE="$label"
+  return 1
+}
+
+# The gates are the proof that what answers is the release that was started: a
+# 200 from a leftover process of the previous version must not count.
+run_gates() {
+  local release=$1 short full
+  short="$(release_field "$release" short_commit)"
+  full="$(release_field "$release" commit)"
+  GATE_FAILURE=""
+  wait_gate "api /health reports commit $short from the process this engine started" \
+    gate_api "$short" "${API_LAUNCHED_AT:-0}" || return 1
+  wait_gate "web answers HTTP 200 on :$FRONTEND_PORT" gate_web || return 1
+  if [ "$WANT_DAEMON" = 1 ]; then
+    wait_gate "daemon is running commit ${full:0:10}" gate_daemon "$full" || return 1
+  fi
+  if [ "$WANT_COLLAB" = 1 ]; then
+    wait_gate "collab /health answers on :$COLLAB_PORT" gate_collab || return 1
+  fi
+  # Recorded so a later stop (dev-env.sh down, or the next promote) can find a
+  # listener that moved to a nested process group.
+  record_component_listener api "$BACKEND_PORT" >/dev/null || true
+  record_component_listener web "$FRONTEND_PORT" >/dev/null || true
+  return 0
+}
+
+# ----------------------------------------------------------- release: promote ---
+
+# Waits for the daemon's active_task_count to reach zero. Tasks claimed after
+# the last poll are not tracked; the window between this check and the stop is
+# the accepted cost of not having a daemon-side pause.
+drain_daemon() {
+  local timeout=$1 force=$2 deadline status state active=0
+  deadline=$(($(now_epoch) + timeout))
+  while :; do
+    status="$(daemon_status_json)"
+    state="$(json_field "$status" status || true)"
+    active=0
+    case "$state" in
+      running|starting) active="$(json_field "$status" active_task_count || echo 0)" ;;
+    esac
+    [ "$active" -gt 0 ] 2>/dev/null || { ok "no active daemon tasks"; return 0; }
+    if [ "$(now_epoch)" -ge "$deadline" ]; then
+      if [ "$force" = 1 ]; then
+        warn "$active active task(s) did not finish within ${timeout}s; --force interrupts them."
+        return 0
+      fi
+      warn "$active active task(s) did not finish within ${timeout}s."
+      return 1
+    fi
+    info "waiting for $active active task(s) to finish"
+    sleep "$POLL_INTERVAL"
+  done
+}
+
+record_promotion() {
+  mkdir -p "$RELEASES_DIR"
+  printf '%s %s %s previous=%s backup=%s\n' "$(now_iso)" "$1" "$2" "${3:-none}" "${4:-none}" >> "$RELEASES_DIR/promotions.log"
+}
+
+# State the failure path needs; set as the promote moves past each point.
+PROMOTE_ACTIVE=0 PROMOTE_MIGRATE_FAILED=0 PROMOTE_BACKUP="" PROMOTE_OLD_CURRENT="" PROMOTE_OLD_PREVIOUS=""
+
+restore_links() {
+  if [ -n "$PROMOTE_OLD_CURRENT" ]; then
+    atomic_link "$PROMOTE_OLD_CURRENT" "$RELEASES_DIR/current"
+  else
+    rm -f "$RELEASES_DIR/current"
+  fi
+  if [ -n "$PROMOTE_OLD_PREVIOUS" ]; then
+    atomic_link "$PROMOTE_OLD_PREVIOUS" "$RELEASES_DIR/previous"
+  else
+    rm -f "$RELEASES_DIR/previous"
+  fi
+}
+
+# Puts the stack and database back the way the promote found them. Every step
+# reports and carries on: a failed restore must not stop the old stack from
+# being started.
+restore_previous_stack() {
+  local after before
+  warn "Returning to ${PROMOTE_OLD_CURRENT:-the stack that ran from the stable checkout}."
+  stop_stack || warn "some components of the failed stack could not be stopped"
+  after="$(db_versions 2>/dev/null || true)"
+  before="$(cat "$PROMOTE_BACKUP.migrations" 2>/dev/null || true)"
+  if [ "$PROMOTE_MIGRATE_FAILED" = 1 ] || [ "$after" != "$before" ]; then
+    warn "schema_migrations changed or the migration failed; restoring the pre-upgrade backup."
+    restore_database "$PROMOTE_BACKUP" \
+      || warn "Database restore failed. The backup is $PROMOTE_BACKUP; restore it with: dock-engine.sh release rollback --restore-db $PROMOTE_BACKUP"
+  else
+    info "schema_migrations is unchanged; the database is kept as it is."
+  fi
+  restore_links
+  if [ -n "$PROMOTE_OLD_CURRENT" ]; then
+    MULTICA_BIN="$RELEASES_DIR/current/bin/multica"
+    start_release_stack "$RELEASES_DIR/current" || warn "the previous release did not start cleanly"
+    run_gates "$RELEASES_DIR/current" || warn "the previous release failed its health gates; inspect it with: dock-engine.sh release status"
+  else
+    start_legacy_stack || warn "the stable checkout stack did not start; run 'make up' there"
+  fi
+}
+
+promote_fail() {
+  trap - INT TERM
+  warn "$1"
+  restore_previous_stack
+  record_promotion "$PROMOTE_NEW_ID" "failed" "$PROMOTE_OLD_CURRENT" "$PROMOTE_BACKUP"
+  die "Promote of $PROMOTE_NEW_ID failed and was rolled back. Backup: ${PROMOTE_BACKUP:-none}"
+}
+
+cmd_release_promote() {
+  local ref="" drain_timeout="${DOCK_DRAIN_TIMEOUT:-900}" force=0 release new_id new_short new_head migrate_log
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --drain-timeout) drain_timeout="${2:-}"; shift 2 ;;
+      --force) force=1; shift ;;
+      -*) die "Unknown flag for release promote: $1" ;;
+      *) [ -z "$ref" ] || die "release promote takes one release."; ref="$1"; shift ;;
+    esac
+  done
+  case "$drain_timeout" in ""|*[!0-9]*) die "--drain-timeout needs a number of seconds." ;; esac
+  need_tool node; need_tool curl
+
+  stable_load
+  engine_lock
+  if [ -n "$ref" ]; then
+    release="$(resolve_release_dir "$ref")"
+  else
+    release="$(latest_release_dir)"
+    [ -n "$release" ] || die "There is no release to promote. Run 'dock-engine.sh release build' first."
+  fi
+  local problem
+  problem="$(release_problem "$release")"
+  [ -z "$problem" ] || die "Release $release is unusable: $problem."
+  new_id="$(basename "$release")"
+  PROMOTE_NEW_ID="$new_id"
+  PROMOTE_OLD_CURRENT="$(link_id current)"
+  PROMOTE_OLD_PREVIOUS="$(link_id previous)"
+  if [ "$new_id" = "$PROMOTE_OLD_CURRENT" ]; then
+    ok "$new_id is already the current release"
+    return 0
+  fi
+  new_short="$(release_field "$release" short_commit)"
+  new_head="$(release_field "$release" migration_head)"
+
+  step "Promoting $new_id (commit $new_short, migrations up to $new_head) into $STABLE_NAME"
+
+  step "1/6 Drain"
+  drain_daemon "$drain_timeout" "$force" \
+    || die "Aborted before touching anything: the daemon still has active tasks. Retry later, wait longer with --drain-timeout, or interrupt them with --force."
+
+  step "2/6 Pre-upgrade database backup"
+  BACKUP_FILE=""
+  backup_database "$new_id" || die "Aborted before touching anything: the pre-upgrade backup of $DB_NAME failed."
+  PROMOTE_BACKUP="$BACKUP_FILE"
+  ok "backup $PROMOTE_BACKUP ($(wc -l < "$PROMOTE_BACKUP.migrations" | tr -d ' ') migrations applied)"
+
+  capture_stack_state
+  mkdir -p "$ENGINE_LOG_DIR"
+  migrate_log="$ENGINE_LOG_DIR/promote-$new_id-migrate.log"
+
+  step "3/6 Stop, migrate, swap, start"
+  PROMOTE_ACTIVE=1
+  trap 'promote_fail "interrupted"' INT TERM
+  stop_stack || promote_fail "The running stack could not be stopped."
+
+  info "migrating with the new release's bin/migrate (log: $migrate_log)"
+  if ! (cd "$release" && export_stack_env "$release" && "${CLEAN_ENV[@]}" bash -c "$STACK_LAUNCH_SH" _ "$release/bin/migrate" up) > "$migrate_log" 2>&1; then
+    tail -10 "$migrate_log" | sed 's/^/    /' >&2 || true
+    PROMOTE_MIGRATE_FAILED=1
+    promote_fail "Migration failed."
+  fi
+  ok "migrations applied"
+
+  [ -z "$PROMOTE_OLD_CURRENT" ] || atomic_link "$PROMOTE_OLD_CURRENT" "$RELEASES_DIR/previous"
+  atomic_link "$new_id" "$RELEASES_DIR/current"
+  ok "current -> $new_id${PROMOTE_OLD_CURRENT:+, previous -> $PROMOTE_OLD_CURRENT}"
+
+  MULTICA_BIN="$release/bin/multica"
+  start_release_stack "$release" || promote_fail "The new stack failed to start."
+
+  step "4/6 Health gates"
+  run_gates "$release" || promote_fail "Health gate failed: $GATE_FAILURE"
+
+  trap - INT TERM
+  PROMOTE_ACTIVE=0
+  record_promotion "$new_id" "ok" "$PROMOTE_OLD_CURRENT" "$PROMOTE_BACKUP"
+  step "5/6 Done"
+  printf '\n%s✓ %s is the current release.%s\n' "$C_GREEN" "$new_id" "$C_OFF"
+  info "previous: ${PROMOTE_OLD_CURRENT:-none}; backup: $PROMOTE_BACKUP"
+  info "To go back: dock-engine.sh release rollback   (add --restore-db $PROMOTE_BACKUP to also restore the data)"
+}
+
+# ----------------------------------------------------------- release: rollback ---
+
+cmd_release_rollback() {
+  local restore="" current_id previous_id release problem after_versions
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --restore-db) restore="${2:-}"; [ -n "$restore" ] || die "--restore-db needs a backup file."; shift 2 ;;
+      *) die "Unknown flag for release rollback: $1" ;;
+    esac
+  done
+  need_tool node; need_tool curl
+  stable_load
+  engine_lock
+  current_id="$(link_id current)"
+  previous_id="$(link_id previous)"
+  [ -n "$previous_id" ] || die "There is no previous release to roll back to."
+  release="$(resolve_release_dir "$previous_id")"
+  problem="$(release_problem "$release")"
+  [ -z "$problem" ] || die "Release $release is unusable: $problem."
+  if [ -n "$restore" ]; then
+    [ -s "$restore" ] || die "Backup $restore does not exist."
+    if command -v pg_restore >/dev/null 2>&1; then
+      pg_restore --list "$restore" >/dev/null 2>&1 || die "$restore is not a readable pg_dump archive."
+    fi
+  fi
+
+  step "Rolling back $STABLE_NAME: ${current_id:-none} -> $previous_id"
+  if [ -z "$restore" ]; then
+    warn "Only the code goes back. $DB_NAME keeps every migration ${current_id:-the current release} applied; check that $previous_id (migrations up to $(release_field "$release" migration_head)) runs against it."
+    warn "To restore a snapshot instead: --restore-db <file> (see $BACKUPS_DIR). The data it replaces is kept under an _aside_ database name."
+  fi
+  capture_stack_state
+  stop_stack || die "The running stack could not be stopped; nothing was changed."
+  if [ -n "$restore" ]; then
+    restore_database "$restore" || die "Database restore failed; the stack is stopped and the links are unchanged."
+  fi
+  atomic_link "$previous_id" "$RELEASES_DIR/current"
+  [ -z "$current_id" ] || atomic_link "$current_id" "$RELEASES_DIR/previous"
+  MULTICA_BIN="$release/bin/multica"
+  start_release_stack "$release" || die "The previous release did not start. Log: $LOG_DIR"
+  run_gates "$release" || die "The previous release failed its health gate: $GATE_FAILURE"
+  record_promotion "$previous_id" "rollback" "$current_id" "${restore:-none}"
+  after_versions="$(db_versions 2>/dev/null | tail -1 || true)"
+  printf '\n%s✓ %s is the current release again.%s\n' "$C_GREEN" "$previous_id" "$C_OFF"
+  info "database head: ${after_versions:-unknown}"
+}
+
+# ------------------------------------------------------------ release: status ---
+
+cmd_release_status() {
+  local as_json=0 current_id previous_id cur="" prev="" status
+  local api_health api_pid api_commit api_state web_code web_pid daemon_state daemon_pid daemon_commit daemon_active
+  local collab_state drift="" cur_short="" cur_full="" last_backup
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --json) as_json=1; shift ;;
+      *) die "Unknown flag for release status: $1" ;;
+    esac
+  done
+  need_tool node
+  stable_load
+  current_id="$(link_id current)"
+  previous_id="$(link_id previous)"
+  [ -z "$current_id" ] || [ ! -f "$RELEASES_DIR/$current_id/manifest.json" ] || cur="$RELEASES_DIR/$current_id"
+  [ -z "$previous_id" ] || [ ! -f "$RELEASES_DIR/$previous_id/manifest.json" ] || prev="$RELEASES_DIR/$previous_id"
+  if [ -n "$cur" ]; then
+    cur_short="$(release_field "$cur" short_commit)"
+    cur_full="$(release_field "$cur" commit)"
+  fi
+
+  api_health="$(health_json || true)"
+  api_state=stopped api_pid="" api_commit=""
+  if [ -n "$api_health" ]; then
+    api_state=running
+    api_pid="$(json_field "$api_health" pid || true)"
+    api_commit="$(json_field "$api_health" commit || true)"
+  fi
+  web_code="$(web_http_code)"
+  web_pid="$(port_listener_pid "$FRONTEND_PORT")"
+  status="$(daemon_status_json)"
+  daemon_state="$(json_field "$status" status || echo stopped)"
+  daemon_pid="$(json_field "$status" pid || true)"
+  daemon_commit="$(json_field "$status" cli_commit || true)"
+  daemon_active="$(json_field "$status" active_task_count || echo 0)"
+  collab_state=stopped
+  if collab_healthy; then collab_state=running; fi
+
+  if [ -z "$cur" ]; then
+    drift="no current release; the stable environment runs from its checkout"
+  else
+    [ "$api_state" != running ] || [ "$api_commit" = "$cur_short" ] \
+      || drift="${drift:+$drift; }api runs commit ${api_commit:-?}, current release is $cur_short"
+    [ "$daemon_state" != running ] || [ "$daemon_commit" = "$cur_full" ] \
+      || drift="${drift:+$drift; }daemon runs commit $(short_commit "$daemon_commit"), current release is $cur_short"
+    [ "$api_state" = running ] || drift="${drift:+$drift; }api is not running"
+    [ "$web_code" = 200 ] || drift="${drift:+$drift; }web answers HTTP ${web_code:-000}"
+    if [ -n "$api_pid" ] && ! process_belongs_to_release "$api_pid" "$(cd "$cur" && pwd -P)"; then
+      drift="${drift:+$drift; }api pid $api_pid does not run $current_id/bin/server"
+    fi
+    if [ -n "$web_pid" ] && ! process_belongs_to_release "$web_pid" "$(cd "$cur" && pwd -P)"; then
+      drift="${drift:+$drift; }web pid $web_pid does not serve $current_id/web"
+    fi
+  fi
+  last_backup="$(tail -1 "$RELEASES_DIR/promotions.log" 2>/dev/null | sed -n 's/.* backup=\(.*\)$/\1/p' || true)"
+
+  if [ "$as_json" = 1 ]; then
+    json_object \
+      stable.name "$STABLE_NAME" stable.dir "$STABLE_DIR" stable.backend_port "n:$BACKEND_PORT" \
+      stable.frontend_port "n:$FRONTEND_PORT" \
+      current.id "${current_id:-null}" current.commit "${cur_full:-null}" current.short_commit "${cur_short:-null}" \
+      previous.id "${previous_id:-null}" \
+      components.api.state "$api_state" components.api.pid "${api_pid:-null}" components.api.commit "${api_commit:-null}" \
+      components.web.http_status "n:${web_code:-0}" components.web.pid "${web_pid:-null}" \
+      components.daemon.state "$daemon_state" components.daemon.pid "${daemon_pid:-null}" \
+      components.daemon.commit "${daemon_commit:-null}" components.daemon.active_task_count "n:${daemon_active:-0}" \
+      components.collab.state "$collab_state" \
+      drift.detected "b:$([ -n "$drift" ] && echo true || echo false)" drift.reason "${drift:-null}" \
+      last_backup "${last_backup:-null}"
+    return 0
+  fi
+  printf '\n%s%s%s  %s%s%s\n' "$C_BOLD" "$STABLE_NAME" "$C_OFF" "$C_DIM" "$STABLE_DIR" "$C_OFF"
+  printf '  current   %s%s\n' "${current_id:-none}" "${cur_short:+  (commit $cur_short)}"
+  printf '  previous  %s\n' "${previous_id:-none}"
+  printf '  api       %-8s pid %-8s commit %s\n' "$api_state" "${api_pid:--}" "${api_commit:--}"
+  printf '  web       http %-4s pid %s\n' "${web_code:-000}" "${web_pid:--}"
+  printf '  daemon    %-8s pid %-8s commit %s  active tasks %s\n' "$daemon_state" "${daemon_pid:--}" "$(short_commit "${daemon_commit:-unknown}")" "${daemon_active:-0}"
+  printf '  collab    %s\n' "$collab_state"
+  if [ -n "$drift" ]; then
+    printf '  %sdrift%s     %s\n' "$C_RED" "$C_OFF" "$drift"
+  else
+    printf '  drift     none\n'
+  fi
+  [ -z "$last_backup" ] || [ "$last_backup" = none ] || printf '  backup    %s\n' "$last_backup"
+}
+
+# ------------------------------------------------------------------- sandbox ---
+
+sandbox_path() { printf '%s/worktrees/%s' "$SELFDEV_DIR" "$1"; }
+
+require_sandbox() {
+  valid_slug "${1:-}" || die "Invalid sandbox name '${1:-}'. Use 1-40 lowercase letters, numbers or '-'."
+  SANDBOX_SLUG="$1"
+  SANDBOX_WT="$(sandbox_path "$1")"
+  SANDBOX_BRANCH="selfdev/$1"
+  [ -d "$SANDBOX_WT" ] || die "Sandbox '$1' does not exist ($SANDBOX_WT). Create it with: dock-engine.sh sandbox create $1"
+}
+
+# Everything that runs inside a sandbox sees neither the stable environment's env
+# files nor its pnpm virtual store.
+in_sandbox() {
+  (cd "$SANDBOX_WT" && env -u ENV_FILE -u DESKTOP_ENV_FILE -u npm_config_virtual_store_dir \
+    -u BACKEND_PORT -u API_PORT -u SERVER_PORT "$@")
+}
+
+# The database server of the stable environment is the only PostgreSQL this
+# machine has; a sandbox gets its own database on it, never the stable one.
+stable_database_url() {
+  local name
+  name="$(stable_find)"
+  [ -n "$name" ] || return 0
+  ( load_manifest "$name" && printf '%s' "$DATABASE_URL" )
+}
+
+write_sandbox_env() {
+  local file="$SANDBOX_WT/.env.worktree" stable_url sandbox_db sandbox_url stable_db
+  in_sandbox env WORKTREE_NAME="$SANDBOX_SLUG" bash scripts/init-worktree-env.sh .env.worktree >/dev/null
+  stable_url="$(stable_database_url)"
+  if [ -n "$stable_url" ]; then
+    sandbox_db="$(sed -n 's/^POSTGRES_DB=//p' "$file" | head -1)"
+    stable_db="$(database_url_name "$stable_url")"
+    [ "$sandbox_db" != "$stable_db" ] || die "Refusing to give sandbox $SANDBOX_SLUG the stable database $stable_db."
+    sandbox_url="$(database_url_with_name "$stable_url" "$sandbox_db")" || die "The stable DATABASE_URL is not a valid PostgreSQL URL."
+    set_env_value "$file" DATABASE_URL "$sandbox_url"
+    set_env_value "$file" POSTGRES_PORT "$(node -e 'process.stdout.write(new URL(process.argv[1]).port || "5432")' "$stable_url")"
+    set_env_value "$file" POSTGRES_USER "$(node -e 'process.stdout.write(decodeURIComponent(new URL(process.argv[1]).username))' "$stable_url")"
+    set_env_value "$file" POSTGRES_PASSWORD "$(node -e 'process.stdout.write(decodeURIComponent(new URL(process.argv[1]).password))' "$stable_url")"
+  else
+    warn "No stable environment is registered; the sandbox keeps the generated local PostgreSQL defaults."
+  fi
+  chmod 600 "$file"
+}
+
+cmd_sandbox_create() {
+  local slug="${1:-}" base="$MAIN_BRANCH" install="${DOCK_SANDBOX_INSTALL:-1}"
+  shift || true
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --base) base="${2:-}"; [ -n "$base" ] || die "--base needs a ref."; shift 2 ;;
+      --no-install) install=0; shift ;;
+      *) die "Unknown flag for sandbox create: $1" ;;
+    esac
+  done
+  valid_slug "$slug" || die "Invalid sandbox name '$slug'. Use 1-40 lowercase letters, numbers or '-'."
+  need_tool git; need_tool node
+  SANDBOX_SLUG="$slug"
+  SANDBOX_WT="$(sandbox_path "$slug")"
+  SANDBOX_BRANCH="selfdev/$slug"
+  [ ! -e "$SANDBOX_WT" ] || die "Sandbox '$slug' already exists at $SANDBOX_WT."
+  git -C "$SANDBOX_REPO" rev-parse --verify --quiet "$base^{commit}" >/dev/null || die "Base ref '$base' does not exist."
+  ! git -C "$SANDBOX_REPO" show-ref --verify --quiet "refs/heads/$SANDBOX_BRANCH" \
+    || die "Branch $SANDBOX_BRANCH already exists; pick another name or delete the branch."
+
+  step "Creating sandbox $slug from $base"
+  mkdir -p "$SELFDEV_DIR/worktrees"
+  git -C "$SANDBOX_REPO" worktree add -q -b "$SANDBOX_BRANCH" "$SANDBOX_WT" "$base" \
+    || die "git worktree add failed."
+
+  if [ "$install" != 0 ]; then
+    need_tool pnpm
+    info "pnpm install --offline --frozen-lockfile (dependencies stay inside the sandbox)"
+    if ! in_sandbox env CI=true pnpm install --offline --frozen-lockfile > "$SANDBOX_WT/.pnpm-install.log" 2>&1; then
+      tail -10 "$SANDBOX_WT/.pnpm-install.log" | sed 's/^/    /' >&2
+      git -C "$SANDBOX_REPO" worktree remove --force "$SANDBOX_WT" >/dev/null 2>&1 || true
+      git -C "$SANDBOX_REPO" branch -D "$SANDBOX_BRANCH" >/dev/null 2>&1 || true
+      die "Offline dependency install failed; the sandbox was removed. The shared pnpm store may lack a package."
+    fi
+    rm -f "$SANDBOX_WT/.pnpm-install.log"
+  fi
+  write_sandbox_env
+  ok "sandbox $slug at $SANDBOX_WT on branch $SANDBOX_BRANCH"
+  info "Next: dock-engine.sh sandbox up $slug"
+}
+
+cmd_sandbox_up() {
+  local slug="${1:-}" components="api,web"
+  shift || true
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --components|-c) components="${2:-}"; shift 2 ;;
+      *) die "Unknown flag for sandbox up: $1" ;;
+    esac
+  done
+  require_sandbox "$slug"
+  [ -f "$SANDBOX_WT/.env.worktree" ] || die "Sandbox $slug has no .env.worktree; recreate it."
+  # --ttl hands an abandoned sandbox's database and profile to `make gc`.
+  in_sandbox bash scripts/dev-env.sh up --components "$components" --ttl "$SANDBOX_TTL_HOURS"
+}
+
+cmd_sandbox_down() {
+  require_sandbox "${1:-}"
+  in_sandbox bash scripts/dev-env.sh down
+}
+
+cmd_sandbox_status() {
+  require_sandbox "${1:-}"
+  printf '%s  branch %s  HEAD %s%s\n' "$SANDBOX_WT" "$SANDBOX_BRANCH" \
+    "$(git -C "$SANDBOX_WT" rev-parse --short HEAD)" \
+    "$([ -z "$(git -C "$SANDBOX_WT" status --porcelain)" ] || printf '  (uncommitted changes)')"
+  in_sandbox bash scripts/dev-env.sh status || true
+}
+
+# Without a command: checks that the sandbox serves its own build from its own
+# database. With `-- <command>`: runs it with the sandbox environment, e.g.
+# `-- pnpm exec playwright test`.
+cmd_sandbox_test() {
+  local slug="${1:-}" status_json backend frontend db head reported stable_db stable_url code
+  shift || true
+  require_sandbox "$slug"
+  if [ "${1:-}" = "--" ]; then
+    shift
+    [ $# -gt 0 ] || die "sandbox test -- needs a command."
+    in_sandbox bash scripts/dev-env.sh exec -- "$@"
+    return $?
+  fi
+  [ $# -eq 0 ] || die "Unexpected argument '$1'. Put a command after --."
+  status_json="$(in_sandbox bash scripts/dev-env.sh status --json)" || die "Sandbox $slug has no running environment; run 'sandbox up $slug'."
+  backend="$(json_field "$status_json" backend_port)"
+  frontend="$(json_field "$status_json" frontend_port)"
+  db="$(json_field "$status_json" database)"
+  head="$(git -C "$SANDBOX_WT" rev-parse --short HEAD)"
+  stable_url="$(stable_database_url)"
+  stable_db="$(database_url_name "$stable_url")"
+  [ -z "$stable_db" ] || [ "$db" != "$stable_db" ] || die "Sandbox $slug uses the stable database $db."
+  ok "sandbox database $db is not the stable one"
+  [ "$(json_field "$status_json" components.api.state)" = running ] || die "api is not running in sandbox $slug."
+  reported="$(json_field "$(curl -sf --max-time 5 "http://localhost:$backend/health" || true)" commit || true)"
+  [ "$reported" = "$head" ] || die "api reports commit ${reported:-none}, the sandbox is at $head."
+  ok "api /health reports $head"
+  if [ "$(json_field "$status_json" components.web.state || true)" = running ]; then
+    code="$(curl -sL --max-redirs 3 --max-time 15 -o /dev/null -w '%{http_code}' "http://localhost:$frontend/" || true)"
+    [ "$code" = 200 ] || die "web answers HTTP ${code:-000}."
+    ok "web answers HTTP 200"
+  fi
+  ok "sandbox $slug passed its smoke checks"
+}
+
+cmd_sandbox_destroy() {
+  local slug="${1:-}" force=0 drop_branch=0
+  shift || true
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --force) force=1; shift ;;
+      --drop-branch) drop_branch=1; shift ;;
+      *) die "Unknown flag for sandbox destroy: $1" ;;
+    esac
+  done
+  require_sandbox "$slug"
+  if [ "$force" != 1 ] && [ -n "$(git -C "$SANDBOX_WT" status --porcelain)" ]; then
+    die "Sandbox $slug has uncommitted changes; commit them or pass --force."
+  fi
+  if [ -n "$(env_name_for_dir "$SANDBOX_WT" || true)" ]; then
+    in_sandbox bash scripts/dev-env.sh destroy --yes || die "Could not destroy the environment of sandbox $slug; the worktree was kept."
+  fi
+  git -C "$SANDBOX_REPO" worktree remove --force "$SANDBOX_WT" || die "git worktree remove failed."
+  if [ "$drop_branch" = 1 ]; then
+    git -C "$SANDBOX_REPO" branch -D "$SANDBOX_BRANCH" >/dev/null
+    ok "deleted branch $SANDBOX_BRANCH"
+  elif git -C "$SANDBOX_REPO" branch -d "$SANDBOX_BRANCH" >/dev/null 2>&1; then
+    ok "deleted merged branch $SANDBOX_BRANCH"
+  else
+    info "kept $SANDBOX_BRANCH: it has commits $MAIN_BRANCH does not (--drop-branch deletes it)"
+  fi
+  ok "sandbox $slug destroyed"
+}
+
+# Fast-forwards the main branch where it is checked out. Anything that needs a
+# real merge goes back to the sandbox as a rebase, so conflicts are resolved with
+# the candidate's author, not by this script. Nothing is ever pushed.
+cmd_sandbox_merge() {
+  local main_wt
+  require_sandbox "${1:-}"
+  [ -z "$(git -C "$SANDBOX_WT" status --porcelain)" ] \
+    || die "Sandbox $SANDBOX_SLUG has uncommitted changes; commit them first."
+  main_wt="$(git -C "$SANDBOX_REPO" worktree list --porcelain \
+    | awk -v ref="refs/heads/$MAIN_BRANCH" '$1 == "worktree" { path = substr($0, 10) } $1 == "branch" && $2 == ref { print path; exit }')"
+  git -C "$SANDBOX_REPO" merge-base --is-ancestor "$MAIN_BRANCH" "$SANDBOX_BRANCH" \
+    || die "$SANDBOX_BRANCH is not a fast-forward of $MAIN_BRANCH. Rebase it first: git -C $SANDBOX_WT rebase $MAIN_BRANCH"
+  if [ -n "$main_wt" ]; then
+    [ -z "$(git -C "$main_wt" status --porcelain)" ] || die "The $MAIN_BRANCH checkout $main_wt has uncommitted changes."
+    git -C "$main_wt" merge --ff-only -q "$SANDBOX_BRANCH" || die "Fast-forwarding $MAIN_BRANCH in $main_wt failed."
+  else
+    # No working tree to keep in step with the ref.
+    git -C "$SANDBOX_REPO" update-ref "refs/heads/$MAIN_BRANCH" "$SANDBOX_BRANCH" \
+      "$(git -C "$SANDBOX_REPO" rev-parse "refs/heads/$MAIN_BRANCH")" || die "Updating $MAIN_BRANCH failed."
+  fi
+  ok "$MAIN_BRANCH is now at $(git -C "$SANDBOX_REPO" rev-parse --short "$MAIN_BRANCH")${main_wt:+ in $main_wt} (not pushed)"
+  info "The running stable environment is unchanged; build and promote a release to deploy it."
+}
+
+# --------------------------------------------------------------------- main ---
+
+usage() {
+  cat <<'EOF'
+Release slots and candidate sandboxes for AgentRelayDock.
+
+  dock-engine.sh release build    [--source DIR]
+  dock-engine.sh release promote  [RELEASE] [--drain-timeout SEC] [--force]
+  dock-engine.sh release rollback [--restore-db BACKUP]
+  dock-engine.sh release status   [--json]
+
+  dock-engine.sh sandbox create  SLUG [--base REF] [--no-install]
+  dock-engine.sh sandbox up      SLUG [--components api,web]
+  dock-engine.sh sandbox down|status SLUG
+  dock-engine.sh sandbox test    SLUG [-- COMMAND...]
+  dock-engine.sh sandbox destroy SLUG [--force] [--drop-branch]
+  dock-engine.sh sandbox merge   SLUG
+
+Paths: DOCK_RUNTIME_HOME (default $AGENTRELAYDOCK_RUNTIME_HOME or
+~/.local/share/agentrelaydock), DOCK_STABLE_ENV, DOCK_STABLE_DIR.
+Optional: DOCK_DAEMON_ENV_FILE (variables for the restarted daemon),
+DOCK_COLLAB / DOCK_DAEMON = on|off|auto.
+EOF
+}
+
+main() {
+  local group="${1:-}" verb="${2:-}"
+  [ $# -gt 0 ] && shift || true
+  [ $# -gt 0 ] && shift || true
+  case "$group:$verb" in
+    release:build) cmd_release_build "$@" ;;
+    release:promote) cmd_release_promote "$@" ;;
+    release:rollback) cmd_release_rollback "$@" ;;
+    release:status) cmd_release_status "$@" ;;
+    sandbox:create) cmd_sandbox_create "$@" ;;
+    sandbox:up) cmd_sandbox_up "$@" ;;
+    sandbox:down) cmd_sandbox_down "$@" ;;
+    sandbox:status) cmd_sandbox_status "$@" ;;
+    sandbox:test) cmd_sandbox_test "$@" ;;
+    sandbox:destroy) cmd_sandbox_destroy "$@" ;;
+    sandbox:merge) cmd_sandbox_merge "$@" ;;
+    :*|-h:*|--help:*|help:*) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi
