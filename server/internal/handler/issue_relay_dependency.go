@@ -125,43 +125,30 @@ func relayApprovedDelivery(run db.IssueRelayRun) *issuerelay.Delivery {
 	return &delivery
 }
 
-// relayBlockedReason summarizes the prerequisites still missing, by identifier,
-// which is what a person reads on the queued run. A prerequisite the viewer
-// cannot see is counted but never named: the identifier and status are private
-// project detail.
-func relayBlockedReason(blockers []relayBlocker, prefix string, hidden projectaccess.Hidden) string {
-	parts := make([]string, 0, len(blockers))
-	hiddenCount := 0
+// relayBlockedReason counts the prerequisites still missing. The reason is
+// persisted and read by every relay reader, so it never names one: per-viewer
+// identity is rendered from waiting_on_blockers instead.
+func relayBlockedReason(blockers []relayBlocker) string {
+	pending := 0
 	for _, blocker := range blockers {
-		if blocker.ready() {
-			continue
+		if !blocker.ready() {
+			pending++
 		}
-		if !hidden.CanSeeProject(blocker.ProjectID) {
-			hiddenCount++
-			continue
-		}
-		part := service.IssueIdentifier(prefix, blocker.Number)
-		if blocker.Status != "" {
-			part += " (" + blocker.Status + ")"
-		}
-		parts = append(parts, part)
 	}
-	switch hiddenCount {
+	switch pending {
 	case 0:
-	case 1:
-		parts = append(parts, "1 hidden prerequisite")
-	default:
-		parts = append(parts, fmt.Sprintf("%d hidden prerequisites", hiddenCount))
-	}
-	if len(parts) == 0 {
 		return ""
+	case 1:
+		return "Waiting for 1 prerequisite"
+	default:
+		return fmt.Sprintf("Waiting for %d prerequisites", pending)
 	}
-	return "Waiting for prerequisites: " + strings.Join(parts, ", ")
 }
 
 // relayPrerequisiteContext is the context a released coder starts from: which
 // prerequisites finished and, when the relay approved them, the delivery they
-// left behind.
+// left behind. It belongs to the dispatched task's handoff note only: the
+// relay's persisted notes are read by every viewer, so they stay identity-free.
 func relayPrerequisiteContext(blockers []relayBlocker, prefix string) string {
 	lines := make([]string, 0, len(blockers))
 	for _, blocker := range blockers {
@@ -370,17 +357,21 @@ func (h *Handler) releaseQueuedRelay(ctx context.Context, issue db.Issue, run db
 		return run, nil
 	}
 	prefix := h.getIssuePrefix(ctx, issue.WorkspaceID)
-	note := issuerelay.StartNoteWithBlockers(
+	// The coder's task may name the prerequisites it continues from, but the
+	// pending note is persisted and returned by every relay read, so it stays
+	// identity-free.
+	dispatchNote := issuerelay.StartNoteWithBlockers(
 		issuerelay.DefaultMaxTotalRounds,
 		textToPtrValue(run.FocusedTestCmd),
 		relayPrerequisiteContext(blockers, prefix),
 	)
+	pendingNote := issuerelay.StartNote(issuerelay.DefaultMaxTotalRounds, textToPtrValue(run.FocusedTestCmd))
 	released, err := h.Queries.AdvanceIssueRelayRunWithRevision(ctx, db.AdvanceIssueRelayRunWithRevisionParams{
 		ID:                 run.ID,
 		Revision:           run.Revision,
 		Stage:              issuerelay.StageCoding,
 		Round:              1,
-		PendingHandoffNote: textOrNull(note),
+		PendingHandoffNote: textOrNull(pendingNote),
 		BlockedReason:      textOrNull(""),
 		// The released run starts a new delivery lifecycle.
 		SetDelivery:    true,
@@ -396,7 +387,7 @@ func (h *Handler) releaseQueuedRelay(ctx context.Context, issue db.Issue, run db
 	if err != nil {
 		return run, err
 	}
-	dispatched, dispatchErr := h.dispatchReleasedRelayStage(ctx, issue, released, actorUserID, note)
+	dispatched, dispatchErr := h.dispatchReleasedRelayStage(ctx, issue, released, actorUserID, dispatchNote)
 	if dispatchErr != nil {
 		// The run is now coding with no active task, which Resume repairs.
 		return released, dispatchErr

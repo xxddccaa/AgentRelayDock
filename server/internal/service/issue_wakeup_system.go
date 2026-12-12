@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/dispatch"
 	inboxwriter "github.com/multica-ai/multica/server/internal/inbox"
+	"github.com/multica-ai/multica/server/internal/issuerelay"
 	"github.com/multica-ai/multica/server/internal/issuestatus"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
@@ -694,6 +695,26 @@ func (s *IssueWakeupService) dispatchSystem(ctx context.Context, prev db.IssueWa
 				return err
 			}
 			return commit()
+		}
+		// A relay run that already left the dependency queue owns this issue
+		// and dispatched for exactly these prerequisites. An ordinary run here
+		// would work around the relay's coding→reviewing gate, so the same
+		// completion is acknowledged instead of dispatched. A re-armed rule
+		// (a status write on a still-open prerequisite) must not lose this.
+		relayRun, relayErr := q.GetIssueRelayRunByIssue(ctx, issue.ID)
+		switch {
+		case relayErr == nil && relayRun.Stage != issuerelay.StageQueuedDependency:
+			if err = q.ConsumeWakeupReceipts(ctx, db.ConsumeWakeupReceiptsParams{Ids: ids}); err != nil {
+				return err
+			}
+			facts["outcome"] = wakeupOutcomeAcknowledged
+			facts["relay_run_id"] = util.UUIDToString(relayRun.ID)
+			if err = note(wakeupActivityTriggered, facts); err != nil {
+				return err
+			}
+			return commit()
+		case relayErr != nil && !errors.Is(relayErr, pgx.ErrNoRows):
+			return relayErr
 		}
 	}
 	attr, err := s.childDoneRunAs(ctx, issue, agent)

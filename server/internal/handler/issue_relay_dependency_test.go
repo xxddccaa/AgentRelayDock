@@ -73,8 +73,14 @@ func TestIssueRelayWaitForBlockersQueuesUntilTheBlockerCloses(t *testing.T) {
 	if out.Run.ActiveTaskID != nil {
 		t.Fatalf("queued run has an active task: %v", *out.Run.ActiveTaskID)
 	}
-	if out.Run.BlockedReason == nil || !strings.Contains(*out.Run.BlockedReason, relayBlockerIdentifier(t, blocker)) {
-		t.Fatalf("blocked_reason = %v, want the waiting identifier", out.Run.BlockedReason)
+	if out.Run.BlockedReason == nil || *out.Run.BlockedReason != "Waiting for 1 prerequisite" {
+		t.Fatalf("blocked_reason = %v, want the identity-free wait summary", out.Run.BlockedReason)
+	}
+	if strings.Contains(*out.Run.BlockedReason, relayBlockerIdentifier(t, blocker)) {
+		t.Fatalf("blocked_reason named the prerequisite: %q", *out.Run.BlockedReason)
+	}
+	if out.Run.PendingHandoff != nil && strings.Contains(*out.Run.PendingHandoff, relayBlockerIdentifier(t, blocker)) {
+		t.Fatalf("persisted pending note named the prerequisite: %q", *out.Run.PendingHandoff)
 	}
 	if len(out.Run.WaitingOnBlockers) != 1 || out.Run.WaitingOnBlockers[0].IssueID != blocker {
 		t.Fatalf("waiting_on_blockers = %+v, want the prerequisite", out.Run.WaitingOnBlockers)
@@ -97,6 +103,9 @@ func TestIssueRelayWaitForBlockersQueuesUntilTheBlockerCloses(t *testing.T) {
 	note := f.latestTaskFor(t, f.coderID).HandoffNote.String
 	if !strings.Contains(note, relayBlockerIdentifier(t, blocker)) || !strings.Contains(note, "prerequisites") {
 		t.Fatalf("released handoff does not carry the prerequisite context: %q", note)
+	}
+	if strings.Contains(textToPtrValue(released.PendingHandoffNote), relayBlockerIdentifier(t, blocker)) {
+		t.Fatalf("released pending note named the prerequisite: %q", released.PendingHandoffNote.String)
 	}
 	if released.BlockedReason.Valid {
 		t.Fatalf("released run still records a blocked reason: %q", released.BlockedReason.String)
@@ -493,8 +502,8 @@ func TestIssueRelayQueuedReasonHidesPrivatePrerequisites(t *testing.T) {
 	if out.Run.BlockedReason != nil {
 		reason = *out.Run.BlockedReason
 	}
-	if !strings.Contains(reason, "hidden prerequisite") {
-		t.Fatalf("blocked reason does not mention the hidden wait: %q", reason)
+	if !strings.Contains(reason, "Waiting for 1 prerequisite") {
+		t.Fatalf("blocked reason is not the identity-free wait summary: %q", reason)
 	}
 	if strings.Contains(reason, relayBlockerIdentifier(t, blocker)) || strings.Contains(reason, "relay hidden blocker") {
 		t.Fatalf("blocked reason named a private prerequisite: %q", reason)
@@ -583,14 +592,77 @@ func TestIssueRelayReleaseConsumesTheBlockerWakeup(t *testing.T) {
 		t.Fatalf("release did not consume the blocker rule: state=%q task=%v next=%v", state, lastTask, nextFire)
 	}
 
-	// The prerequisite issue closes later; the same completion must not wake a
-	// second run now that the relay already consumed it.
+	// A status write on the still-open prerequisite re-arms the rule and wipes
+	// the consumed state; the relay ownership guard must still suppress the
+	// later close.
+	updateIssueForTest(t, upstream.issueID, map[string]any{"status": "in_review"}).Want(http.StatusOK)
+
+	// The prerequisite issue closes later. The released coding round finishes
+	// before the scheduler tick, so no live run of the coder can mask the
+	// wakeup path.
 	updateIssueForTest(t, upstream.issueID, map[string]any{"status": "done"}).Want(http.StatusOK)
+	completeRelayTask(t, uuidToString(released.ActiveTaskID), "implemented")
+	reviewing := f.run(t)
+	if reviewing.Stage != issuerelay.StageReviewing || !reviewing.ActiveTaskID.Valid {
+		t.Fatalf("relay after the coding round = stage %q active %v, want reviewing", reviewing.Stage, reviewing.ActiveTaskID)
+	}
+
 	svc := service.IssueWakeupService{Tasks: testHandler.TaskService}
 	if err := svc.TickWorkspaces(context.Background(), parseUUID(testWorkspaceID)); err != nil {
 		t.Fatalf("tick wakeups: %v", err)
 	}
 	if n := f.taskCountFor(t, f.coderID); n != 1 {
 		t.Fatalf("closing the prerequisite dispatched %d coder tasks, want 1", n)
+	}
+	if run := f.run(t); run.Stage != issuerelay.StageReviewing || !sameUUID(run.ActiveTaskID, reviewing.ActiveTaskID) {
+		t.Fatalf("wakeup moved the relay: stage %q active %v, want reviewing %v",
+			run.Stage, run.ActiveTaskID, reviewing.ActiveTaskID)
+	}
+}
+
+// Releasing a relay whose prerequisite sits in a private project keeps the
+// detailed context on the dispatched task, but the persisted relay notes and
+// the board/detail responses never name it.
+func TestIssueRelayReleaseDoesNotPersistPrivatePrerequisiteIdentity(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	upstream := newRelayFixture(t)
+	linkRelayBlocker(t, f.issueID, upstream.issueID)
+	if out := startRelayWaiting(t, f, true); out.Run.Stage != issuerelay.StageQueuedDependency {
+		t.Fatalf("started relay = %q, want queued_dependency", out.Run.Stage)
+	}
+	// The relay starts before the prerequisite moves into a private project the
+	// fixture's user is not a member of; only the later reads matter here.
+	upstream.start(t, false, "")
+	dbfx.Exec(t, `UPDATE issue_relay_run SET stage = 'approved', revision = revision + 1 WHERE issue_id = $1`, upstream.issueID)
+	privateProject := dbfx.Project(t, "release hidden project", testutil.Cols{"visibility": "private"})
+	dbfx.Exec(t, `UPDATE issue SET project_id = $2 WHERE id = $1`, upstream.issueID, privateProject)
+	prerequisiteIdentifier := relayBlockerIdentifier(t, upstream.issueID)
+
+	if w := resumeRelay(t, f.issueID); w.Code != http.StatusOK {
+		t.Fatalf("resume released relay: %d %s", w.Code, w.Body.String())
+	}
+	// The dispatched coder keeps the full prerequisite context.
+	taskNote := f.latestTaskFor(t, f.coderID).HandoffNote.String
+	if !strings.Contains(taskNote, prerequisiteIdentifier) {
+		t.Fatalf("dispatched handoff lost the prerequisite context: %q", taskNote)
+	}
+	// The persisted note returned on every relay read is identity-free.
+	released := f.run(t)
+	if strings.Contains(textToPtrValue(released.PendingHandoffNote), prerequisiteIdentifier) ||
+		strings.Contains(textToPtrValue(released.PendingHandoffNote), "release hidden project") {
+		t.Fatalf("persisted handoff note named the private prerequisite: %q", released.PendingHandoffNote.String)
+	}
+
+	w := httptest.NewRecorder()
+	testHandler.GetIssueRelay(w, relayURLParam("GET", nil, map[string]string{"id": f.issueID}))
+	if body := w.Body.String(); strings.Contains(body, prerequisiteIdentifier) || strings.Contains(body, "release hidden project") {
+		t.Fatalf("relay detail leaked the private prerequisite: %s", body)
+	}
+	board := listWorkspaceRelays(t, testUserID, testWorkspaceID, "")
+	if body := board.Body.String(); strings.Contains(body, prerequisiteIdentifier) || strings.Contains(body, "release hidden project") {
+		t.Fatalf("relay board leaked the private prerequisite: %s", body)
 	}
 }

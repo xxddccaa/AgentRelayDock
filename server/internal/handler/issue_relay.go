@@ -446,14 +446,8 @@ func (h *Handler) StartIssueRelay(w http.ResponseWriter, r *http.Request) {
 	startStage := issuerelay.StageCoding
 	blockedReason := ""
 	if queueForBlockers {
-		// The reason is stored and later shown to readers, so a prerequisite in
-		// a private project this starter cannot see is counted, never named.
-		hidden, ok := h.requestHiddenProjects(w, r, uuidToString(issue.WorkspaceID))
-		if !ok {
-			return
-		}
 		startStage = issuerelay.StageQueuedDependency
-		blockedReason = relayBlockedReason(blockers, h.getIssuePrefix(r.Context(), issue.WorkspaceID), hidden)
+		blockedReason = relayBlockedReason(blockers)
 	}
 
 	// A run that is still working a stage keeps its task; restarting it would
@@ -522,11 +516,16 @@ func (h *Handler) StartIssueRelay(w http.ResponseWriter, r *http.Request) {
 	default:
 		issue = assignedIssue
 	}
+	// The dispatched task may name the prerequisites it continues from. The
+	// pending note is persisted and returned by every relay read, so it keeps
+	// the identity-free start note; per-viewer detail lives in
+	// waiting_on_blockers.
 	note := issuerelay.StartNote(issuerelay.DefaultMaxTotalRounds, focusedTestCmd)
+	dispatchNote := note
 	if req.WaitForBlockers && !queueForBlockers && len(blockers) > 0 {
 		// Every prerequisite was already ready: start coding with their
-		// deliveries as the context instead of queueing.
-		note = issuerelay.StartNoteWithBlockers(issuerelay.DefaultMaxTotalRounds, focusedTestCmd,
+		// deliveries as the coder's context instead of queueing.
+		dispatchNote = issuerelay.StartNoteWithBlockers(issuerelay.DefaultMaxTotalRounds, focusedTestCmd,
 			relayPrerequisiteContext(blockers, h.getIssuePrefix(r.Context(), issue.WorkspaceID)))
 	}
 	run, err := qtx.UpsertStartIssueRelayRun(r.Context(), db.UpsertStartIssueRelayRunParams{
@@ -577,9 +576,9 @@ func (h *Handler) StartIssueRelay(w http.ResponseWriter, r *http.Request) {
 		// The relay verified the prerequisites above; an approved prerequisite
 		// relay can still be an open issue, which the ordinary admission gate
 		// would refuse.
-		run, err = h.dispatchReleasedRelayStage(r.Context(), issue, run, actorUserID, note)
+		run, err = h.dispatchReleasedRelayStage(r.Context(), issue, run, actorUserID, dispatchNote)
 	} else {
-		run, err = h.dispatchRelayStage(r.Context(), issue, run, issuerelay.RoleCoder, false, note, actorUserID)
+		run, err = h.dispatchRelayStage(r.Context(), issue, run, issuerelay.RoleCoder, false, dispatchNote, actorUserID)
 	}
 	if err != nil {
 		h.writeRelayDispatchError(w, r, issue, run, err)
