@@ -401,6 +401,7 @@ cp "$root_dir/scripts/dev-env.sh" "$root_dir/scripts/local-env.sh" "$root_dir/sc
 cp "$root_dir/Makefile" "$stable_checkout/Makefile"
 cat > "$stable_env" <<EOF
 APP_ENV=development
+MULTICA_ALLOW_PROCESS_DUMP=true
 POSTGRES_DB=$stable_db
 DATABASE_URL=postgres://stable_user:secretpw@127.0.0.1:5999/$stable_db?sslmode=disable
 PORT=$backend_port
@@ -934,6 +935,7 @@ sandbox_db="$(sed -n 's/^POSTGRES_DB=//p' "$sandbox_env")"
 grep -Fq "/$sandbox_db?" "$sandbox_env" || fail "the sandbox DATABASE_URL does not name its own database"
 ! grep -Fq "$stable_db" "$sandbox_env" || fail "the sandbox env names the stable database"
 ! grep -Fq stable-jwt-secret-value "$sandbox_env" || fail "the sandbox env carries the stable JWT secret"
+grep -Fxq 'MULTICA_ALLOW_PROCESS_DUMP=true' "$sandbox_env" || fail "the sandbox env did not inherit MULTICA_ALLOW_PROCESS_DUMP"
 [ -z "$(git -C "$sandbox_wt" status --porcelain)" ] || fail "creating a sandbox dirtied its worktree"
 
 status=0

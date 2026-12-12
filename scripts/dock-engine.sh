@@ -1114,8 +1114,27 @@ stable_database_url() {
   ( load_manifest "$name" && printf '%s' "$DATABASE_URL" )
 }
 
+# Containers without CAP_SYS_PTRACE set MULTICA_ALLOW_PROCESS_DUMP=true in the
+# stable env so lsof can verify port ownership; sandboxes on the same host need
+# the same flag or dev-env.sh rejects their own api listener.
+stable_allow_process_dump() {
+  local name env_path
+  name="$(stable_find)"
+  [ -n "$name" ] || return 0
+  env_path="$(
+    load_manifest "$name"
+    case "${ENV_FILE:-}" in
+      "") ;;
+      /*) printf '%s' "$ENV_FILE" ;;
+      *) printf '%s/%s' "$DIR" "$ENV_FILE" ;;
+    esac
+  )"
+  [ -f "$env_path" ] || return 0
+  ( set +u; set -a; . "$env_path" >/dev/null 2>&1; printf '%s' "${MULTICA_ALLOW_PROCESS_DUMP:-}" )
+}
+
 write_sandbox_env() {
-  local file="$SANDBOX_WT/.env.worktree" stable_url sandbox_db sandbox_url stable_db
+  local file="$SANDBOX_WT/.env.worktree" stable_url sandbox_db sandbox_url stable_db allow_dump
   in_sandbox env WORKTREE_NAME="$SANDBOX_SLUG" bash scripts/init-worktree-env.sh .env.worktree >/dev/null
   stable_url="$(stable_database_url)"
   if [ -n "$stable_url" ]; then
@@ -1130,6 +1149,8 @@ write_sandbox_env() {
   else
     warn "No stable environment is registered; the sandbox keeps the generated local PostgreSQL defaults."
   fi
+  allow_dump="$(stable_allow_process_dump)"
+  [ -z "$allow_dump" ] || set_env_value "$file" MULTICA_ALLOW_PROCESS_DUMP "$allow_dump"
   chmod 600 "$file"
 }
 
