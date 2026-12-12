@@ -2508,3 +2508,31 @@ describe("dashboard history limit (MUL-9490)", () => {
     }
   });
 });
+
+describe("issue relay schema", () => {
+  it("parses a queued run and its waiting prerequisites", async () => {
+    const client = new ApiClient("https://api.example.test");
+    stubFetchJson({
+      run: {
+        id: "run-1",
+        stage: "queued_dependency",
+        waiting_on_blockers: [
+          { issue_id: "issue-2", identifier: "MUL-2", title: "Prerequisite", status: "todo", relay_stage: "coding" },
+        ],
+      },
+      decisions: [],
+    });
+    const state = await client.getIssueRelay("issue-1");
+    expect(state.run?.stage).toBe("queued_dependency");
+    expect(state.run?.waiting_on_blockers).toHaveLength(1);
+    expect(state.run?.waiting_on_blockers[0]).toMatchObject({ identifier: "MUL-2", relay_stage: "coding" });
+  });
+
+  it("defaults a missing waiting list to empty and tolerates an unknown stage", async () => {
+    const client = new ApiClient("https://api.example.test");
+    stubFetchJson({ run: { id: "run-1", stage: "something_new" }, decisions: [] });
+    const state = await client.getIssueRelay("issue-1");
+    expect(state.run?.stage).toBe("something_new");
+    expect(state.run?.waiting_on_blockers).toEqual([]);
+  });
+});

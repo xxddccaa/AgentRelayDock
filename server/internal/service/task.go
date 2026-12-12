@@ -1339,6 +1339,15 @@ func (s *TaskService) EnqueueRelayTask(ctx context.Context, issue db.Issue, agen
 	return s.enqueueMentionTaskWithCommentPlan(ctx, issue, agentID, pgtype.UUID{}, nil, false, pgtype.UUID{}, forceFreshSession, handoffNote, actorUserID, pgtype.UUID{}, OriginDerived, false, false)
 }
 
+// EnqueueRelayReleaseTask starts the first coding round of a relay the
+// dependency queue released. The relay already verified every direct
+// prerequisite (closed, or an approved prerequisite relay), so this path is
+// exempt from the ordinary issue-status blocker admission while still refusing
+// an issue in Triage.
+func (s *TaskService) EnqueueRelayReleaseTask(ctx context.Context, issue db.Issue, agentID pgtype.UUID, forceFreshSession bool, handoffNote string, actorUserID pgtype.UUID) (db.AgentTaskQueue, error) {
+	return s.enqueueMentionTaskWithCommentPlan(ctx, issue, agentID, pgtype.UUID{}, nil, false, pgtype.UUID{}, forceFreshSession, handoffNote, actorUserID, pgtype.UUID{}, OriginRelayRelease, false, false)
+}
+
 // enqueueIssueTask is the shared implementation behind EnqueueTaskForIssue
 // and the manual rerun path. forceFreshSession=true marks the task so the
 // daemon claim handler skips the (agent_id, issue_id) resume lookup — the

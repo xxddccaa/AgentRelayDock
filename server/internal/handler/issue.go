@@ -4567,6 +4567,16 @@ func (h *Handler) UpdateIssue(w http.ResponseWriter, r *http.Request) {
 	// Determine actor identity: agent (via X-Agent-ID header) or member.
 	actorType, actorID := h.resolveActor(r, userID, workspaceID)
 	h.advanceRunStep(r.Context(), callerRun, prevIssue, issue)
+	// Closing an issue completes a prerequisite for relays queued behind it;
+	// reshaping this issue's blocked_by edges can make its own queued relay
+	// ready. Both releases recheck readiness themselves, so a write that only
+	// adds a blocker or keeps the status is harmless.
+	if req.Status != nil || params.Status.Valid {
+		h.releaseDependentRelays(r.Context(), issue.WorkspaceID, issue.ID)
+	}
+	if issueBlockerGraphTouched(rawFields) {
+		h.releaseQueuedRelayForIssue(r.Context(), issue)
+	}
 	if liveClient != nil && issue.Description != prevIssue.Description {
 		h.syncIssueDescriptionCollab(r, liveClient, prevIssue, issue, actorType, actorID)
 	}

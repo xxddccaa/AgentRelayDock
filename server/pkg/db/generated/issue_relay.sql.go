@@ -499,6 +499,67 @@ func (q *Queries) ListIssueRelayDecisionsByRun(ctx context.Context, relayRunID p
 	return items, nil
 }
 
+const listIssueRelayRunsByIssueIDs = `-- name: ListIssueRelayRunsByIssueIDs :many
+SELECT id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at, delivery_json, delivery_status, delivery_note, delivered_by_user_id, delivered_at FROM issue_relay_run
+WHERE workspace_id = $1
+  AND issue_id = ANY($2::uuid[])
+`
+
+type ListIssueRelayRunsByIssueIDsParams struct {
+	WorkspaceID pgtype.UUID   `json:"workspace_id"`
+	IssueIds    []pgtype.UUID `json:"issue_ids"`
+}
+
+// Waiting-blocker rendering and dependency release read many runs at once so a
+// queued relay does not fan out into one relay query per prerequisite.
+func (q *Queries) ListIssueRelayRunsByIssueIDs(ctx context.Context, arg ListIssueRelayRunsByIssueIDsParams) ([]IssueRelayRun, error) {
+	rows, err := q.db.Query(ctx, listIssueRelayRunsByIssueIDs, arg.WorkspaceID, arg.IssueIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []IssueRelayRun{}
+	for rows.Next() {
+		var i IssueRelayRun
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.IssueID,
+			&i.CoderAgentID,
+			&i.ReviewerAgentID,
+			&i.LeadAgentID,
+			&i.Stage,
+			&i.Round,
+			&i.MaxContextRounds,
+			&i.MaxTotalRounds,
+			&i.FocusedTestCmd,
+			&i.FullTestCmd,
+			&i.ActiveTaskID,
+			&i.LastProcessedTaskID,
+			&i.PendingHandoffNote,
+			&i.LastSummary,
+			&i.BlockedReason,
+			&i.PausedFromStage,
+			&i.Revision,
+			&i.CreatedByUserID,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.DeliveryJson,
+			&i.DeliveryStatus,
+			&i.DeliveryNote,
+			&i.DeliveredByUserID,
+			&i.DeliveredAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listIssueRelayTaskCommentContents = `-- name: ListIssueRelayTaskCommentContents :many
 SELECT content FROM comment
 WHERE issue_id = $1
@@ -534,6 +595,68 @@ func (q *Queries) ListIssueRelayTaskCommentContents(ctx context.Context, arg Lis
 			return nil, err
 		}
 		items = append(items, content)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listQueuedIssueRelayRunsByIssueIDs = `-- name: ListQueuedIssueRelayRunsByIssueIDs :many
+SELECT id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at, delivery_json, delivery_status, delivery_note, delivered_by_user_id, delivered_at FROM issue_relay_run
+WHERE workspace_id = $1
+  AND stage = 'queued_dependency'
+  AND issue_id = ANY($2::uuid[])
+`
+
+type ListQueuedIssueRelayRunsByIssueIDsParams struct {
+	WorkspaceID pgtype.UUID   `json:"workspace_id"`
+	IssueIds    []pgtype.UUID `json:"issue_ids"`
+}
+
+// The queued runs among a set of issues, the only rows dependency release can
+// move without racing a working stage.
+func (q *Queries) ListQueuedIssueRelayRunsByIssueIDs(ctx context.Context, arg ListQueuedIssueRelayRunsByIssueIDsParams) ([]IssueRelayRun, error) {
+	rows, err := q.db.Query(ctx, listQueuedIssueRelayRunsByIssueIDs, arg.WorkspaceID, arg.IssueIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []IssueRelayRun{}
+	for rows.Next() {
+		var i IssueRelayRun
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.IssueID,
+			&i.CoderAgentID,
+			&i.ReviewerAgentID,
+			&i.LeadAgentID,
+			&i.Stage,
+			&i.Round,
+			&i.MaxContextRounds,
+			&i.MaxTotalRounds,
+			&i.FocusedTestCmd,
+			&i.FullTestCmd,
+			&i.ActiveTaskID,
+			&i.LastProcessedTaskID,
+			&i.PendingHandoffNote,
+			&i.LastSummary,
+			&i.BlockedReason,
+			&i.PausedFromStage,
+			&i.Revision,
+			&i.CreatedByUserID,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.DeliveryJson,
+			&i.DeliveryStatus,
+			&i.DeliveryNote,
+			&i.DeliveredByUserID,
+			&i.DeliveredAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -679,7 +802,7 @@ UPDATE issue_relay_run SET
     updated_at = now()
 WHERE id = $1
   AND revision = $2
-  AND stage IN ('coding', 'reviewing', 'b1_pending', 'full_testing')
+  AND stage IN ('coding', 'reviewing', 'b1_pending', 'full_testing', 'queued_dependency')
 RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at, delivery_json, delivery_status, delivery_note, delivered_by_user_id, delivered_at
 `
 
@@ -1362,19 +1485,19 @@ const upsertStartIssueRelayRun = `-- name: UpsertStartIssueRelayRun :one
 INSERT INTO issue_relay_run (
     id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id,
     stage, round, max_context_rounds, max_total_rounds,
-    focused_test_cmd, full_test_cmd, pending_handoff_note,
+    focused_test_cmd, full_test_cmd, pending_handoff_note, blocked_reason,
     created_by_user_id
 ) VALUES (
     $1, $2, $3, $4, $5, $6,
-    'coding', 1, 8, 10,
-    $7, $8, $9,
+    $11, 1, 8, 10,
+    $7, $8, $9, $12::text,
     $10
 )
 ON CONFLICT (issue_id) DO UPDATE SET
     coder_agent_id = EXCLUDED.coder_agent_id,
     reviewer_agent_id = EXCLUDED.reviewer_agent_id,
     lead_agent_id = EXCLUDED.lead_agent_id,
-    stage = 'coding',
+    stage = EXCLUDED.stage,
     round = 1,
     max_context_rounds = 8,
     max_total_rounds = 10,
@@ -1384,7 +1507,7 @@ ON CONFLICT (issue_id) DO UPDATE SET
     last_processed_task_id = NULL,
     pending_handoff_note = EXCLUDED.pending_handoff_note,
     last_summary = NULL,
-    blocked_reason = NULL,
+    blocked_reason = EXCLUDED.blocked_reason,
     paused_from_stage = NULL,
     delivery_json = NULL,
     delivery_status = NULL,
@@ -1409,9 +1532,12 @@ type UpsertStartIssueRelayRunParams struct {
 	FullTestCmd        pgtype.Text `json:"full_test_cmd"`
 	PendingHandoffNote pgtype.Text `json:"pending_handoff_note"`
 	CreatedByUserID    pgtype.UUID `json:"created_by_user_id"`
+	Stage              string      `json:"stage"`
+	BlockedReason      pgtype.Text `json:"blocked_reason"`
 }
 
-// (Re)starts the issue's single relay run at round 1 / coding. The stage guard
+// (Re)starts the issue's single relay run at round 1 in the given stage
+// (coding, or queued_dependency when it waits on blockers). The stage guard
 // makes a restart of a run that is still working a no-op (pgx.ErrNoRows) so two
 // concurrent starts cannot both claim it.
 func (q *Queries) UpsertStartIssueRelayRun(ctx context.Context, arg UpsertStartIssueRelayRunParams) (IssueRelayRun, error) {
@@ -1426,6 +1552,8 @@ func (q *Queries) UpsertStartIssueRelayRun(ctx context.Context, arg UpsertStartI
 		arg.FullTestCmd,
 		arg.PendingHandoffNote,
 		arg.CreatedByUserID,
+		arg.Stage,
+		arg.BlockedReason,
 	)
 	var i IssueRelayRun
 	err := row.Scan(

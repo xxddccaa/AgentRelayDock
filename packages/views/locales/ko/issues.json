@@ -2090,7 +2090,8 @@
       "full_testing": "전체 테스트 · R{{round}}/{{total}}",
       "approved": "8+2 승인됨",
       "active": "8+2 · R{{round}}/{{total}}",
-      "stage_round": "{{stage}} · R{{round}}/{{total}}"
+      "stage_round": "{{stage}} · R{{round}}/{{total}}",
+      "queued_dependency": "선행 이슈 대기 · R{{round}}/{{total}}"
     },
     "overview": {
       "button": "릴레이 개요",
@@ -2128,7 +2129,8 @@
       "full_testing": "전체 테스트 중",
       "approved": "승인됨",
       "paused": "일시 정지",
-      "failed": "실패"
+      "failed": "실패",
+      "queued_dependency": "선행 이슈 대기 중"
     },
     "pause_button": "일시 정지",
     "resume_button": "재개",
@@ -2146,6 +2148,9 @@
     "source_human": "사람이 결정",
     "last_summary_label": "최신 요약",
     "blocked_reason_label": "차단 사유",
+    "waiting_blockers_title": "선행 이슈 대기 중",
+    "wait_for_blockers_label": "선행 이슈가 완료된 뒤 시작",
+    "wait_for_blockers_hint": "모든 블로커가 닫히거나 승인되면 릴레이가 자동으로 시작됩니다.",
     "start_failed": "릴레이를 시작할 수 없습니다",
     "action_failed": "릴레이를 업데이트할 수 없습니다",
     "options_label": "선택지",

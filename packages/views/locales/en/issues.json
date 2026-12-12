@@ -2184,7 +2184,8 @@
       "full_testing": "Full test · R{{round}}/{{total}}",
       "approved": "8+2 Approved",
       "active": "8+2 · R{{round}}/{{total}}",
-      "stage_round": "{{stage}} · R{{round}}/{{total}}"
+      "stage_round": "{{stage}} · R{{round}}/{{total}}",
+      "queued_dependency": "Prerequisites pending · R{{round}}/{{total}}"
     },
     "overview": {
       "button": "Relay Overview",
@@ -2222,7 +2223,8 @@
       "full_testing": "Full testing",
       "approved": "Approved",
       "paused": "Paused",
-      "failed": "Failed"
+      "failed": "Failed",
+      "queued_dependency": "Waiting on prerequisites"
     },
     "pause_button": "Pause",
     "resume_button": "Resume",
@@ -2240,6 +2242,9 @@
     "source_human": "Decided by Human",
     "last_summary_label": "Latest summary",
     "blocked_reason_label": "Blocked",
+    "waiting_blockers_title": "Waiting for prerequisites",
+    "wait_for_blockers_label": "Wait for prerequisites before starting",
+    "wait_for_blockers_hint": "The relay starts automatically once every blocker is closed or approved.",
     "start_failed": "Could not start the relay",
     "action_failed": "Could not update the relay",
     "options_label": "Options",

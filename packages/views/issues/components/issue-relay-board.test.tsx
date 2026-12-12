@@ -67,6 +67,7 @@ function relay(overrides: Partial<WorkspaceRelaySummary>): WorkspaceRelaySummary
     updated_at: "2026-09-07T00:00:00Z",
     force_fresh_session: false,
     can_resume: false,
+    waiting_on_blockers: [],
     delivery: null,
     issue_identifier: "MUL-1",
     issue_title: "Ship the relay board",

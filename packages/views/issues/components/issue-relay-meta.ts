@@ -130,6 +130,7 @@ export function useStageLabel() {
       case "approved": return t(($) => $.relay.stages.approved);
       case "paused": return t(($) => $.relay.stages.paused);
       case "failed": return t(($) => $.relay.stages.failed);
+      case "queued_dependency": return t(($) => $.relay.stages.queued_dependency);
       default: return stage;
     }
   };

@@ -2184,7 +2184,8 @@
       "full_testing": "Prueba completa · R{{round}}/{{total}}",
       "approved": "8+2 aprobado",
       "active": "8+2 · R{{round}}/{{total}}",
-      "stage_round": "{{stage}} · R{{round}}/{{total}}"
+      "stage_round": "{{stage}} · R{{round}}/{{total}}",
+      "queued_dependency": "Requisitos pendientes · R{{round}}/{{total}}"
     },
     "overview": {
       "button": "Resumen del relevo",
@@ -2222,7 +2223,8 @@
       "full_testing": "Pruebas completas",
       "approved": "Aprobado",
       "paused": "En pausa",
-      "failed": "Fallido"
+      "failed": "Fallido",
+      "queued_dependency": "Esperando requisitos previos"
     },
     "pause_button": "Pausar",
     "resume_button": "Reanudar",
@@ -2240,6 +2242,9 @@
     "source_human": "Decidido por una persona",
     "last_summary_label": "Último resumen",
     "blocked_reason_label": "Motivo del bloqueo",
+    "waiting_blockers_title": "Esperando requisitos previos",
+    "wait_for_blockers_label": "Esperar los requisitos previos antes de empezar",
+    "wait_for_blockers_hint": "El relay se inicia automáticamente cuando cada bloqueador está cerrado o aprobado.",
     "start_failed": "No se pudo iniciar el relevo",
     "action_failed": "No se pudo actualizar el relevo",
     "options_label": "Opciones",

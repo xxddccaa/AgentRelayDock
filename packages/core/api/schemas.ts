@@ -5446,6 +5446,15 @@ export const RelayDecisionSchema = z.object({
   resolved_at: z.string().nullable().default(null),
 }).loose();
 
+// One direct prerequisite a queued relay waits on.
+export const RelayWaitingBlockerSchema = z.object({
+  issue_id: z.string().default(""),
+  identifier: z.string().default(""),
+  title: z.string().default(""),
+  status: z.string().default(""),
+  relay_stage: z.string().nullable().default(null),
+}).loose();
+
 // The structured Git card an approved relay carries. Absent before approval.
 export const RelayDeliverySchema = z.object({
   status: z.string().default("pending_review"),
@@ -5482,6 +5491,7 @@ export const RelayRunSchema = z.object({
   updated_at: z.string().default(""),
   force_fresh_session: z.boolean().default(false),
   can_resume: z.boolean().default(false),
+  waiting_on_blockers: z.array(RelayWaitingBlockerSchema).default([]),
   delivery: RelayDeliverySchema.nullable().default(null),
 }).loose();
 

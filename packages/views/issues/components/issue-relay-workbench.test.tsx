@@ -6,7 +6,7 @@ import type { ReactNode } from "react";
 import { api } from "@multica/core/api";
 import { issueKeys } from "@multica/core/issues/queries";
 import { TooltipProvider } from "@multica/ui/components/ui/tooltip";
-import type { Agent, AgentRuntime, AgentTask, IssueRelayState, RelayDecision, RelayRun } from "@multica/core/types";
+import type { Agent, AgentRuntime, AgentTask, IssueBlocker, IssueRelayState, RelayDecision, RelayRun } from "@multica/core/types";
 import { renderWithI18n } from "../../test/i18n";
 import { IssueRelayWorkbench, pickWorkbenchTask } from "./issue-relay-workbench";
 
@@ -76,6 +76,7 @@ function relayRun(overrides: Partial<RelayRun> = {}): RelayRun {
     pending_handoff_note: null, last_summary: null, blocked_reason: null, paused_from_stage: null,
     revision: 1, created_by_user_id: "user-1", created_at: "2026-09-07T00:00:00Z",
     updated_at: "2026-09-07T00:00:00Z", force_fresh_session: false, can_resume: false,
+    waiting_on_blockers: [],
     delivery: null,
     ...overrides,
   };
@@ -97,7 +98,7 @@ function decision(overrides: Partial<RelayDecision> = {}): RelayDecision {
 
 function setup(
   tasks: AgentTask[],
-  options: { relay?: IssueRelayState; agents?: Agent[]; runtimes?: AgentRuntime[] } = {},
+  options: { relay?: IssueRelayState; agents?: Agent[]; runtimes?: AgentRuntime[]; blockers?: IssueBlocker[] } = {},
 ): { container: HTMLElement; client: QueryClient } {
   vi.mocked(api.listTasksByIssue).mockResolvedValue(tasks);
   vi.mocked(api.listAgents).mockResolvedValue(options.agents ?? []);
@@ -107,7 +108,7 @@ function setup(
   const wrap = (children: ReactNode) => (
     <TooltipProvider><QueryClientProvider client={client}>{children}</QueryClientProvider></TooltipProvider>
   );
-  const { container } = renderWithI18n(wrap(<IssueRelayWorkbench issueId="issue-1" />));
+  const { container } = renderWithI18n(wrap(<IssueRelayWorkbench issueId="issue-1" blockers={options.blockers} />));
   return { container, client };
 }
 
@@ -1217,5 +1218,57 @@ describe("relay delivery card", () => {
     setup([], { relay: { run: relayRun({ stage: "full_testing" }), decisions: [] } });
     await screen.findByTestId("relay-round-badge");
     expect(screen.queryByTestId("relay-delivery-card")).not.toBeInTheDocument();
+  });
+});
+
+describe("queued dependency relay", () => {
+  const blocker: IssueBlocker = {
+    id: "issue-2", identifier: "MUL-2", title: "Land the prerequisite", status: "todo",
+    via: "manual", closed: false,
+  };
+
+  it("shows the queued stage, the prerequisites it waits on, and resume instead of pause", async () => {
+    const run = relayRun({
+      stage: "queued_dependency",
+      active_task_id: null,
+      can_resume: true,
+      blocked_reason: "Waiting for prerequisites: MUL-2 (todo)",
+      waiting_on_blockers: [{
+        issue_id: "issue-2", identifier: "MUL-2", title: "Land the prerequisite",
+        status: "todo", relay_stage: "coding",
+      }],
+    });
+    const { container } = setup([], { relay: { run, decisions: [] } });
+
+    expect(await screen.findByText("Waiting on prerequisites")).toBeInTheDocument();
+    const waiting = container.querySelector("[data-relay-waiting-blockers]");
+    expect(waiting).not.toBeNull();
+    expect(waiting).toHaveTextContent("MUL-2");
+    expect(waiting).toHaveTextContent("Land the prerequisite");
+    expect(waiting).toHaveTextContent("Coding");
+    expect(screen.queryByRole("button", { name: "Pause" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Resume" })).toBeInTheDocument();
+  });
+
+  it("sends wait_for_blockers when the queue-on-start option is checked", async () => {
+    setup([], {
+      agents: [agent(), agent({ id: "agent-2", name: "Reviewer" })],
+      blockers: [blocker],
+    });
+
+    await userEvent.click(await screen.findByRole("button", { name: "Start 8+2 Relay" }));
+    await userEvent.click(screen.getByRole("checkbox", { name: /Wait for prerequisites before starting/ }));
+    await userEvent.click(screen.getByRole("button", { name: "Start relay" }));
+
+    await waitFor(() => expect(api.startIssueRelay).toHaveBeenCalledWith("issue-1", expect.objectContaining({
+      wait_for_blockers: true,
+    })));
+  });
+
+  it("hides the queue option when the issue has no prerequisites", async () => {
+    setup([], { agents: [agent(), agent({ id: "agent-2", name: "Reviewer" })] });
+
+    await userEvent.click(await screen.findByRole("button", { name: "Start 8+2 Relay" }));
+    expect(screen.queryByRole("checkbox", { name: /Wait for prerequisites before starting/ })).not.toBeInTheDocument();
   });
 });

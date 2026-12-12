@@ -540,6 +540,16 @@ describe("relays", () => {
     });
   });
 
+  it("accepts the queued_dependency stage", async () => {
+    const queued = { ...summary, stage: "queued_dependency", paused_from_stage: null, blocked_reason: "Waiting for prerequisites: MUL-9 (todo)" };
+    await withMock(healthyRoutes({ [`GET /api/workspaces/${WS.id}/relays`]: { relays: [queued] } }), async (mock) => {
+      const result = await bridge(mock, "relays", ["--stage", "queued_dependency", "--json"]);
+      assert.equal(result.code, 0, result.all);
+      assert.equal(JSON.parse(result.stdout).relays[0].stage, "queued_dependency");
+      assert.equal(mock.seen("GET", `/api/workspaces/${WS.id}/relays`)[0].url, `/api/workspaces/${WS.id}/relays?stage=queued_dependency`);
+    });
+  });
+
   it("rejects an unknown stage before any request", async () => {
     await withMock(healthyRoutes(), async (mock) => {
       const result = await bridge(mock, "relays", ["--stage", "limbo"]);

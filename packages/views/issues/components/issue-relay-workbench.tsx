@@ -26,7 +26,7 @@ import { runtimeListOptions } from "@multica/core/runtimes/queries";
 import { useActorName } from "@multica/core/workspace/hooks";
 import { agentListOptions } from "@multica/core/workspace/queries";
 import { useWorkspaceId } from "@multica/core/hooks";
-import type { AgentTask } from "@multica/core/types";
+import type { AgentTask, IssueBlocker } from "@multica/core/types";
 import { Button } from "@multica/ui/components/ui/button";
 import { Input } from "@multica/ui/components/ui/input";
 import { IconButton } from "@multica/ui/components/common/icon-button";
@@ -61,10 +61,10 @@ function shortSessionId(sessionId: string): string {
   return sessionId.length > SHORT_SESSION_ID_LENGTH ? sessionId.slice(0, SHORT_SESSION_ID_LENGTH) : sessionId;
 }
 
-export function IssueRelayWorkbench({ issueId }: { issueId: string }) {
+export function IssueRelayWorkbench({ issueId, blockers = [] }: { issueId: string; blockers?: IssueBlocker[] }) {
   // Keyed by issue only: a steer draft has to outlive the run that ended
   // under it, so it must not reset when the workbench switches runs.
-  return <IssueWorkbench key={issueId} issueId={issueId} />;
+  return <IssueWorkbench key={issueId} issueId={issueId} blockers={blockers} />;
 }
 
 /** Sending a steer is only possible while the run still takes extra input. */
@@ -72,7 +72,7 @@ function steerTarget(task: AgentTask | undefined): task is AgentTask {
   return task !== undefined && task.status === "running" && isSteerableTask(task);
 }
 
-function IssueWorkbench({ issueId }: { issueId: string }) {
+function IssueWorkbench({ issueId, blockers }: { issueId: string; blockers: IssueBlocker[] }) {
   const wsId = useWorkspaceId();
   const { data: tasks } = useQuery(issueTasksOptions(issueId));
   const { data: relay } = useQuery(issueRelayOptions(issueId));
@@ -93,13 +93,13 @@ function IssueWorkbench({ issueId }: { issueId: string }) {
     // A brand-new issue can start the 8+2 relay directly; with fewer than two
     // runnable agents there is nothing to offer, so the workbench stays hidden.
     if (!canStart) return null;
-    return <IssueRelayStartBar issueId={issueId} agents={activeAgents} runtimes={runtimes} />;
+    return <IssueRelayStartBar issueId={issueId} agents={activeAgents} runtimes={runtimes} blockers={blockers} />;
   }
   if (!task) {
     if (!run) return null;
     return (
       <IssueRelayPanel issueId={issueId} run={run} decisions={decisions}
-        agents={agentRows} runtimes={runtimes} tasks={tasks ?? []} marker="relay" />
+        agents={agentRows} runtimes={runtimes} tasks={tasks ?? []} blockers={blockers} marker="relay" />
     );
   }
   const pending = draft.trim() !== "";
@@ -112,9 +112,9 @@ function IssueWorkbench({ issueId }: { issueId: string }) {
     <>
       {run ? (
         <IssueRelayPanel issueId={issueId} run={run} decisions={decisions} agents={agentRows}
-          runtimes={runtimes} tasks={tasks ?? []} />
+          runtimes={runtimes} tasks={tasks ?? []} blockers={blockers} />
       ) : canStart ? (
-        <IssueRelayStartBar issueId={issueId} agents={activeAgents} runtimes={runtimes} />
+        <IssueRelayStartBar issueId={issueId} agents={activeAgents} runtimes={runtimes} blockers={blockers} />
       ) : null}
       {/* Keyed by run: the panel belongs to one run, so its stop confirmation,
           cancel state and open transcript must not carry over to the next one. */}

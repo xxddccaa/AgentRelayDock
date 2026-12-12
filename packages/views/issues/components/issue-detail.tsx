@@ -4587,7 +4587,7 @@ export function IssueDetail({ issueId, onDelete, inbox, defaultSidebarOpen = tru
                 : undefined}
             />
 
-            {!guest && <IssueRelayWorkbench issueId={issue.id} />}
+            {!guest && <IssueRelayWorkbench issueId={issue.id} blockers={issue.blocked_by ?? []} />}
 
             {/* The "agent is working" live signal now lives in the header
                 (IssueAgentHeaderChip) so it stays in one fixed place and

@@ -71,13 +71,13 @@ func newManagementTool(name, description string, properties map[string]string, r
 
 var managementTools = []managementTool{
 	newManagementTool("project_list", "List projects you can see in the current workspace.", map[string]string{"limit": "integer", "offset": "integer"}),
-	newManagementTool("issue_create", "Create an issue with the project's default status.", map[string]string{"title": "string", "description": "string", "project_id": "string"}, "title"),
+	newManagementTool("issue_create", "Create an issue with the project's default status. blocked_by is a JSON array of prerequisite issue UUIDs encoded as a string, for example '[\"<uuid>\"]'; parent_issue_id nests the issue under a parent.", map[string]string{"title": "string", "description": "string", "project_id": "string", "parent_issue_id": "string", "blocked_by": "string"}, "title"),
 	newManagementTool("project_resources", "List the local directories and repositories bound to a project.", map[string]string{"project_id": "string"}, "project_id"),
 	newManagementTool("project_resource_add", `Bind a local directory or repository to a project. resource_ref is a JSON object encoded as a string: {"url":"https://github.com/owner/repo"} for github_repo, or {"local_path":"/absolute/path","daemon_id":"<daemon_id from runtime_list>","execution_mode":"in_place"} for local_directory.`, map[string]string{"project_id": "string", "resource_type": "string", "resource_ref": "string", "label": "string", "position": "integer"}, "project_id", "resource_type", "resource_ref"),
 	newManagementTool("project_resource_remove", "Unbind a resource from a project using the resource UUID from project_resources.", map[string]string{"project_id": "string", "resource_id": "string"}, "project_id", "resource_id"),
 	newManagementTool("issue_list", "List visible issues. Filter by project UUID or status.", map[string]string{"project_id": "string", "status": "string", "limit": "integer", "offset": "integer"}),
 	newManagementTool("issue_get", "Read one issue with its description, status and assignee.", map[string]string{"issue_id": "string"}, "issue_id"),
-	newManagementTool("issue_update", "Update an issue's title, description, status, priority, or project. Send only the fields to change. Never starts a run; use run_trigger for that.", map[string]string{"issue_id": "string", "title": "string", "description": "string", "status": "string", "priority": "string", "project_id": "string"}, "issue_id"),
+	newManagementTool("issue_update", "Update an issue's title, description, status, priority, project, parent, or prerequisites. Send only the fields to change. blocked_by is a JSON array of prerequisite issue UUIDs encoded as a string, for example '[\"<uuid>\"]'. Never starts a run; use run_trigger for that.", map[string]string{"issue_id": "string", "title": "string", "description": "string", "status": "string", "priority": "string", "project_id": "string", "parent_issue_id": "string", "blocked_by": "string"}, "issue_id"),
 	newManagementTool("comment_list", "List an issue's comments, oldest first. Use limit and offset to page through them.", map[string]string{"issue_id": "string", "limit": "integer", "offset": "integer"}, "issue_id"),
 	newManagementTool("issue_assign", "Assign an issue without starting a run. Use a UUID for the assignee and a type of agent, member, or squad.", map[string]string{"issue_id": "string", "assignee_id": "string", "assignee_type": "string"}, "issue_id", "assignee_id", "assignee_type"),
 	newManagementTool("comment_post", "Post a comment as this agent. Existing issue mention and notification rules apply.", map[string]string{"issue_id": "string", "content": "string"}, "issue_id", "content"),
@@ -99,7 +99,7 @@ var managementTools = []managementTool{
 	newManagementTool("runtime_model_pricing_remove", "Clear a runtime model's estimate override and restore the default estimate.", map[string]string{"runtime_id": "string", "model": "string"}, "runtime_id", "model"),
 	newManagementTool("relay_list", "List 8+2 relays in the current workspace, ordered with B2-blocked issues first. Optional stage filter.", map[string]string{"stage": "string"}),
 	newManagementTool("relay_get", "Read the 8+2 relay run and B1/B2 decisions for an issue.", map[string]string{"issue_id": "string"}, "issue_id"),
-	newManagementTool("relay_start", "Start or reconfigure an 8+2 relay on an issue with coder, reviewer, optional lead, and test commands. Omit a test command when restarting to keep the stored one; a restart is refused while a human B2 decision is pending.", map[string]string{"issue_id": "string", "coder_agent_id": "string", "reviewer_agent_id": "string", "lead_agent_id": "string", "focused_test_cmd": "string", "full_test_cmd": "string"}, "issue_id", "coder_agent_id", "reviewer_agent_id"),
+	newManagementTool("relay_start", "Start or reconfigure an 8+2 relay on an issue with coder, reviewer, optional lead, and test commands. Set wait_for_blockers to queue the relay until every prerequisite issue is closed or approved instead of dispatching coding now. Omit a test command when restarting to keep the stored one; a restart is refused while a human B2 decision is pending.", map[string]string{"issue_id": "string", "coder_agent_id": "string", "reviewer_agent_id": "string", "lead_agent_id": "string", "focused_test_cmd": "string", "full_test_cmd": "string", "wait_for_blockers": "boolean"}, "issue_id", "coder_agent_id", "reviewer_agent_id"),
 	newManagementTool("relay_pause", "Pause an active 8+2 relay on an issue.", map[string]string{"issue_id": "string"}, "issue_id"),
 	newManagementTool("relay_resume", "Resume a paused or unblocked 8+2 relay on an issue (refuses while a B2 human redline decision is pending).", map[string]string{"issue_id": "string"}, "issue_id"),
 	newManagementTool("relay_update_commands", "Change an 8+2 relay's test commands without restarting it, keeping its round and stage. Omit a command to keep the stored one; send an empty string to clear it. Refused once the relay is approved, while a full test is running, or while a human B2 decision is pending.", map[string]string{"issue_id": "string", "focused_test_cmd": "string", "full_test_cmd": "string"}, "issue_id"),
@@ -134,6 +134,11 @@ func (tool managementTool) validArguments(args map[string]json.RawMessage) bool 
 		case "number":
 			var number float64
 			if json.Unmarshal(value, &number) != nil || number < 0 {
+				return false
+			}
+		case "boolean":
+			var flag bool
+			if json.Unmarshal(value, &flag) != nil {
 				return false
 			}
 		default:
@@ -326,12 +331,27 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 	if name == "issue_assign" {
 		body["suppress_run"] = json.RawMessage("true")
 	}
+	if name == "issue_create" || name == "issue_update" {
+		if _, found := body["blocked_by"]; found {
+			// The tool schema types blocked_by as a string, so the array arrives
+			// JSON-encoded; the issue handlers read a real JSON array.
+			var ids []string
+			if json.Unmarshal([]byte(managementString(args, "blocked_by")), &ids) != nil {
+				return managementToolRefusal(`blocked_by must be a JSON array of issue UUIDs encoded as a string, for example ["<uuid>"]`)
+			}
+			raw, err := json.Marshal(ids)
+			if err != nil {
+				return managementToolRefusal("blocked_by could not be encoded")
+			}
+			body["blocked_by"] = raw
+		}
+	}
 	if name == "issue_update" {
 		// Every other argument of this tool goes into the body, so an empty body
 		// is a call that names no field to change. UpdateIssue would still write
 		// the unchanged row and broadcast an update for it.
 		if len(body) == 0 {
-			return managementToolRefusal("issue_update needs at least one of title, description, status, priority, project_id")
+			return managementToolRefusal("issue_update needs at least one of title, description, status, priority, project_id, parent_issue_id, blocked_by")
 		}
 		// An edit that happens to move an issue out of backlog, or into a
 		// workflow step with a handler, would otherwise start that assignee's

@@ -54,6 +54,9 @@ type RelayRunResponse struct {
 	UpdatedAt         string  `json:"updated_at"`
 	ForceFreshSession bool    `json:"force_fresh_session"`
 	CanResume         bool    `json:"can_resume"`
+	// WaitingOnBlockers lists the direct prerequisites a queued run still
+	// waits on; empty for every other stage.
+	WaitingOnBlockers []RelayWaitingBlocker `json:"waiting_on_blockers"`
 	// Delivery is the structured Git card recorded on approval, null before
 	// the run reaches it.
 	Delivery  *RelayDeliveryResponse  `json:"delivery"`
@@ -118,6 +121,7 @@ func relayRunResponse(run db.IssueRelayRun, decisions []db.IssueRelayDecision) R
 		UpdatedAt:         timestampToString(run.UpdatedAt),
 		ForceFreshSession: run.Stage == issuerelay.StageReviewing && issuerelay.FreshForReview(int(run.Round), int(run.MaxContextRounds)),
 		CanResume:         relayCanResume(run),
+		WaitingOnBlockers: []RelayWaitingBlocker{},
 		Delivery:          relayDeliveryResponse(run),
 		Decisions:         make([]RelayDecisionResponse, 0, len(decisions)),
 	}
@@ -239,6 +243,7 @@ func (h *Handler) ListWorkspaceRelays(w http.ResponseWriter, r *http.Request) {
 
 	summaries := make([]WorkspaceRelaySummary, len(runs))
 	byRun := make(map[string]*WorkspaceRelaySummary, len(runs))
+	queuedIssueIDs := make([]pgtype.UUID, 0, len(runs))
 	for i, row := range runs {
 		summaries[i] = WorkspaceRelaySummary{
 			RelayRunResponse: relayRunResponse(row.IssueRelayRun, nil),
@@ -247,7 +252,18 @@ func (h *Handler) ListWorkspaceRelays(w http.ResponseWriter, r *http.Request) {
 			IssueStatus:      row.IssueStatus,
 			B1Decisions:      []RelayDecisionResponse{},
 		}
+		if relayShowsWaiting(row.IssueRelayRun) {
+			queuedIssueIDs = append(queuedIssueIDs, row.IssueRelayRun.IssueID)
+		}
 		byRun[uuidToString(row.IssueRelayRun.ID)] = &summaries[i]
+	}
+	if len(queuedIssueIDs) > 0 {
+		waiting := h.waitingBlockerResponsesByIssue(r.Context(), wsUUID, queuedIssueIDs)
+		for i, row := range runs {
+			if relayShowsWaiting(row.IssueRelayRun) {
+				summaries[i].WaitingOnBlockers = waiting[uuidToString(row.IssueRelayRun.IssueID)]
+			}
+		}
 	}
 	// Decisions arrive newest first, so the first pending B2 seen for a run is
 	// the latest one to show in the queue.
@@ -279,7 +295,7 @@ func relayStageKnown(stage string) bool {
 	switch stage {
 	case issuerelay.StageCoding, issuerelay.StageReviewing, issuerelay.StageB1Pending,
 		issuerelay.StageB2Blocked, issuerelay.StageFullTesting, issuerelay.StageApproved,
-		issuerelay.StagePaused, issuerelay.StageFailed:
+		issuerelay.StagePaused, issuerelay.StageFailed, issuerelay.StageQueuedDependency:
 		return true
 	}
 	return false
@@ -290,7 +306,9 @@ func relayStageKnown(stage string) bool {
 // between committing the transition and binding the new task.
 func relayCanResume(run db.IssueRelayRun) bool {
 	switch run.Stage {
-	case issuerelay.StagePaused, issuerelay.StageB2Blocked, issuerelay.StageFailed:
+	case issuerelay.StagePaused, issuerelay.StageB2Blocked, issuerelay.StageFailed, issuerelay.StageQueuedDependency:
+		// A queued run resumes on demand: it rechecks its prerequisites and
+		// releases when they are ready.
 		return true
 	}
 	return relayStageWorking(run.Stage) && !run.ActiveTaskID.Valid
@@ -315,6 +333,9 @@ func (h *Handler) respondRelay(ctx context.Context, w http.ResponseWriter, statu
 		return
 	}
 	resp := relayRunResponse(run, decisions)
+	if relayShowsWaiting(run) {
+		resp.WaitingOnBlockers = h.waitingBlockerResponses(ctx, run.WorkspaceID, run.IssueID)
+	}
 	writeJSON(w, status, map[string]any{"run": resp, "decisions": resp.Decisions})
 }
 
@@ -359,6 +380,10 @@ type StartIssueRelayRequest struct {
 	LeadAgentID     string  `json:"lead_agent_id"`
 	FocusedTestCmd  *string `json:"focused_test_cmd"`
 	FullTestCmd     *string `json:"full_test_cmd"`
+	// WaitForBlockers queues the relay until every direct prerequisite is
+	// closed or approved instead of dispatching coding now. Absent keeps the
+	// historical start behaviour.
+	WaitForBlockers bool `json:"wait_for_blockers"`
 }
 
 // StartIssueRelay starts, restarts, or reconfigures the issue's relay and
@@ -399,6 +424,26 @@ func (h *Handler) StartIssueRelay(w http.ResponseWriter, r *http.Request) {
 	}
 	userID, _ := requireUserID(w, r)
 	actorUserID := parseUUID(userID)
+
+	// The dependency queue is decided before the run exists: a start that waits
+	// on unmet prerequisites lands in queued_dependency and dispatches nothing.
+	var blockers []relayBlocker
+	if req.WaitForBlockers {
+		loaded, err := h.loadRelayBlockers(r.Context(), issue.WorkspaceID, issue.ID)
+		if err != nil {
+			slog.Warn("start issue relay: load blockers failed", "issue_id", uuidToString(issue.ID), "error", err)
+			writeError(w, http.StatusInternalServerError, "failed to start relay")
+			return
+		}
+		blockers = loaded
+	}
+	queueForBlockers := req.WaitForBlockers && !relayBlockersReady(blockers)
+	startStage := issuerelay.StageCoding
+	blockedReason := ""
+	if queueForBlockers {
+		startStage = issuerelay.StageQueuedDependency
+		blockedReason = relayBlockedReason(blockers, h.getIssuePrefix(r.Context(), issue.WorkspaceID))
+	}
 
 	// A run that is still working a stage keeps its task; restarting it would
 	// orphan that task, so a person pauses it first.
@@ -467,6 +512,12 @@ func (h *Handler) StartIssueRelay(w http.ResponseWriter, r *http.Request) {
 		issue = assignedIssue
 	}
 	note := issuerelay.StartNote(issuerelay.DefaultMaxTotalRounds, focusedTestCmd)
+	if req.WaitForBlockers && !queueForBlockers && len(blockers) > 0 {
+		// Every prerequisite was already ready: start coding with their
+		// deliveries as the context instead of queueing.
+		note = issuerelay.StartNoteWithBlockers(issuerelay.DefaultMaxTotalRounds, focusedTestCmd,
+			relayPrerequisiteContext(blockers, h.getIssuePrefix(r.Context(), issue.WorkspaceID)))
+	}
 	run, err := qtx.UpsertStartIssueRelayRun(r.Context(), db.UpsertStartIssueRelayRunParams{
 		ID:                 dbid.NewV7(),
 		WorkspaceID:        issue.WorkspaceID,
@@ -474,9 +525,11 @@ func (h *Handler) StartIssueRelay(w http.ResponseWriter, r *http.Request) {
 		CoderAgentID:       agents["coder"].ID,
 		ReviewerAgentID:    agents["reviewer"].ID,
 		LeadAgentID:        agentIDOrInvalid(agents["lead"]),
+		Stage:              startStage,
 		FocusedTestCmd:     textOrNull(focusedTestCmd),
 		FullTestCmd:        textOrNull(fullTestCmd),
 		PendingHandoffNote: textOrNull(note),
+		BlockedReason:      textOrNull(blockedReason),
 		CreatedByUserID:    actorUserID,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -503,7 +556,20 @@ func (h *Handler) StartIssueRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	run, err = h.dispatchRelayStage(r.Context(), issue, run, issuerelay.RoleCoder, false, note, actorUserID)
+	if queueForBlockers {
+		h.publishRelayUpdated(r.Context(), issue, run)
+		h.respondRelay(r.Context(), w, http.StatusOK, run)
+		return
+	}
+
+	if req.WaitForBlockers {
+		// The relay verified the prerequisites above; an approved prerequisite
+		// relay can still be an open issue, which the ordinary admission gate
+		// would refuse.
+		run, err = h.dispatchReleasedRelayStage(r.Context(), issue, run, actorUserID, note)
+	} else {
+		run, err = h.dispatchRelayStage(r.Context(), issue, run, issuerelay.RoleCoder, false, note, actorUserID)
+	}
 	if err != nil {
 		h.writeRelayDispatchError(w, r, issue, run, err)
 		return
@@ -765,6 +831,16 @@ func (h *Handler) ResumeIssueRelay(w http.ResponseWriter, r *http.Request) {
 	switch run.Stage {
 	case issuerelay.StagePaused:
 		h.resumePausedRelay(w, r, issue, run, actorUserID)
+	case issuerelay.StageQueuedDependency:
+		// Resume on a queued run is a recheck: it releases when the
+		// prerequisites are ready and otherwise stays queued.
+		released, releaseErr := h.releaseQueuedRelay(r.Context(), issue, run, actorUserID)
+		if releaseErr != nil {
+			h.writeRelayDispatchError(w, r, issue, released, releaseErr)
+			return
+		}
+		h.publishRelayUpdated(r.Context(), issue, released)
+		h.respondRelay(r.Context(), w, http.StatusOK, released)
 	case issuerelay.StageB2Blocked:
 		// A pending red line is a question only a person can answer; resuming
 		// around it would leave the run guessing. The decision endpoint is the
@@ -816,6 +892,18 @@ func (h *Handler) resumePausedRelay(w http.ResponseWriter, r *http.Request, issu
 	if err != nil {
 		slog.Warn("resume issue relay failed", "relay_run_id", uuidToString(run.ID), "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to resume relay")
+		return
+	}
+	if resumed.Stage == issuerelay.StageQueuedDependency {
+		// A pause taken while queued restores the queue; resuming then means
+		// rechecking the prerequisites, not dispatching a task.
+		released, releaseErr := h.releaseQueuedRelay(r.Context(), issue, resumed, actorUserID)
+		if releaseErr != nil {
+			h.writeRelayDispatchError(w, r, issue, released, releaseErr)
+			return
+		}
+		h.publishRelayUpdated(r.Context(), issue, released)
+		h.respondRelay(r.Context(), w, http.StatusOK, released)
 		return
 	}
 	role, fresh := issuerelay.ResumeStage(resumed.Stage, int(resumed.Round), int(resumed.MaxContextRounds))
@@ -1171,6 +1259,10 @@ func (h *Handler) acceptIssueRelayDecisionAsIs(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	// Accepting as-is approves the run, which completes a prerequisite for any
+	// relay queued behind this issue.
+	h.releaseDependentRelays(r.Context(), issue.WorkspaceID, issue.ID)
+
 	// A run approved in a stage that still had a live task must not leave that
 	// task running against a finished relay.
 	if run.ActiveTaskID.Valid && h.relayTaskLive(r.Context(), run.ActiveTaskID) {
@@ -1185,7 +1277,8 @@ func (h *Handler) acceptIssueRelayDecisionAsIs(w http.ResponseWriter, r *http.Re
 // ResolveIssueRelayPauseConflict is not a route; it documents nothing.
 func relayStageRestartable(stage string) bool {
 	switch stage {
-	case issuerelay.StageApproved, issuerelay.StageFailed, issuerelay.StageB2Blocked, issuerelay.StagePaused:
+	case issuerelay.StageApproved, issuerelay.StageFailed, issuerelay.StageB2Blocked, issuerelay.StagePaused,
+		issuerelay.StageQueuedDependency:
 		return true
 	}
 	return false
@@ -1261,6 +1354,25 @@ func (h *Handler) dispatchRelayStage(ctx context.Context, issue db.Issue, run db
 	if err != nil {
 		return run, err
 	}
+	return h.bindRelayStageTask(ctx, run, task)
+}
+
+// dispatchReleasedRelayStage dispatches the coder of a relay the dependency
+// queue released. The relay already verified every prerequisite, which the
+// ordinary admission gate cannot see when a prerequisite relay was approved
+// while its issue stayed open.
+func (h *Handler) dispatchReleasedRelayStage(ctx context.Context, issue db.Issue, run db.IssueRelayRun, actorUserID pgtype.UUID, note string) (db.IssueRelayRun, error) {
+	task, err := h.TaskService.EnqueueRelayReleaseTask(ctx, issue, run.CoderAgentID, false, note, actorUserID)
+	if err != nil {
+		return run, err
+	}
+	return h.bindRelayStageTask(ctx, run, task)
+}
+
+// bindRelayStageTask binds the freshly enqueued task to the stage that
+// dispatched it. A bind race cancels the task instead of leaving it to run
+// unowned.
+func (h *Handler) bindRelayStageTask(ctx context.Context, run db.IssueRelayRun, task db.AgentTaskQueue) (db.IssueRelayRun, error) {
 	bound, err := h.Queries.SetIssueRelayRunActiveTask(ctx, db.SetIssueRelayRunActiveTaskParams{
 		ID:           run.ID,
 		Stage:        run.Stage,
@@ -1710,6 +1822,11 @@ func (h *Handler) applyRelayPlan(ctx context.Context, task db.AgentTaskQueue, ru
 	if err := tx.Commit(ctx); err != nil {
 		slog.Warn("relay advance: commit failed", "relay_run_id", uuidToString(run.ID), "error", err)
 		return run, err
+	}
+	if advanced.Stage == issuerelay.StageApproved {
+		// An approval completes a prerequisite for every relay queued behind
+		// this issue.
+		h.releaseDependentRelays(ctx, run.WorkspaceID, run.IssueID)
 	}
 	return advanced, nil
 }

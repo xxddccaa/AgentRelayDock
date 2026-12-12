@@ -2184,7 +2184,8 @@
       "full_testing": "Test complet · R{{round}}/{{total}}",
       "approved": "8+2 approuvé",
       "active": "8+2 · R{{round}}/{{total}}",
-      "stage_round": "{{stage}} · R{{round}}/{{total}}"
+      "stage_round": "{{stage}} · R{{round}}/{{total}}",
+      "queued_dependency": "Prérequis en attente · R{{round}}/{{total}}"
     },
     "overview": {
       "button": "Vue d'ensemble du relais",
@@ -2222,7 +2223,8 @@
       "full_testing": "Tests complets",
       "approved": "Approuvé",
       "paused": "En pause",
-      "failed": "Échec"
+      "failed": "Échec",
+      "queued_dependency": "En attente des prérequis"
     },
     "pause_button": "Mettre en pause",
     "resume_button": "Reprendre",
@@ -2240,6 +2242,9 @@
     "source_human": "Décidé par un humain",
     "last_summary_label": "Dernier résumé",
     "blocked_reason_label": "Motif du blocage",
+    "waiting_blockers_title": "En attente des prérequis",
+    "wait_for_blockers_label": "Attendre les prérequis avant de démarrer",
+    "wait_for_blockers_hint": "Le relais démarre automatiquement dès que chaque bloqueur est fermé ou approuvé.",
     "start_failed": "Impossible de lancer le relais",
     "action_failed": "Impossible de mettre à jour le relais",
     "options_label": "Options",

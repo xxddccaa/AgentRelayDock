@@ -31,6 +31,8 @@ describe("relayPipelinePhase", () => {
     ["paused", "full_testing", "full_test"],
     ["paused", "approved", "approved"],
     ["failed", undefined, null],
+    ["queued_dependency", undefined, null],
+    ["paused", "queued_dependency", null],
     ["paused", null, null],
     ["paused", undefined, null],
     ["unknown", undefined, null],

@@ -11,7 +11,8 @@ export type RelayStage =
   | "full_testing"
   | "approved"
   | "paused"
-  | "failed";
+  | "failed"
+  | "queued_dependency";
 
 export type RelayDecisionCategory = "b1" | "b2";
 
@@ -44,6 +45,16 @@ export interface RelayDecisionOption {
   id: string;
   label: string;
   recommended: boolean;
+}
+
+/** One direct prerequisite a queued relay still waits on. */
+export interface RelayWaitingBlocker {
+  issue_id: string;
+  identifier: string;
+  title: string;
+  status: string;
+  /** The prerequisite's own relay stage, when it has one. */
+  relay_stage: string | null;
 }
 
 export interface RelayDecision {
@@ -87,6 +98,8 @@ export interface RelayRun {
   updated_at: string;
   force_fresh_session: boolean;
   can_resume: boolean;
+  /** Prerequisites a queued run waits on; empty for every other stage. */
+  waiting_on_blockers: RelayWaitingBlocker[];
   /** The approval delivery card; null before the run is approved. */
   delivery: RelayDelivery | null;
 }
@@ -102,6 +115,8 @@ export interface StartIssueRelayInput {
   lead_agent_id?: string;
   focused_test_cmd?: string;
   full_test_cmd?: string;
+  /** Queue until every direct prerequisite is closed or approved. */
+  wait_for_blockers?: boolean;
 }
 
 export interface ResolveIssueRelayDecisionInput {

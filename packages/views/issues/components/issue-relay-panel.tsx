@@ -22,6 +22,7 @@ import type {
   Agent,
   AgentRuntime,
   AgentTask,
+  IssueBlocker,
   RelayDecision,
   RelayDelivery,
   RelayRun,
@@ -44,7 +45,7 @@ import { relayAgentMeta, useStageLabel } from "./issue-relay-meta";
 import { RelayStartForm } from "./issue-relay-start-form";
 
 const ACTIVE_STAGES = new Set(["coding", "reviewing", "b1_pending", "full_testing"]);
-const RESTARTABLE_STAGES = new Set(["paused", "approved", "failed", "b2_blocked"]);
+const RESTARTABLE_STAGES = new Set(["paused", "approved", "failed", "b2_blocked", "queued_dependency"]);
 
 export function isRelayActive(stage: string): boolean {
   return ACTIVE_STAGES.has(stage);
@@ -59,7 +60,7 @@ function optionText(option: { id: string; label: string }): string {
   return option.label ? `${option.id} — ${option.label}` : option.id;
 }
 
-export function IssueRelayPanel({ issueId, run, decisions, agents, runtimes = [], tasks = [], marker }: {
+export function IssueRelayPanel({ issueId, run, decisions, agents, runtimes = [], tasks = [], blockers = [], marker }: {
   issueId: string;
   run: RelayRun;
   decisions: RelayDecision[];
@@ -68,6 +69,8 @@ export function IssueRelayPanel({ issueId, run, decisions, agents, runtimes = []
   runtimes?: AgentRuntime[];
   /** Issue runs, used for the relay-only execution timeline. */
   tasks?: AgentTask[];
+  /** The issue's direct prerequisites, offered when restarting the relay. */
+  blockers?: IssueBlocker[];
   /** Marks the workbench container when no P1 task body renders below it. */
   marker?: string;
 }) {
@@ -148,9 +151,33 @@ export function IssueRelayPanel({ issueId, run, decisions, agents, runtimes = []
         </div>
       )}
 
+      {(run.waiting_on_blockers?.length ?? 0) > 0 && (
+        <div className="min-w-0 space-y-1 border-t pt-2 text-caption" data-relay-waiting-blockers>
+          <div className="flex items-center gap-1.5 font-medium">
+            <Workflow aria-hidden className="size-3.5 shrink-0" />
+            {t(($) => $.relay.waiting_blockers_title)}
+          </div>
+          <ul className="min-w-0 space-y-0.5">
+            {(run.waiting_on_blockers ?? []).map((blocker) => (
+              <li key={blocker.issue_id} data-relay-waiting-blocker
+                className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                <span className="shrink-0 font-mono">{blocker.identifier}</span>
+                <span className="min-w-0 max-w-full truncate text-foreground">{blocker.title}</span>
+                <span className="shrink-0 rounded-full border px-1.5 py-0.5 text-caption text-muted-foreground">
+                  {blocker.status}
+                </span>
+                {blocker.relay_stage && (
+                  <span className="shrink-0 text-muted-foreground">· {stageLabel(blocker.relay_stage)}</span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {reconfiguring && (
         <div className="border-t pt-2" data-relay-reconfigure>
-          <RelayStartForm issueId={issueId} agents={agents} runtimes={runtimes} run={run}
+          <RelayStartForm issueId={issueId} agents={agents} runtimes={runtimes} run={run} blockers={blockers}
             onDone={() => setReconfiguring(false)} />
         </div>
       )}

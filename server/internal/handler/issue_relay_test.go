@@ -29,13 +29,16 @@ type relayFixture struct {
 
 func newRelayFixture(t *testing.T) relayFixture {
 	t.Helper()
-	runtimeID := dbfx.Runtime(t, "relay fixture runtime", testutil.Cols{"workspace_id": testWorkspaceID})
+	// Two fixtures in one test share the workspace, so every name carries a
+	// suffix that keeps the workspace-unique rows distinct.
+	suffix := uuid.NewString()[:8]
+	runtimeID := dbfx.Runtime(t, "relay fixture runtime "+suffix, testutil.Cols{"workspace_id": testWorkspaceID})
 	f := relayFixture{
-		issueID:    dbfx.Issue(t, "relay fixture issue", testutil.Cols{"status": "in_progress"}),
+		issueID:    dbfx.Issue(t, "relay fixture issue "+suffix, testutil.Cols{"status": "in_progress"}),
 		runtimeID:  runtimeID,
-		coderID:    dbfx.Agent(t, "relay fixture coder", runtimeID),
-		reviewerID: dbfx.Agent(t, "relay fixture reviewer", runtimeID),
-		leadID:     dbfx.Agent(t, "relay fixture lead", runtimeID),
+		coderID:    dbfx.Agent(t, "relay fixture coder "+suffix, runtimeID),
+		reviewerID: dbfx.Agent(t, "relay fixture reviewer "+suffix, runtimeID),
+		leadID:     dbfx.Agent(t, "relay fixture lead "+suffix, runtimeID),
 	}
 	t.Cleanup(func() {
 		dbfx.Exec(t, `DELETE FROM inbox_item WHERE issue_id = $1`, f.issueID)

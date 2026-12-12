@@ -8,6 +8,7 @@ import {
   Shield,
   Sparkles,
   TriangleAlert,
+  Workflow,
 } from "@multica/ui/icons";
 import type { RelayRun } from "@multica/core/types";
 import { useWorkspaceId } from "@multica/core/hooks";
@@ -28,6 +29,7 @@ function useStageLabel() {
       case "approved": return t(($) => $.relay.stages.approved);
       case "paused": return t(($) => $.relay.stages.paused);
       case "failed": return t(($) => $.relay.stages.failed);
+      case "queued_dependency": return t(($) => $.relay.stages.queued_dependency);
       default: return stage;
     }
   };
@@ -85,6 +87,11 @@ export function IssueRelayBadge({ relay }: { relay: RelayRun }) {
         round,
         total,
       });
+      break;
+    case "queued_dependency":
+      Icon = Workflow;
+      className = "border-border bg-muted/60 text-muted-foreground";
+      text = t(($) => $.relay.board.queued_dependency, { round, total });
       break;
     case "coding":
     case "reviewing":

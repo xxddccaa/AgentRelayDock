@@ -15,6 +15,10 @@ const (
 	StageApproved    = "approved"
 	StagePaused      = "paused"
 	StageFailed      = "failed"
+	// StageQueuedDependency is a resting stage: the relay was started with
+	// wait_for_blockers and waits for every direct prerequisite to finish
+	// before the server releases it into coding.
+	StageQueuedDependency = "queued_dependency"
 )
 
 // Roles that can receive the next dispatched task.

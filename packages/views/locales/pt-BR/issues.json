@@ -2184,7 +2184,8 @@
       "full_testing": "Teste completo · R{{round}}/{{total}}",
       "approved": "8+2 aprovado",
       "active": "8+2 · R{{round}}/{{total}}",
-      "stage_round": "{{stage}} · R{{round}}/{{total}}"
+      "stage_round": "{{stage}} · R{{round}}/{{total}}",
+      "queued_dependency": "Pré-requisitos pendentes · R{{round}}/{{total}}"
     },
     "overview": {
       "button": "Visão geral do revezamento",
@@ -2222,7 +2223,8 @@
       "full_testing": "Testes completos",
       "approved": "Aprovado",
       "paused": "Pausado",
-      "failed": "Falhou"
+      "failed": "Falhou",
+      "queued_dependency": "Aguardando pré-requisitos"
     },
     "pause_button": "Pausar",
     "resume_button": "Retomar",
@@ -2240,6 +2242,9 @@
     "source_human": "Decidido por uma pessoa",
     "last_summary_label": "Resumo mais recente",
     "blocked_reason_label": "Motivo do bloqueio",
+    "waiting_blockers_title": "Aguardando pré-requisitos",
+    "wait_for_blockers_label": "Aguardar os pré-requisitos antes de iniciar",
+    "wait_for_blockers_hint": "O relay inicia automaticamente quando cada bloqueador é fechado ou aprovado.",
     "start_failed": "Não foi possível iniciar o revezamento",
     "action_failed": "Não foi possível atualizar o revezamento",
     "options_label": "Opções",

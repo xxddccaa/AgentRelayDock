@@ -20,6 +20,17 @@ func StartNote(maxTotalRounds int, focusedTestCmd string) string {
 	return CodingNote(1, maxTotalRounds, focusedTestCmd, "Start", "Implement this issue.")
 }
 
+// StartNoteWithBlockers is the first coding round's handoff of a relay released
+// from the dependency queue: the prerequisites' delivery summaries are the
+// context the coder continues from.
+func StartNoteWithBlockers(maxTotalRounds int, focusedTestCmd, prerequisiteContext string) string {
+	body := "Implement this issue."
+	if prerequisiteContext = strings.TrimSpace(prerequisiteContext); prerequisiteContext != "" {
+		body += "\n\nThe prerequisites this relay waited on are complete; continue from their result:\n" + prerequisiteContext
+	}
+	return CodingNote(1, maxTotalRounds, focusedTestCmd, "Start", body)
+}
+
 // CodingNote is the coder's handoff for one round.
 func CodingNote(round, maxTotalRounds int, focusedTestCmd, heading, body string) string {
 	var b strings.Builder

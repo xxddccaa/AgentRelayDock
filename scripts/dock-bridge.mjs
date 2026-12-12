@@ -23,7 +23,7 @@ import { parseArgs } from "node:util";
 
 const MANAGER_SYSTEM_KEY = "relay_manager";
 const RELAY_TEAM_KEYS = [MANAGER_SYSTEM_KEY, "relay_coder", "relay_reviewer", "relay_lead"];
-const RELAY_STAGES = ["coding", "reviewing", "b1_pending", "b2_blocked", "full_testing", "approved", "paused", "failed"];
+const RELAY_STAGES = ["coding", "reviewing", "b1_pending", "b2_blocked", "full_testing", "approved", "paused", "failed", "queued_dependency"];
 // Mirrors relayTaskLive on the server: these statuses can still reach a terminal one.
 const LIVE_TASK_STATUSES = new Set(["queued", "dispatched", "running", "waiting_local_directory"]);
 const DEFAULT_PROJECT_TITLE = "AgentRelayDock-SelfDev";

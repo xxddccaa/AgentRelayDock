@@ -56,6 +56,11 @@ const (
 	// OriginNamed: a person wrote this agent's name — an @mention, or a reply
 	// to something it said. Allowed in Triage.
 	OriginNamed
+	// OriginRelayRelease: a relay the dependency queue just released. Its
+	// readiness check accepts an approved prerequisite relay, which the
+	// issue-status admission below still reports as an open blocker, so the
+	// blocker gate is skipped. Triage still refuses it.
+	OriginRelayRelease
 )
 
 // ErrIssueHasBlockers refuses derived runs until all prerequisites end.
@@ -98,7 +103,7 @@ func guardIssueNotInTriage(ctx context.Context, q *db.Queries, issueID pgtype.UU
 	if admission.TriageState.Valid {
 		return ErrIssueInTriage
 	}
-	if admission.Blocked {
+	if admission.Blocked && origin != OriginRelayRelease {
 		return ErrIssueHasBlockers
 	}
 
