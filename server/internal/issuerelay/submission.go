@@ -182,17 +182,33 @@ func (s LeadDecisionSubmission) Result() LeadResult {
 	return LeadResult{Decision: s.Decision, Rationale: s.Rationale, FullTestCmd: s.FullTestCmd}
 }
 
-// FullTestSubmission is the validated payload of relay_submit_full_test.
+// FullTestSubmission is the validated payload of relay_submit_full_test. The
+// delivery fields are optional so an older caller that only sends a status
+// keeps working; when present they become the approved run's delivery card.
 type FullTestSubmission struct {
-	Status  string `json:"status"`
-	Summary string `json:"summary,omitempty"`
+	Status      string   `json:"status"`
+	Summary     string   `json:"summary,omitempty"`
+	CommitSHA   string   `json:"commit_sha,omitempty"`
+	Branch      string   `json:"branch,omitempty"`
+	DiffStat    string   `json:"diff_stat,omitempty"`
+	DirtyFiles  []string `json:"dirty_files,omitempty"`
+	TestSummary string   `json:"test_summary,omitempty"`
 }
 
 // Normalize validates a full-test report and returns its canonical form.
 func (s FullTestSubmission) Normalize() (FullTestSubmission, error) {
 	out := FullTestSubmission{
-		Status:  strings.ToUpper(strings.TrimSpace(s.Status)),
-		Summary: strings.TrimSpace(s.Summary),
+		Status:      strings.ToUpper(strings.TrimSpace(s.Status)),
+		Summary:     strings.TrimSpace(s.Summary),
+		CommitSHA:   strings.TrimSpace(s.CommitSHA),
+		Branch:      strings.TrimSpace(s.Branch),
+		DiffStat:    strings.TrimSpace(s.DiffStat),
+		TestSummary: strings.TrimSpace(s.TestSummary),
+	}
+	for _, file := range s.DirtyFiles {
+		if file = strings.TrimSpace(file); file != "" {
+			out.DirtyFiles = append(out.DirtyFiles, file)
+		}
 	}
 	switch out.Status {
 	case FullTestPass, FullTestFail, FullTestEnvBlocked, FullTestFixedForReview:
@@ -200,6 +216,18 @@ func (s FullTestSubmission) Normalize() (FullTestSubmission, error) {
 		return FullTestSubmission{}, fmt.Errorf("status must be PASS, FAIL, ENV_BLOCKED or FIXED_FOR_REVIEW")
 	}
 	return out, nil
+}
+
+// Delivery returns the structured Git handoff the report carried. A report
+// with no metadata yields a zero value that callers store as an empty card.
+func (s FullTestSubmission) Delivery() Delivery {
+	return normalizeDelivery(Delivery{
+		CommitSHA:   s.CommitSHA,
+		Branch:      s.Branch,
+		DiffStat:    s.DiffStat,
+		DirtyFiles:  s.DirtyFiles,
+		TestSummary: s.TestSummary,
+	})
 }
 
 // Result converts the validated submission into the state machine's full-test

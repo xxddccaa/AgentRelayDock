@@ -2294,6 +2294,24 @@
       "history_empty": "Aún no hay tareas del relevo.",
       "runtime_online": "En línea",
       "runtime_offline": "Sin conexión"
+    },
+    "delivery": {
+      "title": "Entrega de Git",
+      "pending_badge": "Esperando confirmación",
+      "delivered_badge": "Entregada",
+      "dismissed_badge": "Descartada",
+      "branch_label": "Rama",
+      "commit_label": "Commit",
+      "diff_stat_label": "Diff",
+      "tests_label": "Pruebas",
+      "dirty_badge": "{{count}} archivos sin confirmar",
+      "unknown": "Sin datos",
+      "settled_by": "Confirmado por {{name}}",
+      "note_label": "Nota de entrega",
+      "note_placeholder": "Nota opcional para esta entrega",
+      "mark_delivered": "Confirmar entrega",
+      "dismiss": "Descartar",
+      "action_failed": "No se pudo actualizar la tarjeta de entrega"
     }
   },
   "relay_workbench": {

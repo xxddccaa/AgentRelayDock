@@ -2200,6 +2200,24 @@
       "history_empty": "尚無接力任務。",
       "runtime_online": "線上",
       "runtime_offline": "離線"
+    },
+    "delivery": {
+      "title": "Git 交付",
+      "pending_badge": "等待確認",
+      "delivered_badge": "已交付",
+      "dismissed_badge": "已忽略",
+      "branch_label": "分支",
+      "commit_label": "提交",
+      "diff_stat_label": "差異",
+      "tests_label": "測試",
+      "dirty_badge": "{{count}} 個未提交檔案",
+      "unknown": "未回報",
+      "settled_by": "由 {{name}} 確認",
+      "note_label": "交付備註",
+      "note_placeholder": "選填：本次交付的備註",
+      "mark_delivered": "確認已交付",
+      "dismiss": "忽略",
+      "action_failed": "無法更新交付卡"
     }
   },
   "relay_workbench": {

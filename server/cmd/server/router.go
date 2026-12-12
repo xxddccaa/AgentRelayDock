@@ -2471,6 +2471,10 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.With(handler.RequireHumanActor).Post("/relay/resume", h.ResumeIssueRelay)
 					r.With(handler.RequireHumanActor).Patch("/relay/commands", h.UpdateIssueRelayCommands)
 					r.With(handler.RequireHumanActor).Post("/relay/decisions/{decisionId}/resolve", h.ResolveIssueRelayDecision)
+					// Settling the delivery card signs off a handoff, which is
+					// a person's call; management agents read the card through
+					// relay_get/relay_list but cannot settle it.
+					r.With(handler.RequireHumanActor).Post("/relay/delivery", h.UpdateIssueRelayDelivery)
 				})
 			})
 

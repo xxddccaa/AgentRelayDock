@@ -2200,6 +2200,24 @@
       "history_empty": "リレータスクはまだありません。",
       "runtime_online": "オンライン",
       "runtime_offline": "オフライン"
+    },
+    "delivery": {
+      "title": "Git デリバリー",
+      "pending_badge": "確認待ち",
+      "delivered_badge": "配信済み",
+      "dismissed_badge": "却下済み",
+      "branch_label": "ブランチ",
+      "commit_label": "コミット",
+      "diff_stat_label": "差分",
+      "tests_label": "テスト",
+      "dirty_badge": "未コミットのファイル {{count}} 件",
+      "unknown": "未報告",
+      "settled_by": "{{name}} が確認",
+      "note_label": "引き継ぎメモ",
+      "note_placeholder": "この配信に関する任意のメモ",
+      "mark_delivered": "配信済みとして確認",
+      "dismiss": "却下",
+      "action_failed": "デリバリーカードを更新できませんでした"
     }
   },
   "relay_workbench": {

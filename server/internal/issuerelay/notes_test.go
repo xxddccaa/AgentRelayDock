@@ -95,3 +95,25 @@ func TestFullTestNoteExplainsEnvBlocked(t *testing.T) {
 		}
 	}
 }
+
+// The approved run's delivery card is only real if the coder committed before
+// reporting PASS, so both notes that can lead there say so and name the
+// metadata the submission must carry.
+func TestRelayNotesAskForALocalCommitAndDeliveryMetadata(t *testing.T) {
+	cases := map[string]string{
+		"coding":    CodingNote(1, 10, "go test ./internal/issuerelay/...", "Start", "Implement this issue."),
+		"full test": FullTestNote(1, 10, "make check"),
+	}
+	for name, note := range cases {
+		t.Run(name, func(t *testing.T) {
+			for _, want := range []string{"commit", "never git push", "commit_sha", "branch", "diff_stat", "dirty_files"} {
+				if !strings.Contains(note, want) {
+					t.Fatalf("note lost %q:\n%s", want, note)
+				}
+			}
+			if !strings.Contains(note, "relay_submit_full_test") {
+				t.Fatalf("note does not name the tool carrying the metadata:\n%s", note)
+			}
+		})
+	}
+}

@@ -32,29 +32,47 @@ var errRelayRunMoved = errors.New("relay run changed while dispatching")
 
 // RelayRunResponse is the relay view clients render.
 type RelayRunResponse struct {
-	ID                string                  `json:"id"`
-	IssueID           string                  `json:"issue_id"`
-	CoderAgentID      string                  `json:"coder_agent_id"`
-	ReviewerAgentID   string                  `json:"reviewer_agent_id"`
-	LeadAgentID       *string                 `json:"lead_agent_id"`
-	Stage             string                  `json:"stage"`
-	Round             int32                   `json:"round"`
-	MaxContextRounds  int32                   `json:"max_context_rounds"`
-	MaxTotalRounds    int32                   `json:"max_total_rounds"`
-	FocusedTestCmd    *string                 `json:"focused_test_cmd"`
-	FullTestCmd       *string                 `json:"full_test_cmd"`
-	ActiveTaskID      *string                 `json:"active_task_id"`
-	PendingHandoff    *string                 `json:"pending_handoff_note"`
-	LastSummary       *string                 `json:"last_summary"`
-	BlockedReason     *string                 `json:"blocked_reason"`
-	PausedFromStage   *string                 `json:"paused_from_stage"`
-	Revision          int32                   `json:"revision"`
-	CreatedByUserID   string                  `json:"created_by_user_id"`
-	CreatedAt         string                  `json:"created_at"`
-	UpdatedAt         string                  `json:"updated_at"`
-	ForceFreshSession bool                    `json:"force_fresh_session"`
-	CanResume         bool                    `json:"can_resume"`
-	Decisions         []RelayDecisionResponse `json:"-"`
+	ID                string  `json:"id"`
+	IssueID           string  `json:"issue_id"`
+	CoderAgentID      string  `json:"coder_agent_id"`
+	ReviewerAgentID   string  `json:"reviewer_agent_id"`
+	LeadAgentID       *string `json:"lead_agent_id"`
+	Stage             string  `json:"stage"`
+	Round             int32   `json:"round"`
+	MaxContextRounds  int32   `json:"max_context_rounds"`
+	MaxTotalRounds    int32   `json:"max_total_rounds"`
+	FocusedTestCmd    *string `json:"focused_test_cmd"`
+	FullTestCmd       *string `json:"full_test_cmd"`
+	ActiveTaskID      *string `json:"active_task_id"`
+	PendingHandoff    *string `json:"pending_handoff_note"`
+	LastSummary       *string `json:"last_summary"`
+	BlockedReason     *string `json:"blocked_reason"`
+	PausedFromStage   *string `json:"paused_from_stage"`
+	Revision          int32   `json:"revision"`
+	CreatedByUserID   string  `json:"created_by_user_id"`
+	CreatedAt         string  `json:"created_at"`
+	UpdatedAt         string  `json:"updated_at"`
+	ForceFreshSession bool    `json:"force_fresh_session"`
+	CanResume         bool    `json:"can_resume"`
+	// Delivery is the structured Git card recorded on approval, null before
+	// the run reaches it.
+	Delivery  *RelayDeliveryResponse  `json:"delivery"`
+	Decisions []RelayDecisionResponse `json:"-"`
+}
+
+// RelayDeliveryResponse is the structured Git delivery card an approved relay
+// run carries: what was committed, on which branch, which tests ran, and who
+// confirmed or dismissed it.
+type RelayDeliveryResponse struct {
+	Status            string   `json:"status"`
+	CommitSHA         string   `json:"commit_sha"`
+	Branch            string   `json:"branch"`
+	DiffStat          string   `json:"diff_stat"`
+	DirtyFiles        []string `json:"dirty_files"`
+	TestSummary       string   `json:"test_summary"`
+	Note              *string  `json:"note"`
+	DeliveredByUserID *string  `json:"delivered_by_user_id"`
+	DeliveredAt       *string  `json:"delivered_at"`
 }
 
 // RelayDecisionResponse is one B1/B2 record.
@@ -100,10 +118,40 @@ func relayRunResponse(run db.IssueRelayRun, decisions []db.IssueRelayDecision) R
 		UpdatedAt:         timestampToString(run.UpdatedAt),
 		ForceFreshSession: run.Stage == issuerelay.StageReviewing && issuerelay.FreshForReview(int(run.Round), int(run.MaxContextRounds)),
 		CanResume:         relayCanResume(run),
+		Delivery:          relayDeliveryResponse(run),
 		Decisions:         make([]RelayDecisionResponse, 0, len(decisions)),
 	}
 	for _, d := range decisions {
 		out.Decisions = append(out.Decisions, relayDecisionResponse(d))
+	}
+	return out
+}
+
+// relayDeliveryResponse renders the stored delivery card. A run that never
+// reached approval has neither a status nor a payload, which is the null card
+// clients hide.
+func relayDeliveryResponse(run db.IssueRelayRun) *RelayDeliveryResponse {
+	if !run.DeliveryStatus.Valid && len(run.DeliveryJson) == 0 {
+		return nil
+	}
+	out := &RelayDeliveryResponse{
+		Status:            run.DeliveryStatus.String,
+		DirtyFiles:        []string{},
+		Note:              textToPtr(run.DeliveryNote),
+		DeliveredByUserID: uuidToPtr(run.DeliveredByUserID),
+		DeliveredAt:       timestampToPtr(run.DeliveredAt),
+	}
+	if len(run.DeliveryJson) > 0 {
+		var payload issuerelay.Delivery
+		if err := json.Unmarshal(run.DeliveryJson, &payload); err == nil {
+			out.CommitSHA = payload.CommitSHA
+			out.Branch = payload.Branch
+			out.DiffStat = payload.DiffStat
+			out.TestSummary = payload.TestSummary
+			if len(payload.DirtyFiles) > 0 {
+				out.DirtyFiles = payload.DirtyFiles
+			}
+		}
 	}
 	return out
 }
@@ -593,6 +641,108 @@ func relayCommandOrNull(cmd *string) pgtype.Text {
 	return textOrNull(*cmd)
 }
 
+// UpdateIssueRelayDeliveryRequest settles the structured delivery card of an
+// approved run.
+type UpdateIssueRelayDeliveryRequest struct {
+	Action    string `json:"action"`
+	Note      string `json:"note"`
+	CommitSHA string `json:"commit_sha"`
+}
+
+// UpdateIssueRelayDelivery records a person's confirmation or dismissal of an
+// approved relay's delivery card. Signing off the handoff is a human act: the
+// route is mounted behind RequireHumanActor, and the machine credential is
+// refused again here so a router change cannot silently expose it.
+func (h *Handler) UpdateIssueRelayDelivery(w http.ResponseWriter, r *http.Request) {
+	issue, ok := h.loadIssueForUser(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	if isMachineCredentialActor(r) {
+		writeError(w, http.StatusForbidden, humanActorOnlyMessage)
+		return
+	}
+	var req UpdateIssueRelayDeliveryRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	var status string
+	switch strings.TrimSpace(req.Action) {
+	case "mark_delivered":
+		status = issuerelay.DeliveryDelivered
+	case "dismiss":
+		status = issuerelay.DeliveryDismissed
+	default:
+		writeError(w, http.StatusBadRequest, `action must be "mark_delivered" or "dismiss"`)
+		return
+	}
+	req.Note = strings.TrimSpace(req.Note)
+	req.CommitSHA = strings.TrimSpace(req.CommitSHA)
+	if len([]rune(req.Note)) > 2000 {
+		writeError(w, http.StatusBadRequest, "note is too long")
+		return
+	}
+	if len(req.CommitSHA) > 128 {
+		writeError(w, http.StatusBadRequest, "commit_sha is too long")
+		return
+	}
+	run, found, err := h.loadIssueRelayRun(r.Context(), issue.ID)
+	if err != nil {
+		slog.Warn("update issue relay delivery: load run failed", "issue_id", uuidToString(issue.ID), "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to load relay")
+		return
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "relay not started")
+		return
+	}
+	if run.Stage != issuerelay.StageApproved {
+		writeError(w, http.StatusConflict, "the delivery card can only be settled once the relay is approved")
+		return
+	}
+	userID, ok := requireUserID(w, r)
+	if !ok {
+		return
+	}
+	updated, err := h.Queries.SetIssueRelayDeliveryReview(r.Context(), db.SetIssueRelayDeliveryReviewParams{
+		Status:            pgtype.Text{String: status, Valid: true},
+		Note:              textOrNull(req.Note),
+		CommitSha:         textOrNull(req.CommitSHA),
+		DeliveredByUserID: parseUUID(userID),
+		ID:                run.ID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusConflict, "the relay is no longer approved; reload and retry")
+		return
+	}
+	if err != nil {
+		slog.Warn("update issue relay delivery failed", "relay_run_id", uuidToString(run.ID), "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to update the delivery card")
+		return
+	}
+	h.publishRelayUpdated(r.Context(), issue, updated)
+	h.respondRelay(r.Context(), w, http.StatusOK, updated)
+}
+
+// relayPlanDelivery serializes the delivery card a transition records. Only an
+// approval carries one; any other stage clears the fields so a card cannot
+// outlive the approval that produced it. An approval without metadata still
+// records an empty pending card, which is what gives a person a confirmation
+// entry point after a run that skipped the full test.
+func relayPlanDelivery(plan issuerelay.Plan) ([]byte, pgtype.Text) {
+	if plan.Stage != issuerelay.StageApproved {
+		return nil, pgtype.Text{}
+	}
+	payload := []byte("{}")
+	if plan.Delivery != nil && !plan.Delivery.IsZero() {
+		if encoded, err := json.Marshal(plan.Delivery); err == nil {
+			payload = encoded
+		}
+	}
+	return payload, pgtype.Text{String: issuerelay.DeliveryPendingReview, Valid: true}
+}
+
 // ResumeIssueRelay restores a paused run, or reopens a blocked or failed one,
 // and dispatches its work stage again when no live task covers it.
 func (h *Handler) ResumeIssueRelay(w http.ResponseWriter, r *http.Request) {
@@ -905,6 +1055,7 @@ func (h *Handler) ResolveIssueRelayDecision(w http.ResponseWriter, r *http.Reque
 		MaxTotalRounds:     pgtype.Int4{Int32: int32(budget), Valid: true},
 		PendingHandoffNote: textOrNull(note),
 		LastSummary:        textOrNull(clipText("Human decision: "+req.ChosenOption+" "+req.ResolutionNote, 600)),
+		SetDelivery:        true,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusConflict, "the relay changed while resolving; reload and retry")
@@ -999,6 +1150,12 @@ func (h *Handler) acceptIssueRelayDecisionAsIs(w http.ResponseWriter, r *http.Re
 		PendingHandoffNote: textOrNull(""),
 		LastSummary:        textOrNull(clipText(summary, 600)),
 		BlockedReason:      textOrNull(""),
+		// Accepting as-is skips the full test, so the card carries no metadata.
+		// It still records pending review: accepting the red line is not the
+		// same person confirming the delivery.
+		SetDelivery:    true,
+		DeliveryJson:   []byte("{}"),
+		DeliveryStatus: pgtype.Text{String: issuerelay.DeliveryPendingReview, Valid: true},
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusConflict, "the relay changed while resolving; reload and retry")
@@ -1210,8 +1367,11 @@ func (h *Handler) relayLastTask(ctx context.Context, taskID pgtype.UUID) (db.Age
 
 // relayNoteMentionsFullTest recognizes the full-test handoff, whose note
 // carries the FULL_TEST protocol line the reviewer-approved run must answer.
+// The coding note names the full test too (it asks the coder to commit before
+// reporting PASS), so the header or the full status list is what identifies the
+// stage; a bare "FULL_TEST" no longer does.
 func relayNoteMentionsFullTest(note string) bool {
-	return strings.Contains(note, "— Full test") || strings.Contains(note, "FULL_TEST")
+	return strings.Contains(note, "— Full test") || strings.Contains(note, "FULL_TEST: PASS | FAIL")
 }
 
 // relayOptionLabel finds the chosen option's label on a decision.
@@ -1418,7 +1578,8 @@ func (h *Handler) applyStructuredRelaySubmission(ctx context.Context, task db.Ag
 			return false
 		}
 		result := normalized.Result()
-		in.Structured = &issuerelay.Submission{FullTest: &result}
+		delivery := normalized.Delivery()
+		in.Structured = &issuerelay.Submission{FullTest: &result, Delivery: &delivery}
 	default:
 		return false
 	}
@@ -1495,6 +1656,8 @@ func (h *Handler) applyRelayPlan(ctx context.Context, task db.AgentTaskQueue, ru
 	defer tx.Rollback(ctx)
 	qtx := h.Queries.WithTx(tx)
 
+	deliveryJSON, deliveryStatus := relayPlanDelivery(plan)
+
 	if plan.NewDecision != nil {
 		options, marshalErr := json.Marshal(plan.NewDecision.Options)
 		if marshalErr != nil || plan.NewDecision.Options == nil {
@@ -1527,6 +1690,9 @@ func (h *Handler) applyRelayPlan(ctx context.Context, task db.AgentTaskQueue, ru
 		LastSummary:         textOrNull(plan.Summary),
 		BlockedReason:       textOrNull(plan.BlockedReason),
 		FullTestCmd:         textOrNull(plan.FullTestCmd),
+		SetDelivery:         true,
+		DeliveryJson:        deliveryJSON,
+		DeliveryStatus:      deliveryStatus,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return run, errRelayRevisionLost

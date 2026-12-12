@@ -30,6 +30,10 @@ func CodingNote(round, maxTotalRounds int, focusedTestCmd, heading, body string)
 	if focusedTestCmd != "" {
 		fmt.Fprintf(&b, "\nRun only the focused tests, not the full suite: %s\n", focusedTestCmd)
 	}
+	// The coder also runs the full test, so it has to know about the delivery
+	// card early enough to keep its changes as a real local commit.
+	b.WriteString("\nLeave the work as a clean local git commit on the current branch once it is ready. Commit locally only — never git push.")
+	b.WriteString("\nIf you report FULL_TEST: PASS later, add the real commit_sha, branch, diff_stat, dirty_files and test summary to relay_submit_full_test.")
 	b.WriteString("\nWhen done, end with a short summary of what changed and which tests ran.")
 	return b.String()
 }
@@ -110,7 +114,8 @@ func FullTestNote(round, maxTotalRounds int, fullTestCmd string) string {
 	return fmt.Sprintf(`Relay round %d/%d — Full test
 The reviewer approved. Run the full acceptance command: %s
 
-Submit the result by calling the multica-relay MCP tool relay_submit_full_test with the status and a short summary. If that tool is unavailable, reply in exactly this format:
+Before reporting FULL_TEST: PASS, commit this round's changes locally on the current branch — never git push. Keep dirty_files as the files still uncommitted after that commit.
+Submit the result by calling the multica-relay MCP tool relay_submit_full_test with the status, a short summary, and for PASS the real commit_sha, branch, diff_stat, dirty_files and test_summary. If that tool is unavailable, reply in exactly this format:
 FULL_TEST: PASS | FAIL | ENV_BLOCKED | FIXED_FOR_REVIEW
 Then a short summary. Use FIXED_FOR_REVIEW only if you changed code to fix a failure and the change needs another review; use FAIL if the failure still needs a coding round. Use ENV_BLOCKED when missing OS dependencies, toolchains, or unrelated baseline build failures prevent the full suite from running (not code regressions).
 `+commentReminder, round, maxTotalRounds, fullTestCmd)

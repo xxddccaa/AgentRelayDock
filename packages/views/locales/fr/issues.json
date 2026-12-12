@@ -2294,6 +2294,24 @@
       "history_empty": "Aucune tâche de relais pour l'instant.",
       "runtime_online": "En ligne",
       "runtime_offline": "Hors ligne"
+    },
+    "delivery": {
+      "title": "Livraison Git",
+      "pending_badge": "En attente de confirmation",
+      "delivered_badge": "Livrée",
+      "dismissed_badge": "Ignorée",
+      "branch_label": "Branche",
+      "commit_label": "Commit",
+      "diff_stat_label": "Diff",
+      "tests_label": "Tests",
+      "dirty_badge": "{{count}} fichiers non validés",
+      "unknown": "Non renseigné",
+      "settled_by": "Confirmé par {{name}}",
+      "note_label": "Note de livraison",
+      "note_placeholder": "Note facultative pour cette livraison",
+      "mark_delivered": "Confirmer la livraison",
+      "dismiss": "Ignorer",
+      "action_failed": "Impossible de mettre à jour la carte de livraison"
     }
   },
   "relay_workbench": {

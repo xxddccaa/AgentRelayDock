@@ -32,6 +32,9 @@ import { useStatusLabel } from "./task-run-labels";
 const CONTRACTS = {
   coding: `Relay round X/Y — Coding
 Run only the focused tests, not the full suite: <focused_test_cmd>
+
+Leave the work as a clean local git commit on the current branch once it is ready. Commit locally only — never git push.
+If you report FULL_TEST: PASS later, add the real commit_sha, branch, diff_stat, dirty_files and test summary to relay_submit_full_test.
 When done, end with a short summary of what changed and which tests ran.`,
   review: `Relay round X/Y — Review
 Fresh diff review: earlier review context was reset. Read the complete diff for this issue from scratch.
@@ -69,7 +72,8 @@ As Technical Lead, you have final engineering authority over the relay's test co
   fullTest: `Relay round X/Y — Full test
 The reviewer approved. Run the full acceptance command: <full_test_cmd>
 
-Reply in exactly this format:
+Before reporting FULL_TEST: PASS, commit this round's changes locally on the current branch — never git push. Keep dirty_files as the files still uncommitted after that commit.
+Submit the result by calling the multica-relay MCP tool relay_submit_full_test with the status, a short summary, and for PASS the real commit_sha, branch, diff_stat, dirty_files and test_summary. If that tool is unavailable, reply in exactly this format:
 FULL_TEST: PASS | FAIL | ENV_BLOCKED | FIXED_FOR_REVIEW
 Then a short summary. Use FIXED_FOR_REVIEW only if you changed code to fix a failure and the change needs another review; use FAIL if the failure still needs a coding round. Use ENV_BLOCKED when missing OS dependencies, toolchains, or unrelated baseline build failures prevent the full suite from running (not code regressions).`,
 } as const;

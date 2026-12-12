@@ -3716,6 +3716,7 @@ describe("ApiClient 8+2 relay", () => {
     expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.example.test/api/issues/issue-1/relay");
     expect(fetchMock.mock.calls[0]?.[1]?.method ?? "GET").toBe("GET");
     expect(state.run?.stage).toBe("coding");
+    expect(state.run?.delivery).toBeNull();
     expect(state.decisions[0]?.options).toEqual([
       { id: "A", label: "Keep the old contract", recommended: false },
       { id: "B", label: "Adopt the new contract", recommended: true },
@@ -3809,6 +3810,67 @@ describe("ApiClient 8+2 relay", () => {
       full_test_cmd: "make check",
     });
     expect(state.run?.id).toBe("run-1");
+  });
+
+  it("settles an approved relay's delivery card", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({
+        run: {
+          ...relayRun,
+          stage: "approved",
+          delivery: {
+            status: "delivered",
+            commit_sha: "abc1234",
+            branch: "selfdev/relay-delivery-card",
+            diff_stat: "2 files changed",
+            dirty_files: ["M AGENTS.md"],
+            test_summary: "make check PASS",
+            note: "ship it",
+            delivered_by_user_id: "user-1",
+            delivered_at: "2026-09-07T00:00:00Z",
+          },
+        },
+        decisions: [],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    ));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ApiClient("https://api.example.test");
+    const state = await client.updateIssueRelayDelivery("issue-1", {
+      action: "mark_delivered",
+      note: "ship it",
+    });
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.example.test/api/issues/issue-1/relay/delivery");
+    expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("POST");
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      action: "mark_delivered",
+      note: "ship it",
+    });
+    expect(state.run?.delivery?.status).toBe("delivered");
+    expect(state.run?.delivery?.commit_sha).toBe("abc1234");
+    expect(state.run?.delivery?.dirty_files).toEqual(["M AGENTS.md"]);
+  });
+
+  it("defaults the fields of a sparse delivery card", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ run: { ...relayRun, stage: "approved", delivery: { status: "delivered" } }, decisions: [] }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    )));
+    const client = new ApiClient("https://api.example.test");
+    const state = await client.getIssueRelay("issue-1");
+
+    expect(state.run?.delivery).toEqual({
+      status: "delivered",
+      commit_sha: "",
+      branch: "",
+      diff_stat: "",
+      dirty_files: [],
+      test_summary: "",
+      note: null,
+      delivered_by_user_id: null,
+      delivered_at: null,
+    });
   });
 
   it("falls back to an empty relay state on a malformed response", async () => {

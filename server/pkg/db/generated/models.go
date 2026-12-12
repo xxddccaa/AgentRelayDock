@@ -1420,6 +1420,11 @@ type IssueRelayRun struct {
 	CreatedByUserID     pgtype.UUID        `json:"created_by_user_id"`
 	CreatedAt           pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
+	DeliveryJson        []byte             `json:"delivery_json"`
+	DeliveryStatus      pgtype.Text        `json:"delivery_status"`
+	DeliveryNote        pgtype.Text        `json:"delivery_note"`
+	DeliveredByUserID   pgtype.UUID        `json:"delivered_by_user_id"`
+	DeliveredAt         pgtype.Timestamptz `json:"delivered_at"`
 }
 
 type IssueRelaySubmission struct {

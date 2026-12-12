@@ -5446,6 +5446,19 @@ export const RelayDecisionSchema = z.object({
   resolved_at: z.string().nullable().default(null),
 }).loose();
 
+// The structured Git card an approved relay carries. Absent before approval.
+export const RelayDeliverySchema = z.object({
+  status: z.string().default("pending_review"),
+  commit_sha: z.string().default(""),
+  branch: z.string().default(""),
+  diff_stat: z.string().default(""),
+  dirty_files: z.array(z.string()).default([]),
+  test_summary: z.string().default(""),
+  note: z.string().nullable().default(null),
+  delivered_by_user_id: z.string().nullable().default(null),
+  delivered_at: z.string().nullable().default(null),
+}).loose();
+
 export const RelayRunSchema = z.object({
   id: z.string(),
   issue_id: z.string().default(""),
@@ -5469,6 +5482,7 @@ export const RelayRunSchema = z.object({
   updated_at: z.string().default(""),
   force_fresh_session: z.boolean().default(false),
   can_resume: z.boolean().default(false),
+  delivery: RelayDeliverySchema.nullable().default(null),
 }).loose();
 
 export const IssueRelayStateSchema = z.object({

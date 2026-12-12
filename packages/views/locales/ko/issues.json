@@ -2200,6 +2200,24 @@
       "history_empty": "아직 릴레이 작업이 없습니다.",
       "runtime_online": "온라인",
       "runtime_offline": "오프라인"
+    },
+    "delivery": {
+      "title": "Git 전달",
+      "pending_badge": "확인 대기 중",
+      "delivered_badge": "전달됨",
+      "dismissed_badge": "무시됨",
+      "branch_label": "브랜치",
+      "commit_label": "커밋",
+      "diff_stat_label": "변경 내역",
+      "tests_label": "테스트",
+      "dirty_badge": "커밋되지 않은 파일 {{count}}개",
+      "unknown": "보고되지 않음",
+      "settled_by": "{{name}} 님이 확인",
+      "note_label": "전달 메모",
+      "note_placeholder": "이 전달에 대한 선택 메모",
+      "mark_delivered": "전달 확인",
+      "dismiss": "무시",
+      "action_failed": "전달 카드를 업데이트할 수 없습니다"
     }
   },
   "relay_workbench": {

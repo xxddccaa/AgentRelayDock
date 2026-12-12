@@ -7,6 +7,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  GitBranch,
   ListChecks,
   Loader2,
   Pause,
@@ -15,12 +16,14 @@ import {
   Shield,
   Sparkles,
   Workflow,
+  XCircle,
 } from "@multica/ui/icons";
 import type {
   Agent,
   AgentRuntime,
   AgentTask,
   RelayDecision,
+  RelayDelivery,
   RelayRun,
   ResolveIssueRelayDecisionInput,
 } from "@multica/core/types";
@@ -28,10 +31,12 @@ import {
   usePauseIssueRelay,
   useResolveIssueRelayDecision,
   useResumeIssueRelay,
+  useUpdateIssueRelayDelivery,
 } from "@multica/core/issues/mutations";
 import { useActorName } from "@multica/core/workspace/hooks";
 import { Button } from "@multica/ui/components/ui/button";
 import { Input } from "@multica/ui/components/ui/input";
+import { cn } from "@multica/ui/lib/utils";
 import { ActorAvatar } from "../../common/actor-avatar";
 import { useT } from "../../i18n";
 import { IssueRelayDetails } from "./issue-relay-details";
@@ -150,6 +155,8 @@ export function IssueRelayPanel({ issueId, run, decisions, agents, runtimes = []
         </div>
       )}
 
+      {run.delivery && <DeliveryCard issueId={issueId} delivery={run.delivery} />}
+
       {pendingB2.map((decision) => (
         <B2DecisionCard key={decision.id} issueId={issueId} decision={decision} />
       ))}
@@ -158,8 +165,114 @@ export function IssueRelayPanel({ issueId, run, decisions, agents, runtimes = []
   );
 }
 
-function RelayAgent({ label, agentId, agents, runtimes }: {
+/** The structured Git handoff an approved run carries; a person signs it off. */
+function DeliveryCard({ issueId, delivery }: { issueId: string; delivery: RelayDelivery }) {
+  const { t } = useT("issues");
+  const { getActorName } = useActorName();
+  const update = useUpdateIssueRelayDelivery(issueId);
+  const [note, setNote] = useState("");
+  const pendingReview = delivery.status === "pending_review";
+  const statusLabel = delivery.status === "delivered"
+    ? t(($) => $.relay.delivery.delivered_badge)
+    : delivery.status === "dismissed"
+      ? t(($) => $.relay.delivery.dismissed_badge)
+      : t(($) => $.relay.delivery.pending_badge);
+  const shortCommit = delivery.commit_sha ? delivery.commit_sha.slice(0, 7) : "";
+  const settle = (action: "mark_delivered" | "dismiss") => {
+    if (update.isPending) return;
+    update.mutateAsync({ action, note: note.trim() || undefined }).then(
+      () => setNote(""),
+      () => toast.error(t(($) => $.relay.delivery.action_failed)),
+    );
+  };
+  return (
+    <div data-testid="relay-delivery-card" data-relay-delivery-status={delivery.status}
+      className="min-w-0 space-y-2 rounded-md border bg-background/60 px-3 py-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-label font-medium">
+        <GitBranch aria-hidden className="size-4 shrink-0" />
+        <span className="min-w-0 break-words">{t(($) => $.relay.delivery.title)}</span>
+        <span data-relay-delivery-badge
+          className={cn(
+            "shrink-0 rounded-full border px-1.5 py-0.5 text-caption",
+            pendingReview ? "border-info/40 bg-info/10 text-info" : "text-muted-foreground",
+          )}>
+          {statusLabel}
+        </span>
+      </div>
+      <dl className="grid min-w-0 gap-x-3 gap-y-1 text-caption sm:grid-cols-2">
+        <DeliveryField label={t(($) => $.relay.delivery.branch_label)} value={delivery.branch} mono />
+        <DeliveryField label={t(($) => $.relay.delivery.commit_label)} value={shortCommit} mono
+          title={delivery.commit_sha || undefined} />
+        <DeliveryField label={t(($) => $.relay.delivery.tests_label)} value={delivery.test_summary}
+          className="sm:col-span-2" />
+        <DeliveryField label={t(($) => $.relay.delivery.diff_stat_label)} value={delivery.diff_stat}
+          className="sm:col-span-2" mono />
+      </dl>
+      {delivery.dirty_files.length > 0 && (
+        <div data-relay-delivery-dirty className="flex min-w-0 items-start gap-1.5 text-caption text-warning">
+          <AlertTriangle aria-hidden className="mt-0.5 size-3.5 shrink-0" />
+          <div className="min-w-0">
+            <span className="font-medium">
+              {t(($) => $.relay.delivery.dirty_badge, { count: delivery.dirty_files.length })}
+            </span>
+            <ul className="mt-0.5 space-y-0.5 font-mono">
+              {delivery.dirty_files.map((file, index) => (
+                <li key={`${index}-${file}`} className="break-all">{file}</li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
+      {!pendingReview && (delivery.delivered_by_user_id || delivery.note) && (
+        <p data-testid="relay-delivery-note" data-relay-delivery-note
+          className="min-w-0 break-words text-caption text-muted-foreground">
+          {delivery.delivered_by_user_id && (
+            <span>
+              {t(($) => $.relay.delivery.settled_by, {
+                name: getActorName("member", delivery.delivered_by_user_id),
+              })}
+            </span>
+          )}
+          {delivery.note && <span>{delivery.delivered_by_user_id ? " · " : ""}{delivery.note}</span>}
+        </p>
+      )}
+      {pendingReview && (
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5" data-relay-delivery-actions>
+          <Input className="h-8 min-w-40 flex-1" value={note} onChange={(event) => setNote(event.target.value)}
+            aria-label={t(($) => $.relay.delivery.note_label)}
+            placeholder={t(($) => $.relay.delivery.note_placeholder)} />
+          <Button type="button" size="xs" disabled={update.isPending} onClick={() => settle("mark_delivered")}>
+            {update.isPending ? <Loader2 className="animate-spin motion-reduce:animate-none" /> : <Check />}
+            {t(($) => $.relay.delivery.mark_delivered)}
+          </Button>
+          <Button type="button" size="xs" variant="outline" disabled={update.isPending} onClick={() => settle("dismiss")}>
+            <XCircle />{t(($) => $.relay.delivery.dismiss)}
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DeliveryField({ label, value, mono, className, title }: {
   label: string;
+  value: string;
+  mono?: boolean;
+  className?: string;
+  title?: string;
+}) {
+  const { t } = useT("issues");
+  return (
+    <div className={cn("min-w-0", className)}>
+      <dt className="text-muted-foreground">{label}</dt>
+      <dd title={title} className={cn("break-words text-foreground", mono && "font-mono")}>
+        {value || <span className="text-muted-foreground">{t(($) => $.relay.delivery.unknown)}</span>}
+      </dd>
+    </div>
+  );
+}
+
+function RelayAgent({ label, agentId, agents, runtimes }: {  label: string;
   agentId: string;
   agents: readonly Agent[];
   runtimes: readonly AgentRuntime[];

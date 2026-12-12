@@ -2294,6 +2294,24 @@
       "history_empty": "Ainda não há tarefas do revezamento.",
       "runtime_online": "On-line",
       "runtime_offline": "Off-line"
+    },
+    "delivery": {
+      "title": "Entrega do Git",
+      "pending_badge": "Aguardando confirmação",
+      "delivered_badge": "Entregue",
+      "dismissed_badge": "Ignorada",
+      "branch_label": "Branch",
+      "commit_label": "Commit",
+      "diff_stat_label": "Diff",
+      "tests_label": "Testes",
+      "dirty_badge": "{{count}} arquivos não confirmados",
+      "unknown": "Não reportado",
+      "settled_by": "Confirmado por {{name}}",
+      "note_label": "Nota de entrega",
+      "note_placeholder": "Nota opcional para esta entrega",
+      "mark_delivered": "Confirmar entrega",
+      "dismiss": "Ignorar",
+      "action_failed": "Não foi possível atualizar o cartão de entrega"
     }
   },
   "relay_workbench": {

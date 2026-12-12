@@ -76,13 +76,18 @@ var relayMCPTools = []relayMCPTool{
 	},
 	{
 		Name:        issuerelay.ToolSubmitFullTest,
-		Description: "Submit the full acceptance result. Use FIXED_FOR_REVIEW only when the fix needs another review; FAIL when the failure still needs a coding round; ENV_BLOCKED when missing host dependencies prevented the suite from running.",
+		Description: "Submit the full acceptance result. Use FIXED_FOR_REVIEW only when the fix needs another review; FAIL when the failure still needs a coding round; ENV_BLOCKED when missing host dependencies prevented the suite from running. On PASS, pass the real commit_sha, branch, diff_stat, dirty_files and test_summary of the local commit so the approved run carries a delivery card.",
 		InputSchema: map[string]any{
 			"type":                 "object",
 			"additionalProperties": false,
 			"properties": map[string]any{
-				"status":  map[string]any{"type": "string", "enum": []string{"PASS", "FAIL", "ENV_BLOCKED", "FIXED_FOR_REVIEW"}},
-				"summary": map[string]any{"type": "string"},
+				"status":       map[string]any{"type": "string", "enum": []string{"PASS", "FAIL", "ENV_BLOCKED", "FIXED_FOR_REVIEW"}},
+				"summary":      map[string]any{"type": "string"},
+				"commit_sha":   map[string]any{"type": "string"},
+				"branch":       map[string]any{"type": "string"},
+				"diff_stat":    map[string]any{"type": "string"},
+				"dirty_files":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"test_summary": map[string]any{"type": "string"},
 			},
 			"required": []string{"status"},
 		},

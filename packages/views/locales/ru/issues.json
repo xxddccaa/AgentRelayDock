@@ -2488,6 +2488,24 @@
       "history_empty": "Задач эстафеты пока нет.",
       "runtime_online": "В сети",
       "runtime_offline": "Не в сети"
+    },
+    "delivery": {
+      "title": "Git-поставка",
+      "pending_badge": "Ожидает подтверждения",
+      "delivered_badge": "Доставлено",
+      "dismissed_badge": "Отклонено",
+      "branch_label": "Ветка",
+      "commit_label": "Коммит",
+      "diff_stat_label": "Дифф",
+      "tests_label": "Тесты",
+      "dirty_badge": "Незакоммиченных файлов: {{count}}",
+      "unknown": "Не указано",
+      "settled_by": "Подтвердил(а) {{name}}",
+      "note_label": "Примечание к поставке",
+      "note_placeholder": "Необязательное примечание к поставке",
+      "mark_delivered": "Подтвердить доставку",
+      "dismiss": "Отклонить",
+      "action_failed": "Не удалось обновить карточку поставки"
     }
   },
   "relay_workbench": {

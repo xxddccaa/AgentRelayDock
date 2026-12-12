@@ -35,6 +35,11 @@ ON CONFLICT (issue_id) DO UPDATE SET
     last_summary = NULL,
     blocked_reason = NULL,
     paused_from_stage = NULL,
+    delivery_json = NULL,
+    delivery_status = NULL,
+    delivery_note = NULL,
+    delivered_by_user_id = NULL,
+    delivered_at = NULL,
     revision = issue_relay_run.revision + 1,
     created_by_user_id = EXCLUDED.created_by_user_id,
     updated_at = now()
@@ -46,6 +51,11 @@ RETURNING *;
 -- enqueues the next task after winning the swap and binds it with
 -- SetIssueRelayRunActiveTask, so a replayed terminal callback loses the swap
 -- instead of dispatching twice.
+--
+-- Delivery fields are only rewritten when set_delivery is true: a transition
+-- into approved replaces them with the fresh card, and any other transition
+-- clears them so a stale card cannot outlive its approval. The person's note,
+-- confirmer and timestamp are never carried into a new card.
 UPDATE issue_relay_run SET
     stage = sqlc.arg('stage'),
     round = sqlc.arg('round'),
@@ -57,6 +67,11 @@ UPDATE issue_relay_run SET
     blocked_reason = sqlc.narg('blocked_reason')::text,
     full_test_cmd = COALESCE(sqlc.narg('full_test_cmd')::text, full_test_cmd),
     paused_from_stage = NULL,
+    delivery_json = CASE WHEN sqlc.arg('set_delivery')::boolean THEN sqlc.narg('delivery_json')::jsonb ELSE delivery_json END,
+    delivery_status = CASE WHEN sqlc.arg('set_delivery')::boolean THEN sqlc.narg('delivery_status')::text ELSE delivery_status END,
+    delivery_note = CASE WHEN sqlc.arg('set_delivery')::boolean THEN NULL ELSE delivery_note END,
+    delivered_by_user_id = CASE WHEN sqlc.arg('set_delivery')::boolean THEN NULL ELSE delivered_by_user_id END,
+    delivered_at = CASE WHEN sqlc.arg('set_delivery')::boolean THEN NULL ELSE delivered_at END,
     revision = revision + 1,
     updated_at = now()
 WHERE id = sqlc.arg('id') AND revision = sqlc.arg('revision')
@@ -297,3 +312,22 @@ RETURNING *;
 
 -- name: GetIssueRelaySubmissionByTask :one
 SELECT * FROM issue_relay_submission WHERE task_id = $1;
+
+-- name: SetIssueRelayDeliveryReview :one
+-- A person confirms or dismisses the delivery card of an approved run. Only an
+-- approved run matches, so a card cannot be settled after the run moved on.
+-- An optional commit_sha replaces the recorded one without dropping the rest
+-- of the card.
+UPDATE issue_relay_run SET
+    delivery_status = sqlc.arg('status'),
+    delivery_note = sqlc.narg('note')::text,
+    delivery_json = CASE
+        WHEN sqlc.narg('commit_sha')::text IS NULL THEN delivery_json
+        ELSE jsonb_set(COALESCE(delivery_json, '{}'::jsonb), '{commit_sha}', to_jsonb(sqlc.narg('commit_sha')::text))
+    END,
+    delivered_by_user_id = sqlc.arg('delivered_by_user_id'),
+    delivered_at = now(),
+    revision = revision + 1,
+    updated_at = now()
+WHERE id = sqlc.arg('id') AND stage = 'approved'
+RETURNING *;

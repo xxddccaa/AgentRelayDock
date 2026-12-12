@@ -21,6 +21,25 @@ export type RelayDecisionSource = "lead_agent" | "human";
 
 export type RelayResolvedByActorType = "agent" | "member";
 
+export type RelayDeliveryStatus = "pending_review" | "delivered" | "dismissed";
+
+/**
+ * The structured Git card recorded when the relay reaches approval: what the
+ * coder committed, on which branch, which tests ran, and who signed it off.
+ */
+export interface RelayDelivery {
+  status: RelayDeliveryStatus | string;
+  commit_sha: string;
+  branch: string;
+  diff_stat: string;
+  /** Files still uncommitted after the reported commit. */
+  dirty_files: string[];
+  test_summary: string;
+  note: string | null;
+  delivered_by_user_id: string | null;
+  delivered_at: string | null;
+}
+
 export interface RelayDecisionOption {
   id: string;
   label: string;
@@ -68,6 +87,8 @@ export interface RelayRun {
   updated_at: string;
   force_fresh_session: boolean;
   can_resume: boolean;
+  /** The approval delivery card; null before the run is approved. */
+  delivery: RelayDelivery | null;
 }
 
 export interface IssueRelayState {
@@ -95,6 +116,13 @@ export interface ResolveIssueRelayDecisionInput {
 export interface UpdateIssueRelayCommandsInput {
   focused_test_cmd?: string;
   full_test_cmd?: string;
+}
+
+/** Settles an approved run's delivery card. */
+export interface UpdateIssueRelayDeliveryInput {
+  action: "mark_delivered" | "dismiss";
+  note?: string;
+  commit_sha?: string;
 }
 
 /**

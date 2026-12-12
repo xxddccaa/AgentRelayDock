@@ -97,6 +97,9 @@ type Submission struct {
 	// Summary is the reviewer's own wrap-up, used for the plan summary when
 	// present. The lead and full-test results carry their own summary text.
 	Summary string
+	// Delivery is the structured Git handoff the full-test report carried.
+	// Only a PASS approval turns it into the run's delivery card.
+	Delivery *Delivery
 }
 
 // Plan is the outcome of one terminal task.
@@ -117,6 +120,10 @@ type Plan struct {
 	ResolveB1 *B1Resolution
 	// FullTestCmd replaces the run's stored full test command; empty keeps it.
 	FullTestCmd string
+	// Delivery is the structured Git card to record with the approval. Nil
+	// means the approval carried no metadata; the caller still records an empty
+	// card so a person gets a confirmation entry point.
+	Delivery *Delivery
 	// Notify asks the caller to tell the humans the run is blocked.
 	Notify bool
 }
@@ -320,14 +327,18 @@ func nextAfterLead(in Input) Plan {
 
 func nextAfterFullTest(in Input) Plan {
 	var result FullTestResult
+	delivery := (*Delivery)(nil)
 	if in.Structured != nil && in.Structured.FullTest != nil {
 		result = *in.Structured.FullTest
+		if in.Structured.Delivery != nil && !in.Structured.Delivery.IsZero() {
+			delivery = in.Structured.Delivery
+		}
 	} else {
 		result = ParseFullTestOutput(in.Output)
 	}
 	switch result.Status {
 	case FullTestPass:
-		return Plan{Stage: StageApproved, Round: in.Round, Summary: clip(result.Summary, summaryMaxRunes)}
+		return Plan{Stage: StageApproved, Round: in.Round, Summary: clip(result.Summary, summaryMaxRunes), Delivery: delivery}
 	case FullTestFixedForReview:
 		next := in.Round + 1
 		if next > in.MaxTotalRounds {

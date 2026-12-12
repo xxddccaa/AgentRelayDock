@@ -23,7 +23,7 @@ vi.mock("@multica/core/api", () => ({
     createTaskSupplement: vi.fn(), createComment: vi.fn(), listTaskMessages: vi.fn(),
     listAgents: vi.fn(), getIssueRelay: vi.fn(), startIssueRelay: vi.fn(),
     pauseIssueRelay: vi.fn(), resumeIssueRelay: vi.fn(), resolveIssueRelayDecision: vi.fn(),
-    updateIssueRelayCommands: vi.fn(), listRuntimes: vi.fn(),
+    updateIssueRelayCommands: vi.fn(), updateIssueRelayDelivery: vi.fn(), listRuntimes: vi.fn(),
   },
   dispatchReasonCode: dispatchReasonCodeMock,
   errorCode: errorCodeMock,
@@ -76,6 +76,7 @@ function relayRun(overrides: Partial<RelayRun> = {}): RelayRun {
     pending_handoff_note: null, last_summary: null, blocked_reason: null, paused_from_stage: null,
     revision: 1, created_by_user_id: "user-1", created_at: "2026-09-07T00:00:00Z",
     updated_at: "2026-09-07T00:00:00Z", force_fresh_session: false, can_resume: false,
+    delivery: null,
     ...overrides,
   };
 }
@@ -1110,5 +1111,97 @@ describe("relay whitebox", () => {
     expect(rows[1]).toHaveTextContent("Completed");
     expect(rows[1]).toHaveTextContent("review");
     expect(rows[1]).toHaveTextContent("1m 20s");
+  });
+});
+
+describe("relay delivery card", () => {
+  const baseDelivery = {
+    status: "pending_review",
+    commit_sha: "abc1234def",
+    branch: "selfdev/relay-delivery-card",
+    diff_stat: "2 files changed, 40 insertions(+)",
+    dirty_files: ["M AGENTS.md"],
+    test_summary: "make check PASS",
+    note: null,
+    delivered_by_user_id: null,
+    delivered_at: null,
+  };
+
+  it("shows the approved run's Git card and confirms the delivery with a note", async () => {
+    const settledState: IssueRelayState = {
+      run: relayRun({
+        stage: "approved",
+        delivery: {
+          ...baseDelivery,
+          status: "delivered",
+          note: "ship it",
+          delivered_by_user_id: "user-1",
+          delivered_at: "2026-09-07T00:00:00Z",
+        },
+      }),
+      decisions: [],
+    };
+    vi.mocked(api.updateIssueRelayDelivery).mockImplementation(async () => {
+      vi.mocked(api.getIssueRelay).mockResolvedValue(settledState);
+      return settledState;
+    });
+    setup([], { relay: { run: relayRun({ stage: "approved", delivery: baseDelivery }), decisions: [] } });
+
+    const card = await screen.findByTestId("relay-delivery-card");
+    expect(within(card).getByText("Git delivery")).toBeInTheDocument();
+    expect(within(card).getByText("Waiting for confirmation")).toBeInTheDocument();
+    expect(within(card).getByText("selfdev/relay-delivery-card")).toBeInTheDocument();
+    expect(within(card).getByText("abc1234")).toBeInTheDocument();
+    expect(within(card).getByText("2 files changed, 40 insertions(+)")).toBeInTheDocument();
+    expect(within(card).getByText("make check PASS")).toBeInTheDocument();
+    expect(within(card).getByText("1 uncommitted files")).toBeInTheDocument();
+    expect(within(card).getByText("M AGENTS.md")).toBeInTheDocument();
+
+    await userEvent.type(within(card).getByLabelText("Handoff note"), "ship it");
+    await userEvent.click(within(card).getByRole("button", { name: "Confirm delivered" }));
+
+    await waitFor(() => expect(api.updateIssueRelayDelivery).toHaveBeenCalledWith("issue-1", {
+      action: "mark_delivered",
+      note: "ship it",
+    }));
+    expect(await screen.findByText("Delivered")).toBeInTheDocument();
+    expect(await screen.findByTestId("relay-delivery-note")).toHaveTextContent("ship it");
+  });
+
+  it("dismisses the card and stops offering the settle actions", async () => {
+    const settledState: IssueRelayState = {
+      run: relayRun({
+        stage: "approved",
+        delivery: {
+          ...baseDelivery,
+          status: "dismissed",
+          delivered_by_user_id: "user-1",
+          delivered_at: "2026-09-07T00:00:00Z",
+        },
+      }),
+      decisions: [],
+    };
+    vi.mocked(api.updateIssueRelayDelivery).mockImplementation(async () => {
+      vi.mocked(api.getIssueRelay).mockResolvedValue(settledState);
+      return settledState;
+    });
+    setup([], { relay: { run: relayRun({ stage: "approved", delivery: baseDelivery }), decisions: [] } });
+
+    const card = await screen.findByTestId("relay-delivery-card");
+    await userEvent.click(within(card).getByRole("button", { name: "Dismiss" }));
+
+    await waitFor(() => expect(api.updateIssueRelayDelivery).toHaveBeenCalledWith("issue-1", {
+      action: "dismiss",
+      note: undefined,
+    }));
+    expect(await screen.findByText("Dismissed")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Confirm delivered" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Dismiss" })).not.toBeInTheDocument();
+  });
+
+  it("does not render a card before the run is approved", async () => {
+    setup([], { relay: { run: relayRun({ stage: "full_testing" }), decisions: [] } });
+    await screen.findByTestId("relay-round-badge");
+    expect(screen.queryByTestId("relay-delivery-card")).not.toBeInTheDocument();
   });
 });

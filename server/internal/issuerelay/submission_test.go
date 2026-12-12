@@ -102,6 +102,69 @@ func TestFullTestSubmissionRejectsUnknownStatus(t *testing.T) {
 	}
 }
 
+// A status-only report stays valid and yields an empty card, which is the
+// backward compatible shape for callers that predate the delivery metadata.
+func TestFullTestSubmissionKeepsOptionalDeliveryMetadata(t *testing.T) {
+	legacy, err := (FullTestSubmission{Status: "pass", Summary: "green"}).Normalize()
+	if err != nil {
+		t.Fatalf("normalize a status-only report: %v", err)
+	}
+	if !legacy.Delivery().IsZero() {
+		t.Fatalf("a status-only report produced a card: %+v", legacy.Delivery())
+	}
+
+	normalized, err := (FullTestSubmission{
+		Status:      "pass",
+		CommitSHA:   "  abc1234  ",
+		Branch:      " selfdev/relay-delivery-card ",
+		DiffStat:    " 3 files changed ",
+		DirtyFiles:  []string{" M a.go ", "", "?? b.go"},
+		TestSummary: " make check green ",
+	}).Normalize()
+	if err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	delivery := normalized.Delivery()
+	if delivery.CommitSHA != "abc1234" || delivery.Branch != "selfdev/relay-delivery-card" ||
+		delivery.DiffStat != "3 files changed" || delivery.TestSummary != "make check green" {
+		t.Fatalf("delivery fields = %+v", delivery)
+	}
+	if len(delivery.DirtyFiles) != 2 || delivery.DirtyFiles[0] != "M a.go" || delivery.DirtyFiles[1] != "?? b.go" {
+		t.Fatalf("dirty files = %+v", delivery.DirtyFiles)
+	}
+}
+
+// Only a PASS approval carries the reported card; an empty one is dropped so
+// the handler can tell "no metadata" from a real handoff.
+func TestFullTestPassCarriesDeliveryIntoTheApprovalPlan(t *testing.T) {
+	delivery := Delivery{CommitSHA: "abc1234", Branch: "main"}
+	plan := Next(Input{
+		Stage:      StageFullTesting,
+		Round:      1,
+		Succeeded:  true,
+		Output:     "no protocol here",
+		Structured: &Submission{FullTest: &FullTestResult{Status: FullTestPass}, Delivery: &delivery},
+	})
+	if plan.Stage != StageApproved {
+		t.Fatalf("stage = %q, want %q", plan.Stage, StageApproved)
+	}
+	if plan.Delivery == nil || plan.Delivery.CommitSHA != "abc1234" {
+		t.Fatalf("plan delivery = %+v", plan.Delivery)
+	}
+
+	empty := Delivery{}
+	plan = Next(Input{
+		Stage:      StageFullTesting,
+		Round:      1,
+		Succeeded:  true,
+		Output:     "no protocol here",
+		Structured: &Submission{FullTest: &FullTestResult{Status: FullTestPass}, Delivery: &empty},
+	})
+	if plan.Delivery != nil {
+		t.Fatalf("an empty card reached the plan: %+v", plan.Delivery)
+	}
+}
+
 // A structured submission replaces the text parse for its stage. The text here
 // carries no protocol line, so the fallback would block instead of approving.
 func TestStructuredReviewOverridesUnparseableText(t *testing.T) {

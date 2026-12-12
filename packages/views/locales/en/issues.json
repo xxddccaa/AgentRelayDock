@@ -2294,6 +2294,24 @@
       "history_empty": "No relay tasks yet.",
       "runtime_online": "Online",
       "runtime_offline": "Offline"
+    },
+    "delivery": {
+      "title": "Git delivery",
+      "pending_badge": "Waiting for confirmation",
+      "delivered_badge": "Delivered",
+      "dismissed_badge": "Dismissed",
+      "branch_label": "Branch",
+      "commit_label": "Commit",
+      "diff_stat_label": "Diff",
+      "tests_label": "Tests",
+      "dirty_badge": "{{count}} uncommitted files",
+      "unknown": "Not reported",
+      "settled_by": "Confirmed by {{name}}",
+      "note_label": "Handoff note",
+      "note_placeholder": "Optional note for this delivery",
+      "mark_delivered": "Confirm delivered",
+      "dismiss": "Dismiss",
+      "action_failed": "Could not update the delivery card"
     }
   },
   "relay_workbench": {

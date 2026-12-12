@@ -23,10 +23,15 @@ UPDATE issue_relay_run SET
     blocked_reason = $7::text,
     full_test_cmd = COALESCE($8::text, full_test_cmd),
     paused_from_stage = NULL,
+    delivery_json = CASE WHEN $9::boolean THEN $10::jsonb ELSE delivery_json END,
+    delivery_status = CASE WHEN $9::boolean THEN $11::text ELSE delivery_status END,
+    delivery_note = CASE WHEN $9::boolean THEN NULL ELSE delivery_note END,
+    delivered_by_user_id = CASE WHEN $9::boolean THEN NULL ELSE delivered_by_user_id END,
+    delivered_at = CASE WHEN $9::boolean THEN NULL ELSE delivered_at END,
     revision = revision + 1,
     updated_at = now()
-WHERE id = $9 AND revision = $10
-RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at
+WHERE id = $12 AND revision = $13
+RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at, delivery_json, delivery_status, delivery_note, delivered_by_user_id, delivered_at
 `
 
 type AdvanceIssueRelayRunWithRevisionParams struct {
@@ -38,6 +43,9 @@ type AdvanceIssueRelayRunWithRevisionParams struct {
 	LastSummary         pgtype.Text `json:"last_summary"`
 	BlockedReason       pgtype.Text `json:"blocked_reason"`
 	FullTestCmd         pgtype.Text `json:"full_test_cmd"`
+	SetDelivery         bool        `json:"set_delivery"`
+	DeliveryJson        []byte      `json:"delivery_json"`
+	DeliveryStatus      pgtype.Text `json:"delivery_status"`
 	ID                  pgtype.UUID `json:"id"`
 	Revision            int32       `json:"revision"`
 }
@@ -46,6 +54,11 @@ type AdvanceIssueRelayRunWithRevisionParams struct {
 // enqueues the next task after winning the swap and binds it with
 // SetIssueRelayRunActiveTask, so a replayed terminal callback loses the swap
 // instead of dispatching twice.
+//
+// Delivery fields are only rewritten when set_delivery is true: a transition
+// into approved replaces them with the fresh card, and any other transition
+// clears them so a stale card cannot outlive its approval. The person's note,
+// confirmer and timestamp are never carried into a new card.
 func (q *Queries) AdvanceIssueRelayRunWithRevision(ctx context.Context, arg AdvanceIssueRelayRunWithRevisionParams) (IssueRelayRun, error) {
 	row := q.db.QueryRow(ctx, advanceIssueRelayRunWithRevision,
 		arg.Stage,
@@ -56,6 +69,9 @@ func (q *Queries) AdvanceIssueRelayRunWithRevision(ctx context.Context, arg Adva
 		arg.LastSummary,
 		arg.BlockedReason,
 		arg.FullTestCmd,
+		arg.SetDelivery,
+		arg.DeliveryJson,
+		arg.DeliveryStatus,
 		arg.ID,
 		arg.Revision,
 	)
@@ -83,6 +99,11 @@ func (q *Queries) AdvanceIssueRelayRunWithRevision(ctx context.Context, arg Adva
 		&i.CreatedByUserID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DeliveryJson,
+		&i.DeliveryStatus,
+		&i.DeliveryNote,
+		&i.DeliveredByUserID,
+		&i.DeliveredAt,
 	)
 	return i, err
 }
@@ -262,7 +283,7 @@ func (q *Queries) GetIssueRelayRetryChildTask(ctx context.Context, parentTaskID 
 }
 
 const getIssueRelayRunByActiveTask = `-- name: GetIssueRelayRunByActiveTask :one
-SELECT id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at FROM issue_relay_run WHERE active_task_id = $1
+SELECT id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at, delivery_json, delivery_status, delivery_note, delivered_by_user_id, delivered_at FROM issue_relay_run WHERE active_task_id = $1
 `
 
 // The claim path reads the stage this task was dispatched for, so the daemon
@@ -293,12 +314,17 @@ func (q *Queries) GetIssueRelayRunByActiveTask(ctx context.Context, activeTaskID
 		&i.CreatedByUserID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DeliveryJson,
+		&i.DeliveryStatus,
+		&i.DeliveryNote,
+		&i.DeliveredByUserID,
+		&i.DeliveredAt,
 	)
 	return i, err
 }
 
 const getIssueRelayRunByID = `-- name: GetIssueRelayRunByID :one
-SELECT id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at FROM issue_relay_run WHERE id = $1
+SELECT id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at, delivery_json, delivery_status, delivery_note, delivered_by_user_id, delivered_at FROM issue_relay_run WHERE id = $1
 `
 
 func (q *Queries) GetIssueRelayRunByID(ctx context.Context, id pgtype.UUID) (IssueRelayRun, error) {
@@ -327,12 +353,17 @@ func (q *Queries) GetIssueRelayRunByID(ctx context.Context, id pgtype.UUID) (Iss
 		&i.CreatedByUserID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DeliveryJson,
+		&i.DeliveryStatus,
+		&i.DeliveryNote,
+		&i.DeliveredByUserID,
+		&i.DeliveredAt,
 	)
 	return i, err
 }
 
 const getIssueRelayRunByIssue = `-- name: GetIssueRelayRunByIssue :one
-SELECT id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at FROM issue_relay_run WHERE issue_id = $1
+SELECT id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at, delivery_json, delivery_status, delivery_note, delivered_by_user_id, delivered_at FROM issue_relay_run WHERE issue_id = $1
 `
 
 func (q *Queries) GetIssueRelayRunByIssue(ctx context.Context, issueID pgtype.UUID) (IssueRelayRun, error) {
@@ -361,6 +392,11 @@ func (q *Queries) GetIssueRelayRunByIssue(ctx context.Context, issueID pgtype.UU
 		&i.CreatedByUserID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DeliveryJson,
+		&i.DeliveryStatus,
+		&i.DeliveryNote,
+		&i.DeliveredByUserID,
+		&i.DeliveredAt,
 	)
 	return i, err
 }
@@ -553,7 +589,7 @@ func (q *Queries) ListWorkspaceRelayDecisions(ctx context.Context, relayRunIds [
 }
 
 const listWorkspaceRelayRuns = `-- name: ListWorkspaceRelayRuns :many
-SELECT r.id, r.workspace_id, r.issue_id, r.coder_agent_id, r.reviewer_agent_id, r.lead_agent_id, r.stage, r.round, r.max_context_rounds, r.max_total_rounds, r.focused_test_cmd, r.full_test_cmd, r.active_task_id, r.last_processed_task_id, r.pending_handoff_note, r.last_summary, r.blocked_reason, r.paused_from_stage, r.revision, r.created_by_user_id, r.created_at, r.updated_at, i.number AS issue_number, i.title AS issue_title,
+SELECT r.id, r.workspace_id, r.issue_id, r.coder_agent_id, r.reviewer_agent_id, r.lead_agent_id, r.stage, r.round, r.max_context_rounds, r.max_total_rounds, r.focused_test_cmd, r.full_test_cmd, r.active_task_id, r.last_processed_task_id, r.pending_handoff_note, r.last_summary, r.blocked_reason, r.paused_from_stage, r.revision, r.created_by_user_id, r.created_at, r.updated_at, r.delivery_json, r.delivery_status, r.delivery_note, r.delivered_by_user_id, r.delivered_at, i.number AS issue_number, i.title AS issue_title,
        i.status AS issue_status,
        w.issue_prefix AS issue_prefix
 FROM issue_relay_run r
@@ -615,6 +651,11 @@ func (q *Queries) ListWorkspaceRelayRuns(ctx context.Context, arg ListWorkspaceR
 			&i.IssueRelayRun.CreatedByUserID,
 			&i.IssueRelayRun.CreatedAt,
 			&i.IssueRelayRun.UpdatedAt,
+			&i.IssueRelayRun.DeliveryJson,
+			&i.IssueRelayRun.DeliveryStatus,
+			&i.IssueRelayRun.DeliveryNote,
+			&i.IssueRelayRun.DeliveredByUserID,
+			&i.IssueRelayRun.DeliveredAt,
 			&i.IssueNumber,
 			&i.IssueTitle,
 			&i.IssueStatus,
@@ -639,7 +680,7 @@ UPDATE issue_relay_run SET
 WHERE id = $1
   AND revision = $2
   AND stage IN ('coding', 'reviewing', 'b1_pending', 'full_testing')
-RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at
+RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at, delivery_json, delivery_status, delivery_note, delivered_by_user_id, delivered_at
 `
 
 type PauseIssueRelayRunParams struct {
@@ -673,6 +714,11 @@ func (q *Queries) PauseIssueRelayRun(ctx context.Context, arg PauseIssueRelayRun
 		&i.CreatedByUserID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DeliveryJson,
+		&i.DeliveryStatus,
+		&i.DeliveryNote,
+		&i.DeliveredByUserID,
+		&i.DeliveredAt,
 	)
 	return i, err
 }
@@ -686,7 +732,7 @@ UPDATE issue_relay_run SET
     updated_at = now()
 WHERE active_task_id = ANY($1::uuid[])
   AND stage IN ('coding', 'reviewing', 'b1_pending', 'full_testing')
-RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at
+RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at, delivery_json, delivery_status, delivery_note, delivered_by_user_id, delivered_at
 `
 
 // Pauses every working run whose active task is one of the given tasks, for the
@@ -725,6 +771,11 @@ func (q *Queries) PauseIssueRelayRunByActiveTasks(ctx context.Context, taskIds [
 			&i.CreatedByUserID,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.DeliveryJson,
+			&i.DeliveryStatus,
+			&i.DeliveryNote,
+			&i.DeliveredByUserID,
+			&i.DeliveredAt,
 		); err != nil {
 			return nil, err
 		}
@@ -747,7 +798,7 @@ UPDATE issue_relay_run SET
 WHERE id = $3
   AND revision = $4
   AND stage = ANY($5::text[])
-RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at
+RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at, delivery_json, delivery_status, delivery_note, delivered_by_user_id, delivered_at
 `
 
 type ReopenIssueRelayStageParams struct {
@@ -793,6 +844,11 @@ func (q *Queries) ReopenIssueRelayStage(ctx context.Context, arg ReopenIssueRela
 		&i.CreatedByUserID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DeliveryJson,
+		&i.DeliveryStatus,
+		&i.DeliveryNote,
+		&i.DeliveredByUserID,
+		&i.DeliveredAt,
 	)
 	return i, err
 }
@@ -803,7 +859,7 @@ UPDATE issue_relay_run SET
     revision = revision + 1,
     updated_at = now()
 WHERE id = $2 AND active_task_id = $3
-RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at
+RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at, delivery_json, delivery_status, delivery_note, delivered_by_user_id, delivered_at
 `
 
 type RepointIssueRelayActiveTaskParams struct {
@@ -840,6 +896,11 @@ func (q *Queries) RepointIssueRelayActiveTask(ctx context.Context, arg RepointIs
 		&i.CreatedByUserID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DeliveryJson,
+		&i.DeliveryStatus,
+		&i.DeliveryNote,
+		&i.DeliveredByUserID,
+		&i.DeliveredAt,
 	)
 	return i, err
 }
@@ -944,7 +1005,7 @@ UPDATE issue_relay_run SET
 WHERE id = $2
   AND revision = $3
   AND stage = 'paused'
-RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at
+RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at, delivery_json, delivery_status, delivery_note, delivered_by_user_id, delivered_at
 `
 
 type ResumeIssueRelayRunParams struct {
@@ -981,6 +1042,80 @@ func (q *Queries) ResumeIssueRelayRun(ctx context.Context, arg ResumeIssueRelayR
 		&i.CreatedByUserID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DeliveryJson,
+		&i.DeliveryStatus,
+		&i.DeliveryNote,
+		&i.DeliveredByUserID,
+		&i.DeliveredAt,
+	)
+	return i, err
+}
+
+const setIssueRelayDeliveryReview = `-- name: SetIssueRelayDeliveryReview :one
+UPDATE issue_relay_run SET
+    delivery_status = $1,
+    delivery_note = $2::text,
+    delivery_json = CASE
+        WHEN $3::text IS NULL THEN delivery_json
+        ELSE jsonb_set(COALESCE(delivery_json, '{}'::jsonb), '{commit_sha}', to_jsonb($3::text))
+    END,
+    delivered_by_user_id = $4,
+    delivered_at = now(),
+    revision = revision + 1,
+    updated_at = now()
+WHERE id = $5 AND stage = 'approved'
+RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at, delivery_json, delivery_status, delivery_note, delivered_by_user_id, delivered_at
+`
+
+type SetIssueRelayDeliveryReviewParams struct {
+	Status            pgtype.Text `json:"status"`
+	Note              pgtype.Text `json:"note"`
+	CommitSha         pgtype.Text `json:"commit_sha"`
+	DeliveredByUserID pgtype.UUID `json:"delivered_by_user_id"`
+	ID                pgtype.UUID `json:"id"`
+}
+
+// A person confirms or dismisses the delivery card of an approved run. Only an
+// approved run matches, so a card cannot be settled after the run moved on.
+// An optional commit_sha replaces the recorded one without dropping the rest
+// of the card.
+func (q *Queries) SetIssueRelayDeliveryReview(ctx context.Context, arg SetIssueRelayDeliveryReviewParams) (IssueRelayRun, error) {
+	row := q.db.QueryRow(ctx, setIssueRelayDeliveryReview,
+		arg.Status,
+		arg.Note,
+		arg.CommitSha,
+		arg.DeliveredByUserID,
+		arg.ID,
+	)
+	var i IssueRelayRun
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.IssueID,
+		&i.CoderAgentID,
+		&i.ReviewerAgentID,
+		&i.LeadAgentID,
+		&i.Stage,
+		&i.Round,
+		&i.MaxContextRounds,
+		&i.MaxTotalRounds,
+		&i.FocusedTestCmd,
+		&i.FullTestCmd,
+		&i.ActiveTaskID,
+		&i.LastProcessedTaskID,
+		&i.PendingHandoffNote,
+		&i.LastSummary,
+		&i.BlockedReason,
+		&i.PausedFromStage,
+		&i.Revision,
+		&i.CreatedByUserID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeliveryJson,
+		&i.DeliveryStatus,
+		&i.DeliveryNote,
+		&i.DeliveredByUserID,
+		&i.DeliveredAt,
 	)
 	return i, err
 }
@@ -1054,7 +1189,7 @@ WHERE id = $2
   AND stage = $3
   AND round = $4
   AND active_task_id IS NULL
-RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at
+RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at, delivery_json, delivery_status, delivery_note, delivered_by_user_id, delivered_at
 `
 
 type SetIssueRelayRunActiveTaskParams struct {
@@ -1098,6 +1233,11 @@ func (q *Queries) SetIssueRelayRunActiveTask(ctx context.Context, arg SetIssueRe
 		&i.CreatedByUserID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DeliveryJson,
+		&i.DeliveryStatus,
+		&i.DeliveryNote,
+		&i.DeliveredByUserID,
+		&i.DeliveredAt,
 	)
 	return i, err
 }
@@ -1109,7 +1249,7 @@ UPDATE issue_relay_run SET
     revision = revision + 1,
     updated_at = now()
 WHERE id = $5 AND stage <> 'approved'
-RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at
+RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at, delivery_json, delivery_status, delivery_note, delivered_by_user_id, delivered_at
 `
 
 type UpdateIssueRelayCommandsParams struct {
@@ -1155,6 +1295,11 @@ func (q *Queries) UpdateIssueRelayCommands(ctx context.Context, arg UpdateIssueR
 		&i.CreatedByUserID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DeliveryJson,
+		&i.DeliveryStatus,
+		&i.DeliveryNote,
+		&i.DeliveredByUserID,
+		&i.DeliveredAt,
 	)
 	return i, err
 }
@@ -1241,11 +1386,16 @@ ON CONFLICT (issue_id) DO UPDATE SET
     last_summary = NULL,
     blocked_reason = NULL,
     paused_from_stage = NULL,
+    delivery_json = NULL,
+    delivery_status = NULL,
+    delivery_note = NULL,
+    delivered_by_user_id = NULL,
+    delivered_at = NULL,
     revision = issue_relay_run.revision + 1,
     created_by_user_id = EXCLUDED.created_by_user_id,
     updated_at = now()
 WHERE issue_relay_run.stage IN ('approved', 'failed', 'b2_blocked', 'paused')
-RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at
+RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at, delivery_json, delivery_status, delivery_note, delivered_by_user_id, delivered_at
 `
 
 type UpsertStartIssueRelayRunParams struct {
@@ -1301,6 +1451,11 @@ func (q *Queries) UpsertStartIssueRelayRun(ctx context.Context, arg UpsertStartI
 		&i.CreatedByUserID,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DeliveryJson,
+		&i.DeliveryStatus,
+		&i.DeliveryNote,
+		&i.DeliveredByUserID,
+		&i.DeliveredAt,
 	)
 	return i, err
 }
