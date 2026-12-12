@@ -179,7 +179,9 @@ engine_lock() {
 }
 
 engine_unlock() {
-  rm -f "${GATE_LOCK_FILE:-}"
+  if [ "${KEEP_GATE_LOCK:-0}" != 1 ] && [ -n "${GATE_LOCK_FILE:-}" ]; then
+    rm -f "$GATE_LOCK_FILE"
+  fi
   rm -f "$ENGINE_LOCK/pid"
   rmdir "$ENGINE_LOCK" 2>/dev/null || true
 }
@@ -759,7 +761,7 @@ record_promotion() {
 }
 
 # State the failure path needs; set as the promote moves past each point.
-PROMOTE_MIGRATE_FAILED=0 PROMOTE_BACKUP="" PROMOTE_OLD_CURRENT="" PROMOTE_OLD_PREVIOUS="" GATE_LOCK_FILE=""
+PROMOTE_MIGRATE_FAILED=0 PROMOTE_BACKUP="" PROMOTE_OLD_CURRENT="" PROMOTE_OLD_PREVIOUS="" GATE_LOCK_FILE="" KEEP_GATE_LOCK=0
 
 restore_links() {
   if [ -n "$PROMOTE_OLD_CURRENT" ]; then
@@ -796,11 +798,15 @@ restore_previous_stack() {
   elif [ -n "$PROMOTE_BACKUP" ]; then
     info "schema_migrations is unchanged; the database is kept as it is."
   fi
+  local lock_path="${GATE_LOCK_FILE:-}"
+  GATE_LOCK_FILE=""
   if [ "$stopped" = 1 ]; then
-    rm -f "${GATE_LOCK_FILE:-}"
-    GATE_LOCK_FILE=""
-  else
-    warn "kept ${GATE_LOCK_FILE:-gate lock} because a failed component could not be stopped"
+    [ -z "$lock_path" ] || rm -f "$lock_path"
+  elif [ -n "$lock_path" ]; then
+    # Keep the file across engine_unlock while a lingering process from the
+    # failed stack may still hold it, without passing it to the recovered api.
+    KEEP_GATE_LOCK=1
+    warn "kept $lock_path because a failed component could not be stopped; remove it after stopping the lingering process"
   fi
   restore_links
   if [ -n "$PROMOTE_OLD_CURRENT" ]; then

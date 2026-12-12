@@ -201,11 +201,17 @@ case "$sub" in
   start)
     if [ -f "$state" ]; then exit 0; fi
     setsid nohup node "$STUBS_DIR/idle.js" >/dev/null 2>&1 < /dev/null &
-    printf '%s %s\n' "$!" "$commit" > "$state"
+    recorded_commit="$commit"
+    [ ! -f "$STUB_STATE/daemon_lie" ] || recorded_commit="$(cat "$STUB_STATE/daemon_lie")"
+    printf '%s %s\n' "$!" "$recorded_commit" > "$state"
     printf 'start commit=%s %s\n' "$commit" "$(env | grep -E '^(MULTICA_[A-Z0-9_]+_PATH|CODEX_HOME)=' | sort | tr '\n' ' ')" >> "$STUB_STATE/daemon-starts.log"
     echo "daemon started"
     ;;
   stop)
+    if [ -f "$STUB_STATE/daemon_stop_fail" ] || [ -f "$STUB_STATE/daemon_stop_fail_${commit:0:7}" ]; then
+      echo "refusing stub daemon stop" >&2
+      exit 1
+    fi
     if [ -f "$state" ]; then
       read -r pid _ < "$state"
       kill "$pid" 2>/dev/null || true
@@ -747,6 +753,23 @@ require_contains "$out" "schema_migrations is unchanged"
 [ "$(local_curl -s -o /dev/null -w '%{http_code}' "http://localhost:$frontend_port/")" = 200 ] || fail "the old web is not serving after the rollback"
 rm -f "$STUB_STATE/web_status_E"
 echo "✓ a failed gate with an unchanged schema leaves the database alone and isolates writes during gates"
+
+# When stop_stack fails during rollback, the gate lock file stays on disk for
+# any lingering component, while the recovered old api starts unlocked.
+echo "wrong-commit" > "$STUB_STATE/daemon_lie"
+touch "$STUB_STATE/daemon_stop_fail_$short_e"
+status=0
+engine release promote "$id_e" > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "promote succeeded although daemon reported wrong commit"
+require_contains "$out" "kept $runtime/releases/.promote-gate.lock because a failed component could not be stopped"
+[ -f "$runtime/releases/.promote-gate.lock" ] || fail "engine_unlock deleted the gate lock after stop_stack failed"
+[ "$(api_commit_now)" = "$short_b" ] || fail "the old api did not restart after stop_stack partial failure"
+recovered_post="$(local_curl -s -o /dev/null -w '%{http_code}' -X POST "http://localhost:$backend_port/api/issues" || true)"
+[ "$recovered_post" = 201 ] || fail "recovered old api inherited MULTICA_GATE_LOCK_FILE (HTTP $recovered_post)"
+rm -f "$STUB_STATE/daemon_stop_fail_$short_e" "$STUB_STATE/daemon_lie" "$runtime/releases/.promote-gate.lock"
+"$release_b/bin/multica" daemon stop --force --profile stable-test >/dev/null 2>&1 || true
+MULTICA_CLAUDE_PATH="$tmp_dir/fake-claude" "$release_b/bin/multica" daemon start --profile stable-test >/dev/null 2>&1
+echo "✓ partial stop_stack rollback preserves the gate lock on disk without locking the recovered api"
 
 # ------------------------------------------------------------ manual rollback ---
 
