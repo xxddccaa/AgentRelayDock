@@ -1,0 +1,733 @@
+#!/usr/bin/env node
+// Conversation bridge between an outside controller (a terminal, or another
+// coding agent) and the Management AI of a running AgentRelayDock:
+//
+//   node scripts/dock-bridge.mjs doctor
+//   node scripts/dock-bridge.mjs bootstrap [--project TITLE] [--repo DIR]
+//   node scripts/dock-bridge.mjs ask --to AGENT --body TEXT [--issue REF] [--wait]
+//   node scripts/dock-bridge.mjs relays [--stage STAGE]
+//   node scripts/dock-bridge.mjs resolve-b2 --issue REF --decision ID --choice OPTION \
+//        --confirm-human-approval
+//
+// Why it only speaks HTTP: the controller must work the same against the stable
+// environment and a sandbox, so it uses the public API with the profile token
+// the CLI already keeps, never the database or an env file. That also bounds
+// what can leak: the token is the only secret in reach, and every line printed
+// passes through redact() so neither it nor a database URL reaches a terminal
+// or a log.
+
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, isAbsolute, join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+
+const MANAGER_SYSTEM_KEY = "relay_manager";
+const RELAY_TEAM_KEYS = [MANAGER_SYSTEM_KEY, "relay_coder", "relay_reviewer", "relay_lead"];
+const RELAY_STAGES = ["coding", "reviewing", "b1_pending", "b2_blocked", "full_testing", "approved", "paused", "failed"];
+// Mirrors relayTaskLive on the server: these statuses can still reach a terminal one.
+const LIVE_TASK_STATUSES = new Set(["queued", "dispatched", "running", "waiting_local_directory"]);
+const DEFAULT_PROJECT_TITLE = "AgentRelayDock-SelfDev";
+const REQUEST_TIMEOUT_MS = 15_000;
+const DEFAULT_WAIT_SECONDS = 300;
+const NO_RUN_GRACE_MS = 20_000;
+// "approve_as_is" is the value the server records for an accepted B2; both names are taken so a
+// copied relay record can be replayed as-is.
+const ACCEPT_AS_IS_CHOICES = ["accept_approved", "approve_as_is"];
+
+const EXIT_FAILURE = 1;
+const EXIT_USAGE = 2;
+const EXIT_NO_RESULT = 3;
+
+class BridgeError extends Error {
+  constructor(message, code = EXIT_FAILURE) {
+    super(message);
+    this.code = code;
+  }
+}
+
+// ---------------------------------------------------------------- output ---
+
+const secrets = new Set();
+
+// Values are matched literally first because a token has no fixed shape; the
+// patterns catch what the literal pass cannot know, such as a database URL a
+// server error message echoes back.
+function redact(text) {
+  let out = String(text);
+  for (const secret of secrets) out = out.split(secret).join("[redacted]");
+  return out
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
+    .replace(/\b(postgres(?:ql)?:\/\/)[^\s"'<>]+/gi, "$1[redacted]")
+    .replace(/("(?:token|password|secret|jwt_secret|api_key|database_url)"\s*:\s*")[^"]*(")/gi, "$1[redacted]$2");
+}
+
+const print = (line = "") => process.stdout.write(`${redact(line)}\n`);
+const warn = (line) => process.stderr.write(`${redact(line)}\n`);
+const printJson = (value) => print(JSON.stringify(value, null, 2));
+
+// ------------------------------------------------------------------ usage ---
+
+const USAGE = `Usage: dock-bridge.mjs <command> [options]
+
+Commands:
+  doctor      Check the API, the credential, the relay team and the project
+  bootstrap   Ensure the self-development project exists and has a repository
+  ask         Send a question or task to an agent, optionally waiting for its run
+  relays      List 8+2 relay runs, with pending red-line (B2) decisions
+  resolve-b2  Record a human decision on a pending B2 red line
+
+Options accepted by every command (give them after the command):
+  --profile NAME       Profile under <runtime home>/profiles (default: the stable environment's)
+  --api-url URL        Server address; overrides the profile
+  --token-file PATH    File holding only the access token (mode 600)
+  --workspace ID       Workspace id; overrides the profile
+  --json               Print machine-readable JSON
+  -h, --help           Show this text
+
+doctor      [--project TITLE]
+bootstrap   [--project TITLE] [--repo DIR] [--daemon-id ID]
+ask         --to AGENT (--body TEXT | --body-file PATH)
+            [--issue REF | --project TITLE_OR_ID] [--title TEXT]
+            [--wait] [--timeout SEC] [--poll-interval SEC]
+relays      [--stage ${RELAY_STAGES.join("|")}]
+resolve-b2  --issue REF --decision ID --choice OPTION_ID|${ACCEPT_AS_IS_CHOICES[0]} [--instruction TEXT]
+            --confirm-human-approval
+
+Environment: DOCK_RUNTIME_HOME, DOCK_PROFILES_HOME, DOCK_DEV_HOME, DOCK_STABLE_ENV,
+DOCK_STABLE_DIR, DOCK_PROFILE, DOCK_API_URL, DOCK_TOKEN_FILE, DOCK_TOKEN, DOCK_WORKSPACE_ID.
+
+Exit status: 0 done, 1 failed, 2 bad usage or refused, 3 no finished run was observed.
+`;
+
+const STRING = { type: "string" };
+const FLAG = { type: "boolean" };
+
+const GLOBAL_OPTIONS = {
+  profile: STRING,
+  "api-url": STRING,
+  "token-file": STRING,
+  workspace: STRING,
+  json: FLAG,
+  help: { type: "boolean", short: "h" },
+};
+
+const COMMAND_OPTIONS = {
+  doctor: { project: STRING },
+  bootstrap: { project: STRING, repo: STRING, "daemon-id": STRING },
+  ask: {
+    to: STRING,
+    issue: STRING,
+    project: STRING,
+    title: STRING,
+    body: STRING,
+    "body-file": STRING,
+    wait: FLAG,
+    timeout: STRING,
+    "poll-interval": STRING,
+  },
+  relays: { stage: STRING },
+  "resolve-b2": {
+    issue: STRING,
+    decision: STRING,
+    choice: STRING,
+    instruction: STRING,
+    "confirm-human-approval": FLAG,
+  },
+};
+
+function parseCli(argv) {
+  const [command, ...rest] = argv;
+  if (!command || command === "help" || command === "--help" || command === "-h") return { command: "help", opts: {} };
+  const specific = COMMAND_OPTIONS[command];
+  if (!specific) throw new BridgeError(`unknown command '${command}'\n\n${USAGE}`, EXIT_USAGE);
+  try {
+    const { values, positionals } = parseArgs({
+      args: rest,
+      options: { ...GLOBAL_OPTIONS, ...specific },
+      allowPositionals: true,
+      strict: true,
+    });
+    if (positionals.length > 0) throw new BridgeError(`unexpected argument '${positionals[0]}'`, EXIT_USAGE);
+    return { command, opts: values };
+  } catch (error) {
+    if (error instanceof BridgeError) throw error;
+    throw new BridgeError(error.message, EXIT_USAGE);
+  }
+}
+
+function requireOpt(opts, name) {
+  const value = opts[name];
+  if (typeof value !== "string" || value.trim() === "") throw new BridgeError(`--${name} is required`, EXIT_USAGE);
+  return value.trim();
+}
+
+function positiveSeconds(raw, name, fallback) {
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) throw new BridgeError(`--${name} must be a positive number of seconds`, EXIT_USAGE);
+  return value;
+}
+
+// ------------------------------------------------------------- connection ---
+
+function runtimeHome(env) {
+  return env.DOCK_RUNTIME_HOME || env.AGENTRELAYDOCK_RUNTIME_HOME || join(homedir(), ".local", "share", "agentrelaydock");
+}
+
+// Reads a credential file only when nobody but its owner can read it: the
+// token grants the owner's full access to the workspace.
+function readPrivateFile(path, what) {
+  let info;
+  try {
+    info = statSync(path);
+  } catch {
+    throw new BridgeError(`${what} ${path} does not exist`);
+  }
+  if (!info.isFile()) throw new BridgeError(`${what} ${path} is not a regular file`);
+  if (process.platform !== "win32" && (info.mode & 0o077) !== 0) {
+    throw new BridgeError(`${what} ${path} is accessible to other users; run: chmod 600 ${path}`);
+  }
+  return readFileSync(path, "utf8");
+}
+
+// manifest.env is written with printf %q, so a value is plain unless it holds
+// characters the shell would escape; removing the escapes is enough for the
+// path and name fields read here.
+function readManifest(path) {
+  const fields = {};
+  for (const line of readFileSync(path, "utf8").split("\n")) {
+    const match = /^([A-Z_]+)=(.*)$/.exec(line);
+    if (match) fields[match[1]] = match[2].replace(/\\(.)/g, "$1").replace(/^'(.*)'$/, "$1");
+  }
+  return fields;
+}
+
+function realOrResolved(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+// The stable environment is the registered one that owns DOCK_STABLE_ENV (by
+// default <runtime home>/config/development.env), the same rule dock-engine.sh
+// applies, so the bridge and the engine always mean the same environment.
+function discoverStableProfile(env) {
+  const home = runtimeHome(env);
+  const envsDir = join(env.DOCK_DEV_HOME || join(home, "dev"), "envs");
+  if (!existsSync(envsDir)) return "";
+  const wantEnv = realOrResolved(env.DOCK_STABLE_ENV || join(home, "config", "development.env"));
+  const wantDir = env.DOCK_STABLE_DIR ? realOrResolved(env.DOCK_STABLE_DIR) : "";
+  for (const entry of readdirSync(envsDir)) {
+    const manifest = join(envsDir, entry, "manifest.env");
+    if (!existsSync(manifest)) continue;
+    const fields = readManifest(manifest);
+    if (!fields.PROFILE || !fields.DIR) continue;
+    if (wantDir) {
+      if (realOrResolved(fields.DIR) === wantDir) return fields.PROFILE;
+      continue;
+    }
+    if (!fields.ENV_FILE) continue;
+    const owned = isAbsolute(fields.ENV_FILE) ? fields.ENV_FILE : join(fields.DIR, fields.ENV_FILE);
+    if (realOrResolved(owned) === wantEnv) return fields.PROFILE;
+  }
+  return "";
+}
+
+function loadProfile(env, name) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) throw new BridgeError(`invalid profile name '${name}'`, EXIT_USAGE);
+  const home = env.DOCK_PROFILES_HOME || join(runtimeHome(env), "profiles");
+  const path = join(home, name, "config.json");
+  let parsed;
+  try {
+    parsed = JSON.parse(readPrivateFile(path, "profile config"));
+  } catch (error) {
+    if (error instanceof BridgeError) throw error;
+    throw new BridgeError(`profile config ${path} is not valid JSON`);
+  }
+  return { serverUrl: parsed.server_url, token: parsed.token, workspaceId: parsed.workspace_id };
+}
+
+function resolveConnection(opts, env) {
+  const profileName = opts.profile || env.DOCK_PROFILE || "";
+  const tokenFile = opts["token-file"] || env.DOCK_TOKEN_FILE || "";
+  const explicitUrl = opts["api-url"] || env.DOCK_API_URL || "";
+  const explicitToken = tokenFile ? readPrivateFile(tokenFile, "token file").trim() : (env.DOCK_TOKEN || "").trim();
+
+  let profile = {};
+  // A profile is needed only for what the flags and variables left open; this
+  // keeps a unit test, or a sandbox given a token file, from touching the
+  // runtime home at all.
+  if (profileName || !(explicitUrl && explicitToken)) {
+    const name = profileName || discoverStableProfile(env);
+    if (!name) {
+      throw new BridgeError(
+        `no profile selected and no stable environment is registered under ${runtimeHome(env)}; pass --profile, or --api-url with --token-file`,
+      );
+    }
+    profile = loadProfile(env, name);
+  }
+
+  const apiUrl = (explicitUrl || profile.serverUrl || "").trim();
+  const token = (explicitToken || profile.token || "").trim();
+  if (!apiUrl) throw new BridgeError("no server address: pass --api-url or select a profile");
+  if (!/^https?:\/\//i.test(apiUrl)) throw new BridgeError(`server address must start with http:// or https://: ${apiUrl}`);
+  if (!token) throw new BridgeError("no access token: pass --token-file or select a profile that has one");
+  secrets.add(token);
+  return {
+    apiUrl: apiUrl.replace(/\/+$/, ""),
+    token,
+    workspaceId: (opts.workspace || env.DOCK_WORKSPACE_ID || profile.workspaceId || "").trim(),
+  };
+}
+
+// ----------------------------------------------------------------- client ---
+
+class ApiError extends BridgeError {
+  constructor(method, path, status, detail) {
+    super(`${method} ${path} -> ${status}${detail ? `: ${detail}` : ""}`);
+    this.status = status;
+  }
+}
+
+function createClient(connection) {
+  const state = { workspaceId: connection.workspaceId };
+
+  async function request(method, path, { body, auth = true } = {}) {
+    const headers = { Accept: "application/json" };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (auth) {
+      headers.Authorization = `Bearer ${connection.token}`;
+      if (state.workspaceId) headers["X-Workspace-ID"] = state.workspaceId;
+    }
+    let response;
+    try {
+      response = await fetch(connection.apiUrl + path, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+    } catch (error) {
+      throw new BridgeError(`${method} ${path}: cannot reach ${connection.apiUrl} (${error.cause?.code || error.name})`);
+    }
+    const text = await response.text();
+    let data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
+    }
+    if (!response.ok) {
+      const detail = data?.error || data?.message || text.slice(0, 200).replace(/\s+/g, " ");
+      throw new ApiError(method, path, response.status, detail);
+    }
+    return data;
+  }
+
+  return {
+    get workspaceId() {
+      return state.workspaceId;
+    },
+    set workspaceId(value) {
+      state.workspaceId = value;
+    },
+    get: (path, options) => request("GET", path, options),
+    post: (path, body, options) => request("POST", path, { ...options, body }),
+  };
+}
+
+const enc = encodeURIComponent;
+const list = (value) => (Array.isArray(value) ? value : []);
+
+// A token can be valid for several workspaces; picking one silently would aim a
+// write at the wrong place, so an ambiguous choice stops here.
+async function ensureWorkspace(client) {
+  const workspaces = list(await client.get("/api/workspaces"));
+  if (client.workspaceId) {
+    const match = workspaces.find((w) => w.id === client.workspaceId || w.slug === client.workspaceId);
+    if (!match) throw new BridgeError(`workspace ${client.workspaceId} is not accessible with this token`);
+    client.workspaceId = match.id;
+    return match;
+  }
+  if (workspaces.length === 1) {
+    client.workspaceId = workspaces[0].id;
+    return workspaces[0];
+  }
+  const slugs = workspaces.map((w) => w.slug).join(", ") || "none";
+  throw new BridgeError(`this token reaches ${workspaces.length} workspaces (${slugs}); pass --workspace`);
+}
+
+// ---------------------------------------------------------------- lookups ---
+
+function findAgent(agents, ref) {
+  const wanted = ref.toLowerCase();
+  const matches = agents.filter(
+    (a) => a.id === ref || (a.system_key && a.system_key.toLowerCase() === wanted) || (a.name && a.name.toLowerCase() === wanted),
+  );
+  const exact = matches.filter((a) => a.id === ref);
+  const found = exact.length ? exact : matches;
+  if (found.length === 0) {
+    const names = agents.map((a) => a.name).join(", ") || "none";
+    throw new BridgeError(`no agent matches '${ref}' (available: ${names})`);
+  }
+  if (found.length > 1) throw new BridgeError(`'${ref}' matches ${found.length} agents; use the agent id`);
+  return found[0];
+}
+
+function findProject(projects, ref) {
+  const wanted = ref.toLowerCase();
+  const found = projects.filter((p) => p.id === ref || (p.title && p.title.toLowerCase() === wanted));
+  if (found.length > 1) throw new BridgeError(`project '${ref}' matches ${found.length} projects; use the project id`);
+  return found[0];
+}
+
+const listProjects = async (client) => list((await client.get("/api/projects"))?.projects);
+const shortId = (id) => String(id || "").slice(0, 8);
+
+// ----------------------------------------------------------------- doctor ---
+
+async function cmdDoctor({ client, opts }) {
+  const checks = [];
+  const add = (name, status, detail) => checks.push({ name, status, detail });
+  const failed = () => checks.some((c) => c.status === "fail");
+
+  try {
+    const health = await client.get("/health", { auth: false });
+    add("health", health?.status === "ok" ? "ok" : "fail", `commit=${health?.commit || "unknown"} pid=${health?.pid ?? "?"} started_at=${health?.started_at || "?"}`);
+  } catch (error) {
+    add("health", "fail", error.message);
+  }
+
+  if (!failed()) {
+    try {
+      const me = await client.get("/api/me");
+      add("auth", "ok", `signed in as ${me?.name || shortId(me?.id)}`);
+    } catch (error) {
+      add("auth", "fail", error.status === 401 ? "the token was rejected (401); log in again or fix the profile" : error.message);
+    }
+  }
+
+  let workspace;
+  if (!failed()) {
+    try {
+      workspace = await ensureWorkspace(client);
+      add("workspace", "ok", `${workspace.slug} (${workspace.id})`);
+    } catch (error) {
+      add("workspace", "fail", error.message);
+    }
+  }
+
+  if (!failed()) {
+    await softCheck(add, "runtimes", async () => {
+      const runtimes = list(await client.get("/api/runtimes"));
+      const online = runtimes.filter((r) => r.status === "online");
+      return online.length
+        ? ["ok", `${online.length} of ${runtimes.length} online`]
+        : ["warn", `none of ${runtimes.length} runtimes is online; start the daemon`];
+    });
+
+    await softCheck(add, "relay team", async () => {
+      const agents = list(await client.get("/api/agents"));
+      const missing = RELAY_TEAM_KEYS.filter((key) => !agents.some((a) => a.system_key === key));
+      if (missing.length) return ["warn", `missing ${missing.join(", ")}; create the relay team from the Agents page`];
+      const manager = agents.find((a) => a.system_key === MANAGER_SYSTEM_KEY);
+      return manager.runtime_bound === false
+        ? ["warn", `${manager.name} has no runtime; bind one before asking it anything`]
+        : ["ok", `${manager.name} (${manager.id}) and 3 teammates`];
+    });
+
+    await softCheck(add, "project", async () => {
+      const title = opts.project || DEFAULT_PROJECT_TITLE;
+      const project = findProject(await listProjects(client), title);
+      if (!project) return ["warn", `no project '${title}'; run bootstrap`];
+      const resources = list((await client.get(`/api/projects/${enc(project.id)}/resources`))?.resources);
+      const dirs = resources.filter((r) => r.resource_type === "local_directory");
+      return dirs.length
+        ? ["ok", `${project.title} with ${dirs.length} local director${dirs.length === 1 ? "y" : "ies"}`]
+        : ["warn", `${project.title} has no local directory; run bootstrap --repo DIR`];
+    });
+
+    await softCheck(add, "relays", async () => {
+      const relays = list((await client.get(`/api/workspaces/${enc(client.workspaceId)}/relays`))?.relays);
+      const blocked = relays.filter((r) => r.pending_b2_count > 0).length;
+      return ["ok", `${relays.length} runs, ${blocked} waiting on a B2 decision`];
+    });
+  }
+
+  const ok = !failed();
+  if (opts.json) printJson({ ok, checks });
+  else for (const c of checks) print(`[${c.status.padEnd(4)}] ${c.name.padEnd(10)} ${c.detail}`);
+  if (!ok) throw new BridgeError("doctor found a failing check", EXIT_FAILURE);
+}
+
+// Optional checks never end the run: an unreachable list is a warning about the
+// environment, not a reason to hide the checks that did pass.
+async function softCheck(add, name, run) {
+  try {
+    const [status, detail] = await run();
+    add(name, status, detail);
+  } catch (error) {
+    add(name, "warn", error.message);
+  }
+}
+
+// -------------------------------------------------------------- bootstrap ---
+
+function pickDaemonId(runtimes, explicit) {
+  if (explicit) return explicit;
+  const ids = [...new Set(runtimes.filter((r) => r.status === "online" && r.daemon_id).map((r) => r.daemon_id))];
+  if (ids.length === 1) return ids[0];
+  if (ids.length === 0) throw new BridgeError("no online runtime reports a daemon id; start the daemon or pass --daemon-id");
+  throw new BridgeError(`${ids.length} daemons are online (${ids.join(", ")}); pass --daemon-id`);
+}
+
+async function cmdBootstrap({ client, opts }) {
+  // A bad path is refused first so it cannot leave a half-bootstrapped project behind.
+  let repo = null;
+  if (opts.repo) {
+    repo = realOrResolved(opts.repo);
+    if (!existsSync(repo) || !statSync(repo).isDirectory()) throw new BridgeError(`--repo ${opts.repo} is not a directory`);
+  }
+
+  await ensureWorkspace(client);
+  const title = (opts.project || DEFAULT_PROJECT_TITLE).trim();
+  const actions = [];
+
+  let project = findProject(await listProjects(client), title);
+  if (project) {
+    actions.push(`project '${project.title}' already exists (${project.id})`);
+  } else {
+    project = await client.post("/api/projects", { title, description: "Self-development of AgentRelayDock through the 8+2 relay." });
+    actions.push(`created project '${project.title}' (${project.id})`);
+  }
+
+  if (repo) {
+    const resources = list((await client.get(`/api/projects/${enc(project.id)}/resources`))?.resources);
+    const attached = resources.find((r) => r.resource_type === "local_directory" && r.resource_ref?.local_path === repo);
+    if (attached) {
+      actions.push(`repository ${repo} is already attached`);
+    } else {
+      const daemonId = pickDaemonId(list(await client.get("/api/runtimes?owner=me")), opts["daemon-id"]);
+      await client.post(`/api/projects/${enc(project.id)}/resources`, {
+        resource_type: "local_directory",
+        resource_ref: { local_path: repo, daemon_id: daemonId },
+        label: basename(repo),
+      });
+      actions.push(`attached repository ${repo}`);
+    }
+  }
+
+  const agents = list(await client.get("/api/agents"));
+  const missing = RELAY_TEAM_KEYS.filter((key) => !agents.some((a) => a.system_key === key));
+  const team = missing.length ? `relay team incomplete, missing ${missing.join(", ")}; create it from the Agents page` : "relay team complete";
+
+  if (opts.json) printJson({ project: { id: project.id, title: project.title }, actions, relay_team: { missing } });
+  else for (const line of [...actions, team]) print(line);
+}
+
+// -------------------------------------------------------------------- ask ---
+
+// The server wakes an agent from a mention link, not from its plain name, so a
+// reply to an existing issue has to carry one. Brackets are dropped from the
+// label because they would end the link text early.
+function mentionOf(agent) {
+  return `[@${String(agent.name).replace(/[[\]]/g, "")}](mention://agent/${agent.id})`;
+}
+
+function titleFrom(body) {
+  const line = body.split("\n").find((l) => l.trim()) || "Request";
+  return line.trim().slice(0, 80);
+}
+
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+// Finished means every run started after the question has ended. Runs that
+// existed before are ignored: an issue under an active relay has its own task
+// in flight that this question did not cause.
+async function waitForRuns(client, issueId, baselineIds, { timeoutMs, pollMs }) {
+  const startedAt = Date.now();
+  const graceMs = Math.min(timeoutMs, NO_RUN_GRACE_MS);
+  for (;;) {
+    const fresh = list(await client.get(`/api/issues/${enc(issueId)}/task-runs`)).filter((t) => !baselineIds.has(t.id));
+    if (fresh.length > 0 && fresh.every((t) => !LIVE_TASK_STATUSES.has(t.status))) return { state: "finished", tasks: fresh };
+    const elapsed = Date.now() - startedAt;
+    if (fresh.length === 0 && elapsed >= graceMs) return { state: "no_run", tasks: fresh };
+    if (elapsed >= timeoutMs) return { state: "timeout", tasks: fresh };
+    await sleep(Math.min(pollMs, Math.max(timeoutMs - elapsed, 1)));
+  }
+}
+
+async function cmdAsk({ client, opts }) {
+  const to = requireOpt(opts, "to");
+  if ((opts.body === undefined) === (opts["body-file"] === undefined)) {
+    throw new BridgeError("give exactly one of --body or --body-file", EXIT_USAGE);
+  }
+  if (opts.issue && opts.project) throw new BridgeError("--project applies to a new issue; it cannot be combined with --issue", EXIT_USAGE);
+  const body = (opts.body ?? readFileSync(opts["body-file"] === "-" ? 0 : opts["body-file"], "utf8")).trim();
+  if (!body) throw new BridgeError("the message body is empty", EXIT_USAGE);
+  const timeoutMs = positiveSeconds(opts.timeout, "timeout", DEFAULT_WAIT_SECONDS) * 1000;
+  const pollMs = positiveSeconds(opts["poll-interval"], "poll-interval", 2) * 1000;
+
+  await ensureWorkspace(client);
+  const agent = findAgent(list(await client.get("/api/agents")), to);
+  if (agent.runtime_bound === false) throw new BridgeError(`${agent.name} has no runtime, so it cannot run; bind one first`);
+
+  let issue;
+  let commentId = null;
+  const baselineTasks = new Set();
+  const baselineComments = new Set();
+  if (opts.issue) {
+    const ref = enc(opts.issue.trim());
+    if (opts.wait) {
+      for (const t of list(await client.get(`/api/issues/${ref}/task-runs`))) baselineTasks.add(t.id);
+      for (const c of list(await client.get(`/api/issues/${ref}/comments`))) baselineComments.add(c.id);
+    }
+    const comment = await client.post(`/api/issues/${ref}/comments`, { content: `${mentionOf(agent)} ${body}` });
+    issue = { id: comment.issue_id || opts.issue.trim(), identifier: opts.issue.trim() };
+    commentId = comment.id;
+  } else {
+    const payload = { title: opts.title?.trim() || titleFrom(body), description: body, assignee_type: "agent", assignee_id: agent.id };
+    if (opts.project) {
+      const project = findProject(await listProjects(client), opts.project.trim());
+      if (!project) throw new BridgeError(`no project matches '${opts.project}'; run bootstrap`);
+      payload.project_id = project.id;
+    }
+    const created = await client.post("/api/issues", payload);
+    issue = { id: created.id, identifier: created.identifier };
+  }
+
+  const result = { agent: { id: agent.id, name: agent.name }, issue, comment_id: commentId };
+  let wait = null;
+  let replies = [];
+  if (opts.wait) {
+    wait = await waitForRuns(client, issue.id, baselineTasks, { timeoutMs, pollMs });
+    if (wait.state === "finished") {
+      replies = list(await client.get(`/api/issues/${enc(issue.id)}/comments`)).filter(
+        (c) => !baselineComments.has(c.id) && c.id !== commentId && c.author_type === "agent",
+      );
+    }
+  }
+
+  const failedRun = wait?.tasks.find((t) => t.status === "failed");
+  if (opts.json) {
+    printJson({
+      ...result,
+      wait: wait && { state: wait.state, runs: wait.tasks.map((t) => ({ id: t.id, status: t.status, error: t.error ?? null })) },
+      replies: replies.map((c) => ({ id: c.id, author_id: c.author_id, content: c.content, created_at: c.created_at })),
+    });
+  } else {
+    print(commentId ? `asked ${agent.name} on ${issue.identifier} (comment ${commentId})` : `asked ${agent.name} through new issue ${issue.identifier || issue.id}`);
+    for (const t of wait?.tasks ?? []) print(`run ${shortId(t.id)} ${t.status}${t.error ? `: ${t.error}` : ""}`);
+    for (const c of replies) print(`\n${agent.name} replied:\n${c.content}`);
+  }
+
+  if (failedRun) throw new BridgeError(`run ${shortId(failedRun.id)} failed`, EXIT_FAILURE);
+  if (wait && wait.state !== "finished") {
+    throw new BridgeError(wait.state === "no_run" ? "no run started after the question; check that the agent's runtime is online" : "timed out before the run finished", EXIT_NO_RESULT);
+  }
+}
+
+// ----------------------------------------------------------------- relays ---
+
+function describeOptions(decision) {
+  return list(decision?.options)
+    .map((o) => `${o.id}) ${o.label}${o.recommended ? " (recommended)" : ""}`)
+    .join("; ");
+}
+
+async function cmdRelays({ client, opts }) {
+  if (opts.stage && !RELAY_STAGES.includes(opts.stage)) {
+    throw new BridgeError(`unknown stage '${opts.stage}'; use one of ${RELAY_STAGES.join(", ")}`, EXIT_USAGE);
+  }
+  const workspace = await ensureWorkspace(client);
+  const query = opts.stage ? `?stage=${enc(opts.stage)}` : "";
+  const relays = list((await client.get(`/api/workspaces/${enc(workspace.id)}/relays${query}`))?.relays);
+
+  if (opts.json) {
+    printJson({ relays });
+    return;
+  }
+  if (relays.length === 0) {
+    print(opts.stage ? `no relay in stage ${opts.stage}` : "no relay runs");
+    return;
+  }
+  for (const r of relays) {
+    print(`${r.issue_identifier}  ${r.stage}  round ${r.round}/${r.max_total_rounds}  ${r.issue_title}`);
+    if (r.blocked_reason) print(`  blocked: ${r.blocked_reason}`);
+    if (r.pending_b2_decision) {
+      const d = r.pending_b2_decision;
+      print(`  B2 ${d.id}  ${d.title}`);
+      if (d.context_summary) print(`     ${d.context_summary}`);
+      const options = describeOptions(d);
+      if (options) print(`     options: ${options}`);
+    }
+    const b1 = list(r.b1_decisions);
+    if (b1.length) print(`  B1 decisions on record: ${b1.length}`);
+  }
+}
+
+// ------------------------------------------------------------- resolve-b2 ---
+
+async function cmdResolveB2({ client, opts }) {
+  const issue = requireOpt(opts, "issue");
+  const decisionId = requireOpt(opts, "decision");
+  const choice = requireOpt(opts, "choice");
+
+  await ensureWorkspace(client);
+  const relay = await client.get(`/api/issues/${enc(issue)}/relay`);
+  const decision = list(relay?.decisions).find((d) => d.id === decisionId);
+  if (!decision) throw new BridgeError(`decision ${decisionId} does not belong to the relay on ${issue}`);
+  if (decision.category !== "b2") throw new BridgeError(`decision ${decisionId} is a ${decision.category} decision; only B2 red lines are resolved here`);
+  if (decision.status !== "pending") throw new BridgeError(`decision ${decisionId} is already ${decision.status}`);
+
+  const optionIds = list(decision.options).map((o) => o.id);
+  const acceptsAsIs = ACCEPT_AS_IS_CHOICES.includes(choice);
+  if (!acceptsAsIs && optionIds.length > 0 && !optionIds.includes(choice)) {
+    throw new BridgeError(`'${choice}' is not an option of this decision; use one of ${optionIds.join(", ")} or ${ACCEPT_AS_IS_CHOICES[0]}`, EXIT_USAGE);
+  }
+
+  const payload = acceptsAsIs ? { accept_approved: true } : { chosen_option: choice };
+  if (opts.instruction) payload.resolution_note = opts.instruction;
+  const resolved = await client.post(`/api/issues/${enc(issue)}/relay/decisions/${enc(decisionId)}/resolve`, payload);
+
+  const run = resolved?.run;
+  if (opts.json) printJson({ resolved: true, decision_id: decisionId, choice, stage: run?.stage ?? null, round: run?.round ?? null });
+  else print(`resolved ${decisionId} with ${choice}${run?.stage ? `; relay is now ${run.stage}, round ${run.round}` : ""}`);
+}
+
+// ------------------------------------------------------------------- main ---
+
+const HANDLERS = {
+  doctor: cmdDoctor,
+  bootstrap: cmdBootstrap,
+  ask: cmdAsk,
+  relays: cmdRelays,
+  "resolve-b2": cmdResolveB2,
+};
+
+async function main(argv, env) {
+  const { command, opts } = parseCli(argv);
+  if (command === "help" || opts.help) {
+    print(USAGE.trimEnd());
+    return;
+  }
+  // The refusal comes before any credential is read or any request is made:
+  // a human approval is a decision a person took, never a default of a script.
+  if (command === "resolve-b2" && !opts["confirm-human-approval"]) {
+    throw new BridgeError(
+      "refusing to resolve a B2 red line without --confirm-human-approval. A B2 decision is a human approval; pass the flag only when a person has chosen the option.",
+      EXIT_USAGE,
+    );
+  }
+  const client = createClient(resolveConnection(opts, env));
+  await HANDLERS[command]({ client, opts });
+}
+
+main(process.argv.slice(2), process.env).catch((error) => {
+  warn(`dock-bridge: ${error?.message ?? error}`);
+  process.exitCode = error instanceof BridgeError ? error.code : EXIT_FAILURE;
+});

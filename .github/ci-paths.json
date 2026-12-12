@@ -159,6 +159,8 @@
     "scripts/dev-env.test.sh",
     "scripts/dock-engine.sh",
     "scripts/dock-engine.test.sh",
+    "scripts/dock-bridge.mjs",
+    "scripts/dock-bridge.test.mjs",
     "scripts/agent-environment.sh",
     "scripts/agent-environment.test.sh",
     ".multica/environments.toml",
