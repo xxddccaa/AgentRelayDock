@@ -1119,9 +1119,9 @@ describe("relay delivery card", () => {
     status: "pending_review",
     commit_sha: "abc1234def",
     branch: "selfdev/relay-delivery-card",
-    diff_stat: "2 files changed, 40 insertions(+)",
+    diff_stat: " a.go | 10 +++++-----\n b.go |  4 ++--\n 2 files changed, 14 insertions(+), 7 deletions(-)",
     dirty_files: ["M AGENTS.md"],
-    test_summary: "make check PASS",
+    test_summary: "make check PASS\nissue-relay suite PASS",
     note: null,
     delivered_by_user_id: null,
     delivered_at: null,
@@ -1152,9 +1152,17 @@ describe("relay delivery card", () => {
     expect(within(card).getByText("Waiting for confirmation")).toBeInTheDocument();
     expect(within(card).getByText("selfdev/relay-delivery-card")).toBeInTheDocument();
     expect(within(card).getByText("abc1234")).toBeInTheDocument();
-    expect(within(card).getByText("2 files changed, 40 insertions(+)")).toBeInTheDocument();
-    expect(within(card).getByText("make check PASS")).toBeInTheDocument();
-    expect(within(card).getByText("1 uncommitted files")).toBeInTheDocument();
+    // git diff --stat is multi-line; the card must keep its line breaks rather
+    // than folding the paths into one run of text.
+    const diff = within(card).getByTestId("relay-delivery-diff");
+    expect(diff).toHaveClass("whitespace-pre-wrap");
+    expect(diff.textContent?.split("\n")).toEqual([
+      " a.go | 10 +++++-----",
+      " b.go |  4 ++--",
+      " 2 files changed, 14 insertions(+), 7 deletions(-)",
+    ]);
+    expect(within(card).getByTestId("relay-delivery-tests")).toHaveTextContent("issue-relay suite PASS");
+    expect(within(card).getByText("1 uncommitted file")).toBeInTheDocument();
     expect(within(card).getByText("M AGENTS.md")).toBeInTheDocument();
 
     await userEvent.type(within(card).getByLabelText("Handoff note"), "ship it");
@@ -1165,6 +1173,7 @@ describe("relay delivery card", () => {
       note: "ship it",
     }));
     expect(await screen.findByText("Delivered")).toBeInTheDocument();
+    expect(await screen.findByTestId("relay-delivery-note")).toHaveTextContent("Confirmed by Agent user-1");
     expect(await screen.findByTestId("relay-delivery-note")).toHaveTextContent("ship it");
   });
 
@@ -1195,6 +1204,11 @@ describe("relay delivery card", () => {
       note: undefined,
     }));
     expect(await screen.findByText("Dismissed")).toBeInTheDocument();
+    // A dismissal records who dismissed it; calling that person the confirmer
+    // would contradict the badge next to it.
+    const note = await screen.findByTestId("relay-delivery-note");
+    expect(note).toHaveTextContent("Dismissed by Agent user-1");
+    expect(note).not.toHaveTextContent("Confirmed by");
     expect(screen.queryByRole("button", { name: "Confirm delivered" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Dismiss" })).not.toBeInTheDocument();
   });

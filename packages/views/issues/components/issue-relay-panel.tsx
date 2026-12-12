@@ -178,6 +178,9 @@ function DeliveryCard({ issueId, delivery }: { issueId: string; delivery: RelayD
       ? t(($) => $.relay.delivery.dismissed_badge)
       : t(($) => $.relay.delivery.pending_badge);
   const shortCommit = delivery.commit_sha ? delivery.commit_sha.slice(0, 7) : "";
+  const confirmerName = delivery.delivered_by_user_id
+    ? getActorName("member", delivery.delivered_by_user_id)
+    : null;
   const settle = (action: "mark_delivered" | "dismiss") => {
     if (update.isPending) return;
     update.mutateAsync({ action, note: note.trim() || undefined }).then(
@@ -204,9 +207,9 @@ function DeliveryCard({ issueId, delivery }: { issueId: string; delivery: RelayD
         <DeliveryField label={t(($) => $.relay.delivery.commit_label)} value={shortCommit} mono
           title={delivery.commit_sha || undefined} />
         <DeliveryField label={t(($) => $.relay.delivery.tests_label)} value={delivery.test_summary}
-          className="sm:col-span-2" />
+          className="sm:col-span-2" testId="relay-delivery-tests" />
         <DeliveryField label={t(($) => $.relay.delivery.diff_stat_label)} value={delivery.diff_stat}
-          className="sm:col-span-2" mono />
+          className="sm:col-span-2" mono testId="relay-delivery-diff" />
       </dl>
       {delivery.dirty_files.length > 0 && (
         <div data-relay-delivery-dirty className="flex min-w-0 items-start gap-1.5 text-caption text-warning">
@@ -225,15 +228,15 @@ function DeliveryCard({ issueId, delivery }: { issueId: string; delivery: RelayD
       )}
       {!pendingReview && (delivery.delivered_by_user_id || delivery.note) && (
         <p data-testid="relay-delivery-note" data-relay-delivery-note
-          className="min-w-0 break-words text-caption text-muted-foreground">
-          {delivery.delivered_by_user_id && (
+          className="min-w-0 whitespace-pre-wrap break-words text-caption text-muted-foreground">
+          {confirmerName && (
             <span>
-              {t(($) => $.relay.delivery.settled_by, {
-                name: getActorName("member", delivery.delivered_by_user_id),
-              })}
+              {delivery.status === "dismissed"
+                ? t(($) => $.relay.delivery.dismissed_by, { name: confirmerName })
+                : t(($) => $.relay.delivery.settled_by, { name: confirmerName })}
             </span>
           )}
-          {delivery.note && <span>{delivery.delivered_by_user_id ? " · " : ""}{delivery.note}</span>}
+          {delivery.note && <span>{confirmerName ? " · " : ""}{delivery.note}</span>}
         </p>
       )}
       {pendingReview && (
@@ -254,25 +257,30 @@ function DeliveryCard({ issueId, delivery }: { issueId: string; delivery: RelayD
   );
 }
 
-function DeliveryField({ label, value, mono, className, title }: {
+function DeliveryField({ label, value, mono, className, title, testId }: {
   label: string;
   value: string;
   mono?: boolean;
   className?: string;
   title?: string;
+  testId?: string;
 }) {
   const { t } = useT("issues");
   return (
     <div className={cn("min-w-0", className)}>
       <dt className="text-muted-foreground">{label}</dt>
-      <dd title={title} className={cn("break-words text-foreground", mono && "font-mono")}>
+      {/* git diff --stat and test summaries arrive as multi-line text; without
+          pre-wrap the browser folds them into one unreadable line. */}
+      <dd data-testid={testId} title={title}
+        className={cn("whitespace-pre-wrap break-words text-foreground", mono && "font-mono")}>
         {value || <span className="text-muted-foreground">{t(($) => $.relay.delivery.unknown)}</span>}
       </dd>
     </div>
   );
 }
 
-function RelayAgent({ label, agentId, agents, runtimes }: {  label: string;
+function RelayAgent({ label, agentId, agents, runtimes }: {
+  label: string;
   agentId: string;
   agents: readonly Agent[];
   runtimes: readonly AgentRuntime[];
