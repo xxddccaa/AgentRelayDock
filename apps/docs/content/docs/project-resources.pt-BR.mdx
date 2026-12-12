@@ -125,18 +125,27 @@ Se esse estado não puder ser reproduzido com fidelidade — inclusive quando ho
 </Accordion>
 <Accordion title="O resultado é uma branch no seu repositório" id="result-is-a-branch">
 
-Há uma branch por tarefa, e não uma por execução: `agent/<agent>/<issue>` (um chat recebe `agent/<agent>/chat-<session>`). O painel **Detalhes da execução** mostra o nome da branch (e permite copiá-lo); você também pode encontrá-la com `git branch`. Revise com `git log` / `git diff` e faça merge ou cherry-pick por conta própria. O Multica nunca faz merge automaticamente.
+Há uma branch por tarefa, e não uma por execução: `agent/<agent>/<issue>` (um chat recebe `agent/<agent>/chat-<session>`). Uma execução despachada por um relé 8+2 recebe `relay/<issue>`; veja [execuções de um relé 8+2 compartilham uma branch](#relay-runs-share-one-branch). O painel **Detalhes da execução** mostra o nome da branch (e permite copiá-lo); você também pode encontrá-la com `git branch`. Revise com `git log` / `git diff` e faça merge ou cherry-pick por conta própria. O Multica nunca faz merge automaticamente.
 
-`<agent>` vem do nome do agente: em minúsculas, com qualquer caractere fora de a–z e 0–9 substituído por `-`, até 30 caracteres. Um nome sem letras latinas nem dígitos vira `agent`. Assim, Ops helper trabalhando em OPS-21 gera `agent/ops-helper/ops-21`, enquanto um agente chamado 运营助手 gera `agent/agent/ops-21`. `<issue>` é o identificador da tarefa em minúsculas.
+Numa execução comum, `<agent>` vem do nome do agente: em minúsculas, com qualquer caractere fora de a–z e 0–9 substituído por `-`, até 30 caracteres. Um nome sem letras latinas nem dígitos vira `agent`. Assim, Ops helper trabalhando em OPS-21 gera `agent/ops-helper/ops-21`, enquanto um agente chamado 运营助手 gera `agent/agent/ops-21`. `<issue>` é o identificador da tarefa em minúsculas.
 
 Uma execução que falhou no meio do caminho ainda relata sua branch: os commits do agente estão nela, e o que ficou sem commit é preservado conforme descrito em [Nada é descartado silenciosamente](#nothing-is-silently-lost).
 
 </Accordion>
+<Accordion title="Execuções de um relé 8+2 compartilham uma branch" id="relay-runs-share-one-branch">
+
+Um relé 8+2 entrega a mesma tarefa a agentes diferentes, um após o outro: coder, reviewer, lead e de novo coder. Todos trabalham na mesma tarefa e por isso compartilham uma única branch: `relay/<issue>`, em que `<issue>` é o identificador da tarefa em minúsculas.
+
+A branch pertence à execução do relé, não ao agente de plantão. É isso que permite ao reviewer e ao lead fazer checkout da branch do coder em vez de criar uma nova a partir do `HEAD` e revisar uma árvore sem os commits do coder. A propriedade é registrada e verificada como numa execução comum, então cada etapa só continua uma branch `relay/<issue>` que ainda pertence ao próprio relé.
+
+Review e a arbitragem B1 do lead são etapas somente leitura: elas leem essa branch e registram as conclusões na tarefa, em vez de alterar código. O que uma etapa dessas deixa sem commit — arquivos de rascunho, edições pela metade — é descartado junto com o worktree e nunca chega à branch; diferentemente de uma execução comum, também não fica salvo numa ref de sobras. A etapa é instruída no início de cada execução a não commitar, porque sua entrega é o review publicado na tarefa.
+
+</Accordion>
 <Accordion title="Uma continuação retoma de onde a última execução parou" id="follow-ups-continue-the-branch">
 
-O próximo comentário na mesma tarefa faz checkout dessa mesma branch novamente, para que o agente parta do trabalho que acabou de entregar em vez de recomeçar do `HEAD` deixando as próprias alterações isoladas em outra branch. Apenas o que você alterou no seu diretório desde a última execução é reproduzido por cima; a branch já carrega o restante. Faça merge da branch e a execução seguinte volta a partir do seu `HEAD`.
+O próximo comentário na mesma tarefa faz checkout dessa mesma branch novamente, para que o agente parta do trabalho que acabou de entregar em vez de recomeçar do `HEAD` deixando as próprias alterações isoladas em outra branch. Um relé faz o mesmo com a própria branch: cada etapa parte do que a etapa anterior deixou. Apenas o que você alterou no seu diretório desde a última execução é reproduzido por cima; a branch já carrega o restante. Faça merge da branch e a execução seguinte volta a partir do seu `HEAD`.
 
-Se duas execuções na mesma tarefa se sobrepuserem, a segunda bifurca a partir do trabalho da primeira em `agent/<agent>/<issue>-<task>`, pois o git permite apenas um worktree por branch.
+Se duas execuções na mesma tarefa se sobrepuserem, a segunda bifurca a partir do trabalho da primeira para uma branch própria da execução (`agent/<agent>/<issue>-<task>`, ou a branch do relé com sufixo de tarefa), pois o git permite apenas um worktree por branch.
 
 </Accordion>
 <Accordion title="Commits no seu HEAD local ficam separados de edições não commitadas" id="committed-head-changes-stay-separate">
@@ -155,7 +164,7 @@ Uma execução que deixar qualquer arquivo sem mesclar não entrega nada: ela fa
 </Accordion>
 <Accordion title="Somente branches controladas pelo Multica são continuadas" id="only-multica-branches-resume">
 
-Continuar uma branch é decidido por um registro de propriedade, não pelo nome dela: o registro identifica a conversa e o commit em que a branch foi deixada. Uma branch criada por você que por acaso se chame `agent/<agent>/<issue>` nunca recebe checkout, nunca é alterada nem lida como execução anterior, assim como uma branch que não contenha mais o commit registrado. Portanto, excluir a branch do Multica e criar a sua própria com esse nome, ou movê-la à força para outro histórico, é seguro; a execução usa `agent/<agent>/<issue>-<id>` no lugar. Fazer commits em cima de uma branch entregue é o caso normal e mantém a continuidade: seu commit simplesmente aparece na execução seguinte.
+Continuar uma branch é decidido por um registro de propriedade, não pelo nome dela: o registro identifica a conversa e o commit em que a branch foi deixada. Uma branch criada por você que por acaso se chame `agent/<agent>/<issue>` ou `relay/<issue>` nunca recebe checkout, nunca é alterada nem lida como execução anterior, assim como uma branch que não contenha mais o commit registrado. Portanto, excluir a branch do Multica e criar a sua própria com esse nome, ou movê-la à força para outro histórico, é seguro; a execução usa então uma branch própria da execução (`agent/<agent>/<issue>-<id>`, ou a branch do relé com sufixo de tarefa). Fazer commits em cima de uma branch entregue é o caso normal e mantém a continuidade: seu commit simplesmente aparece na execução seguinte. Uma execução de relé registra sua branch sob a execução do relé, e não sob o agente de plantão, então a próxima etapa do mesmo relé a continua mesmo que outro agente esteja trabalhando.
 
 Cada branch também começa com seu próprio commit de linha de base, marcando a árvore de onde a primeira execução partiu. Esse commit é o que identifica a branch posteriormente, e `git diff <baseline>..<branch>` mostra exatamente o trabalho do agente.
 
@@ -166,14 +175,16 @@ Uma execução que não conseguiu registrar sua branch — falhou antes de termi
 
 Durante uma execução em worktree, um arquivo de instruções de runtime rastreado como `CLAUDE.md` ou `AGENTS.md` é marcado como `skip-worktree` no índice privado da tarefa. Isso mantém o resumo injetado fora dos commits do agente sem alterar seu checkout. Edições intencionais nesse arquivo permanecem não commitadas até a limpeza restaurar o rastreamento normal, seguindo as regras de entrega abaixo. Arquivos de runtime não rastreados e diretórios de skills ainda precisam ser excluídos dos commits do agente.
 
-Nada que o agente deixe sem commit é excluído junto com o worktree, mesmo quando a execução falha no meio. Para onde isso vai depende de o agente ter feito commits durante a execução:
+Nada que o agente deixe sem commit é excluído junto com o worktree, mesmo quando a execução falha no meio — isso vale para uma execução comum; uma etapa de relé somente leitura é a exceção, descrita adiante. Para onde isso vai depende de o agente ter feito commits durante a execução:
 
 - **O agente não fez nenhum commit:** tudo o que ele deixou e que não estiver no `.gitignore` é commitado na branch. Os hooks de commit do seu repositório não rodam nesse commit.
 - **O agente fez commits próprios:** apenas esses commits são entregues. Tudo o que ficou sem commit (saídas geradas, arquivos temporários, edições não commitadas) é salvo em uma ref oculta, `refs/multica/leftovers/<branch>/<task>`, e não entra na branch. O agente recebe essa regra no início de cada execução, de modo que um agente que faz commits decide o que é entregue.
 
 Uma exceção: uma execução que começa concluindo um merge com suas edições locais (veja [conflitos](#conflicts-are-resolved-by-the-agent)) commita tudo o que deixar, porque essas alterações não commitadas incluem as suas edições.
 
-Para ver o que uma execução salvou, liste as refs com `git for-each-ref refs/multica/leftovers` e inspecione uma com `git show --stat <ref>`. O comando `git restore --source=<ref> -- <path>` traz um arquivo de volta para o seu checkout.
+Outra exceção: uma etapa de relé somente leitura — o review ou a arbitragem B1 do lead — não guarda nada. O que deixar sem commit é descartado junto com o worktree, sem nenhuma ref de sobras para recuperá-lo. Isso é intencional. A etapa apenas lê a branch, sua entrega é o review publicado na tarefa, e o que ela deixasse para trás seria commitado como código entregue na branch que o coder continua em seguida. Não conte com o worktree de uma etapa somente leitura para guardar anotações que queira manter.
+
+Para ver o que uma execução comum salvou, liste as refs com `git for-each-ref refs/multica/leftovers` e inspecione uma com `git show --stat <ref>`. O comando `git restore --source=<ref> -- <path>` traz um arquivo de volta para o seu checkout.
 
 No caso raro de o commit ou o salvamento em si falhar — por exemplo, um repositório com `commit.gpgSign` sem chave de assinatura disponível para o runtime — o worktree é mantido deliberadamente, a execução é marcada como falha e `git worktree list` no seu repositório aponta para o diretório que guarda o trabalho.
 
@@ -185,7 +196,7 @@ A branch dela é removida em vez de ficar como uma entrada vazia em `git branch`
 </Accordion>
 <Accordion title="A branch e as refs ocultas deixadas no seu repositório" id="what-stays-in-your-repo">
 
-O worktree fica no diretório de trabalho do runtime e é recuperado na [rotina normal de limpeza](/daemon-runtimes#cleanup). O que persiste no seu repositório é a branch; uma ref oculta por branch em `refs/multica/local-state/`, registrando quem é o dono e como estava o seu diretório na última continuação; e uma ref oculta em `refs/multica/leftovers/` para cada execução que deixou alterações não commitadas após fazer commits próprios.
+O worktree fica no diretório de trabalho do runtime e é recuperado na [rotina normal de limpeza](/daemon-runtimes#cleanup). O que persiste no seu repositório é a branch; uma ref oculta por branch em `refs/multica/local-state/`, registrando quem é o dono e como estava o seu diretório na última continuação; e uma ref oculta em `refs/multica/leftovers/` para cada execução comum que deixou alterações não commitadas após fazer commits próprios. Uma etapa de relé somente leitura não deixa nem ref de sobras nem commit.
 
 As refs ocultas nunca aparecem em `git branch`; liste-as com `git for-each-ref refs/multica`. O Multica apaga cada uma junto com sua branch e remove quaisquer refs cuja branch você mesmo apagou da próxima vez que uma execução iniciar naquele repositório. Você também pode removê-las de uma vez com `git for-each-ref --format='%(refname)' refs/multica | xargs -n1 git update-ref -d`.
 

@@ -126,18 +126,27 @@ import { LocalDirModeDemo } from "@/components/demos/local-dir-mode-demo";
 </Accordion>
 <Accordion title="结果是你仓库里的一个分支" id="result-is-a-branch">
 
-分支按任务而不是按每次执行来分：`agent/<agent>/<issue>`（chat 则是 `agent/<agent>/chat-<session>`）。本次运行的**详情**面板里会显示分支名（可直接复制），也可以用 `git branch` 找到它。用 `git log` / `git diff` review，然后自己决定 merge 还是 cherry-pick，Multica 不会替你合并。
+分支按任务而不是按每次执行来分：`agent/<agent>/<issue>`（chat 则是 `agent/<agent>/chat-<session>`）。由 8+2 接力派发的运行则使用 `relay/<issue>`，见[8+2 接力共享同一条分支](#relay-runs-share-one-branch)。本次运行的**详情**面板里会显示分支名（可直接复制），也可以用 `git branch` 找到它。用 `git log` / `git diff` review，然后自己决定 merge 还是 cherry-pick，Multica 不会替你合并。
 
-`<agent>` 由智能体名字得来：转成小写后只保留英文字母和数字，其余字符换成 `-`，最长 30 个字符；名字里没有英文字母和数字时写作 `agent`。所以"运营助手"处理 OPS-21 时，分支是 `agent/agent/ops-21`。`<issue>` 是小写的任务编号。
+对普通运行来说，`<agent>` 由智能体名字得来：转成小写后只保留英文字母和数字，其余字符换成 `-`，最长 30 个字符；名字里没有英文字母和数字时写作 `agent`。所以"运营助手"处理 OPS-21 时，分支是 `agent/agent/ops-21`。`<issue>` 是小写的任务编号。
 
 中途失败的运行同样会报告它的分支：智能体的提交都在上面，没提交的部分按[不会静默丢东西](#nothing-is-silently-lost)里的方式保留。
 
 </Accordion>
+<Accordion title="8+2 接力共享同一条分支" id="relay-runs-share-one-branch">
+
+8+2 接力会把同一个任务依次交给不同的智能体：Coder、Reviewer、Lead，然后再回到 Coder。它们做的是同一个任务，所以共用一条分支：`relay/<issue>`，其中 `<issue>` 是小写的任务编号。
+
+这条分支归属接力运行本身，而不是当前值班的那个智能体。正因如此，Reviewer 和 Lead 才能 check out Coder 的分支，而不是从 `HEAD` 另开一条、去 review 一棵根本没有 Coder 提交的树。归属记录与校验和普通运行完全一致，所以某个阶段只会续接仍然属于自己这次接力的 `relay/<issue>` 分支。
+
+Reviewing 和 Lead 的 B1 仲裁是只读阶段：它们读这条分支，把结论写在任务里，而不是改代码。这类阶段留下的未提交内容（临时文件、改了一半的修改）会随 worktree 一起丢弃，永远不会进入分支；与普通运行不同，它们也不会被存进 leftover ref。每次运行开始时都会明确告诉该阶段不要提交，因为它的交付物是任务里的评审结论。
+
+</Accordion>
 <Accordion title="后续对话接着上一轮继续" id="follow-ups-continue-the-branch">
 
-同一个任务的下一条评论会重新 check out 这个分支，智能体站在自己刚交付的成果上继续做，不会从 `HEAD` 重新开始、把上一轮的改动落在另一个分支上。只有你在上一轮之后改动的部分会被重放上去，其余部分分支里已经有了。把分支 merge 掉之后，下一轮又会从你的 `HEAD` 重新开始。
+同一个任务的下一条评论会重新 check out 这个分支，智能体站在自己刚交付的成果上继续做，不会从 `HEAD` 重新开始、把上一轮的改动落在另一个分支上。接力对自己的分支也是如此：每个阶段都从上一个阶段留下的位置开始。只有你在上一轮之后改动的部分会被重放上去，其余部分分支里已经有了。把分支 merge 掉之后，下一轮又会从你的 `HEAD` 重新开始。
 
-同一个任务上有两次执行重叠时，后一个会从前一个的成果分叉到 `agent/<agent>/<issue>-<task>`，因为 git 规定一个分支只能有一棵 worktree。
+同一个任务上有两次执行重叠时，后一个会从前一个的成果分叉到一条只属于该次执行的分支（`agent/<agent>/<issue>-<task>`，或带任务后缀的接力分支），因为 git 规定一个分支只能有一棵 worktree。
 
 </Accordion>
 <Accordion title="提交到本地 HEAD 的改动和未提交的改动分开处理" id="committed-head-changes-stay-separate">
@@ -156,7 +165,9 @@ import { LocalDirModeDemo } from "@/components/demos/local-dir-mode-demo";
 </Accordion>
 <Accordion title="只有 Multica 自己的分支才会被续接" id="only-multica-branches-resume">
 
-是否续接由归属记录决定，跟分支名无关：记录里既写了属于哪个会话，也写了这条分支当时停在哪个 commit。你自己建的、恰好叫 `agent/<agent>/<issue>` 的分支永远不会被 check out、被追加提交，也不会被当成上一轮的成果读取；已经不包含记录中那个 commit 的分支同样如此。所以把 Multica 的分支删掉再自己建一条同名的，或者把它 force-move 到别的历史上，都是安全的，运行会改用 `agent/<agent>/<issue>-<id>`。在已交付的分支上继续提交则是正常用法，续接照常，你的提交下一轮就在那里。
+是否续接由归属记录决定，跟分支名无关：记录里既写了属于哪个会话，也写了这条分支当时停在哪个 commit。你自己建的、恰好叫 `agent/<agent>/<issue>` 或 `relay/<issue>` 的分支永远不会被 check out、被追加提交，也不会被当成上一轮的成果读取；已经不包含记录中那个 commit 的分支同样如此。所以把 Multica 的分支删掉再自己建一条同名的，或者把它 force-move 到别的历史上，都是安全的，运行会改用一条只属于自己的分支（`agent/<agent>/<issue>-<id>`，或带任务后缀的接力分支）。在已交付的分支上继续提交则是正常用法，续接照常，你的提交下一轮就在那里。
+
+接力运行的归属记在接力运行上，而不是记在当班的智能体上，所以同一个接力的下一个阶段即使换了智能体，也仍然接着这条分支。
 
 每条分支还会以一个属于自己的 baseline commit 开头，标记第一轮开始时的目录状态。后续正是靠这个 commit 辨认这条分支，`git diff <baseline>..<branch>` 也恰好就是智能体做的改动。
 
@@ -167,14 +178,16 @@ import { LocalDirModeDemo } from "@/components/demos/local-dir-mode-demo";
 
 在 worktree 运行期间，受跟踪的运行时指令文件（如 `CLAUDE.md` 或 `AGENTS.md`）会在任务独立的索引中标记为 `skip-worktree`，防止注入的简报进入智能体的提交，不影响你的 checkout。对该文件的正常修改会保持未提交状态，直到清理阶段恢复跟踪，再按下面的规则交付。未跟踪的运行时文件和技能目录仍需从智能体的提交中排除。
 
-智能体留下的未提交改动不会随 worktree 一起删除，运行中途失败时同样如此。它们去哪里，取决于智能体这次运行有没有自己提交：
+智能体留下的未提交改动不会随 worktree 一起删除，运行中途失败时同样如此——普通运行如此，只读的接力阶段则不然（见下）。它们去哪里，取决于智能体这次运行有没有自己提交：
 
 - **智能体没有提交过：** 所有没被 gitignore 的文件都会提交到分支上。这次提交不会运行仓库的提交钩子。
 - **智能体自己提交过：** 只交付它的提交。没提交的部分（生成的产物、临时文件、没提交的修改）存到隐藏 ref `refs/multica/leftovers/<branch>/<task>` 下，不进分支。每次运行开始时都会把这条规则告诉智能体，所以自己提交的智能体决定交付哪些内容。
 
 例外：一开始要先和你的本地改动完成 merge 的运行（见[冲突处理](#conflicts-are-resolved-by-the-agent)）会提交它留下的全部内容，因为这些未提交的改动里有你的修改。
 
-想看某次运行存下了什么，用 `git for-each-ref refs/multica/leftovers` 列出这些 ref，再用 `git show --stat <ref>` 查看。`git restore --source=<ref> -- <path>` 可以把某个文件取回到你的工作目录。
+另一个例外是只读的接力阶段——reviewing 和 Lead 的 B1 仲裁：它什么都不留，留下的未提交内容随 worktree 一起丢弃，也不会写 leftover ref 供你找回。这是有意的。这类阶段只读分支，交付物是发在任务里的评审结论；它留下的东西一旦被当作已交付的代码提交到分支上，接着做下去的 Coder 就会继承它们。不要把想保留的笔记寄托在只读阶段的 worktree 里。
+
+想看某次普通运行存下了什么，用 `git for-each-ref refs/multica/leftovers` 列出这些 ref，再用 `git show --stat <ref>` 查看。`git restore --source=<ref> -- <path>` 可以把某个文件取回到你的工作目录。
 
 极少数情况下连这次提交或保存都做不了，例如仓库开了 `commit.gpgSign` 而运行时拿不到签名密钥。这时 worktree 会被刻意保留，运行标记为失败，在你仓库里执行 `git worktree list` 就能看到存放这些改动的目录。
 
@@ -186,7 +199,7 @@ import { LocalDirModeDemo } from "@/components/demos/local-dir-mode-demo";
 </Accordion>
 <Accordion title="留在你仓库里的分支和隐藏 ref" id="what-stays-in-your-repo">
 
-worktree 位于运行时的工作区目录内，会按[正常的清理周期](/daemon-runtimes#cleanup)回收。留在你仓库里的有：分支；每条分支对应的一个隐藏 ref（在 `refs/multica/local-state/` 下），记录这条分支归谁所有、以及上次续接时你目录里的内容；以及智能体自己提交后又留下未提交改动的每次运行，各对应一个隐藏 ref（在 `refs/multica/leftovers/` 下）。
+worktree 位于运行时的工作区目录内，会按[正常的清理周期](/daemon-runtimes#cleanup)回收。留在你仓库里的有：分支；每条分支对应的一个隐藏 ref（在 `refs/multica/local-state/` 下），记录这条分支归谁所有、以及上次续接时你目录里的内容；以及智能体自己提交后又留下未提交改动的每次普通运行，各对应一个隐藏 ref（在 `refs/multica/leftovers/` 下）。只读的接力阶段既不留 leftover ref，也不留提交。
 
 隐藏 ref 不会出现在 `git branch` 里，可以用 `git for-each-ref refs/multica` 查看。Multica 删除分支时会一并删掉它；你自己删掉的分支所对应的 ref，会在下一次该仓库上有运行开始时被清理。也可以用 `git for-each-ref --format='%(refname)' refs/multica | xargs -n1 git update-ref -d` 一次性清掉。
 
