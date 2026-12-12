@@ -258,10 +258,15 @@ func (h *Handler) ListWorkspaceRelays(w http.ResponseWriter, r *http.Request) {
 		byRun[uuidToString(row.IssueRelayRun.ID)] = &summaries[i]
 	}
 	if len(queuedIssueIDs) > 0 {
-		waiting := h.waitingBlockerResponsesByIssue(r.Context(), wsUUID, queuedIssueIDs)
+		waiting := h.waitingBlockerResponsesByIssue(r.Context(), wsUUID, queuedIssueIDs, hidden)
 		for i, row := range runs {
-			if relayShowsWaiting(row.IssueRelayRun) {
-				summaries[i].WaitingOnBlockers = waiting[uuidToString(row.IssueRelayRun.IssueID)]
+			if !relayShowsWaiting(row.IssueRelayRun) {
+				continue
+			}
+			// A batch with nothing to show for this issue keeps the empty
+			// slice: a null list would fail the client schema for the board.
+			if items := waiting[uuidToString(row.IssueRelayRun.IssueID)]; len(items) > 0 {
+				summaries[i].WaitingOnBlockers = items
 			}
 		}
 	}
@@ -325,8 +330,8 @@ func relayStageWorking(stage string) bool {
 }
 
 // respondRelay writes the run and its decisions as {run, decisions}.
-func (h *Handler) respondRelay(ctx context.Context, w http.ResponseWriter, status int, run db.IssueRelayRun) {
-	decisions, err := h.Queries.ListIssueRelayDecisionsByRun(ctx, run.ID)
+func (h *Handler) respondRelay(r *http.Request, w http.ResponseWriter, status int, run db.IssueRelayRun) {
+	decisions, err := h.Queries.ListIssueRelayDecisionsByRun(r.Context(), run.ID)
 	if err != nil {
 		slog.Warn("list issue relay decisions failed", "relay_run_id", uuidToString(run.ID), "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to load relay")
@@ -334,7 +339,7 @@ func (h *Handler) respondRelay(ctx context.Context, w http.ResponseWriter, statu
 	}
 	resp := relayRunResponse(run, decisions)
 	if relayShowsWaiting(run) {
-		resp.WaitingOnBlockers = h.waitingBlockerResponses(ctx, run.WorkspaceID, run.IssueID)
+		resp.WaitingOnBlockers = h.waitingBlockerResponsesForRequest(r, run)
 	}
 	writeJSON(w, status, map[string]any{"run": resp, "decisions": resp.Decisions})
 }
@@ -368,7 +373,7 @@ func (h *Handler) GetIssueRelay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"run": nil, "decisions": []RelayDecisionResponse{}})
 		return
 	}
-	h.respondRelay(r.Context(), w, http.StatusOK, run)
+	h.respondRelay(r, w, http.StatusOK, run)
 }
 
 // StartIssueRelayRequest configures and starts the 8+2 relay on an issue.
@@ -441,8 +446,14 @@ func (h *Handler) StartIssueRelay(w http.ResponseWriter, r *http.Request) {
 	startStage := issuerelay.StageCoding
 	blockedReason := ""
 	if queueForBlockers {
+		// The reason is stored and later shown to readers, so a prerequisite in
+		// a private project this starter cannot see is counted, never named.
+		hidden, ok := h.requestHiddenProjects(w, r, uuidToString(issue.WorkspaceID))
+		if !ok {
+			return
+		}
 		startStage = issuerelay.StageQueuedDependency
-		blockedReason = relayBlockedReason(blockers, h.getIssuePrefix(r.Context(), issue.WorkspaceID))
+		blockedReason = relayBlockedReason(blockers, h.getIssuePrefix(r.Context(), issue.WorkspaceID), hidden)
 	}
 
 	// A run that is still working a stage keeps its task; restarting it would
@@ -558,7 +569,7 @@ func (h *Handler) StartIssueRelay(w http.ResponseWriter, r *http.Request) {
 
 	if queueForBlockers {
 		h.publishRelayUpdated(r.Context(), issue, run)
-		h.respondRelay(r.Context(), w, http.StatusOK, run)
+		h.respondRelay(r, w, http.StatusOK, run)
 		return
 	}
 
@@ -575,7 +586,7 @@ func (h *Handler) StartIssueRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.publishRelayUpdated(r.Context(), issue, run)
-	h.respondRelay(r.Context(), w, http.StatusOK, run)
+	h.respondRelay(r, w, http.StatusOK, run)
 }
 
 // PauseIssueRelay pauses a working relay, remembering the stage to restore.
@@ -606,7 +617,7 @@ func (h *Handler) PauseIssueRelay(w http.ResponseWriter, r *http.Request) {
 	// The task already running keeps running. Its terminal callback finds the
 	// run paused and changes nothing, so resuming re-dispatches the stage.
 	h.publishRelayUpdated(r.Context(), issue, paused)
-	h.respondRelay(r.Context(), w, http.StatusOK, paused)
+	h.respondRelay(r, w, http.StatusOK, paused)
 }
 
 // UpdateIssueRelayCommandsRequest changes the relay's test commands. A nil
@@ -695,7 +706,7 @@ func (h *Handler) UpdateIssueRelayCommands(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	h.publishRelayUpdated(r.Context(), issue, updated)
-	h.respondRelay(r.Context(), w, http.StatusOK, updated)
+	h.respondRelay(r, w, http.StatusOK, updated)
 }
 
 // relayCommandOrNull maps a command the caller sent onto its column value:
@@ -788,7 +799,7 @@ func (h *Handler) UpdateIssueRelayDelivery(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	h.publishRelayUpdated(r.Context(), issue, updated)
-	h.respondRelay(r.Context(), w, http.StatusOK, updated)
+	h.respondRelay(r, w, http.StatusOK, updated)
 }
 
 // relayPlanDelivery serializes the delivery card a transition records. Only an
@@ -840,7 +851,7 @@ func (h *Handler) ResumeIssueRelay(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.publishRelayUpdated(r.Context(), issue, released)
-		h.respondRelay(r.Context(), w, http.StatusOK, released)
+		h.respondRelay(r, w, http.StatusOK, released)
 	case issuerelay.StageB2Blocked:
 		// A pending red line is a question only a person can answer; resuming
 		// around it would leave the run guessing. The decision endpoint is the
@@ -875,7 +886,7 @@ func (h *Handler) ResumeIssueRelay(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.publishRelayUpdated(r.Context(), issue, dispatched)
-		h.respondRelay(r.Context(), w, http.StatusOK, dispatched)
+		h.respondRelay(r, w, http.StatusOK, dispatched)
 	}
 }
 
@@ -903,7 +914,7 @@ func (h *Handler) resumePausedRelay(w http.ResponseWriter, r *http.Request, issu
 			return
 		}
 		h.publishRelayUpdated(r.Context(), issue, released)
-		h.respondRelay(r.Context(), w, http.StatusOK, released)
+		h.respondRelay(r, w, http.StatusOK, released)
 		return
 	}
 	role, fresh := issuerelay.ResumeStage(resumed.Stage, int(resumed.Round), int(resumed.MaxContextRounds))
@@ -926,7 +937,7 @@ func (h *Handler) resumePausedRelay(w http.ResponseWriter, r *http.Request, issu
 		}
 	}
 	h.publishRelayUpdated(r.Context(), issue, resumed)
-	h.respondRelay(r.Context(), w, http.StatusOK, resumed)
+	h.respondRelay(r, w, http.StatusOK, resumed)
 }
 
 // reopenRelayStage moves a blocked or failed run back into the stage it was
@@ -961,7 +972,7 @@ func (h *Handler) reopenRelayStage(w http.ResponseWriter, r *http.Request, issue
 		reopened = dispatched
 	}
 	h.publishRelayUpdated(r.Context(), issue, reopened)
-	h.respondRelay(r.Context(), w, http.StatusOK, reopened)
+	h.respondRelay(r, w, http.StatusOK, reopened)
 }
 
 // relayResumeTarget names the work stage a blocked or failed run reopens into.
@@ -1181,7 +1192,7 @@ func (h *Handler) ResolveIssueRelayDecision(w http.ResponseWriter, r *http.Reque
 		advanced = reloaded
 	}
 	h.publishRelayUpdated(r.Context(), issue, advanced)
-	h.respondRelay(r.Context(), w, http.StatusOK, advanced)
+	h.respondRelay(r, w, http.StatusOK, advanced)
 }
 
 // acceptIssueRelayDecisionAsIs settles a pending B2 by approving the run where
@@ -1271,7 +1282,7 @@ func (h *Handler) acceptIssueRelayDecisionAsIs(w http.ResponseWriter, r *http.Re
 		}
 	}
 	h.publishRelayUpdated(r.Context(), issue, approved)
-	h.respondRelay(r.Context(), w, http.StatusOK, approved)
+	h.respondRelay(r, w, http.StatusOK, approved)
 }
 
 // ResolveIssueRelayPauseConflict is not a route; it documents nothing.

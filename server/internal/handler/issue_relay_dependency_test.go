@@ -445,3 +445,152 @@ func TestListWorkspaceRelaysShowsQueuedWaitingBlockers(t *testing.T) {
 		t.Fatalf("coding board row carries waiting blockers: %+v", coding.WaitingOnBlockers)
 	}
 }
+
+// A person can restart a queued relay to override the wait. The upsert's
+// conflict guard must admit the queued stage for that to work.
+func TestIssueRelayRestartQueuedRunOverridesTheWait(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	blocker := dbfx.Issue(t, "restart queued blocker")
+	linkRelayBlocker(t, f.issueID, blocker)
+	if out := startRelayWaiting(t, f, true); out.Run.Stage != issuerelay.StageQueuedDependency {
+		t.Fatalf("started relay = %q, want queued_dependency", out.Run.Stage)
+	}
+	// Ready the prerequisite without the handler hook, so the run stays queued
+	// and only the restart can move it.
+	dbfx.Exec(t, `UPDATE issue SET status = 'done' WHERE id = $1`, blocker)
+
+	out := startRelayWaiting(t, f, false)
+	if out.Run.Stage != issuerelay.StageCoding || out.Run.Round != 1 {
+		t.Fatalf("restarted relay = stage %q round %d, want coding round 1", out.Run.Stage, out.Run.Round)
+	}
+	if n := f.taskCountFor(t, f.coderID); n != 1 {
+		t.Fatalf("restart dispatched %d coder tasks, want 1", n)
+	}
+}
+
+// A prerequisite in a private project the starter cannot see blocks the run but
+// is never named in the stored reason or the waiting list.
+func TestIssueRelayQueuedReasonHidesPrivatePrerequisites(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	privateProject := dbfx.Project(t, "relay hidden project", testutil.Cols{"visibility": "private"})
+	blocker := dbfx.Issue(t, "relay hidden blocker", testutil.Cols{"project_id": privateProject})
+	linkRelayBlocker(t, f.issueID, blocker)
+
+	out := startRelayWaiting(t, f, true)
+	if out.Run.Stage != issuerelay.StageQueuedDependency {
+		t.Fatalf("started relay = %q, want queued_dependency", out.Run.Stage)
+	}
+	if len(out.Run.WaitingOnBlockers) != 0 {
+		t.Fatalf("waiting list exposed a private prerequisite: %+v", out.Run.WaitingOnBlockers)
+	}
+	reason := ""
+	if out.Run.BlockedReason != nil {
+		reason = *out.Run.BlockedReason
+	}
+	if !strings.Contains(reason, "hidden prerequisite") {
+		t.Fatalf("blocked reason does not mention the hidden wait: %q", reason)
+	}
+	if strings.Contains(reason, relayBlockerIdentifier(t, blocker)) || strings.Contains(reason, "relay hidden blocker") {
+		t.Fatalf("blocked reason named a private prerequisite: %q", reason)
+	}
+
+	// The issue detail read applies the same rule.
+	w := httptest.NewRecorder()
+	testHandler.GetIssueRelay(w, relayURLParam("GET", nil, map[string]string{"id": f.issueID}))
+	var detail relayCallResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("decode relay detail: %v", err)
+	}
+	if len(detail.Run.WaitingOnBlockers) != 0 {
+		t.Fatalf("relay detail exposed a private prerequisite: %+v", detail.Run.WaitingOnBlockers)
+	}
+}
+
+// The board hides private prerequisites and every waiting list stays a JSON
+// array: a null one would fail the client schema and blank the whole board.
+func TestListWorkspaceRelaysHidesPrivatePrerequisitesAndKeepsArrays(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	privateProject := dbfx.Insert(t, "project", testutil.Cols{
+		"workspace_id": f.workspaceID,
+		"title":        "board hidden project",
+		"status":       "planned",
+		"priority":     "none",
+		"visibility":   "private",
+	})
+	blocker := dbfx.Issue(t, "board hidden blocker", testutil.Cols{"workspace_id": f.workspaceID, "project_id": privateProject})
+	queuedIssue := dbfx.Issue(t, "board queued visible", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	dbfx.Exec(t, `INSERT INTO issue_blocker (workspace_id, issue_id, blocker_issue_id, created_by_type, created_by_id)
+		VALUES ($1, $2, $3, 'member', $4) ON CONFLICT DO NOTHING`, f.workspaceID, queuedIssue, blocker, testUserID)
+	dbfx.Cleanup(t, `DELETE FROM issue_blocker WHERE issue_id = $1 AND blocker_issue_id = $2`, queuedIssue, blocker)
+	queuedRun := insertWorkspaceRelayRun(t, f, queuedIssue, issuerelay.StageQueuedDependency, time.Now().UTC())
+
+	// A pause taken from the queue with no unmet prerequisite must still render
+	// an empty array instead of null.
+	pausedIssue := dbfx.Issue(t, "board paused queued", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	pausedRun := insertWorkspaceRelayRun(t, f, pausedIssue, issuerelay.StagePaused, time.Now().UTC())
+	dbfx.Exec(t, `UPDATE issue_relay_run SET paused_from_stage = $2 WHERE id = $1`, pausedRun, issuerelay.StageQueuedDependency)
+
+	w := listWorkspaceRelays(t, testUserID, f.workspaceID, "")
+	if strings.Contains(w.Body.String(), `"waiting_on_blockers":null`) {
+		t.Fatalf("board serialized a null waiting list: %s", w.Body.String())
+	}
+	relays := decodeWorkspaceRelays(t, w)
+	if queued := relaySummaryByRunID(t, relays, queuedRun); len(queued.WaitingOnBlockers) != 0 {
+		t.Fatalf("board exposed a private prerequisite: %+v", queued.WaitingOnBlockers)
+	}
+	if paused := relaySummaryByRunID(t, relays, pausedRun); paused.WaitingOnBlockers == nil {
+		t.Fatalf("paused-from-queue row has a nil waiting list")
+	}
+}
+
+// Releasing a relay answers the blockers_done wait it started from. Closing the
+// prerequisite issue later must not dispatch a second ordinary run.
+func TestIssueRelayReleaseConsumesTheBlockerWakeup(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	upstream := newRelayFixture(t)
+	linkRelayBlocker(t, f.issueID, upstream.issueID)
+	if out := startRelayWaiting(t, f, true); out.Run.Stage != issuerelay.StageQueuedDependency {
+		t.Fatalf("started relay = %q, want queued_dependency", out.Run.Stage)
+	}
+	upstream.start(t, false, "")
+	dbfx.Exec(t, `UPDATE issue_relay_run SET stage = 'approved', revision = revision + 1 WHERE issue_id = $1`, upstream.issueID)
+
+	if w := resumeRelay(t, f.issueID); w.Code != http.StatusOK {
+		t.Fatalf("resume released relay: %d %s", w.Code, w.Body.String())
+	}
+	released := f.run(t)
+	if released.Stage != issuerelay.StageCoding || !released.ActiveTaskID.Valid {
+		t.Fatalf("released relay = stage %q active %v", released.Stage, released.ActiveTaskID)
+	}
+
+	var state string
+	var lastTask, nextFire *string
+	dbfx.QueryRow(t, `SELECT condition_state, last_task_id::text, next_fire_at::text
+		FROM issue_wakeup WHERE issue_id = $1 AND system_rule = 'blockers_done'`, f.issueID).Scan(&state, &lastTask, &nextFire)
+	if state != "ready" || lastTask == nil || *lastTask != uuidToString(released.ActiveTaskID) || nextFire != nil {
+		t.Fatalf("release did not consume the blocker rule: state=%q task=%v next=%v", state, lastTask, nextFire)
+	}
+
+	// The prerequisite issue closes later; the same completion must not wake a
+	// second run now that the relay already consumed it.
+	updateIssueForTest(t, upstream.issueID, map[string]any{"status": "done"}).Want(http.StatusOK)
+	svc := service.IssueWakeupService{Tasks: testHandler.TaskService}
+	if err := svc.TickWorkspaces(context.Background(), parseUUID(testWorkspaceID)); err != nil {
+		t.Fatalf("tick wakeups: %v", err)
+	}
+	if n := f.taskCountFor(t, f.coderID); n != 1 {
+		t.Fatalf("closing the prerequisite dispatched %d coder tasks, want 1", n)
+	}
+}

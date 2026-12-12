@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/multica-ai/multica/server/internal/issuerelay"
+	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -31,6 +33,7 @@ type RelayWaitingBlocker struct {
 // needs to decide whether it is ready.
 type relayBlocker struct {
 	ID         pgtype.UUID
+	ProjectID  pgtype.UUID
 	Number     int32
 	Title      string
 	Status     string
@@ -94,11 +97,12 @@ func (h *Handler) loadRelayBlockers(ctx context.Context, workspaceID, issueID pg
 	out := make([]relayBlocker, 0, len(rows))
 	for _, row := range rows {
 		blocker := relayBlocker{
-			ID:     row.ID,
-			Number: row.Number,
-			Title:  row.Title,
-			Status: row.Status,
-			Closed: row.Closed.Bool,
+			ID:        row.ID,
+			ProjectID: row.ProjectID,
+			Number:    row.Number,
+			Title:     row.Title,
+			Status:    row.Status,
+			Closed:    row.Closed.Bool,
 		}
 		if run, ok := byIssue[row.ID.Bytes]; ok {
 			blocker.RelayStage = run.Stage
@@ -122,11 +126,18 @@ func relayApprovedDelivery(run db.IssueRelayRun) *issuerelay.Delivery {
 }
 
 // relayBlockedReason summarizes the prerequisites still missing, by identifier,
-// which is what a person reads on the queued run.
-func relayBlockedReason(blockers []relayBlocker, prefix string) string {
+// which is what a person reads on the queued run. A prerequisite the viewer
+// cannot see is counted but never named: the identifier and status are private
+// project detail.
+func relayBlockedReason(blockers []relayBlocker, prefix string, hidden projectaccess.Hidden) string {
 	parts := make([]string, 0, len(blockers))
+	hiddenCount := 0
 	for _, blocker := range blockers {
 		if blocker.ready() {
+			continue
+		}
+		if !hidden.CanSeeProject(blocker.ProjectID) {
+			hiddenCount++
 			continue
 		}
 		part := service.IssueIdentifier(prefix, blocker.Number)
@@ -134,6 +145,13 @@ func relayBlockedReason(blockers []relayBlocker, prefix string) string {
 			part += " (" + blocker.Status + ")"
 		}
 		parts = append(parts, part)
+	}
+	switch hiddenCount {
+	case 0:
+	case 1:
+		parts = append(parts, "1 hidden prerequisite")
+	default:
+		parts = append(parts, fmt.Sprintf("%d hidden prerequisites", hiddenCount))
 	}
 	if len(parts) == 0 {
 		return ""
@@ -169,21 +187,34 @@ func relayPrerequisiteContext(blockers []relayBlocker, prefix string) string {
 	return strings.Join(lines, "\n")
 }
 
-// waitingBlockerResponses renders the unmet prerequisites of one issue.
-func (h *Handler) waitingBlockerResponses(ctx context.Context, workspaceID, issueID pgtype.UUID) []RelayWaitingBlocker {
+// waitingBlockerResponses renders the unmet prerequisites of one issue that the
+// viewer may see.
+func (h *Handler) waitingBlockerResponses(ctx context.Context, workspaceID, issueID pgtype.UUID, hidden projectaccess.Hidden) []RelayWaitingBlocker {
 	blockers, err := h.loadRelayBlockers(ctx, workspaceID, issueID)
 	if err != nil {
 		slog.Warn("relay waiting blockers failed", "issue_id", uuidToString(issueID), "error", err)
 		return []RelayWaitingBlocker{}
 	}
 	prefix := h.getIssuePrefix(ctx, workspaceID)
-	return relayWaitingBlockerResponses(blockers, prefix)
+	return relayWaitingBlockerResponses(blockers, prefix, hidden)
 }
 
-func relayWaitingBlockerResponses(blockers []relayBlocker, prefix string) []RelayWaitingBlocker {
+// waitingBlockerResponsesForRequest resolves the caller's hidden projects; a
+// failed lookup lists nothing rather than leak a prerequisite the caller may
+// not see.
+func (h *Handler) waitingBlockerResponsesForRequest(r *http.Request, run db.IssueRelayRun) []RelayWaitingBlocker {
+	hidden, err := h.hiddenProjects(r, uuidToString(run.WorkspaceID))
+	if err != nil {
+		slog.Warn("relay waiting blockers: resolve project access failed", "issue_id", uuidToString(run.IssueID), "error", err)
+		return []RelayWaitingBlocker{}
+	}
+	return h.waitingBlockerResponses(r.Context(), run.WorkspaceID, run.IssueID, hidden)
+}
+
+func relayWaitingBlockerResponses(blockers []relayBlocker, prefix string, hidden projectaccess.Hidden) []RelayWaitingBlocker {
 	out := make([]RelayWaitingBlocker, 0, len(blockers))
 	for _, blocker := range blockers {
-		if blocker.ready() {
+		if blocker.ready() || !hidden.CanSeeProject(blocker.ProjectID) {
 			continue
 		}
 		item := RelayWaitingBlocker{
@@ -202,11 +233,16 @@ func relayWaitingBlockerResponses(blockers []relayBlocker, prefix string) []Rela
 }
 
 // waitingBlockerResponsesByIssue batches the waiting-blocker rendering for a
-// board read, so queued relays do not cost one blocker query each.
-func (h *Handler) waitingBlockerResponsesByIssue(ctx context.Context, workspaceID pgtype.UUID, issueIDs []pgtype.UUID) map[string][]RelayWaitingBlocker {
+// board read, so queued relays do not cost one blocker query each. Every
+// requested issue gets an entry, empty when it has nothing visible to wait for,
+// so no row serializes the list as null.
+func (h *Handler) waitingBlockerResponsesByIssue(ctx context.Context, workspaceID pgtype.UUID, issueIDs []pgtype.UUID, hidden projectaccess.Hidden) map[string][]RelayWaitingBlocker {
 	out := make(map[string][]RelayWaitingBlocker, len(issueIDs))
 	if len(issueIDs) == 0 {
 		return out
+	}
+	for _, issueID := range issueIDs {
+		out[uuidToString(issueID)] = []RelayWaitingBlocker{}
 	}
 	rows, err := h.Queries.ListIssueBlockers(ctx, db.ListIssueBlockersParams{
 		WorkspaceID: workspaceID,
@@ -236,7 +272,7 @@ func (h *Handler) waitingBlockerResponsesByIssue(ctx context.Context, workspaceI
 	for _, row := range rows {
 		relayStage := stageByIssue[row.ID.Bytes]
 		closed := row.Closed.Bool
-		if closed || relayStage == issuerelay.StageApproved {
+		if closed || relayStage == issuerelay.StageApproved || !hidden.CanSeeProject(row.ProjectID) {
 			continue
 		}
 		item := RelayWaitingBlocker{

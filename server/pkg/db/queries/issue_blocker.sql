@@ -70,3 +70,21 @@ WITH dismissed AS (
 )
 UPDATE issue_wakeup_receipt r SET processed_at=clock_timestamp()
 FROM dismissed d WHERE r.wakeup_id=d.id AND r.revision=d.revision AND r.processed_at IS NULL;
+
+-- name: ConsumeIssueBlockerReleaseForRelay :exec
+-- The dependency queue released a relay, which already answered this wait even
+-- though a prerequisite issue may still be open (its relay was approved). Mark
+-- the rule ready and settle its receipt so a later close of the same
+-- prerequisites evaluates the same "ready" fingerprint and dispatches no second
+-- ordinary run. Re-adding a dependency re-arms the rule with an empty state.
+WITH consumed AS (
+ UPDATE issue_wakeup w
+ SET condition_state='ready',next_fire_at=NULL,last_task_id=sqlc.arg('task_id'),updated_at=clock_timestamp()
+ FROM issue i
+ WHERE i.id=sqlc.arg('issue_id') AND w.issue_id=i.id AND w.workspace_id=i.workspace_id
+ AND w.system_rule='blockers_done' AND w.enabled
+ AND i.status<>'backlog' AND i.triage_state IS NULL
+ RETURNING w.id,w.revision
+)
+UPDATE issue_wakeup_receipt r SET processed_at=clock_timestamp(),task_id=sqlc.arg('task_id')
+FROM consumed c WHERE r.wakeup_id=c.id AND r.revision=c.revision AND r.processed_at IS NULL;

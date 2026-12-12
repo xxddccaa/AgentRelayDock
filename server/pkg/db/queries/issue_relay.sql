@@ -59,7 +59,7 @@ ON CONFLICT (issue_id) DO UPDATE SET
     revision = issue_relay_run.revision + 1,
     created_by_user_id = EXCLUDED.created_by_user_id,
     updated_at = now()
-WHERE issue_relay_run.stage IN ('approved', 'failed', 'b2_blocked', 'paused')
+WHERE issue_relay_run.stage IN ('approved', 'failed', 'b2_blocked', 'paused', 'queued_dependency')
 RETURNING *;
 
 -- name: AdvanceIssueRelayRunWithRevision :one

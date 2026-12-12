@@ -1517,7 +1517,7 @@ ON CONFLICT (issue_id) DO UPDATE SET
     revision = issue_relay_run.revision + 1,
     created_by_user_id = EXCLUDED.created_by_user_id,
     updated_at = now()
-WHERE issue_relay_run.stage IN ('approved', 'failed', 'b2_blocked', 'paused')
+WHERE issue_relay_run.stage IN ('approved', 'failed', 'b2_blocked', 'paused', 'queued_dependency')
 RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at, delivery_json, delivery_status, delivery_note, delivered_by_user_id, delivered_at
 `
 

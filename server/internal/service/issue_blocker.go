@@ -27,6 +27,18 @@ func (s *TaskService) createIssueTaskWithBlockerRelease(ctx context.Context, ori
 		if err != nil {
 			return err
 		}
+		if origin == OriginRelayRelease {
+			// The relay's dependency queue answered this wait. Consuming the
+			// rule here keeps the same prerequisites from dispatching an
+			// ordinary run when they close later.
+			if err = q.ConsumeIssueBlockerReleaseForRelay(ctx, db.ConsumeIssueBlockerReleaseForRelayParams{
+				IssueID: task.IssueID,
+				TaskID:  task.ID,
+			}); err != nil {
+				return fmt.Errorf("consume relay blocker release: %w", err)
+			}
+			return nil
+		}
 		if err = q.AcknowledgeIssueBlockerRelease(ctx, task.ID); err != nil {
 			return fmt.Errorf("acknowledge blocker release: %w", err)
 		}
