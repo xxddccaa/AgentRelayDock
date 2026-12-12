@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"path"
 	"strings"
 )
 
@@ -44,15 +45,18 @@ func gateLockAllows(r *http.Request) bool {
 	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		return false
 	}
-	switch r.URL.Path {
-	case "/ws", "/api/daemon/ws", "/collab":
+	cleanPath := path.Clean(r.URL.Path)
+	switch cleanPath {
+	case "/ws", "/api/daemon/ws", "/collab",
+		// These GET callbacks mutate workspace/integration bindings on arrival.
+		"/api/github/setup", "/api/integrations/composio/callback", "/api/apps/oauth/callback":
 		return false
 	}
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
 		return true
 	case http.MethodPost:
-		return r.URL.Path == "/api/daemon/register" || r.URL.Path == "/api/daemon/heartbeat"
+		return cleanPath == "/api/daemon/register" || cleanPath == "/api/daemon/heartbeat"
 	default:
 		return false
 	}

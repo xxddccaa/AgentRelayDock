@@ -62,6 +62,10 @@ func TestGateLock(t *testing.T) {
 		{http.MethodGet, "/api/daemon/ws", true},
 		{http.MethodGet, "/ws", true},
 		{http.MethodGet, "/collab", false},
+		{http.MethodGet, "/api/github/setup", false},
+		{http.MethodGet, "/api/github/setup/", false},
+		{http.MethodGet, "/api/integrations/composio/callback", false},
+		{http.MethodGet, "/api/apps/oauth/callback", false},
 	}
 	for _, tc := range blockedWhileLocked {
 		req := httptest.NewRequest(tc.method, tc.path, nil)

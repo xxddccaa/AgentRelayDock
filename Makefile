@@ -251,9 +251,9 @@ sandbox-destroy: ## Remove a sandbox: environment, database, profile and worktre
 	$(if $(SLUG),,$(error sandbox-destroy needs SLUG=<name>))
 	@bash scripts/dock-engine.sh sandbox destroy "$(SLUG)" $(ARGS)
 
-sandbox-merge: ## Fast-forward main to a clean sandbox's branch; never pushes (SLUG=name)
+sandbox-merge: ## Fast-forward main to a clean sandbox's branch; never pushes (SLUG=name, ARGS='--yes')
 	$(if $(SLUG),,$(error sandbox-merge needs SLUG=<name>))
-	@bash scripts/dock-engine.sh sandbox merge "$(SLUG)"
+	@bash scripts/dock-engine.sh sandbox merge "$(SLUG)" $(ARGS)
 
 # Single-component entry points. No database preflight: `up` has already proven
 # the database is reachable before it launches anything, and repeating the

@@ -42,12 +42,15 @@ unset ENV_FILE DESKTOP_ENV_FILE
 # the dev-env.sh it sources make loopback probes only, so loopback must bypass it.
 for _proxy_var in no_proxy NO_PROXY; do
   _proxy_current="${!_proxy_var:-}"
-  case ",$_proxy_current," in
-    *,localhost,*|*,127.0.0.1,*) ;;
-    *) export "$_proxy_var=${_proxy_current:+$_proxy_current,}localhost,127.0.0.1,::1" ;;
-  esac
+  for _proxy_host in localhost 127.0.0.1 ::1; do
+    case ",$_proxy_current," in
+      *,"$_proxy_host",*) ;;
+      *) _proxy_current="${_proxy_current:+$_proxy_current,}$_proxy_host" ;;
+    esac
+  done
+  export "$_proxy_var=$_proxy_current"
 done
-unset _proxy_var _proxy_current
+unset _proxy_var _proxy_current _proxy_host
 
 # shellcheck source=scripts/dev-env.sh
 . "$ENGINE_ROOT/scripts/dev-env.sh"
@@ -656,7 +659,7 @@ start_legacy_stack() {
 # ------------------------------------------------------------- health gates ---
 
 web_http_code() {
-  curl -sL --max-redirs 3 --max-time 15 -o /dev/null -w '%{http_code}' "http://localhost:${FRONTEND_PORT}/" 2>/dev/null || true
+  curl --noproxy '*' -sL --max-redirs 3 --max-time 15 -o /dev/null -w '%{http_code}' "http://localhost:${FRONTEND_PORT}/" 2>/dev/null || true
 }
 
 gate_api() {
@@ -775,11 +778,15 @@ restore_links() {
 # reports and carries on: a failed restore must not stop the old stack from
 # being started, and a link that cannot be rewritten must not abort the other.
 restore_previous_stack() {
-  local after before
+  local after before stopped=1
   warn "Returning to ${PROMOTE_OLD_CURRENT:-the stack that ran from the stable checkout}."
-  rm -f "${GATE_LOCK_FILE:-}"
-  GATE_LOCK_FILE=""
-  stop_stack || warn "some components of the failed stack could not be stopped"
+  # Keep GATE_LOCK_FILE on disk until the failed stack's api has actually been
+  # stopped (and any database restore has finished) so a lingering new api
+  # cannot accept writes that restore_database would wipe out.
+  if ! stop_stack; then
+    stopped=0
+    warn "some components of the failed stack could not be stopped"
+  fi
   after="$(db_versions 2>/dev/null || true)"
   before="$(cat "$PROMOTE_BACKUP.migrations" 2>/dev/null || true)"
   if [ -n "$PROMOTE_BACKUP" ] && { [ "$PROMOTE_MIGRATE_FAILED" = 1 ] || [ "$after" != "$before" ]; }; then
@@ -788,6 +795,12 @@ restore_previous_stack() {
       || warn "Database restore failed. The backup is $PROMOTE_BACKUP; restore it with: dock-engine.sh release rollback --restore-db $PROMOTE_BACKUP"
   elif [ -n "$PROMOTE_BACKUP" ]; then
     info "schema_migrations is unchanged; the database is kept as it is."
+  fi
+  if [ "$stopped" = 1 ]; then
+    rm -f "${GATE_LOCK_FILE:-}"
+    GATE_LOCK_FILE=""
+  else
+    warn "kept ${GATE_LOCK_FILE:-gate lock} because a failed component could not be stopped"
   fi
   restore_links
   if [ -n "$PROMOTE_OLD_CURRENT" ]; then
@@ -1204,11 +1217,11 @@ cmd_sandbox_test() {
   [ -z "$stable_db" ] || [ "$db" != "$stable_db" ] || die "Sandbox $slug uses the stable database $db."
   ok "sandbox database $db is not the stable one"
   [ "$(json_field "$status_json" components.api.state)" = running ] || die "api is not running in sandbox $slug."
-  reported="$(json_field "$(curl -sf --max-time 5 "http://localhost:$backend/health" || true)" commit || true)"
+  reported="$(json_field "$(curl --noproxy '*' -sf --max-time 5 "http://localhost:$backend/health" || true)" commit || true)"
   [ "$reported" = "$head" ] || die "api reports commit ${reported:-none}, the sandbox is at $head."
   ok "api /health reports $head"
   if [ "$(json_field "$status_json" components.web.state || true)" = running ]; then
-    code="$(curl -sL --max-redirs 3 --max-time 15 -o /dev/null -w '%{http_code}' "http://localhost:$frontend/" || true)"
+    code="$(curl --noproxy '*' -sL --max-redirs 3 --max-time 15 -o /dev/null -w '%{http_code}' "http://localhost:$frontend/" || true)"
     [ "$code" = 200 ] || die "web answers HTTP ${code:-000}."
     ok "web answers HTTP 200"
   fi
@@ -1248,16 +1261,34 @@ cmd_sandbox_destroy() {
 # real merge goes back to the sandbox as a rebase, so conflicts are resolved with
 # the candidate's author, not by this script. Nothing is ever pushed.
 cmd_sandbox_merge() {
-  local main_wt
-  require_sandbox "${1:-}"
+  local slug="" assume_yes=0 main_wt old_short new_short reply
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --yes|-y) assume_yes=1; shift ;;
+      -*) die "Unknown flag for sandbox merge: $1" ;;
+      *) [ -z "$slug" ] || die "sandbox merge takes one slug."; slug="$1"; shift ;;
+    esac
+  done
+  require_sandbox "$slug"
   [ -z "$(git -C "$SANDBOX_WT" status --porcelain)" ] \
     || die "Sandbox $SANDBOX_SLUG has uncommitted changes; commit them first."
   main_wt="$(git -C "$SANDBOX_REPO" worktree list --porcelain \
     | awk -v ref="refs/heads/$MAIN_BRANCH" '$1 == "worktree" { path = substr($0, 10) } $1 == "branch" && $2 == ref { print path; exit }')"
   git -C "$SANDBOX_REPO" merge-base --is-ancestor "$MAIN_BRANCH" "$SANDBOX_BRANCH" \
     || die "$SANDBOX_BRANCH is not a fast-forward of $MAIN_BRANCH. Rebase it first: git -C $SANDBOX_WT rebase $MAIN_BRANCH"
+  old_short="$(git -C "$SANDBOX_REPO" rev-parse --short "refs/heads/$MAIN_BRANCH")"
+  new_short="$(git -C "$SANDBOX_WT" rev-parse --short HEAD)"
   if [ -n "$main_wt" ]; then
     [ -z "$(git -C "$main_wt" status --porcelain)" ] || die "The $MAIN_BRANCH checkout $main_wt has uncommitted changes."
+    if [ "$assume_yes" != 1 ]; then
+      if [ -t 0 ]; then
+        printf "Fast-forward %s in checkout %s (%s -> %s)? [y/N] " "$MAIN_BRANCH" "$main_wt" "$old_short" "$new_short"
+        read -r reply || reply=n
+        case "$reply" in y|Y|yes|YES) ;; *) die "Cancelled." ;; esac
+      else
+        die "$MAIN_BRANCH is checked out at $main_wt ($old_short -> $new_short); pass --yes to fast-forward it."
+      fi
+    fi
     git -C "$main_wt" merge --ff-only -q "$SANDBOX_BRANCH" || die "Fast-forwarding $MAIN_BRANCH in $main_wt failed."
   else
     # No working tree to keep in step with the ref.
@@ -1284,7 +1315,7 @@ Release slots and candidate sandboxes for AgentRelayDock.
   dock-engine.sh sandbox down|status SLUG
   dock-engine.sh sandbox test    SLUG [-- COMMAND...]
   dock-engine.sh sandbox destroy SLUG [--force] [--drop-branch]
-  dock-engine.sh sandbox merge   SLUG
+  dock-engine.sh sandbox merge   SLUG [--yes]
 
 Paths: DOCK_RUNTIME_HOME (default $AGENTRELAYDOCK_RUNTIME_HOME or
 ~/.local/share/agentrelaydock), DOCK_STABLE_ENV, DOCK_STABLE_DIR.

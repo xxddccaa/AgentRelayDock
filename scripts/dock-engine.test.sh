@@ -122,6 +122,13 @@ http.createServer((req, res) => {
   if (url.pathname === "/api/issues") return send(200, { total: 2, issues: [] });
   send(404, {});
 }).listen(Number(process.env.PORT));
+process.on("SIGTERM", () => {
+  const lockFile = process.env.MULTICA_GATE_LOCK_FILE || "";
+  if (lockFile) {
+    fs.appendFileSync(`${state}/api-sigterm.log`, `${commit} lock_exists=${fs.existsSync(lockFile)}\n`);
+  }
+  process.exit(0);
+});
 EOF
 
 cat > "$STUBS_DIR/web.js" <<'EOF'
@@ -733,6 +740,7 @@ wait "$probe_pid" || true
 require_contains "$out" "gate failed: web answers HTTP 200"
 require_contains "$out" "schema_migrations is unchanged"
 [ "$(cat "$probe_out")" = "write=503 claim=503" ] || fail "writes were not isolated during health gates: $(cat "$probe_out")"
+[ "$(tail -1 "$STUB_STATE/api-sigterm.log" 2>/dev/null || true)" = "$short_e lock_exists=true" ] || fail "gate lock was removed before the doomed api stopped: $(tail -1 "$STUB_STATE/api-sigterm.log" 2>/dev/null || true)"
 [ "$(cat "$STUB_STATE/pg/$stable_db.rows")" = "$rows_before_e" ] || fail "a write leaked into the database during the failing gate"
 ! tail -n +"$((psql_before + 1))" "$STUB_STATE/psql.log" | grep -q 'CREATE DATABASE' || fail "a code-only failure restored the database"
 [ "$(current_id)" = "$id_b" ] && [ "$(api_commit_now)" = "$short_b" ] || fail "the old release was not brought back after the web failure"
@@ -848,6 +856,10 @@ echo "✓ a process from another release of the same commit is reported as drift
 
 # Every call above ran with ENV_FILE exported. The stable files must be exactly as they were.
 assert_stable_files_untouched "engine runs"
+# Even when the caller only exempts 127.0.0.1 (omitting localhost), loopback
+# probes to http://localhost must still bypass the proxy.
+no_proxy=127.0.0.1 NO_PROXY=127.0.0.1 engine release status --json > "$out" 2>&1 || { sed 's/^/  /' "$out" >&2; fail "release status failed with no_proxy=127.0.0.1"; }
+[ "$(json_get "$(cat "$out")" drift.detected)" = false ] || fail "unexpected drift with no_proxy=127.0.0.1"
 status=0
 DOCK_STABLE_ENV="$tmp_dir/not-the-stable.env" engine release status > "$out" 2>&1 || status=$?
 [ "$status" -ne 0 ] || fail "the engine managed an environment that does not own DOCK_STABLE_ENV"
@@ -902,6 +914,9 @@ require_contains "$out" "already exists"
 
 # The stable shell exports its env file; the sandbox must not adopt it.
 engine sandbox up probe --components api,web > "$out" 2>&1 || { sed 's/^/  /' "$out" >&2; fail "sandbox up failed"; }
+# dev-env.sh may reallocate the slot on startup if the cksum-derived port was busy.
+sandbox_db="$(sed -n 's/^POSTGRES_DB=//p' "$sandbox_env")"
+[ -n "$sandbox_db" ] && [ "$sandbox_db" != "$stable_db" ] || fail "sandbox up rewrote database to '$sandbox_db'"
 assert_no_secret "sandbox up"
 assert_stable_files_untouched "sandbox up"
 # Probed directly, with the test's own hostile proxy removed: this reads the
@@ -947,7 +962,13 @@ engine sandbox merge probe > "$out" 2>&1 || status=$?
 [ "$status" -ne 0 ] || fail "merge accepted a sandbox that is not a fast-forward of main"
 require_contains "$out" "Rebase it first"
 git -C "$sandbox_wt" rebase -q main
-engine sandbox merge probe > "$out" 2>&1 || { sed 's/^/  /' "$out" >&2; fail "merge failed"; }
+status=0
+engine sandbox merge probe < /dev/null > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "merge silently fast-forwarded an external checkout without --yes"
+require_contains "$out" "$sandbox_repo"
+require_contains "$out" "pass --yes"
+[ "$(git -C "$sandbox_repo" rev-parse main)" != "$(git -C "$sandbox_wt" rev-parse HEAD)" ] || fail "refused merge still advanced main"
+engine sandbox merge probe --yes > "$out" 2>&1 || { sed 's/^/  /' "$out" >&2; fail "merge failed"; }
 [ "$(git -C "$sandbox_repo" rev-parse main)" = "$(git -C "$sandbox_wt" rev-parse HEAD)" ] || fail "main did not advance to the sandbox's commit"
 [ -f "$sandbox_repo/feature.txt" ] || fail "the merge did not reach main's working tree"
 [ -z "$(git -C "$sandbox_repo" remote)" ] || fail "the test repository unexpectedly has a remote"
