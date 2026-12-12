@@ -1381,6 +1381,7 @@ function useIssueRelayWrite<TVars>(
   mutationFn: (vars: TVars) => Promise<IssueRelayState>,
 ) {
   const client = useQueryClient();
+  const wsId = useWorkspaceId();
   return useMutation({
     mutationFn,
     onSuccess: (data) => {
@@ -1388,8 +1389,11 @@ function useIssueRelayWrite<TVars>(
       void client.invalidateQueries({ queryKey: issueKeys.relay(issueId) });
       void client.invalidateQueries({ queryKey: issueKeys.tasks(issueId) });
       // Board badges and the overview queue read the workspace projection, so
-      // they must drop it too or an approval keeps showing after it lands.
+      // they must drop it too or an approval keeps showing after it lands. The
+      // overview's totals are a separate cache on the same source, keyed by
+      // workspace, so name the workspace instead of the whole prefix.
       void client.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
+      void client.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetrics(wsId) });
     },
     // A failed or interrupted write can still have changed server state (for
     // example a decision committed before a later dispatch failed), so drop
@@ -1398,6 +1402,7 @@ function useIssueRelayWrite<TVars>(
       void client.invalidateQueries({ queryKey: issueKeys.relay(issueId) });
       void client.invalidateQueries({ queryKey: issueKeys.tasks(issueId) });
       void client.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
+      void client.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetrics(wsId) });
     },
   });
 }

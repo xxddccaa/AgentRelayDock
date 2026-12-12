@@ -153,13 +153,13 @@ describe("useRealtimeSync — ws instance change", () => {
     // (20 workspace-scoped [incl. property definitions, workflows, saved views
     // view preferences, and docs] + 7 per-issue prefixes + the workspace
     // working-agents projection + 6 per-chat prefixes + 1 workspaceKeys.list()
-    // + 1 cross-workspace inbox unread summary + 1 issue unread marks + 1
-    // subscribed issue ids + 1 account invitation list = 40 calls).
+    // subscribed issue ids + 1 account invitation list + 1 cross-workspace
+    // inbox unread summary + 1 workspace relay totals = 41 calls).
     //
     // Awaited rather than counted synchronously: the inbox unread summary
     // refresh cancels any in-flight request before invalidating (see
     // onInboxSummaryInvalidate), so that one lands after the synchronous ones.
-    await waitFor(() => expect(invalidateSpy).toHaveBeenCalledTimes(40));
+    await waitFor(() => expect(invalidateSpy).toHaveBeenCalledTimes(41));
   });
 
   it("does not re-invalidate when rerendered with the same ws instance", () => {
@@ -348,6 +348,64 @@ describe("useRealtimeSync — ws instance change", () => {
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.relay("issue-1") });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.tasks("issue-1") });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.workspaceRelays("ws-1") });
+  });
+
+  it("refetches the workspace relay totals when a relay stage moves", () => {
+    // The overview's totals use their own workspace-keyed cache with
+    // staleTime: Infinity, so only an explicit invalidation makes them move;
+    // a mounted panel would otherwise keep painting the pre-approval numbers.
+    const ws = createMockWs();
+    renderHook(() => useRealtimeSync(ws, stores), { wrapper: createWrapper(qc) });
+    const handler = vi.mocked(ws.on).mock.calls.find(([event]) => event === "issue_relay:updated")?.[1];
+
+    qc.setQueryData(issueKeys.workspaceRelayMetrics("ws-1"), { total_runs: 1 });
+    qc.setQueryData(issueKeys.workspaceRelayMetrics("ws-2"), { total_runs: 2 });
+    act(() =>
+      handler!({
+        issue_id: "issue-1",
+        workspace_id: "ws-1",
+        relay_run_id: "run-1",
+        stage: "approved",
+        round: 2,
+      }),
+    );
+
+    expect(qc.getQueryState(issueKeys.workspaceRelayMetrics("ws-1"))?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(issueKeys.workspaceRelayMetrics("ws-2"))?.isInvalidated).toBe(false);
+  });
+
+  it("refetches every workspace's relay totals when the event omits the workspace", () => {
+    const ws = createMockWs();
+    renderHook(() => useRealtimeSync(ws, stores), { wrapper: createWrapper(qc) });
+    const handler = vi.mocked(ws.on).mock.calls.find(([event]) => event === "issue_relay:updated")?.[1];
+
+    qc.setQueryData(issueKeys.workspaceRelayMetrics("ws-2"), { total_runs: 1 });
+    act(() => handler!({ issue_id: "issue-1" }));
+
+    expect(qc.getQueryState(issueKeys.workspaceRelayMetrics("ws-2"))?.isInvalidated).toBe(true);
+  });
+
+  it("drops the relay totals for a deleted issue", () => {
+    const ws = createMockWs();
+    renderHook(() => useRealtimeSync(ws, stores), { wrapper: createWrapper(qc) });
+    const handler = vi.mocked(ws.on).mock.calls.find(([event]) => event === "issue:deleted")?.[1];
+
+    qc.setQueryData(issueKeys.workspaceRelayMetrics("ws-1"), { total_runs: 3 });
+    act(() => handler!({ issue_id: "issue-1" }));
+
+    expect(qc.getQueryState(issueKeys.workspaceRelayMetrics("ws-1"))?.isInvalidated).toBe(true);
+  });
+
+  it("drops the relay totals on reconnect, when relay events may have been missed", () => {
+    const ws = createMockWs();
+    renderHook(() => useRealtimeSync(ws, stores), { wrapper: createWrapper(qc) });
+
+    qc.setQueryData(issueKeys.workspaceRelayMetrics("ws-2"), { total_runs: 3 });
+    invalidateSpy.mockClear();
+    act(() => vi.mocked(ws.onReconnect).mock.calls.forEach(([cb]) => cb()));
+
+    const calls = invalidateSpy.mock.calls.map((call: [{ queryKey?: unknown }, ...unknown[]]) => call[0].queryKey);
+    expect(calls).toContainEqual(["issues", "workspace-relay-metrics"]);
   });
 
   it("invalidates every workspace relay board when the event omits the workspace", () => {

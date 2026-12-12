@@ -764,6 +764,7 @@ function invalidateWorkspaceScopedQueries(qc: QueryClient): void {
   qc.invalidateQueries({ queryKey: issueKeys.tasksAll() });
   qc.invalidateQueries({ queryKey: issueKeys.relayAll() });
   qc.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
+  qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetricsAll() });
   // Per-chat-session caches are also keyed without wsId, so the
   // chatKeys.all(wsId) prefix above only reaches session lists / aggregates.
   // Message streams rely on WS invalidation with staleTime: Infinity; recover
@@ -1348,6 +1349,7 @@ export function useRealtimeSync(
       if (!issue_id) {
         qc.invalidateQueries({ queryKey: issueKeys.relayAll() });
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetricsAll() });
         return;
       }
       qc.invalidateQueries({ queryKey: issueKeys.relay(issue_id) });
@@ -1357,8 +1359,10 @@ export function useRealtimeSync(
       // without an id the prefix invalidation covers every workspace.
       if (workspace_id) {
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelays(workspace_id) });
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetrics(workspace_id) });
       } else {
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetricsAll() });
       }
     });
 
@@ -1385,8 +1389,11 @@ export function useRealtimeSync(
         // The workspace relay board carries the deleted issue's row and
         // decisions; without this the B2 queue keeps offering a dead issue.
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelays(wsId) });
+        // The totals counted the deleted issue's runs and tasks.
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetrics(wsId) });
       } else {
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetricsAll() });
       }
     });
 

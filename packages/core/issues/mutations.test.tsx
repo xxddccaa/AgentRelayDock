@@ -17,7 +17,9 @@ import {
   useCreateCommentSubIssue,
   useDeleteComment,
   useDeleteIssue,
+  usePauseIssueRelay,
   useResolveComment,
+  useResolveIssueRelayDecision,
   useUpdateComment,
   useUpdateIssue,
 } from "./mutations";
@@ -1692,5 +1694,53 @@ describe("useUpdateIssue — star prompt moment", () => {
       makeIssue(2, { status: "done", assignee_type: "agent", assignee_id: "agent-1" }),
     );
     expect(useStarPromptStore.getState().moment).toBeNull();
+  });
+});
+
+describe("relay writes drop the overview totals", () => {
+  // The overview panel reads workspace-keyed totals behind staleTime: Infinity,
+  // so a start / pause / decision that only refreshes the board would leave the
+  // panel showing the numbers from before the write until a full reload.
+  const metricsKey = issueKeys.workspaceRelayMetrics(WS_ID);
+  const otherWorkspaceMetricsKey = issueKeys.workspaceRelayMetrics("ws-2");
+
+  function seedMetrics(qc: QueryClient) {
+    qc.setQueryData(metricsKey, { total_runs: 0, approved_runs: 0 });
+    qc.setQueryData(otherWorkspaceMetricsKey, { total_runs: 5, approved_runs: 5 });
+  }
+
+  it("invalidates the current workspace's totals after a successful decision", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    seedMetrics(qc);
+    setApiInstance({
+      resolveIssueRelayDecision: vi.fn().mockResolvedValue({ run: null, decisions: [] }),
+    } as unknown as ApiClient);
+    const { result } = renderHook(() => useResolveIssueRelayDecision("issue-1"), {
+      wrapper: createWrapper(qc),
+    });
+
+    await act(async () => {
+      await result.current.mutateAsync({ decisionId: "decision-1", input: { chosen_option: "option_a" } });
+    });
+
+    expect(qc.getQueryState(metricsKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(otherWorkspaceMetricsKey)?.isInvalidated).toBe(false);
+  });
+
+  it("invalidates the totals even when the write fails after changing server state", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    seedMetrics(qc);
+    setApiInstance({
+      pauseIssueRelay: vi.fn().mockRejectedValue(new Error("dispatch failed")),
+    } as unknown as ApiClient);
+    const { result } = renderHook(() => usePauseIssueRelay("issue-1"), {
+      wrapper: createWrapper(qc),
+    });
+
+    await act(async () => {
+      await expect(result.current.mutateAsync(undefined)).rejects.toThrow("dispatch failed");
+    });
+
+    expect(qc.getQueryState(metricsKey)?.isInvalidated).toBe(true);
   });
 });

@@ -283,3 +283,51 @@ func TestRelayActiveTaskAnchorsBoardAndIssueRelay(t *testing.T) {
 		t.Fatalf("issue relay active task = %+v, want the bound task", relay.Run.ActiveTask)
 	}
 }
+
+// A reconfigure swaps the run's role agents. The work the earlier agents
+// already did stays on the issue, so its cost must not disappear from the
+// totals: the task CTE counts tasks on a visible issue, not tasks by whoever
+// currently holds a role.
+func TestWorkspaceRelayMetricsKeepsHistoryAcrossRoleReconfigure(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	issueID := dbfx.Issue(t, "metrics reconfigure issue", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	runID := insertMetricRelayRun(t, f, issueID, issuerelay.StageApproved, 2, 8)
+
+	// The run's current coder did the work, then a reconfigure replaced it.
+	currentAgent := dbfx.Agent(t, "metrics current coder "+uuid.NewString()[:8], f.runtimeID, testutil.Cols{"workspace_id": f.workspaceID})
+	dbfx.Exec(t, `UPDATE issue_relay_run SET coder_agent_id = $2 WHERE id = $1`, runID, currentAgent)
+	replacementAgent := dbfx.Agent(t, "metrics replacement coder "+uuid.NewString()[:8], f.runtimeID, testutil.Cols{"workspace_id": f.workspaceID})
+	started := time.Now().UTC().Add(-2 * time.Minute)
+	taskID := dbfx.Task(t, currentAgent, testutil.Cols{
+		"runtime_id":   f.runtimeID,
+		"issue_id":     issueID,
+		"status":       "completed",
+		"started_at":   started,
+		"completed_at": started.Add(time.Minute),
+	})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": taskID, "provider": "p1", "model": "m1",
+		"input_tokens": 100, "output_tokens": 20, "cost_usd_ticks": 1000,
+	})
+
+	before := decodeWorkspaceRelayMetrics(t, getWorkspaceRelayMetrics(t, testUserID, f.workspaceID))
+	if before.TotalRelayTasks != 1 || before.TotalCostUsdTicks != 1000 {
+		t.Fatalf("metrics before reconfigure = tasks %d cost %d, want the current coder's task", before.TotalRelayTasks, before.TotalCostUsdTicks)
+	}
+	dbfx.Exec(t, `UPDATE issue_relay_run SET coder_agent_id = $2 WHERE id = $1`, runID, replacementAgent)
+
+	after := decodeWorkspaceRelayMetrics(t, getWorkspaceRelayMetrics(t, testUserID, f.workspaceID))
+	if after.TotalRelayTasks != 1 || after.CompletedRelayTasks != 1 ||
+		after.TotalDurationSeconds != 60 || after.TotalInputTokens != 100 ||
+		after.TotalOutputTokens != 20 || after.TotalCostUsdTicks != 1000 {
+		t.Fatalf("metrics after reconfigure = %+v, want the replaced agent's task kept", after)
+	}
+	if after.TotalRelayTasks != before.TotalRelayTasks ||
+		after.TotalDurationSeconds != before.TotalDurationSeconds ||
+		after.TotalCostUsdTicks != before.TotalCostUsdTicks {
+		t.Fatalf("reconfigure changed the history: before %+v after %+v", before, after)
+	}
+}

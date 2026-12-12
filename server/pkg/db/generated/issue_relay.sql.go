@@ -497,13 +497,12 @@ submission_stats AS (
     JOIN visible_runs r ON r.id = s.relay_run_id
 ),
 relay_tasks AS (
-    -- Only tasks run by the relay's own agents on its issue count. The schema
-    -- carries no explicit relay marker, and the role agents are the closest
-    -- stable identity for the work the run caused.
+    -- Every task on a visible relay's issue counts, whatever agent ran it. The
+    -- run's role agents are current configuration: a reconfigure would erase
+    -- the cost of the work the earlier agents already did.
     SELECT DISTINCT t.id, t.status, t.started_at, t.completed_at
     FROM agent_task_queue t
     JOIN visible_runs r ON r.issue_id = t.issue_id
-        AND t.agent_id IN (r.coder_agent_id, r.reviewer_agent_id, r.lead_agent_id)
 ),
 task_stats AS (
     SELECT
