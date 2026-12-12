@@ -1,4 +1,4 @@
-.PHONY: help makehelp dev server daemon cli multica build test migrate-up migrate-down sqlc seed clean setup start stop check worktree-env setup-main start-main stop-main check-main setup-worktree start-worktree stop-worktree check-worktree remove-worktree db-up db-down db-drop db-reset selfhost selfhost-start selfhost-build selfhost-build-start selfhost-stop up down status list destroy gc env-exec web-prod api-dev web-dev web-build web-start collab-dev desktop-dev
+.PHONY: help makehelp dev server daemon cli multica build test migrate-up migrate-down sqlc seed clean setup start stop check worktree-env setup-main start-main stop-main check-main setup-worktree start-worktree stop-worktree check-worktree remove-worktree db-up db-down db-drop db-reset selfhost selfhost-start selfhost-build selfhost-build-start selfhost-stop up down status list destroy gc env-exec web-prod api-dev web-dev web-build web-start collab-dev desktop-dev dock-build dock-promote dock-rollback dock-status sandbox-create sandbox-up sandbox-down sandbox-status sandbox-test sandbox-destroy sandbox-merge
 
 MAIN_ENV_FILE ?= .env
 WORKTREE_ENV_FILE ?= .env.worktree
@@ -198,6 +198,62 @@ env-exec: ## Run a command with this environment's variables (ARGS="-- pnpm dev:
 
 web-prod: ## Serve a temporary production build, then restore managed web (ARGS="-- <command>")
 	@bash scripts/dev-env.sh exec -- node scripts/web-prod.mjs $(ARGS)
+
+# ---------- Release slots and sandboxes ----------
+##@ Release slots
+
+# `make up` runs this checkout, so what "stable" means changes with every edit and
+# a web build here replaces the assets the running web serves. A release is a
+# finished copy of one commit under the runtime home; promoting it swaps what the
+# stable environment runs, and rolling back puts the previous one back.
+#
+#   make dock-build                 build the current commit as a release
+#   make dock-promote ARGS=--drain-timeout 120
+#   make dock-status                what runs, from which release, with drift
+#   make sandbox-create SLUG=probe  candidate worktree with its own ports and DB
+#   make sandbox-up SLUG=probe      start it; `make sandbox-test SLUG=probe` checks it
+#
+# Ops are DOCK_* overrides (DOCK_RUNTIME_HOME, DOCK_STABLE_DIR, DOCK_STABLE_ENV).
+
+dock-build: ## Build a release from the current commit (ARGS='--source DIR')
+	@bash scripts/dock-engine.sh release build $(ARGS)
+
+dock-promote: ## Drain, back up, migrate, swap and health-check a release (ARGS='<id> --drain-timeout N --force')
+	@bash scripts/dock-engine.sh release promote $(ARGS)
+
+dock-rollback: ## Return to the previous release (ARGS='--restore-db BACKUP' also restores data)
+	@bash scripts/dock-engine.sh release rollback $(ARGS)
+
+dock-status: ## Show current/previous release, live component identities and drift
+	@bash scripts/dock-engine.sh release status $(ARGS)
+
+sandbox-create: ## Create a candidate worktree with its own slot, database and deps (SLUG=name, ARGS='--base REF')
+	$(if $(SLUG),,$(error sandbox-create needs SLUG=<name>))
+	@bash scripts/dock-engine.sh sandbox create "$(SLUG)" $(ARGS)
+
+sandbox-up: ## Start a sandbox (SLUG=name, ARGS='--components api,web')
+	$(if $(SLUG),,$(error sandbox-up needs SLUG=<name>))
+	@bash scripts/dock-engine.sh sandbox up "$(SLUG)" $(ARGS)
+
+sandbox-down: ## Stop a sandbox, keeping its database and worktree (SLUG=name)
+	$(if $(SLUG),,$(error sandbox-down needs SLUG=<name>))
+	@bash scripts/dock-engine.sh sandbox down "$(SLUG)"
+
+sandbox-status: ## Show a sandbox's branch, registry entry and component state (SLUG=name)
+	$(if $(SLUG),,$(error sandbox-status needs SLUG=<name>))
+	@bash scripts/dock-engine.sh sandbox status "$(SLUG)"
+
+sandbox-test: ## Smoke-check a sandbox, or run a command in it (SLUG=name, ARGS='-- <command>')
+	$(if $(SLUG),,$(error sandbox-test needs SLUG=<name>))
+	@bash scripts/dock-engine.sh sandbox test "$(SLUG)" $(ARGS)
+
+sandbox-destroy: ## Remove a sandbox: environment, database, profile and worktree (SLUG=name)
+	$(if $(SLUG),,$(error sandbox-destroy needs SLUG=<name>))
+	@bash scripts/dock-engine.sh sandbox destroy "$(SLUG)" $(ARGS)
+
+sandbox-merge: ## Fast-forward main to a clean sandbox's branch; never pushes (SLUG=name)
+	$(if $(SLUG),,$(error sandbox-merge needs SLUG=<name>))
+	@bash scripts/dock-engine.sh sandbox merge "$(SLUG)"
 
 # Single-component entry points. No database preflight: `up` has already proven
 # the database is reachable before it launches anything, and repeating the
