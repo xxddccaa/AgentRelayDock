@@ -16,7 +16,7 @@
 // passes through redact() so neither it nor a database URL reaches a terminal
 // or a log.
 
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -179,7 +179,8 @@ function runtimeHome(env) {
 function readPrivateFile(path, what) {
   let fd;
   try {
-    fd = openSync(path, "r");
+    // O_NONBLOCK prevents blocking indefinitely on a FIFO before fstatSync rejects it.
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
   } catch {
     throw new BridgeError(`${what} ${path} does not exist`);
   }
@@ -281,10 +282,12 @@ function resolveConnection(opts, env) {
 
   const apiUrl = (explicitUrl || profile.serverUrl || "").trim();
   const token = (explicitToken || profile.token || "").trim();
+  // Register before URL validation so a profile token pasted into server_url
+  // is still redacted if the URL check throws.
+  if (token) secrets.add(token);
   if (!apiUrl) throw new BridgeError("no server address: pass --api-url or select a profile");
   if (!/^https?:\/\//i.test(apiUrl)) throw new BridgeError(`server address must start with http:// or https://: ${apiUrl}`);
   if (!token) throw new BridgeError("no access token: pass --token-file or select a profile that has one");
-  secrets.add(token);
   return {
     apiUrl: apiUrl.replace(/\/+$/, ""),
     token,
@@ -560,9 +563,10 @@ const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 // dispatches other agents' runs in the same window, and waiting on those would
 // finish early or run to the timeout on work this question never caused.
 function runAnswers(task, commentId, agentId) {
+  if (task.agent_id !== agentId) return false;
   // An issue opened for the question has no earlier run at all, so the agent's
   // own run on it is the answer; an existing issue names the comment instead.
-  if (!commentId) return task.agent_id === agentId;
+  if (!commentId) return true;
   return task.trigger_comment_id === commentId || list(task.coalesced_comment_ids).includes(commentId);
 }
 
@@ -580,9 +584,33 @@ async function waitForRuns(client, issueId, commentId, agentId, { timeoutMs, pol
   }
 }
 
-// The reply is the agent's own comment: another agent's answer in the same
-// window must not be reported as this one's.
-const repliesTo = (comments, agent) => list(comments).filter((c) => c.author_type === "agent" && c.author_id === agent.id);
+function commentInThread(comment, rootCommentId, byId) {
+  let cursor = comment.parent_id;
+  const visited = new Set([comment.id]);
+  while (cursor) {
+    if (cursor === rootCommentId) return true;
+    if (visited.has(cursor)) return false;
+    visited.add(cursor);
+    const parent = byId.get(cursor);
+    if (!parent) return false;
+    cursor = parent.parent_id;
+  }
+  return false;
+}
+
+// The reply must come from the target agent and belong to the run or comment
+// thread of this question so concurrent runs on other threads never leak in.
+function repliesForQuestion(comments, agent, runIds, commentId, baselineComments) {
+  const all = list(comments);
+  const byId = new Map(all.map((c) => [c.id, c]));
+  return all.filter((c) => {
+    if (c.author_type !== "agent" || c.author_id !== agent.id) return false;
+    if (c.id === commentId || baselineComments.has(c.id)) return false;
+    if (c.source_task_id) return runIds.has(c.source_task_id);
+    if (commentId && c.parent_id) return commentInThread(c, commentId, byId);
+    return true;
+  });
+}
 
 async function cmdAsk({ client, opts }) {
   const to = requireOpt(opts, "to");
@@ -631,8 +659,9 @@ async function cmdAsk({ client, opts }) {
   let replies = [];
   if (opts.wait) {
     wait = await waitForRuns(client, issue.id, triggerCommentId, agent.id, { timeoutMs, pollMs });
+    const runIds = new Set(wait.tasks.map((t) => t.id));
     const fetched = list(await client.get(`/api/issues/${enc(issue.id)}/comments`));
-    replies = repliesTo(fetched, agent).filter((c) => c.id !== commentId && !baselineComments.has(c.id));
+    replies = repliesForQuestion(fetched, agent, runIds, commentId, baselineComments);
   }
 
   const failedRun = wait?.tasks.find((t) => t.status === "failed");

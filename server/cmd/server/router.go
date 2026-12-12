@@ -1646,6 +1646,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 		AllowCredentials: true,
 		MaxAge:           300,
 	}))
+	r.Use(middleware.GateLock(os.Getenv(middleware.EnvGateLockFile)))
 
 	// Health / readiness checks
 	r.Get("/health", health.liveHandler)

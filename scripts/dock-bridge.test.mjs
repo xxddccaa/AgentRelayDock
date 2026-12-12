@@ -4,7 +4,7 @@
 // runtime home or contacts a running environment: HOME and DOCK_RUNTIME_HOME
 // point at a temporary directory and every address is a loopback mock.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -339,7 +339,7 @@ describe("ask", () => {
         state.commented = true;
         return [201, { id: commentId, issue_id: issueId }];
       },
-      "GET /api/issues/MUL-7/task-runs": () => (!state.commented ? [old] : [old, { id: "t-new", status: ++state.polls < 2 ? "running" : "completed", trigger_comment_id: commentId }]),
+      "GET /api/issues/MUL-7/task-runs": () => (!state.commented ? [old] : [old, { id: "t-new", agent_id: MANAGER.id, status: ++state.polls < 2 ? "running" : "completed", trigger_comment_id: commentId }]),
       "GET /api/issues/MUL-7/comments": () =>
         state.commented
           ? [
@@ -348,7 +348,7 @@ describe("ask", () => {
               { id: "c-reply", author_type: "agent", author_id: MANAGER.id, content: "Rollout plan: build, promote, verify." },
             ]
           : [{ id: "c-old", author_type: "agent", author_id: MANAGER.id, content: "earlier answer" }],
-      [`GET /api/issues/${issueId}/task-runs`]: () => [old, { id: "t-new", status: ++state.polls < 2 ? "running" : "completed", trigger_comment_id: commentId }],
+      [`GET /api/issues/${issueId}/task-runs`]: () => [old, { id: "t-new", agent_id: MANAGER.id, status: ++state.polls < 2 ? "running" : "completed", trigger_comment_id: commentId }],
       [`GET /api/issues/${issueId}/comments`]: () => [
         { id: "c-old", author_type: "agent", author_id: MANAGER.id, content: "earlier answer" },
         { id: commentId, author_type: "member", content: "asked" },
@@ -388,6 +388,34 @@ describe("ask", () => {
       assert.match(result.stdout, /manager's answer/);
       assert.doesNotMatch(result.stdout, /reviewer answered first/);
       assert.doesNotMatch(result.stdout, /run t-relay/);
+    });
+  });
+
+  it("ignores another agent's run triggered by the same multi-mention comment and comments from other threads", async () => {
+    const issueId = "eeeeeeee-0000-4000-8000-000000000001";
+    const commentId = "ffffffff-0000-4000-8000-000000000003";
+    const routes = healthyRoutes({
+      "POST /api/issues/MUL-7/comments": [201, { id: commentId, issue_id: issueId }],
+      "GET /api/issues/MUL-7/comments": [],
+      [`GET /api/issues/${issueId}/task-runs`]: [
+        { id: "t-reviewer-same-comment", agent_id: REVIEWER.id, status: "running", trigger_comment_id: commentId },
+        { id: "t-manager-mine", agent_id: MANAGER.id, status: "completed", trigger_comment_id: commentId },
+      ],
+      [`GET /api/issues/${issueId}/comments`]: [
+        { id: "c-other-root", author_type: "member", author_id: "u1", content: "other thread" },
+        { id: commentId, author_type: "member", author_id: "u1", content: "asked both" },
+        { id: "c-other-task", author_type: "agent", author_id: MANAGER.id, source_task_id: "t-manager-older", content: "answer from another task" },
+        { id: "c-other-thread", author_type: "agent", author_id: MANAGER.id, parent_id: "c-other-root", content: "answer on another thread" },
+        { id: "c-mine", author_type: "agent", author_id: MANAGER.id, source_task_id: "t-manager-mine", parent_id: commentId, content: "only my run reply" },
+      ],
+    });
+    await withMock(routes, async (mock) => {
+      const result = await bridge(mock, "ask", ["--to", "relay_manager", "--issue", "MUL-7", "--body", "Check", "--wait", "--poll-interval", "0.05", "--timeout", "1"]);
+      assert.equal(result.code, 0, result.all);
+      assert.match(result.stdout, /only my run reply/);
+      assert.doesNotMatch(result.stdout, /answer from another task/);
+      assert.doesNotMatch(result.stdout, /answer on another thread/);
+      assert.doesNotMatch(result.stdout, /t-reviewer-same-comment/);
     });
   });
 
@@ -625,6 +653,30 @@ describe("secrets", () => {
     assert.equal(result.code, 1);
     assert.doesNotMatch(result.all, new RegExp(TOKEN));
     assert.match(result.all, /\[redacted\]|must start with/);
+  });
+
+  it("redacts a profile token pasted into server_url without an http scheme", async () => {
+    const dir = join(runtimeHome, "profiles", "dev-bad-url");
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, "config.json");
+    writeFileSync(path, JSON.stringify({ server_url: TOKEN, token: TOKEN, workspace_id: WS.id }));
+    chmodSync(path, 0o600);
+    const result = await runBridge(["relays", "--profile", "dev-bad-url"]);
+    assert.equal(result.code, 1);
+    assert.doesNotMatch(result.all, new RegExp(TOKEN));
+    assert.match(result.stderr, /must start with http/);
+  });
+
+  it("rejects a non-regular FIFO token file immediately without blocking", async () => {
+    if (process.platform === "win32") return;
+    const fifo = join(sandbox, "token.fifo");
+    execFileSync("mkfifo", [fifo]);
+    chmodSync(fifo, 0o600);
+    const started = Date.now();
+    const result = await runBridge(["relays", "--api-url", "http://127.0.0.1:9", "--token-file", fifo]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /is not a regular file/);
+    assert.ok(Date.now() - started < 3000, "opening FIFO should not block");
   });
 
   it("refuses a token file other users can read, without printing its content", async () => {

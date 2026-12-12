@@ -176,6 +176,7 @@ engine_lock() {
 }
 
 engine_unlock() {
+  rm -f "${GATE_LOCK_FILE:-}"
   rm -f "$ENGINE_LOCK/pid"
   rmdir "$ENGINE_LOCK" 2>/dev/null || true
 }
@@ -564,9 +565,11 @@ start_api_release() {
     if [ -n "$collab_url" ]; then
       launch_detached api env COLLAB_INTERNAL_URL="$collab_url" COLLAB_SECRET="$(collab_secret)" \
         COLLAB_CALLBACK_ADDR="127.0.0.1:$(collab_callback_port)" \
+        MULTICA_GATE_LOCK_FILE="${GATE_LOCK_FILE:-}" \
         bash -c "$STACK_LAUNCH_SH" _ "$release/bin/server"
     else
-      launch_detached api env COLLAB_INTERNAL_URL= bash -c "$STACK_LAUNCH_SH" _ "$release/bin/server"
+      launch_detached api env COLLAB_INTERNAL_URL= MULTICA_GATE_LOCK_FILE="${GATE_LOCK_FILE:-}" \
+        bash -c "$STACK_LAUNCH_SH" _ "$release/bin/server"
     fi
   )
   printf '%s %s\n' "$(cat "$(pid_file api)")" "release:$short" > "$(api_build_file)"
@@ -753,7 +756,7 @@ record_promotion() {
 }
 
 # State the failure path needs; set as the promote moves past each point.
-PROMOTE_MIGRATE_FAILED=0 PROMOTE_BACKUP="" PROMOTE_OLD_CURRENT="" PROMOTE_OLD_PREVIOUS=""
+PROMOTE_MIGRATE_FAILED=0 PROMOTE_BACKUP="" PROMOTE_OLD_CURRENT="" PROMOTE_OLD_PREVIOUS="" GATE_LOCK_FILE=""
 
 restore_links() {
   if [ -n "$PROMOTE_OLD_CURRENT" ]; then
@@ -774,6 +777,8 @@ restore_links() {
 restore_previous_stack() {
   local after before
   warn "Returning to ${PROMOTE_OLD_CURRENT:-the stack that ran from the stable checkout}."
+  rm -f "${GATE_LOCK_FILE:-}"
+  GATE_LOCK_FILE=""
   stop_stack || warn "some components of the failed stack could not be stopped"
   after="$(db_versions 2>/dev/null || true)"
   before="$(cat "$PROMOTE_BACKUP.migrations" 2>/dev/null || true)"
@@ -870,7 +875,7 @@ cmd_release_promote() {
   PROMOTE_BACKUP="$BACKUP_FILE"
   ok "backup $PROMOTE_BACKUP ($(wc -l < "$PROMOTE_BACKUP.migrations" | tr -d ' ') migrations applied)"
 
-  step "3/6 Migrate, swap links, start"
+  step "3/6 Migrate, swap links, start (write-isolated)"
   info "migrating with the new release's bin/migrate (log: $migrate_log)"
   if ! (cd "$release" && export_stack_env "$release" && "${CLEAN_ENV[@]}" bash -c "$STACK_LAUNCH_SH" _ "$release/bin/migrate" up) > "$migrate_log" 2>&1; then
     tail -10 "$migrate_log" | sed 's/^/    /' >&2 || true
@@ -885,11 +890,35 @@ cmd_release_promote() {
   atomic_link "$new_id" "$RELEASES_DIR/current"
   ok "current -> $new_id${PROMOTE_OLD_CURRENT:+, previous -> $PROMOTE_OLD_CURRENT}"
 
+  # Hold business writes and daemon task claims paused behind GATE_LOCK_FILE
+  # until every health gate succeeds, so a gate failure never discards a write
+  # that the new stack already acknowledged.
+  GATE_LOCK_FILE="$RELEASES_DIR/.promote-gate.lock"
+  : > "$GATE_LOCK_FILE"
+  mkdir -p "$STATE_DIR" "$LOG_DIR"
   MULTICA_BIN="$release/bin/multica"
-  start_release_stack "$release" || promote_fail "The new stack failed to start."
+  GATE_FAILURE=""
+  local new_short_gate="$new_short" new_full_gate
+  new_full_gate="$(release_field "$release" commit)"
 
   step "4/6 Health gates"
-  run_gates "$release" || promote_fail "Health gate failed: $GATE_FAILURE"
+  start_api_release "$release" "$new_short_gate"
+  wait_gate "api /health reports commit $new_short_gate from the process this engine started" \
+    gate_api "$new_short_gate" "${API_LAUNCHED_AT:-0}" || promote_fail "Health gate failed: $GATE_FAILURE"
+  if [ "$WANT_COLLAB" = 1 ]; then
+    start_collab_stable || promote_fail "The collab service failed to start."
+    wait_gate "collab /health answers on :$COLLAB_PORT" gate_collab || promote_fail "Health gate failed: $GATE_FAILURE"
+  fi
+  start_web_release "$release"
+  wait_gate "web answers HTTP 200 on :$FRONTEND_PORT" gate_web || promote_fail "Health gate failed: $GATE_FAILURE"
+  if [ "$WANT_DAEMON" = 1 ]; then
+    start_daemon_release "$release"
+    wait_gate "daemon is running commit ${new_full_gate:0:10}" gate_daemon "$new_full_gate" || promote_fail "Health gate failed: $GATE_FAILURE"
+  fi
+  record_component_listener api "$BACKEND_PORT" >/dev/null || true
+  record_component_listener web "$FRONTEND_PORT" >/dev/null || true
+  rm -f "$GATE_LOCK_FILE"
+  GATE_LOCK_FILE=""
 
   trap - INT TERM ERR
   set +E

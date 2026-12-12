@@ -100,11 +100,24 @@ http.createServer((req, res) => {
     const lie = fs.existsSync(lieFile) ? fs.readFileSync(lieFile, "utf8").trim() : null;
     return send(200, { status: "ok", pid: process.pid, commit: lie || commit, started_at: startedAt });
   }
+  const lockFile = process.env.MULTICA_GATE_LOCK_FILE || "";
+  if (lockFile && fs.existsSync(lockFile)) {
+    const isSafeRead = ["GET", "HEAD", "OPTIONS"].includes(req.method) && !["/ws", "/api/daemon/ws", "/collab"].includes(url.pathname);
+    const isDaemonHandshake = req.method === "POST" && (url.pathname === "/api/daemon/register" || url.pathname === "/api/daemon/heartbeat");
+    if (!isSafeRead && !isDaemonHandshake) {
+      return send(503, { error: "engine promotion gate active; writes are paused" });
+    }
+  }
   if (req.method === "POST" && url.pathname === "/auth/send-code") return send(200, {});
   if (req.method === "POST" && url.pathname === "/auth/verify-code") return send(200, { token: "stub-jwt" });
   if (req.method === "POST" && url.pathname === "/api/tokens") return send(200, { token: "stub-pat" });
   if (req.method === "POST" && url.pathname === "/api/workspaces") return send(200, { id: "ws-stub" });
   if (req.method === "POST" && url.pathname === "/api/me/onboarding/complete") return send(200, {});
+  if (req.method === "POST" && url.pathname === "/api/issues") {
+    if (database) fs.appendFileSync(`${state}/pg/${database}.rows`, `issue-${commit}\n`);
+    return send(201, { id: `issue-${commit}` });
+  }
+  if (req.method === "POST" && url.pathname === "/api/daemon/tasks/claim") return send(200, { tasks: [] });
   if (url.pathname === "/api/me") return send(200, {});
   if (url.pathname === "/api/issues") return send(200, { total: 2, issues: [] });
   send(404, {});
@@ -325,13 +338,16 @@ while [ $# -gt 0 ]; do
   case "$1" in --file) file=$2; shift 2 ;; *) shift ;; esac
 done
 pg="$STUB_STATE/pg"
-# The backup is only a point-in-time snapshot if nothing writes after it. The
-# api pid of the stack being upgraded is recorded so the test can assert that
-# the old api had already been stopped when the dump ran.
-api_pid="$(cat "$STUB_STATE/stable-env-dir/api.pid" 2>/dev/null || true)"
+# The backup is only a point-in-time snapshot if nothing writes after it. Both
+# the pid file and the previously observed live api pid are checked so the test
+# proves a real running api process was already dead before pg_dump ran.
+api_pid="$(cat "${DOCK_TEST_STABLE_STATE_DIR}/api.pid" 2>/dev/null || true)"
+watch_pid="$(cat "$STUB_STATE/watch_api_pid" 2>/dev/null || true)"
 api_alive=false
 [ -z "$api_pid" ] || ! kill -0 "$api_pid" 2>/dev/null || api_alive=true
-printf 'dump api_pid=%s api_alive=%s\n' "$api_pid" "$api_alive" >> "$STUB_STATE/pg_tools.log"
+watch_alive=false
+[ -z "$watch_pid" ] || ! kill -0 "$watch_pid" 2>/dev/null || watch_alive=true
+printf 'dump api_pid=%s api_alive=%s watch_pid=%s watch_alive=%s\n' "$api_pid" "$api_alive" "$watch_pid" "$watch_alive" >> "$STUB_STATE/pg_tools.log"
 { echo STUBDUMP; echo "--versions"; cat "$pg/$PGDATABASE.versions"; echo "--rows"; cat "$pg/$PGDATABASE.rows" 2>/dev/null || true; } > "$file"
 EOF
 
@@ -379,6 +395,7 @@ printf '001_init\n002_users\n' > "$STUB_STATE/pg/$stable_db.versions"
 echo row-seed > "$STUB_STATE/pg/$stable_db.rows"
 
 mkdir -p "$runtime/dev/envs/stable-960/logs"
+export DOCK_TEST_STABLE_STATE_DIR="$runtime/dev/envs/stable-960"
 {
   printf 'NAME=stable-960\n'
   printf 'DIR=%q\n' "$stable_checkout"
@@ -578,17 +595,47 @@ require_contains "$out" "Aborted before touching anything"
 [ "$(backup_count)" = "$backups_before" ] || fail "an aborted drain took a backup"
 [ "$(state_versions "$stable_db")" = "001_init 002_users 003_teams" ] || fail "an aborted drain migrated"
 
+# A failing pre-upgrade backup aborts before touching migrations or links and
+# brings the old stack back cleanly.
+echo 0 > "$STUB_STATE/active_tasks"
+live_a_pid="$(cat "$DOCK_TEST_STABLE_STATE_DIR/api.pid" 2>/dev/null || true)"
+[ -n "$live_a_pid" ] && kill -0 "$live_a_pid" 2>/dev/null || fail "expected running api pid before pg_dump_fail test"
+touch "$STUB_STATE/pg_dump_fail"
+status=0
+engine release promote "$id_b" > "$out" 2>&1 || status=$?
+rm -f "$STUB_STATE/pg_dump_fail"
+[ "$status" -ne 0 ] || fail "promote went ahead when pg_dump failed"
+require_contains "$out" "pre-upgrade backup"
+require_contains "$out" "failed and was rolled back"
+[ "$(current_id)" = "$(basename "$release_a")" ] || fail "failed backup moved current"
+[ "$(api_commit_now)" = "$short_a" ] || fail "failed backup did not restart the old api"
+[ "$(state_versions "$stable_db")" = "001_init 002_users 003_teams" ] || fail "failed backup migrated"
+
 # Tasks that finish while it waits let it proceed; the carried daemon env must
 # survive the restart although the operator file is gone.
+live_a_pid="$(cat "$DOCK_TEST_STABLE_STATE_DIR/api.pid" 2>/dev/null || true)"
+[ -n "$live_a_pid" ] && kill -0 "$live_a_pid" 2>/dev/null || fail "expected running api pid before promote B"
+printf '%s\n' "$live_a_pid" > "$STUB_STATE/watch_api_pid"
 rm -f "$DOCK_DAEMON_ENV_FILE"
+echo 2 > "$STUB_STATE/active_tasks"
 (sleep 2; echo 0 > "$STUB_STATE/active_tasks") &
 engine release promote "$id_b" --drain-timeout 20 > "$out" 2>&1 || { sed 's/^/  /' "$out" >&2; fail "promote after the drain failed"; }
 wait
 require_contains "$out" "waiting for"
 require_contains "$out" "$id_b is the current release"
+dump_line="$(grep '^dump ' "$STUB_STATE/pg_tools.log" | tail -1)"
+case "$dump_line" in
+  *"api_alive=false watch_pid=$live_a_pid watch_alive=false"*) ;;
+  *) fail "promote B did not prove old api pid=$live_a_pid was stopped before dump ($dump_line)" ;;
+esac
+rm -f "$STUB_STATE/watch_api_pid"
 [ "$(current_id)" = "$id_b" ] && [ "$(previous_id)" = "$(basename "$release_a")" ] || fail "links are $(current_id)/$(previous_id) after promoting B"
 [ "$(api_commit_now)" = "$short_b" ] || fail "api reports $(api_commit_now), want $short_b"
 [ "$(daemon_commit_now)" = "$commit_b" ] || fail "daemon runs $(daemon_commit_now), want $commit_b"
+b_api_pid="$(cat "$DOCK_TEST_STABLE_STATE_DIR/api.pid")"
+post_code="$(local_curl -s -o /dev/null -w '%{http_code}' -X POST "http://localhost:$backend_port/api/issues" || true)"
+[ "$post_code" = 201 ] || fail "writes stayed blocked after promote B gates passed (HTTP $post_code)"
+[ "$(cat "$DOCK_TEST_STABLE_STATE_DIR/api.pid")" = "$b_api_pid" ] || fail "api restarted after lifting the gate lock"
 [ "$(state_versions "$stable_db")" = "001_init 002_users 003_teams 004_billing" ] || fail "B's migration was not applied"
 [ "$(backup_count)" = 2 ] || fail "promote B took $(( $(backup_count) - 1 )) new backups, want 1"
 backup_b="$(latest_backup)"
@@ -662,16 +709,36 @@ id_e="$(basename "$(tail -1 "$out")")"
 [ "$(manifest_value "$(tail -1 "$out")" migration_head)" = 004_billing ] || fail "E was supposed to change code only"
 echo 503 > "$STUB_STATE/web_status_E"
 psql_before="$(wc -l < "$STUB_STATE/psql.log")"
+rows_before_e="$(cat "$STUB_STATE/pg/$stable_db.rows")"
+probe_out="$tmp_dir/gate-write-probe"
+: > "$probe_out"
+(
+  deadline=$(( $(date +%s) + 15 ))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if [ "$(api_commit_now 2>/dev/null || true)" = "$short_e" ]; then
+      write_code="$(local_curl -s -o /dev/null -w '%{http_code}' -X POST "http://localhost:$backend_port/api/issues" || true)"
+      claim_code="$(local_curl -s -o /dev/null -w '%{http_code}' -X POST "http://localhost:$backend_port/api/daemon/tasks/claim" || true)"
+      printf 'write=%s claim=%s\n' "$write_code" "$claim_code" > "$probe_out"
+      exit 0
+    fi
+    sleep 0.2
+  done
+  echo "write=timeout claim=timeout" > "$probe_out"
+) &
+probe_pid=$!
 status=0
 engine release promote "$id_e" > "$out" 2>&1 || status=$?
+wait "$probe_pid" || true
 [ "$status" -ne 0 ] || fail "promote succeeded although web answered 503"
 require_contains "$out" "gate failed: web answers HTTP 200"
 require_contains "$out" "schema_migrations is unchanged"
+[ "$(cat "$probe_out")" = "write=503 claim=503" ] || fail "writes were not isolated during health gates: $(cat "$probe_out")"
+[ "$(cat "$STUB_STATE/pg/$stable_db.rows")" = "$rows_before_e" ] || fail "a write leaked into the database during the failing gate"
 ! tail -n +"$((psql_before + 1))" "$STUB_STATE/psql.log" | grep -q 'CREATE DATABASE' || fail "a code-only failure restored the database"
 [ "$(current_id)" = "$id_b" ] && [ "$(api_commit_now)" = "$short_b" ] || fail "the old release was not brought back after the web failure"
 [ "$(local_curl -s -o /dev/null -w '%{http_code}' "http://localhost:$frontend_port/")" = 200 ] || fail "the old web is not serving after the rollback"
 rm -f "$STUB_STATE/web_status_E"
-echo "✓ a failed gate with an unchanged schema leaves the database alone"
+echo "✓ a failed gate with an unchanged schema leaves the database alone and isolates writes during gates"
 
 # ------------------------------------------------------------ manual rollback ---
 
