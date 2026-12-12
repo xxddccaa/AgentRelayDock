@@ -98,6 +98,7 @@ var managementTools = []managementTool{
 	}, "runtime_id", "model", "input", "output", "cache_read", "cache_write", "source_url"),
 	newManagementTool("runtime_model_pricing_remove", "Clear a runtime model's estimate override and restore the default estimate.", map[string]string{"runtime_id": "string", "model": "string"}, "runtime_id", "model"),
 	newManagementTool("relay_list", "List 8+2 relays in the current workspace, ordered with B2-blocked issues first. Optional stage filter.", map[string]string{"stage": "string"}),
+	newManagementTool("relay_metrics", "Read aggregate 8+2 relay observability for the current workspace: run stages, first-pass and round-9 outcomes, B1/B2 decisions, structured submissions, task duration, and token/cost totals. Private projects you cannot see are excluded.", nil),
 	newManagementTool("relay_get", "Read the 8+2 relay run and B1/B2 decisions for an issue.", map[string]string{"issue_id": "string"}, "issue_id"),
 	newManagementTool("relay_start", "Start or reconfigure an 8+2 relay on an issue with coder, reviewer, optional lead, and test commands. Set wait_for_blockers to queue the relay until every prerequisite issue is closed or approved instead of dispatching coding now. Omit a test command when restarting to keep the stored one; a restart is refused while a human B2 decision is pending.", map[string]string{"issue_id": "string", "coder_agent_id": "string", "reviewer_agent_id": "string", "lead_agent_id": "string", "focused_test_cmd": "string", "full_test_cmd": "string", "wait_for_blockers": "boolean"}, "issue_id", "coder_agent_id", "reviewer_agent_id"),
 	newManagementTool("relay_pause", "Pause an active 8+2 relay on an issue.", map[string]string{"issue_id": "string"}, "issue_id"),
@@ -325,7 +326,7 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 			query.Set("since", string(value))
 		}
 	}
-	if name == "relay_list" {
+	if name == "relay_list" || name == "relay_metrics" {
 		params.URLParams.Add("id", h.resolveWorkspaceID(r))
 	}
 	if name == "issue_assign" {
@@ -440,6 +441,8 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 		h.manageRuntimeModelPricing(result, request, name, args)
 	case "relay_list":
 		h.ListWorkspaceRelays(result, request)
+	case "relay_metrics":
+		h.GetWorkspaceRelayMetrics(result, request)
 	case "relay_get":
 		h.GetIssueRelay(result, request)
 	case "relay_start":

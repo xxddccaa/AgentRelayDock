@@ -2,7 +2,7 @@
 
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { workspaceRelaysOptions } from "@multica/core/issues/queries";
+import { workspaceRelayMetricsOptions, workspaceRelaysOptions } from "@multica/core/issues/queries";
 import type { WorkspaceRelaySummary } from "@multica/core/types";
 
 const EMPTY_RELAYS: readonly WorkspaceRelaySummary[] = [];
@@ -59,5 +59,19 @@ export function useWorkspaceRelayMap(wsId: string) {
     isPending: query.isPending,
     isError: query.isError,
     refetch: query.refetch,
+  };
+}
+
+/**
+ * Workspace-wide 8+2 observability totals. `data` stays undefined until the
+ * first answer, so the overview renders no zero-filled panel while loading or
+ * after a failed read.
+ */
+export function useWorkspaceRelayMetrics(wsId: string) {
+  const query = useQuery(workspaceRelayMetricsOptions(wsId));
+  return {
+    metrics: query.data,
+    isLoading: query.isLoading,
+    isError: query.isError,
   };
 }

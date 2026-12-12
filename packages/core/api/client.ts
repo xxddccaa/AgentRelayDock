@@ -1,5 +1,5 @@
 import type { ListWeixinInstallationsResponse, WeixinLogin } from "../types/weixin";
-import type { IssueRelayState, ResolveIssueRelayDecisionInput, StartIssueRelayInput, UpdateIssueRelayCommandsInput, UpdateIssueRelayDeliveryInput, WorkspaceRelaysResponse } from "../types/relay";
+import type { IssueRelayState, ResolveIssueRelayDecisionInput, StartIssueRelayInput, UpdateIssueRelayCommandsInput, UpdateIssueRelayDeliveryInput, WorkspaceRelayMetrics, WorkspaceRelaysResponse } from "../types/relay";
 import type { AccountDeletionPreflight } from "../types/account-deletion";
 import { ListWeixinInstallationsSchema, WeixinLoginSchema, EMPTY_WEIXIN_INSTALLATIONS, INVALID_WEIXIN_LOGIN } from "../weixin/schema";
 import {
@@ -424,6 +424,8 @@ import {
   EMPTY_ISSUE_RELAY_STATE,
   WorkspaceRelaysResponseSchema,
   EMPTY_WORKSPACE_RELAYS_RESPONSE,
+  WorkspaceRelayMetricsResponseSchema,
+  EMPTY_WORKSPACE_RELAY_METRICS_RESPONSE,
   SourceContextPreviewSchema,
   CommentSubIssueTaskResponseSchema,
   ListWebhookDeliveriesResponseSchema,
@@ -3685,6 +3687,17 @@ export class ApiClient {
       EMPTY_WORKSPACE_RELAYS_RESPONSE,
       { endpoint: "GET /api/workspaces/:id/relays" },
     );
+  }
+
+  async getWorkspaceRelayMetrics(workspaceId: string): Promise<WorkspaceRelayMetrics> {
+    const raw = await this.fetch<unknown>(`/api/workspaces/${workspaceId}/relays/metrics`);
+    const parsed = parseWithFallback<typeof EMPTY_WORKSPACE_RELAY_METRICS_RESPONSE>(
+      raw,
+      WorkspaceRelayMetricsResponseSchema,
+      EMPTY_WORKSPACE_RELAY_METRICS_RESPONSE,
+      { endpoint: "GET /api/workspaces/:id/relays/metrics" },
+    );
+    return parsed.metrics;
   }
 
   async getIssueRelay(issueId: string): Promise<IssueRelayState> {

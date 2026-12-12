@@ -2199,7 +2199,22 @@
       "empty_b1": "No Lead decision recorded yet.",
       "empty_all": "No relay in this workspace.",
       "no_blocked_reason": "No reason recorded",
-      "round_badge": "R{{round}}/{{total}}"
+      "round_badge": "R{{round}}/{{total}}",
+      "active_task": "Active task",
+      "metrics": {
+        "runs": "Runs",
+        "approved_ratio": "{{approved}} approved · {{failed}} failed",
+        "first_pass": "First-pass approval",
+        "rescue": "R9 rescue",
+        "b1_override": "B1 override",
+        "submissions": "MCP submissions",
+        "duration": "Duration",
+        "task_ratio": "{{completed}}/{{total}} tasks",
+        "tokens": "Tokens",
+        "cache_hint": "{{tokens}} cached",
+        "cost": "Cost",
+        "ratio": "{{part}}/{{total}}"
+      }
     },
     "start_button": "Start 8+2 Relay",
     "configure_title": "Configure 8+2 Relay",

@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Issue, RelayDecision, WorkspaceRelaySummary } from "@multica/core/types";
+import type { Issue, RelayDecision, WorkspaceRelayMetrics, WorkspaceRelaySummary } from "@multica/core/types";
 import { NavigationProvider, type NavigationAdapter } from "../../navigation";
 import { IssueSurfaceActionsProvider, type IssueSurfaceActions } from "../surface/actions-context";
 import { BoardCardContent } from "./board-card";
@@ -10,6 +10,7 @@ import { RelayHeaderControls, RelayOverviewDialog } from "./relay-overview-dialo
 
 const relayState = vi.hoisted(() => ({
   relays: [] as WorkspaceRelaySummary[],
+  metrics: null as WorkspaceRelayMetrics | null,
   toggleB2BlockedFilter: vi.fn(),
   b2BlockedFilter: false,
 }));
@@ -79,6 +80,38 @@ function relay(overrides: Partial<WorkspaceRelaySummary>): WorkspaceRelaySummary
   };
 }
 
+function relayMetrics(overrides: Partial<WorkspaceRelayMetrics>): WorkspaceRelayMetrics {
+  return {
+    total_runs: 0,
+    active_runs: 0,
+    approved_runs: 0,
+    failed_runs: 0,
+    b2_blocked_runs: 0,
+    paused_runs: 0,
+    queued_dependency_runs: 0,
+    first_pass_approved_runs: 0,
+    round_nine_rescue_runs: 0,
+    avg_approved_rounds: 0,
+    b1_total: 0,
+    b1_overridden: 0,
+    b2_total: 0,
+    b2_pending: 0,
+    structured_submissions: 0,
+    structured_submissions_reviewing: 0,
+    structured_submissions_b1_pending: 0,
+    structured_submissions_full_testing: 0,
+    total_relay_tasks: 0,
+    completed_relay_tasks: 0,
+    total_duration_seconds: 0,
+    total_input_tokens: 0,
+    total_output_tokens: 0,
+    total_cache_read_tokens: 0,
+    total_cache_write_tokens: 0,
+    total_cost_usd_ticks: 0,
+    ...overrides,
+  };
+}
+
 vi.mock("@tanstack/react-query", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@tanstack/react-query")>()),
   useQuery: () => ({ data: [], isPending: false, isError: false, refetch: vi.fn() }),
@@ -140,6 +173,11 @@ vi.mock("../hooks/use-workspace-relays", () => ({
       0,
     ),
     isLoading: false,
+  }),
+  useWorkspaceRelayMetrics: () => ({
+    metrics: relayState.metrics,
+    isLoading: false,
+    isError: false,
   }),
 }));
 
@@ -212,6 +250,7 @@ function wrap(children: ReactNode) {
 
 beforeEach(() => {
   relayState.relays = [];
+  relayState.metrics = null;
   relayState.b2BlockedFilter = false;
   relayState.toggleB2BlockedFilter.mockClear();
   resolveMutation.isPending = false;
@@ -269,6 +308,54 @@ describe("relay header controls", () => {
 });
 
 describe("relay overview dialog", () => {
+  it("renders the 8+2 observability metrics panel", () => {
+    relayState.relays = [relay({})];
+    relayState.metrics = relayMetrics({
+      total_runs: 4,
+      approved_runs: 2,
+      failed_runs: 1,
+      first_pass_approved_runs: 1,
+      b1_total: 4,
+      b1_overridden: 1,
+      total_duration_seconds: 90,
+      total_input_tokens: 1600,
+      total_output_tokens: 400,
+      total_cost_usd_ticks: 12_000_000_000,
+    });
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+
+    expect(screen.getByTestId("relay-overview-metrics")).toBeTruthy();
+    expect(document.querySelector('[data-relay-metric="first-pass"]')).toHaveTextContent("50%");
+    expect(document.querySelector('[data-relay-metric="b1-override"]')).toHaveTextContent("25%");
+    expect(document.querySelector('[data-relay-metric="duration"]')).toHaveTextContent("2m");
+    expect(document.querySelector('[data-relay-metric="cost"]')).toHaveTextContent("$1.20");
+  });
+
+  it("anchors a working run to its active task branch and work dir", () => {
+    relayState.relays = [
+      relay({
+        stage: "coding",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        active_task: {
+          id: "task-1",
+          status: "running",
+          agent_id: "agent-1",
+          runtime_id: "runtime-1",
+          branch_name: "selfdev/active-anchor",
+          work_dir: "/srv/worktrees/active-anchor",
+          started_at: "2026-09-07T00:00:00Z",
+          created_at: "2026-09-07T00:00:00Z",
+        },
+      }),
+    ];
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+
+    const anchor = screen.getByTestId("relay-overview-active-task-run-1");
+    expect(anchor).toHaveTextContent("selfdev/active-anchor");
+    expect(anchor).toHaveAttribute("title", "/srv/worktrees/active-anchor");
+  });
+
   it("lists the B2 queue and resolves a decision inline", async () => {
     relayState.relays = [relay({})];
     render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));

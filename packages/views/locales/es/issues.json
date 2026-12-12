@@ -2199,7 +2199,22 @@
       "empty_b1": "Aún no hay decisiones del Lead.",
       "empty_all": "No hay relevos en este espacio de trabajo.",
       "no_blocked_reason": "Sin motivo registrado",
-      "round_badge": "R{{round}}/{{total}}"
+      "round_badge": "R{{round}}/{{total}}",
+      "active_task": "Tarea activa",
+      "metrics": {
+        "runs": "Ejecuciones",
+        "approved_ratio": "{{approved}} aprobadas · {{failed}} fallidas",
+        "first_pass": "Aprobación al primer turno",
+        "rescue": "Rescate en la ronda 9",
+        "b1_override": "B1 revertida",
+        "submissions": "Envíos MCP",
+        "duration": "Duración",
+        "task_ratio": "{{completed}}/{{total}} tareas",
+        "tokens": "Tokens",
+        "cache_hint": "{{tokens}} en caché",
+        "cost": "Coste",
+        "ratio": "{{part}}/{{total}}"
+      }
     },
     "start_button": "Iniciar relevo 8+2",
     "configure_title": "Configurar relevo 8+2",

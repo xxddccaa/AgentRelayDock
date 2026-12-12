@@ -2105,7 +2105,22 @@
       "empty_b1": "暂无总控决策记录。",
       "empty_all": "此工作区暂无接力任务。",
       "no_blocked_reason": "未记录原因",
-      "round_badge": "R{{round}}/{{total}}"
+      "round_badge": "R{{round}}/{{total}}",
+      "active_task": "活跃任务",
+      "metrics": {
+        "runs": "接力运行",
+        "approved_ratio": "{{approved}} 已通过 · {{failed}} 失败",
+        "first_pass": "首轮一次通过",
+        "rescue": "第 9 轮挽救",
+        "b1_override": "B1 被推翻",
+        "submissions": "结构化提交",
+        "duration": "累计耗时",
+        "task_ratio": "{{completed}}/{{total}} 个任务",
+        "tokens": "Token",
+        "cache_hint": "缓存 {{tokens}}",
+        "cost": "成本",
+        "ratio": "{{part}}/{{total}}"
+      }
     },
     "start_button": "启动 8+2 接力",
     "configure_title": "配置 8+2 接力",

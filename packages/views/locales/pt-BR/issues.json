@@ -2199,7 +2199,22 @@
       "empty_b1": "Nenhuma decisão do Lead registrada ainda.",
       "empty_all": "Nenhum revezamento neste espaço de trabalho.",
       "no_blocked_reason": "Nenhum motivo registrado",
-      "round_badge": "R{{round}}/{{total}}"
+      "round_badge": "R{{round}}/{{total}}",
+      "active_task": "Tarefa ativa",
+      "metrics": {
+        "runs": "Execuções",
+        "approved_ratio": "{{approved}} aprovadas · {{failed}} falharam",
+        "first_pass": "Aprovação na primeira rodada",
+        "rescue": "Resgate na rodada 9",
+        "b1_override": "B1 revertida",
+        "submissions": "Envios MCP",
+        "duration": "Duração",
+        "task_ratio": "{{completed}}/{{total}} tarefas",
+        "tokens": "Tokens",
+        "cache_hint": "{{tokens}} em cache",
+        "cost": "Custo",
+        "ratio": "{{part}}/{{total}}"
+      }
     },
     "start_button": "Iniciar revezamento 8+2",
     "configure_title": "Configurar revezamento 8+2",

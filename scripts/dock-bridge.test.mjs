@@ -559,6 +559,54 @@ describe("relays", () => {
   });
 });
 
+describe("metrics", () => {
+  const metrics = {
+    total_runs: 7,
+    active_runs: 2,
+    approved_runs: 3,
+    failed_runs: 1,
+    b2_total: 2,
+    b2_pending: 1,
+    b1_total: 5,
+    b1_overridden: 1,
+    first_pass_approved_runs: 1,
+    round_nine_rescue_runs: 1,
+    avg_approved_rounds: 4.5,
+    structured_submissions: 9,
+    structured_submissions_reviewing: 4,
+    structured_submissions_b1_pending: 2,
+    structured_submissions_full_testing: 3,
+    total_relay_tasks: 12,
+    completed_relay_tasks: 10,
+    total_duration_seconds: 3660,
+    total_input_tokens: 1500,
+    total_output_tokens: 500,
+    total_cache_read_tokens: 100,
+    total_cache_write_tokens: 50,
+    total_cost_usd_ticks: 1_250_000_000,
+  };
+  const metricsPath = `/api/workspaces/${WS.id}/relays/metrics`;
+
+  it("prints the workspace observability totals", async () => {
+    await withMock(healthyRoutes({ [`GET ${metricsPath}`]: { metrics } }), async (mock) => {
+      const result = await bridge(mock, "metrics");
+      assert.equal(result.code, 0, result.all);
+      assert.match(result.stdout, /runs 7 \(2 active, 3 approved, 1 failed\)/);
+      assert.match(result.stdout, /first pass 33% · R9 rescue 33%/);
+      assert.match(result.stdout, /tasks 10\/12 completed · duration 1h 1m/);
+      assert.equal(mock.seen("GET", metricsPath).length, 1);
+    });
+  });
+
+  it("prints the raw metrics as JSON", async () => {
+    await withMock(healthyRoutes({ [`GET ${metricsPath}`]: { metrics } }), async (mock) => {
+      const result = await bridge(mock, "metrics", ["--json"]);
+      assert.equal(result.code, 0, result.all);
+      assert.equal(JSON.parse(result.stdout).metrics.total_runs, 7);
+    });
+  });
+});
+
 describe("resolve-b2", () => {
   const decision = (overrides = {}) => ({
     id: B2_ID,

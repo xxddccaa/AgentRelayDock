@@ -57,6 +57,62 @@ export interface RelayWaitingBlocker {
   relay_stage: string | null;
 }
 
+/**
+ * The live task behind a working stage: what a person needs to jump from the
+ * board into the branch or work dir the agent is running in.
+ */
+export interface RelayActiveTask {
+  id: string;
+  status: string;
+  agent_id: string;
+  runtime_id: string;
+  branch_name: string | null;
+  work_dir: string | null;
+  started_at: string | null;
+  created_at: string;
+}
+
+/** Workspace-wide 8+2 observability totals. */
+export interface WorkspaceRelayMetrics {
+  total_runs: number;
+  /** Runs in coding, reviewing, b1_pending, full_testing or queued_dependency. */
+  active_runs: number;
+  approved_runs: number;
+  failed_runs: number;
+  b2_blocked_runs: number;
+  paused_runs: number;
+  queued_dependency_runs: number;
+  /** Approved in round 1. */
+  first_pass_approved_runs: number;
+  /** Approved after round 8, i.e. rescued by the round-9 clean review. */
+  round_nine_rescue_runs: number;
+  /** 0 when the workspace has no approved run. */
+  avg_approved_rounds: number;
+  b1_total: number;
+  b1_overridden: number;
+  b2_total: number;
+  b2_pending: number;
+  /** Structured MCP submissions recorded by relay tasks. */
+  structured_submissions: number;
+  structured_submissions_reviewing: number;
+  structured_submissions_b1_pending: number;
+  structured_submissions_full_testing: number;
+  total_relay_tasks: number;
+  completed_relay_tasks: number;
+  /** Summed wall time of terminal tasks that recorded both timestamps. */
+  total_duration_seconds: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cache_read_tokens: number;
+  total_cache_write_tokens: number;
+  /** Provider-reported cost in 1e-10 USD. */
+  total_cost_usd_ticks: number;
+}
+
+export interface WorkspaceRelayMetricsResponse {
+  metrics: WorkspaceRelayMetrics;
+}
+
 export interface RelayDecision {
   id: string;
   relay_run_id: string;
@@ -102,6 +158,8 @@ export interface RelayRun {
   waiting_on_blockers: RelayWaitingBlocker[];
   /** The approval delivery card; null before the run is approved. */
   delivery: RelayDelivery | null;
+  /** The live task of a working stage; null when no task is bound. */
+  active_task?: RelayActiveTask | null;
 }
 
 export interface IssueRelayState {

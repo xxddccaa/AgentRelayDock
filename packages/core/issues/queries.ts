@@ -52,6 +52,15 @@ export function workspaceRelaysOptions(wsId: string) {
   });
 }
 
+/** Workspace-wide 8+2 observability totals. */
+export function workspaceRelayMetricsOptions(wsId: string) {
+  return queryOptions({
+    queryKey: issueKeys.workspaceRelayMetrics(wsId),
+    queryFn: () => api.getWorkspaceRelayMetrics(wsId),
+    enabled: !!wsId,
+  });
+}
+
 export interface IssueSortParam {
   sort_by?: ListIssuesParams["sort_by"];
   sort_direction?: ListIssuesParams["sort_direction"];
@@ -223,6 +232,10 @@ export const issueKeys = {
   /** Workspace-wide relay board rows with issue context and decisions. */
   workspaceRelays: (wsId: string) =>
     [...issueKeys.workspaceRelaysAll(), wsId] as const,
+  /** Workspace-wide 8+2 observability totals. */
+  workspaceRelayMetricsAll: () => ["issues", "workspace-relay-metrics"] as const,
+  workspaceRelayMetrics: (wsId: string) =>
+    [...issueKeys.workspaceRelayMetricsAll(), wsId] as const,
   sourceContextPreview: (wsId: string, anchorCommentId: string) =>
     ["source-context", "preview", wsId, anchorCommentId] as const,
 };

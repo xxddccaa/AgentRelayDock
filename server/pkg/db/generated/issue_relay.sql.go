@@ -455,6 +455,150 @@ func (q *Queries) GetLatestPendingIssueRelayDecision(ctx context.Context, relayR
 	return i, err
 }
 
+const getWorkspaceRelayMetrics = `-- name: GetWorkspaceRelayMetrics :one
+WITH visible_runs AS (
+    SELECT r.id, r.issue_id, r.stage, r.round, r.max_context_rounds,
+           r.coder_agent_id, r.reviewer_agent_id, r.lead_agent_id
+    FROM issue_relay_run r
+    JOIN issue i ON i.id = r.issue_id
+    WHERE r.workspace_id = $1
+      AND ($2::uuid[] IS NULL OR NOT (COALESCE(i.project_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY($2::uuid[])))
+),
+run_stats AS (
+    SELECT
+        COUNT(*)::bigint AS total_runs,
+        COUNT(*) FILTER (WHERE stage IN ('coding', 'reviewing', 'b1_pending', 'full_testing', 'queued_dependency'))::bigint AS active_runs,
+        COUNT(*) FILTER (WHERE stage = 'approved')::bigint AS approved_runs,
+        COUNT(*) FILTER (WHERE stage = 'failed')::bigint AS failed_runs,
+        COUNT(*) FILTER (WHERE stage = 'b2_blocked')::bigint AS b2_blocked_runs,
+        COUNT(*) FILTER (WHERE stage = 'paused')::bigint AS paused_runs,
+        COUNT(*) FILTER (WHERE stage = 'queued_dependency')::bigint AS queued_dependency_runs,
+        COUNT(*) FILTER (WHERE stage = 'approved' AND round = 1)::bigint AS first_pass_approved_runs,
+        COUNT(*) FILTER (WHERE stage = 'approved' AND round > max_context_rounds)::bigint AS round_nine_rescue_runs,
+        COALESCE(AVG(round) FILTER (WHERE stage = 'approved'), 0)::double precision AS avg_approved_rounds
+    FROM visible_runs
+),
+decision_stats AS (
+    SELECT
+        COUNT(*) FILTER (WHERE LOWER(d.category) = 'b1')::bigint AS b1_total,
+        COUNT(*) FILTER (WHERE LOWER(d.category) = 'b1' AND d.status = 'overridden')::bigint AS b1_overridden,
+        COUNT(*) FILTER (WHERE LOWER(d.category) = 'b2')::bigint AS b2_total,
+        COUNT(*) FILTER (WHERE LOWER(d.category) = 'b2' AND d.status = 'pending')::bigint AS b2_pending
+    FROM issue_relay_decision d
+    JOIN visible_runs r ON r.id = d.relay_run_id
+),
+submission_stats AS (
+    SELECT
+        COUNT(*)::bigint AS structured_submissions,
+        COUNT(*) FILTER (WHERE s.stage = 'reviewing')::bigint AS structured_submissions_reviewing,
+        COUNT(*) FILTER (WHERE s.stage = 'b1_pending')::bigint AS structured_submissions_b1_pending,
+        COUNT(*) FILTER (WHERE s.stage = 'full_testing')::bigint AS structured_submissions_full_testing
+    FROM issue_relay_submission s
+    JOIN visible_runs r ON r.id = s.relay_run_id
+),
+relay_tasks AS (
+    -- Only tasks run by the relay's own agents on its issue count. The schema
+    -- carries no explicit relay marker, and the role agents are the closest
+    -- stable identity for the work the run caused.
+    SELECT DISTINCT t.id, t.status, t.started_at, t.completed_at
+    FROM agent_task_queue t
+    JOIN visible_runs r ON r.issue_id = t.issue_id
+        AND t.agent_id IN (r.coder_agent_id, r.reviewer_agent_id, r.lead_agent_id)
+),
+task_stats AS (
+    SELECT
+        COUNT(*)::bigint AS total_relay_tasks,
+        COUNT(*) FILTER (WHERE status = 'completed')::bigint AS completed_relay_tasks,
+        COALESCE(SUM(EXTRACT(EPOCH FROM (completed_at - started_at)))
+            FILTER (WHERE status IN ('completed', 'failed', 'cancelled')
+                AND started_at IS NOT NULL AND completed_at IS NOT NULL), 0)::bigint AS total_duration_seconds
+    FROM relay_tasks
+),
+usage_stats AS (
+    SELECT
+        COALESCE(SUM(tu.input_tokens), 0)::bigint AS total_input_tokens,
+        COALESCE(SUM(tu.output_tokens), 0)::bigint AS total_output_tokens,
+        COALESCE(SUM(tu.cache_read_tokens), 0)::bigint AS total_cache_read_tokens,
+        COALESCE(SUM(tu.cache_write_tokens), 0)::bigint AS total_cache_write_tokens,
+        COALESCE(SUM(tu.cost_usd_ticks), 0)::bigint AS total_cost_usd_ticks
+    FROM task_usage tu
+    JOIN relay_tasks t ON t.id = tu.task_id
+)
+SELECT total_runs, active_runs, approved_runs, failed_runs, b2_blocked_runs, paused_runs, queued_dependency_runs, first_pass_approved_runs, round_nine_rescue_runs, avg_approved_rounds, b1_total, b1_overridden, b2_total, b2_pending, structured_submissions, structured_submissions_reviewing, structured_submissions_b1_pending, structured_submissions_full_testing, total_relay_tasks, completed_relay_tasks, total_duration_seconds, total_input_tokens, total_output_tokens, total_cache_read_tokens, total_cache_write_tokens, total_cost_usd_ticks FROM run_stats, decision_stats, submission_stats, task_stats, usage_stats
+`
+
+type GetWorkspaceRelayMetricsParams struct {
+	WorkspaceID      pgtype.UUID   `json:"workspace_id"`
+	HiddenProjectIds []pgtype.UUID `json:"hidden_project_ids"`
+}
+
+type GetWorkspaceRelayMetricsRow struct {
+	TotalRuns                        int64   `json:"total_runs"`
+	ActiveRuns                       int64   `json:"active_runs"`
+	ApprovedRuns                     int64   `json:"approved_runs"`
+	FailedRuns                       int64   `json:"failed_runs"`
+	B2BlockedRuns                    int64   `json:"b2_blocked_runs"`
+	PausedRuns                       int64   `json:"paused_runs"`
+	QueuedDependencyRuns             int64   `json:"queued_dependency_runs"`
+	FirstPassApprovedRuns            int64   `json:"first_pass_approved_runs"`
+	RoundNineRescueRuns              int64   `json:"round_nine_rescue_runs"`
+	AvgApprovedRounds                float64 `json:"avg_approved_rounds"`
+	B1Total                          int64   `json:"b1_total"`
+	B1Overridden                     int64   `json:"b1_overridden"`
+	B2Total                          int64   `json:"b2_total"`
+	B2Pending                        int64   `json:"b2_pending"`
+	StructuredSubmissions            int64   `json:"structured_submissions"`
+	StructuredSubmissionsReviewing   int64   `json:"structured_submissions_reviewing"`
+	StructuredSubmissionsB1Pending   int64   `json:"structured_submissions_b1_pending"`
+	StructuredSubmissionsFullTesting int64   `json:"structured_submissions_full_testing"`
+	TotalRelayTasks                  int64   `json:"total_relay_tasks"`
+	CompletedRelayTasks              int64   `json:"completed_relay_tasks"`
+	TotalDurationSeconds             int64   `json:"total_duration_seconds"`
+	TotalInputTokens                 int64   `json:"total_input_tokens"`
+	TotalOutputTokens                int64   `json:"total_output_tokens"`
+	TotalCacheReadTokens             int64   `json:"total_cache_read_tokens"`
+	TotalCacheWriteTokens            int64   `json:"total_cache_write_tokens"`
+	TotalCostUsdTicks                int64   `json:"total_cost_usd_ticks"`
+}
+
+// Workspace-wide 8+2 observability. Hidden private projects are excluded with
+// the same predicate ListWorkspaceRelayRuns uses. Tasks and usage stay in
+// separate CTEs: joining task_usage into the task rows would multiply the task
+// count and the summed duration once per provider/model row.
+func (q *Queries) GetWorkspaceRelayMetrics(ctx context.Context, arg GetWorkspaceRelayMetricsParams) (GetWorkspaceRelayMetricsRow, error) {
+	row := q.db.QueryRow(ctx, getWorkspaceRelayMetrics, arg.WorkspaceID, arg.HiddenProjectIds)
+	var i GetWorkspaceRelayMetricsRow
+	err := row.Scan(
+		&i.TotalRuns,
+		&i.ActiveRuns,
+		&i.ApprovedRuns,
+		&i.FailedRuns,
+		&i.B2BlockedRuns,
+		&i.PausedRuns,
+		&i.QueuedDependencyRuns,
+		&i.FirstPassApprovedRuns,
+		&i.RoundNineRescueRuns,
+		&i.AvgApprovedRounds,
+		&i.B1Total,
+		&i.B1Overridden,
+		&i.B2Total,
+		&i.B2Pending,
+		&i.StructuredSubmissions,
+		&i.StructuredSubmissionsReviewing,
+		&i.StructuredSubmissionsB1Pending,
+		&i.StructuredSubmissionsFullTesting,
+		&i.TotalRelayTasks,
+		&i.CompletedRelayTasks,
+		&i.TotalDurationSeconds,
+		&i.TotalInputTokens,
+		&i.TotalOutputTokens,
+		&i.TotalCacheReadTokens,
+		&i.TotalCacheWriteTokens,
+		&i.TotalCostUsdTicks,
+	)
+	return i, err
+}
+
 const listIssueRelayDecisionsByRun = `-- name: ListIssueRelayDecisionsByRun :many
 SELECT id, relay_run_id, workspace_id, issue_id, round, category, title, context_summary, options_json, status, decision_source, chosen_option, resolution_note, resolved_by_actor_type, resolved_by_actor_id, created_at, resolved_at FROM issue_relay_decision
 WHERE relay_run_id = $1
@@ -653,6 +797,54 @@ func (q *Queries) ListQueuedIssueRelayRunsByIssueIDs(ctx context.Context, arg Li
 			&i.DeliveryNote,
 			&i.DeliveredByUserID,
 			&i.DeliveredAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRelayActiveTasksByIDs = `-- name: ListRelayActiveTasksByIDs :many
+SELECT id, status, agent_id, runtime_id, branch_name, work_dir, started_at, created_at
+FROM agent_task_queue
+WHERE id = ANY($1::uuid[])
+`
+
+type ListRelayActiveTasksByIDsRow struct {
+	ID         pgtype.UUID        `json:"id"`
+	Status     string             `json:"status"`
+	AgentID    pgtype.UUID        `json:"agent_id"`
+	RuntimeID  pgtype.UUID        `json:"runtime_id"`
+	BranchName pgtype.Text        `json:"branch_name"`
+	WorkDir    pgtype.Text        `json:"work_dir"`
+	StartedAt  pgtype.Timestamptz `json:"started_at"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+}
+
+// The board and issue relay load every run's active task in one round trip so
+// the troubleshooting anchor does not fan out into one query per run.
+func (q *Queries) ListRelayActiveTasksByIDs(ctx context.Context, taskIds []pgtype.UUID) ([]ListRelayActiveTasksByIDsRow, error) {
+	rows, err := q.db.Query(ctx, listRelayActiveTasksByIDs, taskIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRelayActiveTasksByIDsRow{}
+	for rows.Next() {
+		var i ListRelayActiveTasksByIDsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Status,
+			&i.AgentID,
+			&i.RuntimeID,
+			&i.BranchName,
+			&i.WorkDir,
+			&i.StartedAt,
+			&i.CreatedAt,
 		); err != nil {
 			return nil, err
 		}

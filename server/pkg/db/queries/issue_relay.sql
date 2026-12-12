@@ -347,3 +347,85 @@ UPDATE issue_relay_run SET
     updated_at = now()
 WHERE id = sqlc.arg('id') AND stage = 'approved'
 RETURNING *;
+
+-- name: GetWorkspaceRelayMetrics :one
+-- Workspace-wide 8+2 observability. Hidden private projects are excluded with
+-- the same predicate ListWorkspaceRelayRuns uses. Tasks and usage stay in
+-- separate CTEs: joining task_usage into the task rows would multiply the task
+-- count and the summed duration once per provider/model row.
+WITH visible_runs AS (
+    SELECT r.id, r.issue_id, r.stage, r.round, r.max_context_rounds,
+           r.coder_agent_id, r.reviewer_agent_id, r.lead_agent_id
+    FROM issue_relay_run r
+    JOIN issue i ON i.id = r.issue_id
+    WHERE r.workspace_id = sqlc.arg('workspace_id')
+      AND (sqlc.narg('hidden_project_ids')::uuid[] IS NULL OR NOT (COALESCE(i.project_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY(sqlc.narg('hidden_project_ids')::uuid[])))
+),
+run_stats AS (
+    SELECT
+        COUNT(*)::bigint AS total_runs,
+        COUNT(*) FILTER (WHERE stage IN ('coding', 'reviewing', 'b1_pending', 'full_testing', 'queued_dependency'))::bigint AS active_runs,
+        COUNT(*) FILTER (WHERE stage = 'approved')::bigint AS approved_runs,
+        COUNT(*) FILTER (WHERE stage = 'failed')::bigint AS failed_runs,
+        COUNT(*) FILTER (WHERE stage = 'b2_blocked')::bigint AS b2_blocked_runs,
+        COUNT(*) FILTER (WHERE stage = 'paused')::bigint AS paused_runs,
+        COUNT(*) FILTER (WHERE stage = 'queued_dependency')::bigint AS queued_dependency_runs,
+        COUNT(*) FILTER (WHERE stage = 'approved' AND round = 1)::bigint AS first_pass_approved_runs,
+        COUNT(*) FILTER (WHERE stage = 'approved' AND round > max_context_rounds)::bigint AS round_nine_rescue_runs,
+        COALESCE(AVG(round) FILTER (WHERE stage = 'approved'), 0)::double precision AS avg_approved_rounds
+    FROM visible_runs
+),
+decision_stats AS (
+    SELECT
+        COUNT(*) FILTER (WHERE LOWER(d.category) = 'b1')::bigint AS b1_total,
+        COUNT(*) FILTER (WHERE LOWER(d.category) = 'b1' AND d.status = 'overridden')::bigint AS b1_overridden,
+        COUNT(*) FILTER (WHERE LOWER(d.category) = 'b2')::bigint AS b2_total,
+        COUNT(*) FILTER (WHERE LOWER(d.category) = 'b2' AND d.status = 'pending')::bigint AS b2_pending
+    FROM issue_relay_decision d
+    JOIN visible_runs r ON r.id = d.relay_run_id
+),
+submission_stats AS (
+    SELECT
+        COUNT(*)::bigint AS structured_submissions,
+        COUNT(*) FILTER (WHERE s.stage = 'reviewing')::bigint AS structured_submissions_reviewing,
+        COUNT(*) FILTER (WHERE s.stage = 'b1_pending')::bigint AS structured_submissions_b1_pending,
+        COUNT(*) FILTER (WHERE s.stage = 'full_testing')::bigint AS structured_submissions_full_testing
+    FROM issue_relay_submission s
+    JOIN visible_runs r ON r.id = s.relay_run_id
+),
+relay_tasks AS (
+    -- Only tasks run by the relay's own agents on its issue count. The schema
+    -- carries no explicit relay marker, and the role agents are the closest
+    -- stable identity for the work the run caused.
+    SELECT DISTINCT t.id, t.status, t.started_at, t.completed_at
+    FROM agent_task_queue t
+    JOIN visible_runs r ON r.issue_id = t.issue_id
+        AND t.agent_id IN (r.coder_agent_id, r.reviewer_agent_id, r.lead_agent_id)
+),
+task_stats AS (
+    SELECT
+        COUNT(*)::bigint AS total_relay_tasks,
+        COUNT(*) FILTER (WHERE status = 'completed')::bigint AS completed_relay_tasks,
+        COALESCE(SUM(EXTRACT(EPOCH FROM (completed_at - started_at)))
+            FILTER (WHERE status IN ('completed', 'failed', 'cancelled')
+                AND started_at IS NOT NULL AND completed_at IS NOT NULL), 0)::bigint AS total_duration_seconds
+    FROM relay_tasks
+),
+usage_stats AS (
+    SELECT
+        COALESCE(SUM(tu.input_tokens), 0)::bigint AS total_input_tokens,
+        COALESCE(SUM(tu.output_tokens), 0)::bigint AS total_output_tokens,
+        COALESCE(SUM(tu.cache_read_tokens), 0)::bigint AS total_cache_read_tokens,
+        COALESCE(SUM(tu.cache_write_tokens), 0)::bigint AS total_cache_write_tokens,
+        COALESCE(SUM(tu.cost_usd_ticks), 0)::bigint AS total_cost_usd_ticks
+    FROM task_usage tu
+    JOIN relay_tasks t ON t.id = tu.task_id
+)
+SELECT * FROM run_stats, decision_stats, submission_stats, task_stats, usage_stats;
+
+-- name: ListRelayActiveTasksByIDs :many
+-- The board and issue relay load every run's active task in one round trip so
+-- the troubleshooting anchor does not fan out into one query per run.
+SELECT id, status, agent_id, runtime_id, branch_name, work_dir, started_at, created_at
+FROM agent_task_queue
+WHERE id = ANY(sqlc.arg('task_ids')::uuid[]);

@@ -3686,6 +3686,11 @@ describe("ApiClient 8+2 relay", () => {
     pending_handoff_note: null, last_summary: null, blocked_reason: null, paused_from_stage: null,
     revision: 1, created_by_user_id: "user-1", created_at: "2026-09-07T00:00:00Z",
     updated_at: "2026-09-07T00:00:00Z", force_fresh_session: false, can_resume: false,
+    active_task: {
+      id: "task-1", status: "running", agent_id: "agent-1", runtime_id: "runtime-1",
+      branch_name: "selfdev/relay-observability", work_dir: "/srv/worktrees/relay",
+      started_at: "2026-09-07T00:00:00Z", created_at: "2026-09-07T00:00:00Z",
+    },
   };
   const relayDecision = {
     id: "decision-1", relay_run_id: "run-1", round: 2, category: "b2", title: "Pick a contract",
@@ -3717,6 +3722,8 @@ describe("ApiClient 8+2 relay", () => {
     expect(fetchMock.mock.calls[0]?.[1]?.method ?? "GET").toBe("GET");
     expect(state.run?.stage).toBe("coding");
     expect(state.run?.delivery).toBeNull();
+    expect(state.run?.active_task?.branch_name).toBe("selfdev/relay-observability");
+    expect(state.run?.active_task?.work_dir).toBe("/srv/worktrees/relay");
     expect(state.decisions[0]?.options).toEqual([
       { id: "A", label: "Keep the old contract", recommended: false },
       { id: "B", label: "Adopt the new contract", recommended: true },
@@ -3921,5 +3928,64 @@ describe("ApiClient 8+2 relay", () => {
     )));
     const client = new ApiClient("https://api.example.test");
     await expect(client.listWorkspaceRelays("ws-1")).resolves.toEqual({ relays: [] });
+  });
+
+  it("fetches workspace relay metrics", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({
+        metrics: {
+          total_runs: 7,
+          active_runs: 2,
+          approved_runs: 3,
+          first_pass_approved_runs: 1,
+          round_nine_rescue_runs: 1,
+          avg_approved_rounds: 4.5,
+          b1_total: 5,
+          b1_overridden: 1,
+          b2_total: 2,
+          b2_pending: 1,
+          structured_submissions: 9,
+          structured_submissions_reviewing: 4,
+          structured_submissions_b1_pending: 2,
+          structured_submissions_full_testing: 3,
+          total_relay_tasks: 12,
+          completed_relay_tasks: 10,
+          total_duration_seconds: 3600,
+          total_input_tokens: 1500,
+          total_output_tokens: 500,
+          total_cache_read_tokens: 100,
+          total_cache_write_tokens: 50,
+          total_cost_usd_ticks: 1_250_000_000,
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    ));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ApiClient("https://api.example.test");
+    const metrics = await client.getWorkspaceRelayMetrics("ws-1");
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.example.test/api/workspaces/ws-1/relays/metrics");
+    expect(metrics).toMatchObject({
+      total_runs: 7,
+      active_runs: 2,
+      first_pass_approved_runs: 1,
+      avg_approved_rounds: 4.5,
+      b2_pending: 1,
+      structured_submissions_full_testing: 3,
+      total_duration_seconds: 3600,
+      total_cost_usd_ticks: 1_250_000_000,
+    });
+  });
+
+  it("falls back to zeroed metrics on a malformed response", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ metrics: "not-an-object" }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    )));
+    const client = new ApiClient("https://api.example.test");
+    const metrics = await client.getWorkspaceRelayMetrics("ws-1");
+
+    expect(metrics.total_runs).toBe(0);
+    expect(metrics.total_cost_usd_ticks).toBe(0);
   });
 });

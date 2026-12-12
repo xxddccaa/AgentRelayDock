@@ -985,6 +985,7 @@ func TestIssueRelayIsRemovedWithItsIssue(t *testing.T) {
 // workspace by another test would break.
 type workspaceRelayFixture struct {
 	workspaceID string
+	runtimeID   string
 	coderID     string
 	reviewerID  string
 	leadID      string
@@ -1012,6 +1013,7 @@ func newWorkspaceRelayFixture(t *testing.T) workspaceRelayFixture {
 	runtimeID := dbfx.Runtime(t, "workspace relay runtime "+uuid.NewString()[:8], testutil.Cols{"workspace_id": ws})
 	return workspaceRelayFixture{
 		workspaceID: ws,
+		runtimeID:   runtimeID,
 		coderID:     dbfx.Agent(t, "workspace relay coder "+uuid.NewString()[:8], runtimeID, testutil.Cols{"workspace_id": ws}),
 		reviewerID:  dbfx.Agent(t, "workspace relay reviewer "+uuid.NewString()[:8], runtimeID, testutil.Cols{"workspace_id": ws}),
 		leadID:      dbfx.Agent(t, "workspace relay lead "+uuid.NewString()[:8], runtimeID, testutil.Cols{"workspace_id": ws}),

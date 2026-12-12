@@ -2105,7 +2105,22 @@
       "empty_b1": "아직 리드 결정이 없습니다.",
       "empty_all": "이 워크스페이스에 릴레이가 없습니다.",
       "no_blocked_reason": "기록된 사유가 없습니다",
-      "round_badge": "R{{round}}/{{total}}"
+      "round_badge": "R{{round}}/{{total}}",
+      "active_task": "활성 작업",
+      "metrics": {
+        "runs": "실행 수",
+        "approved_ratio": "승인 {{approved}} · 실패 {{failed}}",
+        "first_pass": "1차 통과",
+        "rescue": "9라운드 구제",
+        "b1_override": "B1 번복",
+        "submissions": "MCP 제출",
+        "duration": "누적 시간",
+        "task_ratio": "{{completed}}/{{total}} 작업",
+        "tokens": "토큰",
+        "cache_hint": "캐시 {{tokens}}",
+        "cost": "비용",
+        "ratio": "{{part}}/{{total}}"
+      }
     },
     "start_button": "8+2 릴레이 시작",
     "configure_title": "8+2 릴레이 설정",

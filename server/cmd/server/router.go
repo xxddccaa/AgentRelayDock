@@ -2032,6 +2032,8 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					// The workspace relay board; private projects are filtered in
 					// the handler because the filter depends on project membership.
 					r.Get("/relays", h.ListWorkspaceRelays)
+					// Workspace-wide 8+2 observability, filtered the same way.
+					r.Get("/relays/metrics", h.GetWorkspaceRelayMetrics)
 				})
 				// Admin-level access
 				r.Group(func(r chi.Router) {

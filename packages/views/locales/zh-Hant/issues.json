@@ -2105,7 +2105,22 @@
       "empty_b1": "暫無總控決策記錄。",
       "empty_all": "此工作區暫無接力任務。",
       "no_blocked_reason": "未記錄原因",
-      "round_badge": "R{{round}}/{{total}}"
+      "round_badge": "R{{round}}/{{total}}",
+      "active_task": "活躍任務",
+      "metrics": {
+        "runs": "接力執行",
+        "approved_ratio": "{{approved}} 已通過 · {{failed}} 失敗",
+        "first_pass": "首輪一次通過",
+        "rescue": "第 9 輪挽救",
+        "b1_override": "B1 被推翻",
+        "submissions": "結構化提交",
+        "duration": "累計耗時",
+        "task_ratio": "{{completed}}/{{total}} 個任務",
+        "tokens": "Token",
+        "cache_hint": "快取 {{tokens}}",
+        "cost": "成本",
+        "ratio": "{{part}}/{{total}}"
+      }
     },
     "start_button": "啟動 8+2 接力",
     "configure_title": "配置 8+2 接力",

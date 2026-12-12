@@ -1,0 +1,285 @@
+package handler
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/multica-ai/multica/server/internal/issuerelay"
+	"github.com/multica-ai/multica/server/internal/projectaccess"
+	"github.com/multica-ai/multica/server/internal/testutil"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
+)
+
+type workspaceRelayMetricsResponse struct {
+	Metrics db.GetWorkspaceRelayMetricsRow `json:"metrics"`
+}
+
+func getWorkspaceRelayMetrics(t *testing.T, userID, workspaceID string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := asUser(newRequest(http.MethodGet, "/api/workspaces/"+workspaceID+"/relays/metrics", nil), userID)
+	req = withURLParam(req, "id", workspaceID)
+	w := httptest.NewRecorder()
+	testHandler.GetWorkspaceRelayMetrics(w, req)
+	return w
+}
+
+func decodeWorkspaceRelayMetrics(t *testing.T, w *httptest.ResponseRecorder) db.GetWorkspaceRelayMetricsRow {
+	t.Helper()
+	if w.Code != http.StatusOK {
+		t.Fatalf("get workspace relay metrics: %d %s", w.Code, w.Body.String())
+	}
+	var resp workspaceRelayMetricsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode workspace relay metrics: %v", err)
+	}
+	return resp.Metrics
+}
+
+func insertMetricRelayRun(t *testing.T, f workspaceRelayFixture, issueID, stage string, round, maxContextRounds int) string {
+	t.Helper()
+	return dbfx.Insert(t, "issue_relay_run", testutil.Cols{
+		"id":                 uuid.NewString(),
+		"workspace_id":       f.workspaceID,
+		"issue_id":           issueID,
+		"coder_agent_id":     f.coderID,
+		"reviewer_agent_id":  f.reviewerID,
+		"lead_agent_id":      f.leadID,
+		"stage":              stage,
+		"round":              round,
+		"max_context_rounds": maxContextRounds,
+		"created_by_user_id": testUserID,
+	})
+}
+
+func TestWorkspaceRelayMetricsAggregatesRunsDecisionsTasksAndUsage(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	now := time.Now().UTC().Add(-time.Hour)
+
+	firstPassIssue := dbfx.Issue(t, "metrics first pass", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	rescueIssue := dbfx.Issue(t, "metrics rescue", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	codingIssue := dbfx.Issue(t, "metrics coding", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	blockedIssue := dbfx.Issue(t, "metrics blocked", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	failedIssue := dbfx.Issue(t, "metrics failed", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	pausedIssue := dbfx.Issue(t, "metrics paused", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	queuedIssue := dbfx.Issue(t, "metrics queued", testutil.Cols{"workspace_id": f.workspaceID, "status": "todo"})
+
+	firstPassRun := insertMetricRelayRun(t, f, firstPassIssue, issuerelay.StageApproved, 1, 8)
+	rescueRun := insertMetricRelayRun(t, f, rescueIssue, issuerelay.StageApproved, 9, 8)
+	codingRun := insertMetricRelayRun(t, f, codingIssue, issuerelay.StageCoding, 1, 8)
+	blockedRun := insertMetricRelayRun(t, f, blockedIssue, issuerelay.StageB2Blocked, 2, 8)
+	insertMetricRelayRun(t, f, failedIssue, issuerelay.StageFailed, 3, 8)
+	insertMetricRelayRun(t, f, pausedIssue, issuerelay.StagePaused, 2, 8)
+	insertMetricRelayRun(t, f, queuedIssue, issuerelay.StageQueuedDependency, 1, 8)
+
+	// The rescue run carries the B1 trail and a pending B2; the blocked run
+	// carries a settled B2. b2_total counts both, b2_pending only the open one.
+	insertWorkspaceRelayDecision(t, f, rescueIssue, rescueRun, issuerelay.DecisionB1, issuerelay.StatusResolved, "lead call", now)
+	insertWorkspaceRelayDecision(t, f, rescueIssue, rescueRun, issuerelay.DecisionB1, issuerelay.StatusOverridden, "human override", now)
+	insertWorkspaceRelayDecision(t, f, rescueIssue, rescueRun, issuerelay.DecisionB2, issuerelay.StatusPending, "open red line", now)
+	insertWorkspaceRelayDecision(t, f, blockedIssue, blockedRun, issuerelay.DecisionB2, issuerelay.StatusResolved, "settled red line", now)
+
+	for _, submission := range []struct {
+		issueID, runID, stage string
+	}{
+		{firstPassIssue, firstPassRun, "reviewing"},
+		{rescueIssue, rescueRun, "b1_pending"},
+		{codingIssue, codingRun, "full_testing"},
+	} {
+		dbfx.Insert(t, "issue_relay_submission", testutil.Cols{
+			"id":           uuid.NewString(),
+			"workspace_id": f.workspaceID,
+			"issue_id":     submission.issueID,
+			"relay_run_id": submission.runID,
+			"task_id":      uuid.NewString(),
+			"stage":        submission.stage,
+			"tool":         "relay_submit",
+			"payload_json": "{}",
+		})
+	}
+
+	completedTask := dbfx.Task(t, f.coderID, testutil.Cols{
+		"runtime_id":   f.runtimeID,
+		"issue_id":     firstPassIssue,
+		"status":       "completed",
+		"started_at":   now.Add(-2 * time.Minute),
+		"completed_at": now.Add(-time.Minute),
+	})
+	failedTask := dbfx.Task(t, f.coderID, testutil.Cols{
+		"runtime_id":   f.runtimeID,
+		"issue_id":     firstPassIssue,
+		"status":       "failed",
+		"started_at":   now.Add(-50 * time.Second),
+		"completed_at": now.Add(-30 * time.Second),
+	})
+	dbfx.Task(t, f.reviewerID, testutil.Cols{
+		"runtime_id": f.runtimeID,
+		"issue_id":   codingIssue,
+		"status":     "running",
+		"started_at": now.Add(-5 * time.Second),
+	})
+	// A second relay run on the same issue would double-count; use the blocked
+	// issue for the cancelled task instead.
+	dbfx.Task(t, f.coderID, testutil.Cols{
+		"runtime_id":   f.runtimeID,
+		"issue_id":     blockedIssue,
+		"status":       "cancelled",
+		"started_at":   now.Add(-20 * time.Second),
+		"completed_at": now.Add(-10 * time.Second),
+	})
+
+	// Two provider rows for one task must not multiply the task count or the
+	// summed duration; only the token and cost totals add up.
+	for _, usage := range []testutil.Cols{
+		{"task_id": completedTask, "provider": "p1", "model": "m1", "input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 5, "cache_write_tokens": 1, "cost_usd_ticks": 1000},
+		{"task_id": completedTask, "provider": "p2", "model": "m2", "input_tokens": 50, "output_tokens": 10, "cache_read_tokens": 5, "cache_write_tokens": 2, "cost_usd_ticks": 500},
+		{"task_id": failedTask, "provider": "p1", "model": "m1", "input_tokens": 10, "output_tokens": 1},
+	} {
+		dbfx.Insert(t, "task_usage", usage)
+	}
+
+	metrics := decodeWorkspaceRelayMetrics(t, getWorkspaceRelayMetrics(t, testUserID, f.workspaceID))
+	if metrics.TotalRuns != 7 || metrics.ActiveRuns != 2 || metrics.ApprovedRuns != 2 ||
+		metrics.FailedRuns != 1 || metrics.B2BlockedRuns != 1 || metrics.PausedRuns != 1 ||
+		metrics.QueuedDependencyRuns != 1 {
+		t.Fatalf("run metrics = %+v, want 7 total / 2 active / 2 approved / 1 each failed-blocked-paused-queued", metrics)
+	}
+	if metrics.FirstPassApprovedRuns != 1 || metrics.RoundNineRescueRuns != 1 {
+		t.Fatalf("quality metrics = first pass %d rescue %d, want 1 and 1", metrics.FirstPassApprovedRuns, metrics.RoundNineRescueRuns)
+	}
+	if metrics.AvgApprovedRounds != 5 {
+		t.Fatalf("avg approved rounds = %v, want 5", metrics.AvgApprovedRounds)
+	}
+	if metrics.B1Total != 2 || metrics.B1Overridden != 1 || metrics.B2Total != 2 || metrics.B2Pending != 1 {
+		t.Fatalf("decision metrics = b1 %d/%d b2 %d/%d, want 2/1 and 2/1",
+			metrics.B1Total, metrics.B1Overridden, metrics.B2Total, metrics.B2Pending)
+	}
+	if metrics.StructuredSubmissions != 3 || metrics.StructuredSubmissionsReviewing != 1 ||
+		metrics.StructuredSubmissionsB1Pending != 1 || metrics.StructuredSubmissionsFullTesting != 1 {
+		t.Fatalf("submission metrics = %+v, want 3 with one per stage", metrics)
+	}
+	if metrics.TotalRelayTasks != 4 || metrics.CompletedRelayTasks != 1 {
+		t.Fatalf("task metrics = %d total / %d completed, want 4 and 1", metrics.TotalRelayTasks, metrics.CompletedRelayTasks)
+	}
+	if metrics.TotalDurationSeconds != 90 {
+		t.Fatalf("total duration = %d, want 90 (60+20+10, not multiplied by usage rows)", metrics.TotalDurationSeconds)
+	}
+	if metrics.TotalInputTokens != 160 || metrics.TotalOutputTokens != 31 ||
+		metrics.TotalCacheReadTokens != 10 || metrics.TotalCacheWriteTokens != 3 {
+		t.Fatalf("token metrics = %+v, want input 160 output 31 cache 10/3", metrics)
+	}
+	if metrics.TotalCostUsdTicks != 1500 {
+		t.Fatalf("cost ticks = %d, want 1500", metrics.TotalCostUsdTicks)
+	}
+}
+
+func TestWorkspaceRelayMetricsHidesPrivateProjectsFromNonMembers(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	outsider := createPlainMember(t, "ws-relay-metrics-outsider-"+uuid.NewString()+"@example.test")
+	dbfx.Member(t, f.workspaceID, outsider, "member")
+
+	project := dbfx.Project(t, "secret metrics project", testutil.Cols{
+		"workspace_id": f.workspaceID,
+		"visibility":   projectaccess.VisibilityPrivate,
+	})
+	dbfx.InsertNoID(t, "project_member", testutil.Cols{
+		"workspace_id": f.workspaceID,
+		"project_id":   project,
+		"user_id":      testUserID,
+	}, "project_id = $1 AND user_id = $2", project, testUserID)
+
+	secretIssue := dbfx.Issue(t, "secret metrics issue", testutil.Cols{"workspace_id": f.workspaceID, "project_id": project})
+	publicIssue := dbfx.Issue(t, "public metrics issue", testutil.Cols{"workspace_id": f.workspaceID})
+	secretRun := insertMetricRelayRun(t, f, secretIssue, issuerelay.StageApproved, 1, 8)
+	insertMetricRelayRun(t, f, publicIssue, issuerelay.StageCoding, 1, 8)
+	insertWorkspaceRelayDecision(t, f, secretIssue, secretRun, issuerelay.DecisionB2, issuerelay.StatusPending, "secret red line", time.Now().UTC())
+	dbfx.Task(t, f.coderID, testutil.Cols{
+		"runtime_id":   f.runtimeID,
+		"issue_id":     secretIssue,
+		"status":       "completed",
+		"started_at":   time.Now().UTC().Add(-time.Minute),
+		"completed_at": time.Now().UTC(),
+	})
+
+	outsiderMetrics := decodeWorkspaceRelayMetrics(t, getWorkspaceRelayMetrics(t, outsider, f.workspaceID))
+	if outsiderMetrics.TotalRuns != 1 || outsiderMetrics.ApprovedRuns != 0 ||
+		outsiderMetrics.B2Pending != 0 || outsiderMetrics.TotalRelayTasks != 0 {
+		t.Fatalf("outsider metrics = %+v, want only the public run with no private tasks or decisions", outsiderMetrics)
+	}
+
+	memberMetrics := decodeWorkspaceRelayMetrics(t, getWorkspaceRelayMetrics(t, testUserID, f.workspaceID))
+	if memberMetrics.TotalRuns != 2 || memberMetrics.ApprovedRuns != 1 ||
+		memberMetrics.B2Pending != 1 || memberMetrics.TotalRelayTasks != 1 {
+		t.Fatalf("member metrics = %+v, want the private run included", memberMetrics)
+	}
+}
+
+func TestWorkspaceRelayMetricsBlocksNonWorkspaceMembers(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	outsider := createPlainMember(t, "ws-relay-metrics-nonmember-"+uuid.NewString()+"@example.test")
+
+	if w := getWorkspaceRelayMetrics(t, outsider, f.workspaceID); w.Code != http.StatusNotFound && w.Code != http.StatusForbidden {
+		t.Fatalf("non-member metrics access = %d %s, want 403 or 404", w.Code, w.Body.String())
+	}
+	if w := getWorkspaceRelayMetrics(t, testUserID, uuid.NewString()); w.Code != http.StatusNotFound {
+		t.Fatalf("missing workspace metrics access = %d %s, want 404", w.Code, w.Body.String())
+	}
+}
+
+func TestRelayActiveTaskAnchorsBoardAndIssueRelay(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	issueID := dbfx.Issue(t, "active task anchor issue", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	runID := insertWorkspaceRelayRun(t, f, issueID, issuerelay.StageCoding, time.Now().UTC())
+	taskID := dbfx.Task(t, f.coderID, testutil.Cols{
+		"runtime_id":  f.runtimeID,
+		"issue_id":    issueID,
+		"status":      "running",
+		"branch_name": "selfdev/active-anchor",
+		"work_dir":    "/srv/worktrees/active-anchor",
+		"started_at":  time.Now().UTC().Add(-time.Minute),
+	})
+	dbfx.Exec(t, `UPDATE issue_relay_run SET active_task_id = $2 WHERE id = $1`, runID, taskID)
+
+	summary := relaySummaryByRunID(t, decodeWorkspaceRelays(t, listWorkspaceRelays(t, testUserID, f.workspaceID, "")), runID)
+	if summary.ActiveTask == nil {
+		t.Fatal("board summary has no active task anchor")
+	}
+	if summary.ActiveTask.ID != taskID || summary.ActiveTask.Status != "running" ||
+		summary.ActiveTask.BranchName == nil || *summary.ActiveTask.BranchName != "selfdev/active-anchor" ||
+		summary.ActiveTask.WorkDir == nil || *summary.ActiveTask.WorkDir != "/srv/worktrees/active-anchor" ||
+		summary.ActiveTask.RuntimeID != f.runtimeID || summary.ActiveTask.StartedAt == nil {
+		t.Fatalf("board active task = %+v, want the bound task with branch and work dir", summary.ActiveTask)
+	}
+
+	w := httptest.NewRecorder()
+	req := relayURLParam("GET", nil, map[string]string{"id": issueID})
+	req.Header.Set("X-Workspace-ID", f.workspaceID)
+	testHandler.GetIssueRelay(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("get issue relay: %d %s", w.Code, w.Body.String())
+	}
+	var relay relayCallResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &relay); err != nil {
+		t.Fatalf("decode issue relay: %v", err)
+	}
+	if relay.Run.ActiveTask == nil || relay.Run.ActiveTask.ID != taskID ||
+		relay.Run.ActiveTask.BranchName == nil || *relay.Run.ActiveTask.BranchName != "selfdev/active-anchor" {
+		t.Fatalf("issue relay active task = %+v, want the bound task", relay.Run.ActiveTask)
+	}
+}

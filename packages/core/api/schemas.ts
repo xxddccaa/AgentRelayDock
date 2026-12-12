@@ -129,6 +129,8 @@ import type {
   AccountDeletionPreflight,
   IssueRelayState,
   WorkspaceRelaysResponse,
+  WorkspaceRelayMetrics,
+  WorkspaceRelayMetricsResponse,
 } from "../types";
 import type { CreateFeedbackResponse } from "../feedback/types";
 
@@ -5468,6 +5470,17 @@ export const RelayDeliverySchema = z.object({
   delivered_at: z.string().nullable().default(null),
 }).loose();
 
+export const RelayActiveTaskSchema = z.object({
+  id: z.string(),
+  status: z.string().default(""),
+  agent_id: z.string().default(""),
+  runtime_id: z.string().default(""),
+  branch_name: z.string().nullable().default(null),
+  work_dir: z.string().nullable().default(null),
+  started_at: z.string().nullable().default(null),
+  created_at: z.string().default(""),
+}).loose();
+
 export const RelayRunSchema = z.object({
   id: z.string(),
   issue_id: z.string().default(""),
@@ -5493,6 +5506,7 @@ export const RelayRunSchema = z.object({
   can_resume: z.boolean().default(false),
   waiting_on_blockers: z.array(RelayWaitingBlockerSchema).default([]),
   delivery: RelayDeliverySchema.nullable().default(null),
+  active_task: RelayActiveTaskSchema.nullable().default(null),
 }).loose();
 
 export const IssueRelayStateSchema = z.object({
@@ -5516,3 +5530,48 @@ export const WorkspaceRelaysResponseSchema = z.object({
 }).loose();
 
 export const EMPTY_WORKSPACE_RELAYS_RESPONSE: WorkspaceRelaysResponse = { relays: [] };
+
+// Every total defaults to 0 so a server that has not shipped a field yet still
+// renders the panel instead of dropping the whole response.
+const workspaceRelayMetricsFields = {
+  total_runs: z.number().int().nonnegative().default(0),
+  active_runs: z.number().int().nonnegative().default(0),
+  approved_runs: z.number().int().nonnegative().default(0),
+  failed_runs: z.number().int().nonnegative().default(0),
+  b2_blocked_runs: z.number().int().nonnegative().default(0),
+  paused_runs: z.number().int().nonnegative().default(0),
+  queued_dependency_runs: z.number().int().nonnegative().default(0),
+  first_pass_approved_runs: z.number().int().nonnegative().default(0),
+  round_nine_rescue_runs: z.number().int().nonnegative().default(0),
+  avg_approved_rounds: z.number().nonnegative().default(0),
+  b1_total: z.number().int().nonnegative().default(0),
+  b1_overridden: z.number().int().nonnegative().default(0),
+  b2_total: z.number().int().nonnegative().default(0),
+  b2_pending: z.number().int().nonnegative().default(0),
+  structured_submissions: z.number().int().nonnegative().default(0),
+  structured_submissions_reviewing: z.number().int().nonnegative().default(0),
+  structured_submissions_b1_pending: z.number().int().nonnegative().default(0),
+  structured_submissions_full_testing: z.number().int().nonnegative().default(0),
+  total_relay_tasks: z.number().int().nonnegative().default(0),
+  completed_relay_tasks: z.number().int().nonnegative().default(0),
+  total_duration_seconds: z.number().nonnegative().default(0),
+  total_input_tokens: z.number().nonnegative().default(0),
+  total_output_tokens: z.number().nonnegative().default(0),
+  total_cache_read_tokens: z.number().nonnegative().default(0),
+  total_cache_write_tokens: z.number().nonnegative().default(0),
+  total_cost_usd_ticks: z.number().nonnegative().default(0),
+};
+
+export const WorkspaceRelayMetricsSchema = z.object(workspaceRelayMetricsFields).loose();
+
+export const WorkspaceRelayMetricsResponseSchema = z.object({
+  metrics: WorkspaceRelayMetricsSchema,
+}).loose();
+
+export const EMPTY_WORKSPACE_RELAY_METRICS: WorkspaceRelayMetrics = Object.fromEntries(
+  Object.keys(workspaceRelayMetricsFields).map((key) => [key, 0]),
+) as unknown as WorkspaceRelayMetrics;
+
+export const EMPTY_WORKSPACE_RELAY_METRICS_RESPONSE: WorkspaceRelayMetricsResponse = {
+  metrics: EMPTY_WORKSPACE_RELAY_METRICS,
+};

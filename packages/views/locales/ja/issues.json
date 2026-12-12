@@ -2105,7 +2105,22 @@
       "empty_b1": "リードの判断はまだ記録されていません。",
       "empty_all": "このワークスペースにリレーはありません。",
       "no_blocked_reason": "理由は記録されていません",
-      "round_badge": "R{{round}}/{{total}}"
+      "round_badge": "R{{round}}/{{total}}",
+      "active_task": "実行中のタスク",
+      "metrics": {
+        "runs": "実行数",
+        "approved_ratio": "承認 {{approved}} · 失敗 {{failed}}",
+        "first_pass": "初回一発承認",
+        "rescue": "第9ラウンド救済",
+        "b1_override": "B1 の覆し",
+        "submissions": "MCP 提出",
+        "duration": "累計時間",
+        "task_ratio": "{{completed}}/{{total}} タスク",
+        "tokens": "トークン",
+        "cache_hint": "キャッシュ {{tokens}}",
+        "cost": "コスト",
+        "ratio": "{{part}}/{{total}}"
+      }
     },
     "start_button": "8+2 リレーを開始",
     "configure_title": "8+2 リレーの設定",

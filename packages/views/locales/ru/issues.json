@@ -2393,7 +2393,22 @@
       "empty_b1": "Решения лида ещё не записаны.",
       "empty_all": "В этом рабочем пространстве нет эстафет.",
       "no_blocked_reason": "Причина не записана",
-      "round_badge": "R{{round}}/{{total}}"
+      "round_badge": "R{{round}}/{{total}}",
+      "active_task": "Активная задача",
+      "metrics": {
+        "runs": "Запуски",
+        "approved_ratio": "{{approved}} одобрено · {{failed}} с ошибкой",
+        "first_pass": "Одобрение с первого раунда",
+        "rescue": "Спасение на 9-м раунде",
+        "b1_override": "B1 отменён",
+        "submissions": "Отправки MCP",
+        "duration": "Длительность",
+        "task_ratio": "{{completed}}/{{total}} задач",
+        "tokens": "Токены",
+        "cache_hint": "{{tokens}} из кеша",
+        "cost": "Стоимость",
+        "ratio": "{{part}}/{{total}}"
+      }
     },
     "start_button": "Запустить эстафету 8+2",
     "configure_title": "Настройка эстафеты 8+2",

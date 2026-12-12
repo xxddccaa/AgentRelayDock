@@ -69,8 +69,8 @@ func TestManagementRunPermissionsAndToolCalls(t *testing.T) {
 	testutil.Call(t, router.ServeHTTP, wrongWorkspace).Want(http.StatusForbidden)
 	var listed managementTestResponse
 	testutil.Call(t, router.ServeHTTP, request(managerToken, "tools/list", nil)).Want(http.StatusOK).JSON(&listed)
-	if len(listed.Result.Tools) != 31 {
-		t.Fatalf("got %d management tools, want 31", len(listed.Result.Tools))
+	if len(listed.Result.Tools) != 32 {
+		t.Fatalf("got %d management tools, want 32", len(listed.Result.Tools))
 	}
 	listedNames := make(map[string]bool, len(listed.Result.Tools))
 	for _, tool := range listed.Result.Tools {
@@ -78,7 +78,7 @@ func TestManagementRunPermissionsAndToolCalls(t *testing.T) {
 	}
 	for _, name := range []string{
 		"project_resources", "project_resource_add", "project_resource_remove", "issue_get", "issue_update",
-		"comment_list", "squad_list", "task_list", "task_messages", "relay_update_commands",
+		"comment_list", "squad_list", "task_list", "task_messages", "relay_update_commands", "relay_metrics",
 	} {
 		if !listedNames[name] {
 			t.Fatalf("management tool %s is not listed", name)
@@ -238,6 +238,9 @@ func TestManagementRelayTools(t *testing.T) {
 	}
 	if got := success("relay_list", map[string]string{"stage": "approved"}); strings.Contains(got, f.issueID) {
 		t.Fatalf("relay_list approved filter returned a coding relay: %s", got)
+	}
+	if got := success("relay_metrics", nil); !strings.Contains(got, `"total_runs"`) || !strings.Contains(got, `"total_cost_usd_ticks"`) {
+		t.Fatalf("relay_metrics returned unexpected body: %s", got)
 	}
 	if result := call(managerToken, "relay_list", map[string]string{"stage": "not-a-stage"}); !result.Result.IsError {
 		t.Fatal("relay_list must reject an unknown stage")

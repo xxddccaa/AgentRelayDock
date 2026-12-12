@@ -59,8 +59,25 @@ type RelayRunResponse struct {
 	WaitingOnBlockers []RelayWaitingBlocker `json:"waiting_on_blockers"`
 	// Delivery is the structured Git card recorded on approval, null before
 	// the run reaches it.
-	Delivery  *RelayDeliveryResponse  `json:"delivery"`
-	Decisions []RelayDecisionResponse `json:"-"`
+	Delivery *RelayDeliveryResponse `json:"delivery"`
+	// ActiveTask anchors the run to the live task behind its working stage so a
+	// person can find the branch and work dir to inspect; null when no task is
+	// bound.
+	ActiveTask *RelayActiveTaskResponse `json:"active_task"`
+	Decisions  []RelayDecisionResponse  `json:"-"`
+}
+
+// RelayActiveTaskResponse is the troubleshooting anchor for a working run: the
+// task, the agent and runtime executing it, and where it works.
+type RelayActiveTaskResponse struct {
+	ID         string  `json:"id"`
+	Status     string  `json:"status"`
+	AgentID    string  `json:"agent_id"`
+	RuntimeID  string  `json:"runtime_id"`
+	BranchName *string `json:"branch_name"`
+	WorkDir    *string `json:"work_dir"`
+	StartedAt  *string `json:"started_at"`
+	CreatedAt  string  `json:"created_at"`
 }
 
 // RelayDeliveryResponse is the structured Git delivery card an approved relay
@@ -129,6 +146,52 @@ func relayRunResponse(run db.IssueRelayRun, decisions []db.IssueRelayDecision) R
 		out.Decisions = append(out.Decisions, relayDecisionResponse(d))
 	}
 	return out
+}
+
+// relayActiveTaskResponse renders one task row as the anchor a client links
+// back to.
+func relayActiveTaskResponse(task db.ListRelayActiveTasksByIDsRow) *RelayActiveTaskResponse {
+	return &RelayActiveTaskResponse{
+		ID:         uuidToString(task.ID),
+		Status:     task.Status,
+		AgentID:    uuidToString(task.AgentID),
+		RuntimeID:  uuidToString(task.RuntimeID),
+		BranchName: textToPtr(task.BranchName),
+		WorkDir:    textToPtr(task.WorkDir),
+		StartedAt:  timestampToPtr(task.StartedAt),
+		CreatedAt:  timestampToString(task.CreatedAt),
+	}
+}
+
+// relayActiveTasksByRun loads every bound task in one query and indexes it by
+// run id. The anchor is diagnostic, so a failed lookup leaves the field null
+// instead of failing the whole board.
+func (h *Handler) relayActiveTasksByRun(ctx context.Context, runs []db.IssueRelayRun) map[string]*RelayActiveTaskResponse {
+	taskIDs := make([]pgtype.UUID, 0, len(runs))
+	for _, run := range runs {
+		if run.ActiveTaskID.Valid {
+			taskIDs = append(taskIDs, run.ActiveTaskID)
+		}
+	}
+	if len(taskIDs) == 0 {
+		return nil
+	}
+	tasks, err := h.Queries.ListRelayActiveTasksByIDs(ctx, taskIDs)
+	if err != nil {
+		slog.Warn("load relay active tasks failed", "task_count", len(taskIDs), "error", err)
+		return nil
+	}
+	byTaskID := make(map[string]*RelayActiveTaskResponse, len(tasks))
+	for _, task := range tasks {
+		byTaskID[uuidToString(task.ID)] = relayActiveTaskResponse(task)
+	}
+	byRunID := make(map[string]*RelayActiveTaskResponse, len(runs))
+	for _, run := range runs {
+		if task := byTaskID[uuidToString(run.ActiveTaskID)]; task != nil {
+			byRunID[uuidToString(run.ID)] = task
+		}
+	}
+	return byRunID
 }
 
 // relayDeliveryResponse renders the stored delivery card. A run that never
@@ -291,6 +354,15 @@ func (h *Handler) ListWorkspaceRelays(w http.ResponseWriter, r *http.Request) {
 			summary.B1Decisions = append(summary.B1Decisions, decision)
 		}
 	}
+	boundRuns := make([]db.IssueRelayRun, len(runs))
+	for i, row := range runs {
+		boundRuns[i] = row.IssueRelayRun
+	}
+	if active := h.relayActiveTasksByRun(r.Context(), boundRuns); active != nil {
+		for i := range summaries {
+			summaries[i].ActiveTask = active[summaries[i].ID]
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"relays": summaries})
 }
 
@@ -338,6 +410,9 @@ func (h *Handler) respondRelay(r *http.Request, w http.ResponseWriter, status in
 		return
 	}
 	resp := relayRunResponse(run, decisions)
+	if active := h.relayActiveTasksByRun(r.Context(), []db.IssueRelayRun{run}); active != nil {
+		resp.ActiveTask = active[uuidToString(run.ID)]
+	}
 	if relayShowsWaiting(run) {
 		resp.WaitingOnBlockers = h.waitingBlockerResponsesForRequest(r, run)
 	}

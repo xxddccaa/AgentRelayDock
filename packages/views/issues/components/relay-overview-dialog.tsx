@@ -9,6 +9,7 @@ import { useViewStore } from "@multica/core/issues/stores/view-store-context";
 import type {
   RelayDecision,
   ResolveIssueRelayDecisionInput,
+  WorkspaceRelayMetrics,
   WorkspaceRelaySummary,
 } from "@multica/core/types";
 import { Button } from "@multica/ui/components/ui/button";
@@ -31,10 +32,123 @@ import {
 import { AppLink } from "../../navigation";
 import { IssueRelayBadge } from "./issue-relay-badge";
 import { useT } from "../../i18n";
-import { useWorkspaceRelayMap } from "../hooks/use-workspace-relays";
+import { useWorkspaceRelayMap, useWorkspaceRelayMetrics } from "../hooks/use-workspace-relays";
 
 function decisionOptionText(option: RelayDecision["options"][number]): string {
   return option.label ? `${option.id} — ${option.label}` : option.id;
+}
+
+function formatPercent(part: number, total: number): string {
+  if (total <= 0) return "—";
+  return `${Math.round((part / total) * 100)}%`;
+}
+
+function formatDuration(seconds: number): string {
+  if (seconds <= 0) return "0m";
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.round((seconds % 3600) / 60);
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m`;
+  return `${Math.round(seconds)}s`;
+}
+
+function formatTokens(tokens: number): string {
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`;
+  return String(tokens);
+}
+
+function formatCostUsd(ticks: number): string {
+  if (ticks <= 0) return "$0";
+  return `$${(ticks / 1e10).toFixed(2)}`;
+}
+
+/** Compact 8+2 observability totals above the board sections. */
+function RelayMetricsPanel({ metrics }: { metrics: WorkspaceRelayMetrics }) {
+  const { t } = useT("issues");
+  const tiles = [
+    {
+      key: "runs",
+      label: t(($) => $.relay.overview.metrics.runs),
+      value: metrics.total_runs,
+      hint: t(($) => $.relay.overview.metrics.approved_ratio, {
+        approved: metrics.approved_runs,
+        failed: metrics.failed_runs,
+      }),
+    },
+    {
+      key: "first-pass",
+      label: t(($) => $.relay.overview.metrics.first_pass),
+      value: formatPercent(metrics.first_pass_approved_runs, metrics.approved_runs),
+      hint: t(($) => $.relay.overview.metrics.ratio, {
+        part: metrics.first_pass_approved_runs,
+        total: metrics.approved_runs,
+      }),
+    },
+    {
+      key: "rescue",
+      label: t(($) => $.relay.overview.metrics.rescue),
+      value: formatPercent(metrics.round_nine_rescue_runs, metrics.approved_runs),
+      hint: t(($) => $.relay.overview.metrics.ratio, {
+        part: metrics.round_nine_rescue_runs,
+        total: metrics.approved_runs,
+      }),
+    },
+    {
+      key: "b1-override",
+      label: t(($) => $.relay.overview.metrics.b1_override),
+      value: formatPercent(metrics.b1_overridden, metrics.b1_total),
+      hint: t(($) => $.relay.overview.metrics.ratio, {
+        part: metrics.b1_overridden,
+        total: metrics.b1_total,
+      }),
+    },
+    {
+      key: "submissions",
+      label: t(($) => $.relay.overview.metrics.submissions),
+      value: metrics.structured_submissions,
+      hint: "",
+    },
+    {
+      key: "duration",
+      label: t(($) => $.relay.overview.metrics.duration),
+      value: formatDuration(metrics.total_duration_seconds),
+      hint: t(($) => $.relay.overview.metrics.task_ratio, {
+        completed: metrics.completed_relay_tasks,
+        total: metrics.total_relay_tasks,
+      }),
+    },
+    {
+      key: "tokens",
+      label: t(($) => $.relay.overview.metrics.tokens),
+      value: formatTokens(metrics.total_input_tokens + metrics.total_output_tokens),
+      hint: t(($) => $.relay.overview.metrics.cache_hint, {
+        tokens: formatTokens(metrics.total_cache_read_tokens + metrics.total_cache_write_tokens),
+      }),
+    },
+    {
+      key: "cost",
+      label: t(($) => $.relay.overview.metrics.cost),
+      value: formatCostUsd(metrics.total_cost_usd_ticks),
+      hint: "",
+    },
+  ];
+  return (
+    <section
+      className="grid min-w-0 grid-cols-2 gap-2 rounded-md border bg-background/60 px-3 py-2.5 sm:grid-cols-4"
+      data-testid="relay-overview-metrics"
+    >
+      {tiles.map((tile) => (
+        <div key={tile.key} className="min-w-0 space-y-0.5" data-relay-metric={tile.key}>
+          <p className="truncate text-caption text-muted-foreground">{tile.label}</p>
+          <p className="truncate text-body font-semibold tabular-nums">{tile.value}</p>
+          {tile.hint && (
+            <p className="truncate text-caption text-muted-foreground">{tile.hint}</p>
+          )}
+        </div>
+      ))}
+    </section>
+  );
 }
 
 /** One B2 row resolves through the same mutation the issue workbench uses. */
@@ -446,6 +560,7 @@ export function RelayOverviewDialog({
   const { t } = useT("issues");
   const paths = useWorkspacePaths();
   const { relays } = useWorkspaceRelayMap(wsId);
+  const { metrics } = useWorkspaceRelayMetrics(wsId);
 
   const b2Relays = useMemo(
     () =>
@@ -470,6 +585,8 @@ export function RelayOverviewDialog({
           <DialogDescription>{t(($) => $.relay.overview.description)}</DialogDescription>
         </DialogHeader>
         <div className="min-h-0 flex-1 space-y-5 overflow-y-auto pr-1">
+          {metrics && <RelayMetricsPanel metrics={metrics} />}
+
           <OverviewSection
             title={t(($) => $.relay.overview.b2_section)}
             empty={t(($) => $.relay.overview.empty_b2)}
@@ -512,6 +629,19 @@ export function RelayOverviewDialog({
                   </span>{" "}
                   {relay.issue_title}
                 </AppLink>
+                {relay.active_task && (
+                  <span
+                    className="flex max-w-48 shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 font-mono text-caption text-muted-foreground"
+                    title={relay.active_task.work_dir ?? undefined}
+                    aria-label={t(($) => $.relay.overview.active_task)}
+                    data-testid={`relay-overview-active-task-${relay.id}`}
+                  >
+                    <span>{relay.active_task.status}</span>
+                    {relay.active_task.branch_name && (
+                      <span className="truncate">{relay.active_task.branch_name}</span>
+                    )}
+                  </span>
+                )}
                 <span className="ml-auto shrink-0">
                   <IssueRelayBadge relay={relay} />
                 </span>

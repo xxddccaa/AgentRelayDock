@@ -2199,7 +2199,22 @@
       "empty_b1": "Aucune décision du Lead enregistrée.",
       "empty_all": "Aucun relais dans cet espace de travail.",
       "no_blocked_reason": "Aucune raison enregistrée",
-      "round_badge": "R{{round}}/{{total}}"
+      "round_badge": "R{{round}}/{{total}}",
+      "active_task": "Tâche active",
+      "metrics": {
+        "runs": "Exécutions",
+        "approved_ratio": "{{approved}} approuvées · {{failed}} échouées",
+        "first_pass": "Approbation au 1er tour",
+        "rescue": "Sauvetage au tour 9",
+        "b1_override": "B1 renversée",
+        "submissions": "Soumissions MCP",
+        "duration": "Durée",
+        "task_ratio": "{{completed}}/{{total}} tâches",
+        "tokens": "Jetons",
+        "cache_hint": "{{tokens}} en cache",
+        "cost": "Coût",
+        "ratio": "{{part}}/{{total}}"
+      }
     },
     "start_button": "Lancer le relais 8+2",
     "configure_title": "Configurer le relais 8+2",

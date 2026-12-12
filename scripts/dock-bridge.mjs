@@ -6,6 +6,7 @@
 //   node scripts/dock-bridge.mjs bootstrap [--project TITLE] [--repo DIR]
 //   node scripts/dock-bridge.mjs ask --to AGENT --body TEXT [--issue REF] [--wait]
 //   node scripts/dock-bridge.mjs relays [--stage STAGE]
+//   node scripts/dock-bridge.mjs metrics [--json]
 //   node scripts/dock-bridge.mjs resolve-b2 --issue REF --decision ID --choice OPTION \
 //        --confirm-human-approval
 //
@@ -65,6 +66,15 @@ const print = (line = "") => process.stdout.write(`${redact(line)}\n`);
 const warn = (line) => process.stderr.write(`${redact(line)}\n`);
 const printJson = (value) => print(JSON.stringify(value, null, 2));
 
+// Piping the output into `head` closes the reader early, and the broken pipe
+// arrives as a stream error rather than a failed write. Treat that one case as
+// a normal end so a truncated pipe (or `| head -1`) does not print a stack.
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on("error", (error) => {
+    if (error?.code !== "EPIPE") throw error;
+  });
+}
+
 // ------------------------------------------------------------------ usage ---
 
 const USAGE = `Usage: dock-bridge.mjs <command> [options]
@@ -74,6 +84,7 @@ Commands:
   bootstrap   Ensure the self-development project exists and has a repository
   ask         Send a question or task to an agent, optionally waiting for its run
   relays      List 8+2 relay runs, with pending red-line (B2) decisions
+  metrics     Show workspace-wide 8+2 observability totals
   resolve-b2  Record a human decision on a pending B2 red line
 
 Options accepted by every command (give them after the command):
@@ -90,6 +101,7 @@ ask         --to AGENT (--body TEXT | --body-file PATH)
             [--issue REF | --project TITLE_OR_ID] [--title TEXT]
             [--wait] [--timeout SEC] [--poll-interval SEC]
 relays      [--stage ${RELAY_STAGES.join("|")}]
+metrics     [--json]
 resolve-b2  --issue REF --decision ID --choice OPTION_ID|${ACCEPT_AS_IS_CHOICES[0]} [--instruction TEXT]
             --confirm-human-approval
 
@@ -126,6 +138,7 @@ const COMMAND_OPTIONS = {
     "poll-interval": STRING,
   },
   relays: { stage: STRING },
+  metrics: {},
   "resolve-b2": {
     issue: STRING,
     decision: STRING,
@@ -722,6 +735,44 @@ async function cmdRelays({ client, opts }) {
   }
 }
 
+// ---------------------------------------------------------------- metrics ---
+
+const percent = (part, total) => (total > 0 ? `${Math.round((part / total) * 100)}%` : "—");
+
+function describeDuration(seconds) {
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.round((seconds % 3600) / 60);
+  return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
+}
+
+async function cmdMetrics({ client, opts }) {
+  const workspace = await ensureWorkspace(client);
+  const metrics = (await client.get(`/api/workspaces/${enc(workspace.id)}/relays/metrics`))?.metrics ?? {};
+
+  if (opts.json) {
+    printJson({ metrics });
+    return;
+  }
+  print(
+    `runs ${metrics.total_runs ?? 0} (${metrics.active_runs ?? 0} active, ${metrics.approved_runs ?? 0} approved, ${metrics.failed_runs ?? 0} failed)`,
+  );
+  print(
+    `B2 ${metrics.b2_pending ?? 0} pending of ${metrics.b2_total ?? 0} · B1 overridden ${metrics.b1_overridden ?? 0}/${metrics.b1_total ?? 0}`,
+  );
+  print(
+    `first pass ${percent(metrics.first_pass_approved_runs ?? 0, metrics.approved_runs ?? 0)} · R9 rescue ${percent(metrics.round_nine_rescue_runs ?? 0, metrics.approved_runs ?? 0)} · avg approved rounds ${metrics.avg_approved_rounds ?? 0}`,
+  );
+  print(
+    `submissions ${metrics.structured_submissions ?? 0} (reviewing ${metrics.structured_submissions_reviewing ?? 0}, b1_pending ${metrics.structured_submissions_b1_pending ?? 0}, full_testing ${metrics.structured_submissions_full_testing ?? 0})`,
+  );
+  print(
+    `tasks ${metrics.completed_relay_tasks ?? 0}/${metrics.total_relay_tasks ?? 0} completed · duration ${describeDuration(metrics.total_duration_seconds ?? 0)}`,
+  );
+  print(
+    `tokens in ${metrics.total_input_tokens ?? 0} / out ${metrics.total_output_tokens ?? 0} · cache read ${metrics.total_cache_read_tokens ?? 0} / write ${metrics.total_cache_write_tokens ?? 0} · cost $${((metrics.total_cost_usd_ticks ?? 0) / 1e10).toFixed(2)}`,
+  );
+}
+
 // ------------------------------------------------------------- resolve-b2 ---
 
 async function cmdResolveB2({ client, opts }) {
@@ -758,6 +809,7 @@ const HANDLERS = {
   bootstrap: cmdBootstrap,
   ask: cmdAsk,
   relays: cmdRelays,
+  metrics: cmdMetrics,
   "resolve-b2": cmdResolveB2,
 };
 
