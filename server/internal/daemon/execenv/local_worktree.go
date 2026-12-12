@@ -122,10 +122,35 @@ type LocalWorktreeParams struct {
 	WorkspaceID    string
 	AgentID        string
 	ConversationID string
+	// RelayRunID marks a task dispatched by the 8+2 relay. The relay hands one
+	// issue to several roles in turn — coder, reviewer, lead, coder again — and
+	// each role runs as a different agent, so keying the branch to the agent
+	// would give every stage its own line of work: the reviewer would read a
+	// tree without the coder's commits. A relay task therefore records the
+	// branch under the relay RUN instead (see owner), which is stable across
+	// its stages and rounds, and branches as relay/<conversation key>.
+	RelayRunID string
+	// ReadOnly marks a stage that must not deliver anything: reviewing and the
+	// lead's B1 arbitration only read the coder's branch. Finalize commits
+	// nothing for such a turn, so a reviewer's scratch files and half-edited
+	// files stay out of the branch the coder owns.
+	ReadOnly bool
 }
 
 // owner is the identity a branch created for this task is recorded under.
+//
+// A relay task is owned by its run rather than by the agent on duty, because
+// the run is what outlives the role change. The "relay:" prefix keeps that
+// identity from ever colliding with an agent id, and the other two trailers
+// stay as they were so the existing record and its validation are reused.
 func (p LocalWorktreeParams) owner() branchOwner {
+	if p.RelayRunID != "" && p.WorkspaceID != "" && p.ConversationID != "" {
+		return branchOwner{
+			WorkspaceID:    p.WorkspaceID,
+			AgentID:        "relay:" + p.RelayRunID,
+			ConversationID: p.ConversationID,
+		}
+	}
 	return branchOwner{WorkspaceID: p.WorkspaceID, AgentID: p.AgentID, ConversationID: p.ConversationID}
 }
 
@@ -231,6 +256,11 @@ type LocalWorktree struct {
 	// Set by the daemon when a pre-commit step failed in a way that would make
 	// the committed branch wrong (see AbortWithReason).
 	aborted error
+	// readOnly marks a relay stage that only reads the branch (reviewing, the
+	// lead's B1 arbitration). Finalize then delivers nothing this turn left
+	// uncommitted: the branch belongs to the coder, and a reviewer's scratch
+	// file auto-committed onto it is committed work the coder will build on.
+	readOnly bool
 }
 
 // MarshalJSON / UnmarshalJSON carry this struct's unexported state across the
@@ -247,6 +277,11 @@ type LocalWorktree struct {
 //
 // aborted is deliberately NOT carried: it is set by the daemon after Prepare
 // returns (AbortWithReason), so it belongs to the parent process only.
+//
+// readOnly IS carried, and that is the point: Prepare runs in the helper
+// process, so a field that only lived on the struct would be zero by the time
+// the daemon calls Finalize — the read-only guard would silently do nothing in
+// production while every in-process test still passed.
 func (w *LocalWorktree) MarshalJSON() ([]byte, error) {
 	type wire LocalWorktree
 	return json.Marshal(struct {
@@ -258,6 +293,7 @@ func (w *LocalWorktree) MarshalJSON() ([]byte, error) {
 		TracksState     bool        `json:"tracks_state"`
 		SnapshotPending bool        `json:"snapshot_pending"`
 		TaskID          string      `json:"task_id"`
+		ReadOnly        bool        `json:"read_only"`
 	}{
 		wire:            (*wire)(w),
 		CreatedBranch:   w.createdBranch,
@@ -267,6 +303,7 @@ func (w *LocalWorktree) MarshalJSON() ([]byte, error) {
 		TracksState:     w.tracksState,
 		SnapshotPending: w.snapshotPending,
 		TaskID:          w.taskID,
+		ReadOnly:        w.readOnly,
 	})
 }
 
@@ -281,6 +318,7 @@ func (w *LocalWorktree) UnmarshalJSON(data []byte) error {
 		TracksState     bool        `json:"tracks_state"`
 		SnapshotPending bool        `json:"snapshot_pending"`
 		TaskID          string      `json:"task_id"`
+		ReadOnly        bool        `json:"read_only"`
 	}{wire: (*wire)(w)}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
@@ -292,6 +330,7 @@ func (w *LocalWorktree) UnmarshalJSON(data []byte) error {
 	w.tracksState = aux.TracksState
 	w.snapshotPending = aux.SnapshotPending
 	w.taskID = aux.TaskID
+	w.readOnly = aux.ReadOnly
 	return nil
 }
 
@@ -431,6 +470,7 @@ func PrepareLocalWorktree(params LocalWorktreeParams, logger *slog.Logger) (*Loc
 		priorState:    plan.priorState,
 		owner:         plan.owner,
 		taskID:        params.TaskID,
+		readOnly:      params.ReadOnly,
 		// A branch a sibling task forked because the conversation's own branch
 		// was busy is delivered once and never continued, so it records nothing.
 		tracksState: plan.tracksState && actualBranch == plan.name,
@@ -647,8 +687,21 @@ func (w *LocalWorktree) Finalize(logger *slog.Logger) (LocalWorktreeOutcome, err
 		}
 		dirty = true
 	}
-	keepOff := dirty && w.leftoversStayOffBranch()
-	if dirty && !keepOff {
+	// A read-only relay stage — reviewing, the lead's B1 arbitration — leaves
+	// scratch files and half-finished edits in its worktree by design. None of
+	// it belongs on the coder's branch: commitAll would hand the next coder turn
+	// that junk as delivered work it then builds on, and saving it under the
+	// branch's leftover ref would offer it back as something to recover. The
+	// stage's deliverable is its review comment, so these changes are dropped
+	// with the worktree and the branch stays exactly where this turn found it.
+	// Dropping them rather than failing is deliberate: a review turn must not be
+	// reported as failed because its scratch could not be preserved.
+	if dirty && w.readOnly && logger != nil {
+		logger.Info("execenv: read-only relay stage left changes in the worktree; not committing them to the shared branch",
+			"path", w.Path, "branch", w.Branch)
+	}
+	keepOff := dirty && !w.readOnly && w.leftoversStayOffBranch()
+	if dirty && !keepOff && !w.readOnly {
 		committed, err := w.commitAll(logger)
 		if err != nil {
 			outcome.PreservedPath = w.Path
@@ -904,6 +957,14 @@ func (w *LocalWorktree) agentCommitted(head string) bool {
 // output behind expecting it to stay off the branch.
 func (w *LocalWorktree) CommitsAllLeftovers() bool {
 	return w != nil && w.snapshotPending
+}
+
+// ReadOnly reports that this is a relay stage that only reads the branch, so
+// Finalize will not deliver anything the run leaves behind. Exported for the
+// prompt, which must not tell such a run its uncommitted work will be
+// committed for it.
+func (w *LocalWorktree) ReadOnly() bool {
+	return w != nil && w.readOnly
 }
 
 // leftoversStayOffBranch reports whether Finalize should save what the agent
@@ -1483,7 +1544,16 @@ func resolveTaskBranch(gitRoot string, params LocalWorktreeParams, headSHA strin
 	if params.ConversationKey == "" || !owner.valid() {
 		return taskScoped
 	}
-	preferred := fmt.Sprintf("agent/%s/%s", agentSegment, sanitizeName(params.ConversationKey))
+	// A relay task names its branch for the relay, not for the agent on duty:
+	// the next stage is a different agent, so an agent-keyed name would fork a
+	// second branch and the reviewer would read a tree without the coder's
+	// commits. The owner recorded above is keyed to the relay run instead, so
+	// this name is only continued by the same run.
+	prefix := fmt.Sprintf("agent/%s/", agentSegment)
+	if params.RelayRunID != "" {
+		prefix = "relay/"
+	}
+	preferred := prefix + sanitizeName(params.ConversationKey)
 	for _, name := range []string{preferred, preferred + "-" + owner.fingerprint()} {
 		plan, ok := planForConversationBranch(gitRoot, name, headSHA, owner, logger)
 		if ok {

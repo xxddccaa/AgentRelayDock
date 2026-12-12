@@ -8977,7 +8977,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 			Task:                  taskCtx,
 		}
 		if localAssignment.UsesWorktree() {
-			prepParams.LocalWorktree = &execenv.LocalWorktreeParams{LocalPath: localAssignment.AbsPath}
+			prepParams.LocalWorktree = localWorktreeParamsForTask(task, localAssignment.AbsPath)
 			// Take the per-path mutex for the snapshot alone, then hand it
 			// straight back — long enough to read a consistent tree, short
 			// enough that worktree tasks still overlap for the run itself.
@@ -9339,9 +9339,15 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// the daemon cannot record either (#9404).
 	if env.LocalWorktree != nil {
 		promptOptions = append(promptOptions, WithWorktreeBranch(env.LocalWorktree.Branch, env.LocalWorktree.BaseCommit))
-		// The branch block's rule for uncommitted files has one exception,
-		// decided by the same predicate Finalize uses (#9788 review).
-		if env.LocalWorktree.CommitsAllLeftovers() {
+		// A read-only relay stage delivers nothing: telling it the ordinary
+		// "commit what belongs to the work" rule would have it commit scratch
+		// Finalize then drops, and its review comments would be the only
+		// surviving output.
+		if env.LocalWorktree.ReadOnly() {
+			promptOptions = append(promptOptions, WithWorktreeReadOnly())
+		} else if env.LocalWorktree.CommitsAllLeftovers() {
+			// The branch block's rule for uncommitted files has one exception,
+			// decided by the same predicate Finalize uses (#9788 review).
 			promptOptions = append(promptOptions, WithWorktreeCommitsAllLeftovers())
 		}
 	}

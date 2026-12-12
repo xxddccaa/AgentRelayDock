@@ -61,6 +61,29 @@ func TestWorktreeBranchBlock(t *testing.T) {
 	if strings.Contains(pending, "If you commit, only your commits are delivered") {
 		t.Errorf("mid-merge prompt promises the rule Finalize does not apply to it:\n%s", pending)
 	}
+
+	// A read-only relay stage delivers nothing, so it must not be promised
+	// that committing or leaving files behind gets its work onto the branch.
+	readOnly := BuildPrompt(task, "claude", WithWorktreeBranch("relay/agen-38", "abc123def"), WithWorktreeReadOnly())
+	for _, want := range []string{
+		"## Your task branch",
+		"`relay/agen-38`",
+		"This stage only reads `relay/agen-38`",
+		"never reaches the branch",
+	} {
+		if !strings.Contains(readOnly, want) {
+			t.Errorf("read-only prompt missing %q:\n%s", want, readOnly)
+		}
+	}
+	for _, unwanted := range []string{
+		"If you make no commit, everything you leave that is not gitignored is committed onto the branch for you",
+		"If you commit, only your commits are delivered",
+		"cannot be recorded: the task fails",
+	} {
+		if strings.Contains(readOnly, unwanted) {
+			t.Errorf("read-only prompt promises a delivery that will not happen (%q):\n%s", unwanted, readOnly)
+		}
+	}
 }
 
 // The repair prompt renders exactly execenv's RepairSteps (which the execenv

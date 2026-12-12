@@ -10,6 +10,9 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+
+	"github.com/multica-ai/multica/server/internal/daemon/execenv"
+	"github.com/multica-ai/multica/server/internal/issuerelay"
 )
 
 // localDirectoryResourceType is the project_resource discriminator the daemon
@@ -56,6 +59,27 @@ type localDirectoryAssignment struct {
 // on this rather than on "is there a local_directory assignment at all".
 func (a *localDirectoryAssignment) UsesWorktree() bool {
 	return a != nil && strings.TrimSpace(a.Ref.ExecutionMode) == localDirectoryModeWorktree
+}
+
+// localWorktreeParamsForTask builds the worktree parameters for one task on a
+// worktree-mode resource: the directory it works on, plus the relay identity
+// that decides which branch it shares and whether it may deliver onto it.
+//
+// The relay fields are read from the dispatched task, not guessed from the
+// project or the agent. Every stage of one relay run is a different agent and
+// a different task id, so agent identity cannot express "this is the same line
+// of work" — RelayRunID can, and it is what makes the reviewer check out the
+// coder's branch rather than fork one from HEAD.
+func localWorktreeParamsForTask(task Task, absPath string) *execenv.LocalWorktreeParams {
+	return &execenv.LocalWorktreeParams{
+		LocalPath:  absPath,
+		RelayRunID: task.RelayRunID,
+		// Reviewing and the lead's B1 arbitration only read the coder's branch.
+		// Marking them read-only keeps their scratch edits off it; every other
+		// stage, full testing included, may deliver.
+		ReadOnly: task.RelayStage == issuerelay.StageReviewing ||
+			task.RelayStage == issuerelay.StageB1Pending,
+	}
 }
 
 // DisplayName is the human-facing name for this directory, safe to render in

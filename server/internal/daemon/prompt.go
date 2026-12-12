@@ -67,7 +67,7 @@ func perTurnContextBlocks(task Task, opts promptOpts) string {
 	var b strings.Builder
 	b.WriteString(buildSharedLocalDirectoryBlock(opts.sharedLocalDirectory))
 	b.WriteString(buildWorktreeReplayConflictBlock(opts.worktreeReplayConflicts))
-	b.WriteString(buildWorktreeBranchBlock(opts.worktreeBranch, opts.worktreeBase, opts.worktreeCommitsAllLeftovers))
+	b.WriteString(buildWorktreeBranchBlock(opts.worktreeBranch, opts.worktreeBase, opts.worktreeCommitsAllLeftovers, opts.worktreeReadOnly))
 	if task.PriorSessionResumeUnavailable {
 		b.WriteString(sessionContinuityNoticeFor(task))
 	}
@@ -153,6 +153,7 @@ type promptOpts struct {
 	worktreeBranch              string
 	worktreeBase                string
 	worktreeCommitsAllLeftovers bool
+	worktreeReadOnly            bool
 }
 
 // PromptOption tunes per-turn prompt copy with run-scoped context.
@@ -199,6 +200,15 @@ func WithWorktreeCommitsAllLeftovers() PromptOption {
 	return func(o *promptOpts) { o.worktreeCommitsAllLeftovers = true }
 }
 
+// WithWorktreeReadOnly marks a relay stage that only reads the branch —
+// execenv.LocalWorktree on a reviewing or B1 run. Finalize commits nothing for
+// such a turn, so the branch block has to say the opposite of what an ordinary
+// turn is promised: leaving files behind is safe, and committing them would put
+// review scratch on the coder's branch.
+func WithWorktreeReadOnly() PromptOption {
+	return func(o *promptOpts) { o.worktreeReadOnly = true }
+}
+
 // buildWorktreeBranchBlock states the delivery contract of a worktree turn.
 // That includes what happens to uncommitted files: Finalize commits them for
 // an agent that made no commit and keeps them off the branch for one that did
@@ -206,10 +216,13 @@ func WithWorktreeCommitsAllLeftovers() PromptOption {
 // on — it leaves scratch output behind assuming it will not be delivered. A
 // turn that started on an unresolved merge of the user's edits is the
 // exception (commitsAllLeftovers): there everything is committed either way,
-// and the block says so rather than promising what Finalize will not do.
+// and the block says so rather than promising what Finalize will not do. A
+// read-only relay stage (readOnly) is the other exception, and the opposite
+// one: nothing it leaves is delivered, so it is told that rather than being
+// asked to commit work that Finalize would then drop.
 // Branch names come from the daemon's own sanitised naming and the base is a
 // hex object id, so both are safe to render in code spans.
-func buildWorktreeBranchBlock(branch, base string, commitsAllLeftovers bool) string {
+func buildWorktreeBranchBlock(branch, base string, commitsAllLeftovers, readOnly bool) string {
 	if branch == "" || base == "" {
 		return ""
 	}
@@ -218,13 +231,19 @@ func buildWorktreeBranchBlock(branch, base string, commitsAllLeftovers bool) str
 	fmt.Fprintf(&b, "This run works in a private git worktree on branch `%s`, starting from commit `%s`. What that branch holds when you finish is what gets delivered, and the next turn continues from it.\n\n", branch, base)
 	fmt.Fprintf(&b, "- Keep HEAD on `%s` and only add commits on top of `%s`. Do not squash, amend, rebase or reset past `%s`, and do not check out another branch or a detached HEAD to do the work.\n", branch, base, base)
 	b.WriteString("- To publish the work under another name (for a pull request), push it without switching: `git push origin HEAD:<name>`.\n")
-	if commitsAllLeftovers {
+	switch {
+	case readOnly:
+		fmt.Fprintf(&b, "- This stage only reads `%s`: its job is the review or arbitration it reports, not a code change. Do not commit — anything you leave uncommitted in this worktree is dropped when the run ends and never reaches the branch, so write scratch notes to untracked files and deliver your findings in your answer.\n", branch)
+	case commitsAllLeftovers:
 		b.WriteString("- This run starts by finishing a merge of the user's edits, so when it ends everything you leave that is not gitignored is committed onto the branch for you — even if you have made commits of your own — without running the repository's commit hooks. That keeps the user's edits from being dropped. Delete scratch files and generated output you do not want delivered before you finish.\n")
-	} else {
+	default:
 		b.WriteString("- If you commit, only your commits are delivered. Whatever you leave uncommitted after committing — generated output, scratch files, edits you did not commit — is saved aside for the user and does not reach the branch, so commit everything that belongs to the work.\n")
 		b.WriteString("- If you make no commit, everything you leave that is not gitignored is committed onto the branch for you when the run ends, without running the repository's commit hooks. Delete scratch files and generated output you do not want delivered before you finish.\n")
 	}
-	b.WriteString("- A delivery that is not on this branch, or no longer contains its starting commit, cannot be recorded: the task fails even though the work is done.\n\n")
+	if !readOnly {
+		b.WriteString("- A delivery that is not on this branch, or no longer contains its starting commit, cannot be recorded: the task fails even though the work is done.\n")
+	}
+	b.WriteString("\n")
 	return b.String()
 }
 
