@@ -1463,6 +1463,11 @@ assert_up_refused() {
 assert_up_refused "exported ENV_FILE" "belongs to environment stable-960" ENV_FILE="$ownership_env"
 assert_up_refused "ENV_FILE through a symlinked directory" "belongs to environment stable-960" \
   ENV_FILE="$tmp_dir/ownership-config-link/development.env"
+# The file itself is a link to the other environment's file: the directory
+# resolves normally, so only resolving the file catches it.
+ln -sfn "$ownership_env" "$tmp_dir/ownership-alias.env"
+assert_up_refused "ENV_FILE that is a symlink to another environment's file" "belongs to environment stable-960" \
+  ENV_FILE="$tmp_dir/ownership-alias.env"
 assert_up_refused "ENV_FILE recorded relative to its checkout" "belongs to environment relative-961" \
   ENV_FILE="$ownership_stable_checkout/.env.stable-relative"
 assert_up_refused "exported DESKTOP_ENV_FILE" "DESKTOP_ENV_FILE=$ownership_desktop_env" \

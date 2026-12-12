@@ -471,6 +471,10 @@ stable_upload_dir() {
 
 export_stack_env() {
   local release=$1
+  # A launcher given releases/current would stamp the link itself. That path
+  # resolves to whichever release is current at check time, so a later swap
+  # would make an old process look like drift-free. Resolve once, at launch.
+  release="$(cd "$release" && pwd -P)"
   export DOCK_RELEASE_DIR="$release"
   export DOCK_X_ENV_FILE="$STABLE_ENV" DOCK_X_LOCAL_ENV="$release/scripts/local-env.sh"
   export DOCK_X_PORT="$BACKEND_PORT" DOCK_X_FRONTEND_PORT="$FRONTEND_PORT"
@@ -749,16 +753,16 @@ record_promotion() {
 }
 
 # State the failure path needs; set as the promote moves past each point.
-PROMOTE_ACTIVE=0 PROMOTE_MIGRATE_FAILED=0 PROMOTE_BACKUP="" PROMOTE_OLD_CURRENT="" PROMOTE_OLD_PREVIOUS=""
+PROMOTE_MIGRATE_FAILED=0 PROMOTE_BACKUP="" PROMOTE_OLD_CURRENT="" PROMOTE_OLD_PREVIOUS=""
 
 restore_links() {
   if [ -n "$PROMOTE_OLD_CURRENT" ]; then
-    atomic_link "$PROMOTE_OLD_CURRENT" "$RELEASES_DIR/current"
+    atomic_link "$PROMOTE_OLD_CURRENT" "$RELEASES_DIR/current" || warn "could not restore releases/current"
   else
     rm -f "$RELEASES_DIR/current"
   fi
   if [ -n "$PROMOTE_OLD_PREVIOUS" ]; then
-    atomic_link "$PROMOTE_OLD_PREVIOUS" "$RELEASES_DIR/previous"
+    atomic_link "$PROMOTE_OLD_PREVIOUS" "$RELEASES_DIR/previous" || warn "could not restore releases/previous"
   else
     rm -f "$RELEASES_DIR/previous"
   fi
@@ -766,18 +770,18 @@ restore_links() {
 
 # Puts the stack and database back the way the promote found them. Every step
 # reports and carries on: a failed restore must not stop the old stack from
-# being started.
+# being started, and a link that cannot be rewritten must not abort the other.
 restore_previous_stack() {
   local after before
   warn "Returning to ${PROMOTE_OLD_CURRENT:-the stack that ran from the stable checkout}."
   stop_stack || warn "some components of the failed stack could not be stopped"
   after="$(db_versions 2>/dev/null || true)"
   before="$(cat "$PROMOTE_BACKUP.migrations" 2>/dev/null || true)"
-  if [ "$PROMOTE_MIGRATE_FAILED" = 1 ] || [ "$after" != "$before" ]; then
+  if [ -n "$PROMOTE_BACKUP" ] && { [ "$PROMOTE_MIGRATE_FAILED" = 1 ] || [ "$after" != "$before" ]; }; then
     warn "schema_migrations changed or the migration failed; restoring the pre-upgrade backup."
     restore_database "$PROMOTE_BACKUP" \
       || warn "Database restore failed. The backup is $PROMOTE_BACKUP; restore it with: dock-engine.sh release rollback --restore-db $PROMOTE_BACKUP"
-  else
+  elif [ -n "$PROMOTE_BACKUP" ]; then
     info "schema_migrations is unchanged; the database is kept as it is."
   fi
   restore_links
@@ -791,7 +795,8 @@ restore_previous_stack() {
 }
 
 promote_fail() {
-  trap - INT TERM
+  trap - INT TERM ERR
+  set +E
   warn "$1"
   restore_previous_stack
   record_promotion "$PROMOTE_NEW_ID" "failed" "$PROMOTE_OLD_CURRENT" "$PROMOTE_BACKUP"
@@ -809,7 +814,9 @@ cmd_release_promote() {
     esac
   done
   case "$drain_timeout" in ""|*[!0-9]*) die "--drain-timeout needs a number of seconds." ;; esac
-  need_tool node; need_tool curl
+  # Checked up front: discovering a missing pg_dump after the stack is stopped
+  # would abort the upgrade with nothing to back up with.
+  need_tool node; need_tool curl; need_tool pg_dump; need_tool psql
 
   stable_load
   engine_lock
@@ -839,21 +846,31 @@ cmd_release_promote() {
   drain_daemon "$drain_timeout" "$force" \
     || die "Aborted before touching anything: the daemon still has active tasks. Retry later, wait longer with --drain-timeout, or interrupt them with --force."
 
-  step "2/6 Pre-upgrade database backup"
-  BACKUP_FILE=""
-  backup_database "$new_id" || die "Aborted before touching anything: the pre-upgrade backup of $DB_NAME failed."
-  PROMOTE_BACKUP="$BACKUP_FILE"
-  ok "backup $PROMOTE_BACKUP ($(wc -l < "$PROMOTE_BACKUP.migrations" | tr -d ' ') migrations applied)"
-
-  capture_stack_state
   mkdir -p "$ENGINE_LOG_DIR"
   migrate_log="$ENGINE_LOG_DIR/promote-$new_id-migrate.log"
 
-  step "3/6 Stop, migrate, swap, start"
-  PROMOTE_ACTIVE=1
+  # From here a failure must put the old stack back, including one inside a step
+  # that is not followed by an explicit check: the ERR trap does that. errtrace
+  # is what lets the trap see a failure inside a function such as atomic_link;
+  # without it the shell exits straight out of the function and the stack stays
+  # stopped with the database already migrated.
+  set -E
   trap 'promote_fail "interrupted"' INT TERM
-  stop_stack || promote_fail "The running stack could not be stopped."
+  trap 'restore_links; promote_fail "unexpected error during the swap"' ERR
 
+  step "2/6 Stop, then back up the database"
+  capture_stack_state
+  stop_stack || promote_fail "The running stack could not be stopped."
+  # The dump is taken with the stack stopped: a write accepted after it, by an
+  # api that is still serving, would be lost if the restore is needed although
+  # the client already saw a success. Every step of the swap stays paused, and
+  # the old stack restarts from the backup when one of them fails.
+  BACKUP_FILE=""
+  backup_database "$new_id" || promote_fail "The pre-upgrade backup of $DB_NAME failed."
+  PROMOTE_BACKUP="$BACKUP_FILE"
+  ok "backup $PROMOTE_BACKUP ($(wc -l < "$PROMOTE_BACKUP.migrations" | tr -d ' ') migrations applied)"
+
+  step "3/6 Migrate, swap links, start"
   info "migrating with the new release's bin/migrate (log: $migrate_log)"
   if ! (cd "$release" && export_stack_env "$release" && "${CLEAN_ENV[@]}" bash -c "$STACK_LAUNCH_SH" _ "$release/bin/migrate" up) > "$migrate_log" 2>&1; then
     tail -10 "$migrate_log" | sed 's/^/    /' >&2 || true
@@ -862,6 +879,8 @@ cmd_release_promote() {
   fi
   ok "migrations applied"
 
+  # Both links are written before the trap would restore them, so a failure
+  # between the two must rebuild a consistent pair rather than leave one moved.
   [ -z "$PROMOTE_OLD_CURRENT" ] || atomic_link "$PROMOTE_OLD_CURRENT" "$RELEASES_DIR/previous"
   atomic_link "$new_id" "$RELEASES_DIR/current"
   ok "current -> $new_id${PROMOTE_OLD_CURRENT:+, previous -> $PROMOTE_OLD_CURRENT}"
@@ -872,8 +891,8 @@ cmd_release_promote() {
   step "4/6 Health gates"
   run_gates "$release" || promote_fail "Health gate failed: $GATE_FAILURE"
 
-  trap - INT TERM
-  PROMOTE_ACTIVE=0
+  trap - INT TERM ERR
+  set +E
   record_promotion "$new_id" "ok" "$PROMOTE_OLD_CURRENT" "$PROMOTE_BACKUP"
   step "5/6 Done"
   printf '\n%s✓ %s is the current release.%s\n' "$C_GREEN" "$new_id" "$C_OFF"

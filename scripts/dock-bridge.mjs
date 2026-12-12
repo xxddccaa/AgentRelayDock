@@ -16,7 +16,7 @@
 // passes through redact() so neither it nor a database URL reaches a terminal
 // or a log.
 
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -177,17 +177,24 @@ function runtimeHome(env) {
 // Reads a credential file only when nobody but its owner can read it: the
 // token grants the owner's full access to the workspace.
 function readPrivateFile(path, what) {
-  let info;
+  let fd;
   try {
-    info = statSync(path);
+    fd = openSync(path, "r");
   } catch {
     throw new BridgeError(`${what} ${path} does not exist`);
   }
-  if (!info.isFile()) throw new BridgeError(`${what} ${path} is not a regular file`);
-  if (process.platform !== "win32" && (info.mode & 0o077) !== 0) {
-    throw new BridgeError(`${what} ${path} is accessible to other users; run: chmod 600 ${path}`);
+  try {
+    // The check and the read share one descriptor: re-stating the path would let
+    // a swap between the two hand back a file the check never saw.
+    const info = fstatSync(fd);
+    if (!info.isFile()) throw new BridgeError(`${what} ${path} is not a regular file`);
+    if (process.platform !== "win32" && (info.mode & 0o077) !== 0) {
+      throw new BridgeError(`${what} ${path} is accessible to other users; run: chmod 600 ${path}`);
+    }
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
   }
-  return readFileSync(path, "utf8");
 }
 
 // manifest.env is written with printf %q, so a value is plain unless it holds
@@ -254,6 +261,9 @@ function resolveConnection(opts, env) {
   const tokenFile = opts["token-file"] || env.DOCK_TOKEN_FILE || "";
   const explicitUrl = opts["api-url"] || env.DOCK_API_URL || "";
   const explicitToken = tokenFile ? readPrivateFile(tokenFile, "token file").trim() : (env.DOCK_TOKEN || "").trim();
+  // Registered before the address is validated: a token pasted into --api-url
+  // would otherwise be echoed by the address error below.
+  if (explicitToken) secrets.add(explicitToken);
 
   let profile = {};
   // A profile is needed only for what the flags and variables left open; this
@@ -545,21 +555,34 @@ function titleFrom(body) {
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
-// Finished means every run started after the question has ended. Runs that
-// existed before are ignored: an issue under an active relay has its own task
-// in flight that this question did not cause.
-async function waitForRuns(client, issueId, baselineIds, { timeoutMs, pollMs }) {
+// A run answers this question when its trigger or a coalesced comment is the one
+// just written. A new id alone is not enough: an issue under an active relay
+// dispatches other agents' runs in the same window, and waiting on those would
+// finish early or run to the timeout on work this question never caused.
+function runAnswers(task, commentId, agentId) {
+  // An issue opened for the question has no earlier run at all, so the agent's
+  // own run on it is the answer; an existing issue names the comment instead.
+  if (!commentId) return task.agent_id === agentId;
+  return task.trigger_comment_id === commentId || list(task.coalesced_comment_ids).includes(commentId);
+}
+
+async function waitForRuns(client, issueId, commentId, agentId, { timeoutMs, pollMs }) {
   const startedAt = Date.now();
   const graceMs = Math.min(timeoutMs, NO_RUN_GRACE_MS);
+  let seen = [];
   for (;;) {
-    const fresh = list(await client.get(`/api/issues/${enc(issueId)}/task-runs`)).filter((t) => !baselineIds.has(t.id));
-    if (fresh.length > 0 && fresh.every((t) => !LIVE_TASK_STATUSES.has(t.status))) return { state: "finished", tasks: fresh };
+    seen = list(await client.get(`/api/issues/${enc(issueId)}/task-runs`)).filter((t) => runAnswers(t, commentId, agentId));
+    if (seen.length > 0 && seen.every((t) => !LIVE_TASK_STATUSES.has(t.status))) return { state: "finished", tasks: seen };
     const elapsed = Date.now() - startedAt;
-    if (fresh.length === 0 && elapsed >= graceMs) return { state: "no_run", tasks: fresh };
-    if (elapsed >= timeoutMs) return { state: "timeout", tasks: fresh };
+    if (seen.length === 0 && elapsed >= graceMs) return { state: "no_run", tasks: seen };
+    if (elapsed >= timeoutMs) return { state: "timeout", tasks: seen };
     await sleep(Math.min(pollMs, Math.max(timeoutMs - elapsed, 1)));
   }
 }
+
+// The reply is the agent's own comment: another agent's answer in the same
+// window must not be reported as this one's.
+const repliesTo = (comments, agent) => list(comments).filter((c) => c.author_type === "agent" && c.author_id === agent.id);
 
 async function cmdAsk({ client, opts }) {
   const to = requireOpt(opts, "to");
@@ -578,17 +601,20 @@ async function cmdAsk({ client, opts }) {
 
   let issue;
   let commentId = null;
-  const baselineTasks = new Set();
+  // A new issue assigns the agent, so its first run needs no comment to identify
+  // it; an existing issue's reply is narrowed by the comments that existed
+  // before the question.
+  let triggerCommentId = null;
   const baselineComments = new Set();
   if (opts.issue) {
     const ref = enc(opts.issue.trim());
     if (opts.wait) {
-      for (const t of list(await client.get(`/api/issues/${ref}/task-runs`))) baselineTasks.add(t.id);
       for (const c of list(await client.get(`/api/issues/${ref}/comments`))) baselineComments.add(c.id);
     }
     const comment = await client.post(`/api/issues/${ref}/comments`, { content: `${mentionOf(agent)} ${body}` });
     issue = { id: comment.issue_id || opts.issue.trim(), identifier: opts.issue.trim() };
     commentId = comment.id;
+    triggerCommentId = comment.id;
   } else {
     const payload = { title: opts.title?.trim() || titleFrom(body), description: body, assignee_type: "agent", assignee_id: agent.id };
     if (opts.project) {
@@ -604,12 +630,9 @@ async function cmdAsk({ client, opts }) {
   let wait = null;
   let replies = [];
   if (opts.wait) {
-    wait = await waitForRuns(client, issue.id, baselineTasks, { timeoutMs, pollMs });
-    if (wait.state === "finished") {
-      replies = list(await client.get(`/api/issues/${enc(issue.id)}/comments`)).filter(
-        (c) => !baselineComments.has(c.id) && c.id !== commentId && c.author_type === "agent",
-      );
-    }
+    wait = await waitForRuns(client, issue.id, triggerCommentId, agent.id, { timeoutMs, pollMs });
+    const fetched = list(await client.get(`/api/issues/${enc(issue.id)}/comments`));
+    replies = repliesTo(fetched, agent).filter((c) => c.id !== commentId && !baselineComments.has(c.id));
   }
 
   const failedRun = wait?.tasks.find((t) => t.status === "failed");

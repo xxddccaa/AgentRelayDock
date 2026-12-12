@@ -325,6 +325,13 @@ while [ $# -gt 0 ]; do
   case "$1" in --file) file=$2; shift 2 ;; *) shift ;; esac
 done
 pg="$STUB_STATE/pg"
+# The backup is only a point-in-time snapshot if nothing writes after it. The
+# api pid of the stack being upgraded is recorded so the test can assert that
+# the old api had already been stopped when the dump ran.
+api_pid="$(cat "$STUB_STATE/stable-env-dir/api.pid" 2>/dev/null || true)"
+api_alive=false
+[ -z "$api_pid" ] || ! kill -0 "$api_pid" 2>/dev/null || api_alive=true
+printf 'dump api_pid=%s api_alive=%s\n' "$api_pid" "$api_alive" >> "$STUB_STATE/pg_tools.log"
 { echo STUBDUMP; echo "--versions"; cat "$pg/$PGDATABASE.versions"; echo "--rows"; cat "$pg/$PGDATABASE.rows" 2>/dev/null || true; } > "$file"
 EOF
 
@@ -537,6 +544,18 @@ engine release status --json > "$out" 2>&1 || fail "release status --json failed
 assert_no_secret "status"
 echo "✓ promote runs the new release end to end and release status agrees"
 
+# -------------------------------------------------- backup under a stopped stack ---
+
+# The dump is taken after the old api is stopped: a write it still accepted
+# after the dump would be rolled away by the restore, after the client had been
+# told it succeeded.
+dump_line="$(grep '^dump ' "$STUB_STATE/pg_tools.log" | tail -1)"
+case "$dump_line" in
+  *"api_alive=false"*) ;;
+  *) fail "the backup ran while the old api was serving writes ($dump_line)" ;;
+esac
+echo "✓ the pre-upgrade backup is taken with the api stopped"
+
 # ------------------------------------------------------ promote B: the drain ---
 
 commit_src B 004_billing
@@ -701,6 +720,62 @@ rm -rf "$runtime/releases/.engine.lock"
 [ "$status" -ne 0 ] || fail "promote ran while another release operation held the lock"
 require_contains "$out" "Another release operation"
 echo "✓ status reports drift and promote is mutually exclusive"
+
+# ------------------------------------------- a link that cannot be swapped rolls back ---
+
+# `mv -fT` is what makes the swap atomic, and `ln -sfn` is its fallback; when
+# both fail (a busy link on a mounted filesystem) the swap used to die under
+# `set -e` and leave the stack stopped with the database migrated. The promote
+# must roll that back instead.
+mkdir -p "$tmp_dir/bin-real"
+for tool in ln mv; do
+  real="$(command -v "$tool")"
+  cp "$real" "$tmp_dir/bin-real/$tool" 2>/dev/null || true
+  cat > "$tmp_dir/bin/$tool" <<EOF2
+#!/usr/bin/env bash
+last="\${*: -1}"
+if [ -e "$STUB_STATE/link_swap_fail" ] && [[ "\$last" == */current ]]; then
+  echo "$tool: cannot replace \$last" >&2
+  exit 1
+fi
+exec "$tmp_dir/bin-real/$tool" "\$@"
+EOF2
+  chmod +x "$tmp_dir/bin/$tool"
+done
+touch "$STUB_STATE/link_swap_fail"
+commit_src F 008_linkfail
+engine release build --source "$src" > "$out" 2>&1 || fail "build of F failed"
+id_f="$(basename "$(tail -1 "$out")")"
+status=0
+engine release promote "$id_f" > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "promote succeeded although the current link could not be swapped"
+require_contains "$out" "failed and was rolled back"
+# The last rollback left A current and B previous; the failed promote must not
+# move either of them.
+[ "$(current_id)" = "$(basename "$release_a")" ] && [ "$(previous_id)" = "$id_b" ] || fail "a failed link swap left links $(current_id)/$(previous_id)"
+[ "$(api_commit_now)" = "$short_a" ] || fail "a failed link swap left the api on $(api_commit_now)"
+[ "$(local_curl -s -o /dev/null -w '%{http_code}' "http://localhost:$frontend_port/")" = 200 ] || fail "a failed link swap left the web down"
+[ "$(state_versions "$stable_db")" = "001_init 002_users 003_teams" ] || fail "a failed link swap left the database migrated: $(state_versions "$stable_db")"
+rm -f "$STUB_STATE/link_swap_fail"
+echo "✓ a link that cannot be swapped rolls the promote back"
+
+# --------------------------------------------- an identical commit is still drift ---
+
+# A release built from the same commit as another has the same /health commit,
+# so only the stamped release directory can tell them apart. If the stamp held
+# the mutable `current` path, repointing the link would make the old process
+# look correct.
+running_id="$(current_id)"
+twin_id="$(date -u +%Y%m%dT%H%M%SZ)-twin"
+cp -a "$(release_dir_of "$running_id")" "$runtime/releases/$twin_id"
+ln -sfn "$twin_id" "$runtime/releases/current"
+engine release status --json > "$out" 2>&1 || fail "release status failed on the twin"
+[ "$(json_get "$(cat "$out")" drift.detected)" = true ] || fail "an api running an identical commit from another release was not drift: $(json_get "$(cat "$out")" drift.reason)"
+require_contains "$out" "does not run $twin_id/bin/server"
+ln -sfn "$running_id" "$runtime/releases/current"
+engine release status --json > "$out" 2>&1 || fail "release status failed after the link was restored"
+[ "$(json_get "$(cat "$out")" drift.detected)" = false ] || fail "drift stayed after the link was restored: $(json_get "$(cat "$out")" drift.reason)"
+echo "✓ a process from another release of the same commit is reported as drift"
 
 # --------------------------------------------------------------- the engine in a hostile shell ---
 

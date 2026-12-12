@@ -339,20 +339,20 @@ describe("ask", () => {
         state.commented = true;
         return [201, { id: commentId, issue_id: issueId }];
       },
-      "GET /api/issues/MUL-7/task-runs": () => (!state.commented ? [old] : [old, { id: "t-new", status: ++state.polls < 2 ? "running" : "completed" }]),
+      "GET /api/issues/MUL-7/task-runs": () => (!state.commented ? [old] : [old, { id: "t-new", status: ++state.polls < 2 ? "running" : "completed", trigger_comment_id: commentId }]),
       "GET /api/issues/MUL-7/comments": () =>
         state.commented
           ? [
-              { id: "c-old", author_type: "agent", content: "earlier answer" },
+              { id: "c-old", author_type: "agent", author_id: MANAGER.id, content: "earlier answer" },
               { id: commentId, author_type: "member", content: "asked" },
-              { id: "c-reply", author_type: "agent", content: "Rollout plan: build, promote, verify." },
+              { id: "c-reply", author_type: "agent", author_id: MANAGER.id, content: "Rollout plan: build, promote, verify." },
             ]
-          : [{ id: "c-old", author_type: "agent", content: "earlier answer" }],
-      [`GET /api/issues/${issueId}/task-runs`]: () => [old, { id: "t-new", status: ++state.polls < 2 ? "running" : "completed" }],
+          : [{ id: "c-old", author_type: "agent", author_id: MANAGER.id, content: "earlier answer" }],
+      [`GET /api/issues/${issueId}/task-runs`]: () => [old, { id: "t-new", status: ++state.polls < 2 ? "running" : "completed", trigger_comment_id: commentId }],
       [`GET /api/issues/${issueId}/comments`]: () => [
-        { id: "c-old", author_type: "agent", content: "earlier answer" },
+        { id: "c-old", author_type: "agent", author_id: MANAGER.id, content: "earlier answer" },
         { id: commentId, author_type: "member", content: "asked" },
-        { id: "c-reply", author_type: "agent", content: "Rollout plan: build, promote, verify." },
+        { id: "c-reply", author_type: "agent", author_id: MANAGER.id, content: "Rollout plan: build, promote, verify." },
       ],
     });
     await withMock(routes, async (mock) => {
@@ -364,11 +364,52 @@ describe("ask", () => {
     });
   });
 
+  it("waits only for the run its comment triggered, not another agent's run", async () => {
+    const issueId = "eeeeeeee-0000-4000-8000-000000000001";
+    const commentId = "ffffffff-0000-4000-8000-000000000002";
+    const routes = healthyRoutes({
+      "POST /api/issues/MUL-7/comments": [201, { id: commentId, issue_id: issueId }],
+      "GET /api/issues/MUL-7/comments": [{ id: "c-old", author_type: "agent", author_id: MANAGER.id, content: "old" }],
+      [`GET /api/issues/${issueId}/task-runs`]: [
+        // The relay's own run for another agent: it never finishes here and
+        // must not keep this question waiting.
+        { id: "t-relay", agent_id: REVIEWER.id, status: "running", trigger_comment_id: "c-relay" },
+        { id: "t-mine", agent_id: MANAGER.id, status: "completed", trigger_comment_id: commentId, coalesced_comment_ids: ["c-earlier"] },
+      ],
+      [`GET /api/issues/${issueId}/comments`]: [
+        { id: commentId, author_type: "member", author_id: "u1", content: "asked" },
+        { id: "c-other", author_type: "agent", author_id: REVIEWER.id, content: "reviewer answered first" },
+        { id: "c-mine", author_type: "agent", author_id: MANAGER.id, content: "manager's answer" },
+      ],
+    });
+    await withMock(routes, async (mock) => {
+      const result = await bridge(mock, "ask", ["--to", "relay_manager", "--issue", "MUL-7", "--body", "Plan it", "--wait", "--poll-interval", "0.05", "--timeout", "5"]);
+      assert.equal(result.code, 0, result.all);
+      assert.match(result.stdout, /manager's answer/);
+      assert.doesNotMatch(result.stdout, /reviewer answered first/);
+      assert.doesNotMatch(result.stdout, /run t-relay/);
+    });
+  });
+
+  it("does not treat another agent's run as the answer when the comment triggers none", async () => {
+    const issueId = "eeeeeeee-0000-4000-8000-000000000001";
+    const routes = healthyRoutes({
+      "POST /api/issues": [201, { id: issueId, identifier: "MUL-10" }],
+      [`GET /api/issues/${issueId}/task-runs`]: [{ id: "t-relay", agent_id: REVIEWER.id, status: "completed" }],
+      [`GET /api/issues/${issueId}/comments`]: [],
+    });
+    await withMock(routes, async (mock) => {
+      const result = await bridge(mock, "ask", ["--to", "relay_manager", "--body", "Go", "--wait", "--poll-interval", "0.05", "--timeout", "0.4"]);
+      assert.equal(result.code, 3, result.all);
+      assert.match(result.stderr, /no run started/);
+    });
+  });
+
   it("exits 1 when the run it waited for failed", async () => {
     const issueId = "eeeeeeee-0000-4000-8000-000000000001";
     const routes = healthyRoutes({
       "POST /api/issues": [201, { id: issueId, identifier: "MUL-8" }],
-      [`GET /api/issues/${issueId}/task-runs`]: [{ id: "t-1", status: "failed", error: "agent crashed" }],
+      [`GET /api/issues/${issueId}/task-runs`]: [{ id: "t-1", agent_id: MANAGER.id, status: "failed", error: "agent crashed" }],
       [`GET /api/issues/${issueId}/comments`]: [],
     });
     await withMock(routes, async (mock) => {
@@ -388,7 +429,7 @@ describe("ask", () => {
       assert.equal(result.code, 3);
       assert.match(result.stderr, /no run started/);
     });
-    await withMock(healthyRoutes({ ...create, [`GET /api/issues/${issueId}/task-runs`]: [{ id: "t-1", status: "running" }] }), async (mock) => {
+    await withMock(healthyRoutes({ ...create, [`GET /api/issues/${issueId}/task-runs`]: [{ id: "t-1", agent_id: MANAGER.id, status: "running" }] }), async (mock) => {
       const result = await bridge(mock, "ask", args);
       assert.equal(result.code, 3);
       assert.match(result.stderr, /timed out/);
@@ -579,6 +620,13 @@ describe("secrets", () => {
     });
   });
 
+  it("redacts a token pasted into --api-url, before the address is rejected", async () => {
+    const result = await runBridge(["relays", "--api-url", `http://${TOKEN}:1`, "--token-file", tokenFile]);
+    assert.equal(result.code, 1);
+    assert.doesNotMatch(result.all, new RegExp(TOKEN));
+    assert.match(result.all, /\[redacted\]|must start with/);
+  });
+
   it("refuses a token file other users can read, without printing its content", async () => {
     const loose = join(sandbox, "loose-token");
     writeFileSync(loose, TOKEN);
@@ -637,6 +685,25 @@ describe("connection sources", () => {
   it("refuses a profile file other users can read", async () => {
     writeProfile("dev-loose-3", { server_url: "http://127.0.0.1:9", token: TOKEN, workspace_id: WS.id }, 0o644);
     const result = await runBridge(["relays", "--profile", "dev-loose-3"]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /accessible to other users/);
+    assert.doesNotMatch(result.all, new RegExp(TOKEN));
+  });
+
+  it("rejects a profile that is replaced by a link to another user's file", async () => {
+    const { symlinkSync } = await import("node:fs");
+    const loose = join(runtimeHome, "profiles", "loose-source.json");
+    writeFileSync(loose, JSON.stringify({ server_url: "http://127.0.0.1:9", token: TOKEN, workspace_id: WS.id }));
+    chmodSync(loose, 0o644);
+    const dir = join(runtimeHome, "profiles", "dev-linked-4");
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, "config.json");
+    try {
+      symlinkSync(loose, path);
+    } catch {
+      return;
+    }
+    const result = await runBridge(["relays", "--profile", "dev-linked-4"]);
     assert.equal(result.code, 1);
     assert.match(result.stderr, /accessible to other users/);
     assert.doesNotMatch(result.all, new RegExp(TOKEN));

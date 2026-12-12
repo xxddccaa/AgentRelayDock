@@ -222,9 +222,16 @@ EOF
   return 1
 }
 
-# Directory-normalised absolute path; the file itself may not exist yet.
+# Directory-normalised absolute path; the file itself may not exist yet. An
+# existing file resolves through its own symlinks first, or a link in this
+# checkout pointing at another environment's file would pass the comparison.
 normalize_file_path() {
   local dir
+  if [ -f "$1" ]; then
+    dir="$(cd "$(dirname "$1")" 2>/dev/null && pwd -P)" || { printf '%s' "$1"; return 0; }
+    readlink -f "$1" 2>/dev/null || printf '%s/%s' "${dir%/}" "$(basename "$1")"
+    return 0
+  fi
   dir="$(cd "$(dirname "$1")" 2>/dev/null && pwd -P)" || { printf '%s' "$1"; return 0; }
   printf '%s/%s' "${dir%/}" "$(basename "$1")"
 }
