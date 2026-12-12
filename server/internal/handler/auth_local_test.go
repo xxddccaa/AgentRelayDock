@@ -42,12 +42,14 @@ func TestLocalAuthValidation(t *testing.T) {
 		t.Fatalf("expected 400 for short username, got %d: %s", w.Code, w.Body.String())
 	}
 
-	w = postAuthJSON(h.Register, "/auth/register", map[string]string{
-		"username": "bad@name",
-		"password": "password123",
-	})
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for invalid username chars, got %d: %s", w.Code, w.Body.String())
+	for _, invalid := range []string{"bad@", "@bad", "a@@b", "bad name!"} {
+		w = postAuthJSON(h.Register, "/auth/register", map[string]string{
+			"username": invalid,
+			"password": "password123",
+		})
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid username %q, got %d: %s", invalid, w.Code, w.Body.String())
+		}
 	}
 
 	w = postAuthJSON(h.Register, "/auth/register", map[string]string{
@@ -227,5 +229,119 @@ func TestLocalAuthRegisterApprovalAndLoginFlow(t *testing.T) {
 	})
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for rejected login, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestLocalAuthAtUsernameAndDevVerificationLogin(t *testing.T) {
+	if testPool == nil {
+		t.Skip("testPool not initialized")
+	}
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	adminUsername := "at_admin_" + suffix
+	atUsername := "User_" + suffix + "@localhost"
+	atEmail := "user_" + suffix + "@localhost"
+	devEmail := "dev_" + suffix + "@localhost"
+	cleanupLocalAuthUser(t, adminUsername)
+	cleanupLocalAuthUser(t, atUsername)
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM "user" WHERE LOWER(email) IN (LOWER($1), LOWER($2))`, atEmail, devEmail)
+	})
+
+	adminRow, err := testHandler.Queries.CreateLocalUser(context.Background(), db.CreateLocalUserParams{
+		Name:           adminUsername,
+		Email:          adminUsername + "@local.agentrelaydock.invalid",
+		Username:       strToText(adminUsername),
+		PasswordHash:   strToText("unused"),
+		IsAdmin:        true,
+		ApprovalStatus: "active",
+	})
+	if err != nil {
+		t.Fatalf("CreateLocalUser admin: %v", err)
+	}
+	adminID := uuidToString(adminRow.ID)
+
+	enabledHandler := *testHandler
+	enabledHandler.cfg.AllowSignup = true
+
+	// Registering with an address containing '@' stores it directly as email.
+	w := postAuthJSON(enabledHandler.Register, "/auth/register", map[string]string{
+		"username": atUsername,
+		"password": "password123",
+	})
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for @ username registration, got %d: %s", w.Code, w.Body.String())
+	}
+	var regResp RegisterResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &regResp); err != nil {
+		t.Fatalf("unmarshal register response: %v", err)
+	}
+	if regResp.User.Email != atEmail {
+		t.Fatalf("expected email %q, got %q", atEmail, regResp.User.Email)
+	}
+
+	// Duplicate registration checks email as well and fails with 409.
+	w = postAuthJSON(enabledHandler.Register, "/auth/register", map[string]string{
+		"username": atEmail,
+		"password": "password123",
+	})
+	if w.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for duplicate email-style username, got %d: %s", w.Code, w.Body.String())
+	}
+
+	approveReq := withChiParam(
+		withAuthUserID(httptest.NewRequest(http.MethodPost, "/api/admin/users/"+regResp.User.ID+"/approve", nil), adminID),
+		"id", regResp.User.ID,
+	)
+	approveRec := httptest.NewRecorder()
+	enabledHandler.ApproveUser(approveRec, approveReq)
+	if approveRec.Code != http.StatusOK {
+		t.Fatalf("ApproveUser expected 200, got %d: %s", approveRec.Code, approveRec.Body.String())
+	}
+
+	w = postAuthJSON(enabledHandler.PasswordLogin, "/auth/login", map[string]string{
+		"username": atUsername,
+		"password": "password123",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 logging in with @ username, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Passwordless dev user (such as dev@localhost) can sign in with MULTICA_DEV_VERIFICATION_CODE outside production.
+	_, err = testHandler.Queries.CreateLocalUser(context.Background(), db.CreateLocalUserParams{
+		Name:           "dev",
+		Email:          devEmail,
+		IsAdmin:        false,
+		ApprovalStatus: "active",
+	})
+	if err != nil {
+		t.Fatalf("CreateLocalUser dev: %v", err)
+	}
+	t.Setenv("APP_ENV", "development")
+	t.Setenv("MULTICA_DEV_VERIFICATION_CODE", "888888")
+
+	w = postAuthJSON(enabledHandler.PasswordLogin, "/auth/login", map[string]string{
+		"username": devEmail,
+		"password": "wrong-code",
+	})
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong dev code, got %d: %s", w.Code, w.Body.String())
+	}
+
+	w = postAuthJSON(enabledHandler.PasswordLogin, "/auth/login", map[string]string{
+		"username": devEmail,
+		"password": "888888",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for dev user with dev code, got %d: %s", w.Code, w.Body.String())
+	}
+
+	t.Setenv("APP_ENV", "production")
+	w = postAuthJSON(enabledHandler.PasswordLogin, "/auth/login", map[string]string{
+		"username": devEmail,
+		"password": "888888",
+	})
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for dev code in production, got %d: %s", w.Code, w.Body.String())
 	}
 }

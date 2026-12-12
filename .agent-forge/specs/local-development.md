@@ -99,6 +99,12 @@ Release 槽、原子升级和候选沙箱由 `scripts/dock-engine.sh` 提供，�
 
 桥默认读取注册表中稳定环境的 profile，也可用 `--profile`、`--api-url` 加 `--token-file` 或 `DOCK_*` 环境变量指定；凭据文件必须仅属主可读，输出会遮蔽令牌和数据库地址。
 
+### 自举工作区与登录约定
+
+- 稳定控制面工作区：`agentrelaydock`（Web 入口 `http://localhost:13349/agentrelaydock/issues`，自举项目 `AgentRelayDock-SelfDev`）。
+- 本地登录账号约定：默认控制面账号为 `dev@localhost`（非生产环境下密码框可直接输入 `MULTICA_DEV_VERIFICATION_CODE`，默认 `888888` 登录；本地注册账号名同样允许包含 `@` 的地址形式）。
+- 个人工作区协作方式：可通过工作区成员邀请将个人账号加入 `agentrelaydock` 共享查看，或在个人工作区「设置 → API tokens」生成个人 Token 供 `dock-bridge.mjs --token-file <文件> --workspace <slug>` 接入。
+
 ## 安装与验证约束
 
 - Go 按 `server/go.mod` 指定版本安装，下载后校验官方发布的 SHA-256；不随意升级技术栈。

@@ -18,7 +18,15 @@ import (
 var (
 	ErrAccountNotApproved = errors.New("account is not approved")
 	usernamePattern       = regexp.MustCompile(`^[a-zA-Z0-9._-]{3,64}$`)
+	emailUsernamePattern  = regexp.MustCompile(`^[a-zA-Z0-9._-]+@[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*$`)
 )
+
+func validLocalUsername(username string) bool {
+	if len(username) < 3 || len(username) > 64 {
+		return false
+	}
+	return usernamePattern.MatchString(username) || emailUsernamePattern.MatchString(username)
+}
 
 type PasswordLoginRequest struct {
 	Username string `json:"username"`
@@ -73,13 +81,17 @@ func (h *Handler) PasswordLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !user.PasswordHash.Valid || user.PasswordHash.String == "" {
-		writeError(w, http.StatusUnauthorized, "invalid username or password")
-		return
-	}
-	ok, err := auth.VerifyPassword(password, user.PasswordHash.String)
-	if err != nil || !ok {
-		writeError(w, http.StatusUnauthorized, "invalid username or password")
-		return
+		// Dev accounts provisioned via /auth/verify-code have no password hash; allow the configured dev code in non-production.
+		if !isDevVerificationCode(password) {
+			writeError(w, http.StatusUnauthorized, "invalid username or password")
+			return
+		}
+	} else {
+		ok, err := auth.VerifyPassword(password, user.PasswordHash.String)
+		if err != nil || !ok {
+			writeError(w, http.StatusUnauthorized, "invalid username or password")
+			return
+		}
 	}
 
 	switch user.ApprovalStatus {
@@ -127,8 +139,8 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 
 	username := strings.TrimSpace(req.Username)
 	password := req.Password
-	if !usernamePattern.MatchString(username) {
-		writeError(w, http.StatusBadRequest, "username must be 3-64 characters using letters, numbers, '.', '_' or '-'")
+	if !validLocalUsername(username) {
+		writeError(w, http.StatusBadRequest, "username must be 3-64 characters using letters, numbers, '.', '_', '-' or a valid address containing '@'")
 		return
 	}
 	if len(password) < 6 || len(password) > 128 {
@@ -161,16 +173,25 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 			return ErrSignupProhibited
 		}
 
+		email := strings.ToLower(username)
+		if !strings.Contains(username, "@") {
+			email += "@local.agentrelaydock.invalid"
+		}
+
 		if _, err := q.GetUserByUsername(r.Context(), username); err == nil {
 			return errUsernameTaken
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
+		if _, err := q.GetUserByEmail(r.Context(), email); err == nil {
+			return errUsernameTaken
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
 
-		syntheticEmail := strings.ToLower(username) + "@local.agentrelaydock.invalid"
 		created, err = q.CreateLocalUser(r.Context(), db.CreateLocalUserParams{
 			Name:           username,
-			Email:          syntheticEmail,
+			Email:          email,
 			Username:       pgtype.Text{String: username, Valid: true},
 			PasswordHash:   pgtype.Text{String: passwordHash, Valid: true},
 			IsAdmin:        isAdmin,
