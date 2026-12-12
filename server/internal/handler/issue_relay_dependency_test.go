@@ -139,6 +139,18 @@ func TestIssueRelayStartWithoutWaitKeepsTheOrdinaryBlockerAdmission(t *testing.T
 	if n := f.taskCountFor(t, f.coderID); n != 0 {
 		t.Fatalf("start dispatched %d coder tasks past the blocker admission", n)
 	}
+
+	// The relay never dispatched, so it must not consume the dependency wait:
+	// closing the prerequisite lets the ordinary blockers_done admission start
+	// the run the start could not.
+	updateIssueForTest(t, blocker, map[string]any{"status": "done"}).Want(http.StatusOK)
+	svc := service.IssueWakeupService{Tasks: testHandler.TaskService}
+	if err := svc.TickWorkspaces(context.Background(), parseUUID(testWorkspaceID)); err != nil {
+		t.Fatalf("tick wakeups: %v", err)
+	}
+	if n := f.taskCountFor(t, f.coderID); n != 1 {
+		t.Fatalf("closing the prerequisite created %d coder tasks, want 1", n)
+	}
 }
 
 // A start whose prerequisites are already ready goes straight to coding and

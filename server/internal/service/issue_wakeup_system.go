@@ -395,6 +395,24 @@ func closingChangePending(ctx context.Context, tx pgx.Tx, w db.IssueWakeup) (boo
 	return pending, err
 }
 
+// relayOwnsBlockers reports whether the issue's relay already dispatched for
+// the prerequisites that just completed and still owns the follow-up work.
+// approved has left the relay's orchestration, and a run with no dispatch
+// record (a start the blocker gate refused, or a queue that never released)
+// leaves the ordinary dependency admission in charge.
+func relayOwnsBlockers(run db.IssueRelayRun) bool {
+	if !run.ActiveTaskID.Valid && !run.LastProcessedTaskID.Valid {
+		return false
+	}
+	switch run.Stage {
+	case issuerelay.StageCoding, issuerelay.StageReviewing, issuerelay.StageB1Pending,
+		issuerelay.StageFullTesting, issuerelay.StagePaused, issuerelay.StageFailed,
+		issuerelay.StageB2Blocked:
+		return true
+	}
+	return false
+}
+
 // dispatchSystem evaluates a system rule and wakes, notifies or records its
 // outcome. It mirrors dispatch: the same lock order, receipts, runaway
 // protection and timeline entries.
@@ -696,14 +714,15 @@ func (s *IssueWakeupService) dispatchSystem(ctx context.Context, prev db.IssueWa
 			}
 			return commit()
 		}
-		// A relay run that already left the dependency queue owns this issue
-		// and dispatched for exactly these prerequisites. An ordinary run here
-		// would work around the relay's coding→reviewing gate, so the same
-		// completion is acknowledged instead of dispatched. A re-armed rule
-		// (a status write on a still-open prerequisite) must not lose this.
+		// A relay run that already dispatched for these prerequisites and still
+		// owns the issue's follow-up work answers this completion itself. An
+		// ordinary run here would work around the relay's review gate, so the
+		// wait is acknowledged instead of dispatched; this must survive a
+		// re-armed rule. A relay that never dispatched, or one that already
+		// approved, leaves the ordinary dependency admission in charge.
 		relayRun, relayErr := q.GetIssueRelayRunByIssue(ctx, issue.ID)
 		switch {
-		case relayErr == nil && relayRun.Stage != issuerelay.StageQueuedDependency:
+		case relayErr == nil && relayOwnsBlockers(relayRun):
 			if err = q.ConsumeWakeupReceipts(ctx, db.ConsumeWakeupReceiptsParams{Ids: ids}); err != nil {
 				return err
 			}
