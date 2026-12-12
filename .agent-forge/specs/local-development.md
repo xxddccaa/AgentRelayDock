@@ -83,6 +83,22 @@ CODEX_HOME="$runtime_root/config/xdcode-runtime" bash "$runtime_root/verificatio
 
 - 将 Issue 指派给已获管理授权的 `管理 AI (xdcode)` 即可运行描述里的指令。运行真实模型前确认已获授权，再用 `make env-exec ARGS="-- pnpm exec playwright test -c $runtime_root/verification/xdcode-management.config.ts"` 复测。
 
+## 自研引擎命令索引
+
+Release 槽、原子升级和候选沙箱由 `scripts/dock-engine.sh` 提供，对话桥由 `scripts/dock-bridge.mjs` 提供；两者只读写 `RUNTIME_HOME` 与各自的临时目录，不连接未点名的环境。
+
+| 命令 | 作用 |
+| --- | --- |
+| `make dock-build` / `dock-promote` / `dock-rollback` / `dock-status` | 构建当前提交的 Release；排空、备份、迁移、切换并做四道健康检查；回到上一个 Release；查看当前槽与漂移 |
+| `make sandbox-create SLUG=x` 及 `sandbox-up` / `-test` / `-status` / `-down` / `-destroy` / `-merge` | 候选 worktree 与独立数据库、端口、依赖的试车场；`sandbox-merge` 只快进本地 `main`，不推送 |
+| `node scripts/dock-bridge.mjs doctor` | 检查接口、凭据、Relay 团队、项目和待决策 B2 |
+| `node scripts/dock-bridge.mjs bootstrap [--project T] [--repo DIR]` | 确保自研项目存在并挂上本地仓库 |
+| `node scripts/dock-bridge.mjs ask --to AGENT --body TEXT [--issue REF] [--wait]` | 向 Agent 提问或派活；`--wait` 等到新 Run 结束并回显回复 |
+| `node scripts/dock-bridge.mjs relays [--stage S]` | 列出 8+2 Relay 与待决 B2 |
+| `node scripts/dock-bridge.mjs resolve-b2 --issue REF --decision ID --choice OPT --confirm-human-approval` | 记录人工对 B2 红线的决定；缺少确认参数时拒绝，且不发任何请求 |
+
+桥默认读取注册表中稳定环境的 profile，也可用 `--profile`、`--api-url` 加 `--token-file` 或 `DOCK_*` 环境变量指定；凭据文件必须仅属主可读，输出会遮蔽令牌和数据库地址。
+
 ## 安装与验证约束
 
 - Go 按 `server/go.mod` 指定版本安装，下载后校验官方发布的 SHA-256；不随意升级技术栈。
