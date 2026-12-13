@@ -1335,8 +1335,13 @@ func (s *TaskService) EnqueueTaskForIssueWithHandoff(ctx context.Context, issue 
 // restarts from a clean context at the round that resets it. It surfaces
 // ErrDuplicatePendingTask, ErrIssueInTriage and ErrProjectAccessDenied
 // unchanged so the caller can tell them from an infrastructure failure.
+//
+// The run is past its dependency queue once it works a stage, so a prerequisite
+// whose relay was approved while its issue stayed open is not an open blocker
+// for the relay's own next stage. The admission still refuses an unready
+// prerequisite and an issue in Triage.
 func (s *TaskService) EnqueueRelayTask(ctx context.Context, issue db.Issue, agentID pgtype.UUID, forceFreshSession bool, handoffNote string, actorUserID pgtype.UUID) (db.AgentTaskQueue, error) {
-	return s.enqueueMentionTaskWithCommentPlan(ctx, issue, agentID, pgtype.UUID{}, nil, false, pgtype.UUID{}, forceFreshSession, handoffNote, actorUserID, pgtype.UUID{}, OriginDerived, false, false)
+	return s.enqueueMentionTaskWithCommentPlan(ctx, issue, agentID, pgtype.UUID{}, nil, false, pgtype.UUID{}, forceFreshSession, handoffNote, actorUserID, pgtype.UUID{}, OriginRelayStage, false, false)
 }
 
 // EnqueueRelayReleaseTask starts the first coding round of a relay the

@@ -61,6 +61,13 @@ const (
 	// issue-status admission below still reports as an open blocker, so the
 	// blocker gate is skipped. Triage still refuses it.
 	OriginRelayRelease
+	// OriginRelayStage: a relay that already left queued_dependency and is
+	// dispatching one of its working stages (coding, reviewing, b1_pending,
+	// full_testing). The run passed the dependency queue once, so an approved
+	// prerequisite relay whose issue is still open must not stop the relay's
+	// own next stage — but the exemption still requires every direct
+	// prerequisite to be ready by the relay's rule. Triage still refuses it.
+	OriginRelayStage
 )
 
 // ErrIssueHasBlockers refuses derived runs until all prerequisites end.
@@ -89,6 +96,13 @@ var ErrRerunSourceIsTriage = errors.New("the source task is a triage run, which 
 // A missing issue is not in Triage: the enqueue proceeds and fails (or not) on
 // its own terms. A read error refuses, because a run that cannot be shown to be
 // allowed must not start.
+//
+// The blocker gate is the issue-status one — an open prerequisite is a blocker
+// however its relay stands — except for the relay's own paths. Release is
+// exempt outright (it just verified readiness), and a working stage passes only
+// while every direct prerequisite is ready by the relay's rule: closed, or its
+// relay approved while the issue itself stays open. Anything still unready
+// keeps the ordinary refusal.
 func guardIssueNotInTriage(ctx context.Context, q *db.Queries, issueID pgtype.UUID, origin RunOrigin) error {
 	if origin == OriginNamed || !issueID.Valid {
 		return nil
@@ -103,11 +117,20 @@ func guardIssueNotInTriage(ctx context.Context, q *db.Queries, issueID pgtype.UU
 	if admission.TriageState.Valid {
 		return ErrIssueInTriage
 	}
-	if admission.Blocked && origin != OriginRelayRelease {
-		return ErrIssueHasBlockers
+	if !admission.Blocked || origin == OriginRelayRelease {
+		return nil
+	}
+	if origin == OriginRelayStage {
+		unready, err := q.IssueHasUnreadyRelayBlockers(ctx, issueID)
+		if err != nil {
+			return fmt.Errorf("relay blocker admission: %w", err)
+		}
+		if !unready {
+			return nil
+		}
 	}
 
-	return nil
+	return ErrIssueHasBlockers
 }
 
 // TriageContextType marks a task as a Triage run in its context JSONB

@@ -144,6 +144,37 @@ func (q *Queries) HasOpenIssueBlockers(ctx context.Context, arg HasOpenIssueBloc
 	return blocked, err
 }
 
+const issueHasUnreadyRelayBlockers = `-- name: IssueHasUnreadyRelayBlockers :one
+SELECT EXISTS(
+    SELECT 1 FROM effective_issue_blocker b
+    JOIN issue i ON i.id = b.blocker_issue_id AND i.workspace_id = b.workspace_id
+    WHERE b.issue_id = $1
+      AND i.status NOT IN ('done','cancelled')
+      AND NOT EXISTS(
+          SELECT 1 FROM issue_status s
+          WHERE s.workspace_id = i.workspace_id AND s.key = i.status AND s.category IN ('done','closed')
+      )
+      AND NOT EXISTS(
+          SELECT 1 FROM issue_relay_run r
+          WHERE r.issue_id = i.id AND r.stage = 'approved'
+      )
+) AS blocked
+`
+
+// A relay working a stage past its release dispatches with OriginRelayStage:
+// its own dependency queue already accepted an approved prerequisite relay,
+// which the plain issue-status gate (_done/cancelled) cannot see. The working
+// stage may therefore pass that gate only when every direct prerequisite is
+// ready by the relay's own rule, exactly as release and waiting-blocker
+// rendering define it. A prerequisite that is neither closed nor relay-approved
+// keeps the ordinary blocker admission in force.
+func (q *Queries) IssueHasUnreadyRelayBlockers(ctx context.Context, issueID pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, issueHasUnreadyRelayBlockers, issueID)
+	var blocked bool
+	err := row.Scan(&blocked)
+	return blocked, err
+}
+
 const listIssueBlockers = `-- name: ListIssueBlockers :many
 SELECT b.issue_id,i.id,i.number,i.title,i.status,i.project_id,COALESCE(p.visibility='private',false)::boolean AS private,b.via,
  (i.status IN ('done','cancelled') OR EXISTS(SELECT 1 FROM issue_status s WHERE s.workspace_id=i.workspace_id AND s.key=i.status AND s.category IN ('done','closed'))) AS closed

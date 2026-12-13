@@ -231,3 +231,95 @@ func TestIssueRelayDeliverySettlesOnlyOnApprovalAsAHuman(t *testing.T) {
 		t.Fatalf("dismissed card = %+v", dismissed)
 	}
 }
+
+// A full test the host cannot run still reports the work's Git metadata. When
+// the lead accepts that work as-is, the approval has no task of its own to
+// carry the payload — the card must come from the coder's full-test report
+// instead of being written empty.
+func TestIssueRelayDeliveryEnvBlockedKeepsGitMetadataOnApproveAsIs(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, true, "make check")
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+
+	router := relayMCPTestRouter()
+	reviewerTask := f.latestTaskFor(t, f.reviewerID)
+	if report := relayMCPInvokeTool(t, router, relayTaskToken(t, reviewerTask), issuerelay.ToolSubmitReview,
+		map[string]any{"verdict": "APPROVE"}); report.Result.IsError {
+		t.Fatalf("review submission rejected: %s", relayMCPText(report))
+	}
+	completeRelayTask(t, uuidToString(reviewerTask.ID), "no protocol lines in this reply")
+
+	fullTestTask := f.latestTaskFor(t, f.coderID)
+	if report := relayMCPInvokeTool(t, router, relayTaskToken(t, fullTestTask), issuerelay.ToolSubmitFullTest, map[string]any{
+		"status":       "ENV_BLOCKED",
+		"summary":      "protoc is not installed",
+		"commit_sha":   "c0ffee1234",
+		"branch":       "selfdev/env-blocked-delivery",
+		"diff_stat":    "2 files changed, 18 insertions(+)",
+		"dirty_files":  []string{"M AGENTS.md"},
+		"test_summary": "go test ./internal/issuerelay/... PASS",
+	}); report.Result.IsError {
+		t.Fatalf("full-test submission rejected: %s", relayMCPText(report))
+	}
+	completeRelayTask(t, uuidToString(fullTestTask.ID), "no protocol lines in this reply")
+
+	if run := f.run(t); run.Stage != issuerelay.StageB1Pending {
+		t.Fatalf("stage = %q, want b1_pending", run.Stage)
+	}
+	leadTask := f.latestTaskFor(t, f.leadID)
+	if report := relayMCPInvokeTool(t, router, relayTaskToken(t, leadTask), issuerelay.ToolSubmitLeadDecision, map[string]any{
+		"decision":  "APPROVE_AS_IS",
+		"rationale": "the host lacks protoc; the diff is ready",
+	}); report.Result.IsError {
+		t.Fatalf("lead decision rejected: %s", relayMCPText(report))
+	}
+	completeRelayTask(t, uuidToString(leadTask.ID), "no protocol lines in this reply")
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageApproved {
+		t.Fatalf("stage = %q, want approved", run.Stage)
+	}
+	if run.DeliveryStatus.String != issuerelay.DeliveryPendingReview {
+		t.Fatalf("delivery_status = %q, want %q", run.DeliveryStatus.String, issuerelay.DeliveryPendingReview)
+	}
+	var card issuerelay.Delivery
+	if err := json.Unmarshal(run.DeliveryJson, &card); err != nil {
+		t.Fatalf("decode stored delivery: %v", err)
+	}
+	if card.CommitSHA != "c0ffee1234" || card.Branch != "selfdev/env-blocked-delivery" ||
+		card.DiffStat == "" || card.TestSummary == "" || len(card.DirtyFiles) != 1 {
+		t.Fatalf("approved card lost the full test's Git metadata: %+v", card)
+	}
+
+	view := relayView(t, f.issueID)
+	if view.Delivery == nil || view.Delivery.CommitSHA != "c0ffee1234" || view.Delivery.Branch != "selfdev/env-blocked-delivery" {
+		t.Fatalf("relay_get delivery = %+v", view.Delivery)
+	}
+}
+
+// The same approval without any full-test submission keeps the empty card: the
+// fallback may not invent metadata that was never reported.
+func TestIssueRelayDeliveryApprovalWithoutFullTestSubmissionKeepsTheEmptyCard(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	reachEnvBlockedLead(t, f)
+
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.leadID).ID), "LEAD_DECISION: APPROVE_AS_IS\nRATIONALE: host only")
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageApproved {
+		t.Fatalf("stage = %q, want approved", run.Stage)
+	}
+	var card issuerelay.Delivery
+	if err := json.Unmarshal(run.DeliveryJson, &card); err != nil {
+		t.Fatalf("decode stored delivery: %v", err)
+	}
+	if !card.IsZero() {
+		t.Fatalf("an approval with no full-test metadata invented a card: %+v", card)
+	}
+}

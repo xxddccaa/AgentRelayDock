@@ -428,3 +428,31 @@ SELECT * FROM run_stats, decision_stats, submission_stats, task_stats, usage_sta
 SELECT id, status, agent_id, runtime_id, branch_name, work_dir, started_at, created_at
 FROM agent_task_queue
 WHERE id = ANY(sqlc.arg('task_ids')::uuid[]);
+
+-- name: GetLatestIssueRelaySubmissionByRunAndStage :one
+-- The approved run's delivery card is built from the full test's structured
+-- report, but a lead's APPROVE_AS_IS (or a person accepting a blocked B2)
+-- produces the approval plan alone: its task carries no delivery payload, so
+-- the stage transition would otherwise write an empty card over metadata the
+-- coder already submitted. This reads that report back by run and stage.
+SELECT * FROM issue_relay_submission
+WHERE relay_run_id = sqlc.arg('relay_run_id') AND stage = sqlc.arg('stage')
+ORDER BY created_at DESC, id DESC
+LIMIT 1;
+
+-- name: FailIssueRelayRunOnDispatch :one
+-- A stage transition commits before its task is enqueued, so a dispatch that
+-- fails leaves the run at a working stage with no active task — no terminal
+-- callback will ever move it, and nothing in the panel says why. Recording the
+-- run as failed with the dispatch error keeps it visible and lets Resume
+-- reopen the stage once the cause is fixed.
+UPDATE issue_relay_run SET
+    stage = 'failed',
+    blocked_reason = sqlc.arg('blocked_reason'),
+    last_summary = sqlc.arg('last_summary'),
+    paused_from_stage = stage,
+    active_task_id = NULL,
+    revision = revision + 1,
+    updated_at = now()
+WHERE id = sqlc.arg('id') AND revision = sqlc.arg('revision')
+RETURNING *;

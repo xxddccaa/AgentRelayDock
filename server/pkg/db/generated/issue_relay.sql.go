@@ -239,6 +239,71 @@ func (q *Queries) CreateResolvedIssueRelayDecision(ctx context.Context, arg Crea
 	return i, err
 }
 
+const failIssueRelayRunOnDispatch = `-- name: FailIssueRelayRunOnDispatch :one
+UPDATE issue_relay_run SET
+    stage = 'failed',
+    blocked_reason = $1,
+    last_summary = $2,
+    paused_from_stage = stage,
+    active_task_id = NULL,
+    revision = revision + 1,
+    updated_at = now()
+WHERE id = $3 AND revision = $4
+RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at, delivery_json, delivery_status, delivery_note, delivered_by_user_id, delivered_at
+`
+
+type FailIssueRelayRunOnDispatchParams struct {
+	BlockedReason pgtype.Text `json:"blocked_reason"`
+	LastSummary   pgtype.Text `json:"last_summary"`
+	ID            pgtype.UUID `json:"id"`
+	Revision      int32       `json:"revision"`
+}
+
+// A stage transition commits before its task is enqueued, so a dispatch that
+// fails leaves the run at a working stage with no active task — no terminal
+// callback will ever move it, and nothing in the panel says why. Recording the
+// run as failed with the dispatch error keeps it visible and lets Resume
+// reopen the stage once the cause is fixed.
+func (q *Queries) FailIssueRelayRunOnDispatch(ctx context.Context, arg FailIssueRelayRunOnDispatchParams) (IssueRelayRun, error) {
+	row := q.db.QueryRow(ctx, failIssueRelayRunOnDispatch,
+		arg.BlockedReason,
+		arg.LastSummary,
+		arg.ID,
+		arg.Revision,
+	)
+	var i IssueRelayRun
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.IssueID,
+		&i.CoderAgentID,
+		&i.ReviewerAgentID,
+		&i.LeadAgentID,
+		&i.Stage,
+		&i.Round,
+		&i.MaxContextRounds,
+		&i.MaxTotalRounds,
+		&i.FocusedTestCmd,
+		&i.FullTestCmd,
+		&i.ActiveTaskID,
+		&i.LastProcessedTaskID,
+		&i.PendingHandoffNote,
+		&i.LastSummary,
+		&i.BlockedReason,
+		&i.PausedFromStage,
+		&i.Revision,
+		&i.CreatedByUserID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeliveryJson,
+		&i.DeliveryStatus,
+		&i.DeliveryNote,
+		&i.DeliveredByUserID,
+		&i.DeliveredAt,
+	)
+	return i, err
+}
+
 const getIssueRelayDecisionByID = `-- name: GetIssueRelayDecisionByID :one
 SELECT id, relay_run_id, workspace_id, issue_id, round, category, title, context_summary, options_json, status, decision_source, chosen_option, resolution_note, resolved_by_actor_type, resolved_by_actor_id, created_at, resolved_at FROM issue_relay_decision WHERE id = $1
 `
@@ -407,6 +472,41 @@ SELECT id, workspace_id, issue_id, relay_run_id, task_id, stage, tool, payload_j
 
 func (q *Queries) GetIssueRelaySubmissionByTask(ctx context.Context, taskID pgtype.UUID) (IssueRelaySubmission, error) {
 	row := q.db.QueryRow(ctx, getIssueRelaySubmissionByTask, taskID)
+	var i IssueRelaySubmission
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.IssueID,
+		&i.RelayRunID,
+		&i.TaskID,
+		&i.Stage,
+		&i.Tool,
+		&i.PayloadJson,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getLatestIssueRelaySubmissionByRunAndStage = `-- name: GetLatestIssueRelaySubmissionByRunAndStage :one
+SELECT id, workspace_id, issue_id, relay_run_id, task_id, stage, tool, payload_json, created_at, updated_at FROM issue_relay_submission
+WHERE relay_run_id = $1 AND stage = $2
+ORDER BY created_at DESC, id DESC
+LIMIT 1
+`
+
+type GetLatestIssueRelaySubmissionByRunAndStageParams struct {
+	RelayRunID pgtype.UUID `json:"relay_run_id"`
+	Stage      string      `json:"stage"`
+}
+
+// The approved run's delivery card is built from the full test's structured
+// report, but a lead's APPROVE_AS_IS (or a person accepting a blocked B2)
+// produces the approval plan alone: its task carries no delivery payload, so
+// the stage transition would otherwise write an empty card over metadata the
+// coder already submitted. This reads that report back by run and stage.
+func (q *Queries) GetLatestIssueRelaySubmissionByRunAndStage(ctx context.Context, arg GetLatestIssueRelaySubmissionByRunAndStageParams) (IssueRelaySubmission, error) {
+	row := q.db.QueryRow(ctx, getLatestIssueRelaySubmissionByRunAndStage, arg.RelayRunID, arg.Stage)
 	var i IssueRelaySubmission
 	err := row.Scan(
 		&i.ID,

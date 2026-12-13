@@ -117,3 +117,31 @@ func TestRelayNotesAskForALocalCommitAndDeliveryMetadata(t *testing.T) {
 		})
 	}
 }
+
+// A headless run ends the moment the agent answers, so any note that asks for a
+// test command must forbid backgrounding it: an agent that replies "still
+// running" kills the command and the platform parses a truncated result.
+func TestRelayNotesRequireForegroundSynchronousTests(t *testing.T) {
+	cases := map[string]string{
+		"coding":        CodingNote(1, 10, "go test ./internal/issuerelay/...", "Start", "Implement this issue."),
+		"human":         HumanDecisionNote(2, 10, "go test ./internal/issuerelay/...", "Pick", "A", "", ""),
+		"full test":     FullTestNote(1, 10, "make check"),
+		"start":         StartNote(10, "go test ./internal/issuerelay/..."),
+		"start blocked": StartNoteWithBlockers(10, "go test ./internal/issuerelay/...", "- AGEN-1 done"),
+	}
+	for name, note := range cases {
+		t.Run(name, func(t *testing.T) {
+			for _, want := range []string{
+				"foreground",
+				"Never put one in the background",
+				"run_in_background",
+				"Monitor",
+				"still running",
+			} {
+				if !strings.Contains(note, want) {
+					t.Fatalf("note lost %q:\n%s", want, note)
+				}
+			}
+		})
+	}
+}

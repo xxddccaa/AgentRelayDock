@@ -88,3 +88,26 @@ WITH consumed AS (
 )
 UPDATE issue_wakeup_receipt r SET processed_at=clock_timestamp(),task_id=sqlc.arg('task_id')
 FROM consumed c WHERE r.wakeup_id=c.id AND r.revision=c.revision AND r.processed_at IS NULL;
+
+-- name: IssueHasUnreadyRelayBlockers :one
+-- A relay working a stage past its release dispatches with OriginRelayStage:
+-- its own dependency queue already accepted an approved prerequisite relay,
+-- which the plain issue-status gate (_done/cancelled) cannot see. The working
+-- stage may therefore pass that gate only when every direct prerequisite is
+-- ready by the relay's own rule, exactly as release and waiting-blocker
+-- rendering define it. A prerequisite that is neither closed nor relay-approved
+-- keeps the ordinary blocker admission in force.
+SELECT EXISTS(
+    SELECT 1 FROM effective_issue_blocker b
+    JOIN issue i ON i.id = b.blocker_issue_id AND i.workspace_id = b.workspace_id
+    WHERE b.issue_id = sqlc.arg('issue_id')
+      AND i.status NOT IN ('done','cancelled')
+      AND NOT EXISTS(
+          SELECT 1 FROM issue_status s
+          WHERE s.workspace_id = i.workspace_id AND s.key = i.status AND s.category IN ('done','closed')
+      )
+      AND NOT EXISTS(
+          SELECT 1 FROM issue_relay_run r
+          WHERE r.issue_id = i.id AND r.stage = 'approved'
+      )
+) AS blocked;

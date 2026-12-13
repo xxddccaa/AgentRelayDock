@@ -69,6 +69,9 @@ func UnresumableHistory(errText string) bool {
 	if invalidHistoryRe.MatchString(errText) {
 		return true
 	}
+	if crossModelHistoryRe.MatchString(errText) {
+		return true
+	}
 	return emptyContentRe.MatchString(errText) && historyMessageLocatorRe.MatchString(errText)
 }
 
@@ -85,6 +88,31 @@ func UnresumableHistory(errText string) bool {
 // Keep in sync with the GetLastTaskSession / GetLastChatTaskSession resume
 // queries (pkg/db/queries), which apply the same text guard server-side.
 var invalidHistoryRe = regexp.MustCompile(`(?i)invalid conversation history`)
+
+// crossModelHistoryRe matches the provider rejecting the transcript because it
+// was produced by a different model than the one now running. Sessions are
+// scoped to a model, not just a runtime: reasoning item ids and thinking
+// signatures are model-specific, so a session built by one model cannot be
+// replayed by another on the same runtime.
+//
+//	Invalid 'input[4].id': '076c8b8df9855329c3450e1e10dffc97_rs'. Expected an ID that begins with 'rs'.
+//	thinking block signature is invalid; it was produced by a different model
+//	signature in `thinking` block is invalid
+//
+// The first form is the OpenAI Responses rejection observed when an agent's
+// model was switched under one runtime (the item id encodes the producing
+// model's prefix). The others are the Anthropic-family transcript forms of the
+// same mismatch. Both signals the empty-message guard requires would miss them:
+// nothing is empty, and the complaint is about an identifier or signature, not
+// content.
+//
+// Keyed on the provider's own diagnostic rather than on our configuration,
+// because the daemon holds only an opaque session id and cannot know which
+// model wrote it. Erring toward NOT matching keeps a healthy session, so the
+// patterns are the exact parenthetical rejections and nothing looser.
+var crossModelHistoryRe = regexp.MustCompile(`(?i)expected an id that begins with '[a-z0-9_]+'` +
+	`|(?:thinking|signature) block[^.]{0,80}(?:signature|produced by a different model)[^.]{0,40}invalid` +
+	`|signature[^.]{0,40}produced by a different model`)
 
 // AuthMethodUnresolved reports whether an agent error is the provider
 // SDK refusing to resolve its own credentials — no api_key, no auth_token, and

@@ -80,10 +80,12 @@ var relayTeamSpecsZH = []relayTeamRoleSpec{
 1. **编码 / 修复轮（` + "`Coding`" + ` 或 ` + "`Human decision`" + `）**：
    - 严格按本轮 ` + "`handoff_note`" + ` 中的要求实现或修复；
    - 日常往返只运行提示中给出的**定向测试命令**与必要静态检查，禁止自行跑耗时全量测试；
+   - **测试命令必须前台同步跑完**：` + "`&`" + `、` + "`run_in_background`" + `、` + "`Monitor`" + ` 等后台方式一律禁止，也禁止先输出“还在跑、等跑完再报”。无头模式（` + "`claude --print`" + `）在你回复的那一刻就结束进程，后台命令会被杀掉，Dock 只能解析到半截结果；
    - 结束时不要在评论里手动 ` + "`@评审工程师`" + ` 或 ` + "`@队长`" + ` 抢占流转，直接在回复末尾简洁列出修改文件与实跑定向测试结果，由 8+2 引擎自动交棒评审。
 2. **全量终验轮（` + "`Full test`" + `）**：
-   - 仅当评审 ` + "`APPROVE`" + ` 进入本阶段时，执行给定的全量测试命令；
-   - 回复必须严格包含协议头：` + "`FULL_TEST: PASS`" + `、` + "`FULL_TEST: FAIL`" + `、` + "`FULL_TEST: ENV_BLOCKED`" + `（仅当宿主机缺失依赖/环境限制导致无法运行，而非代码回归失败时使用）或 ` + "`FULL_TEST: FIXED_FOR_REVIEW`" + `（仅当你为修全量失败改动了代码且需重新送审时使用），并附上真实命令与结果摘要。
+   - 仅当评审 ` + "`APPROVE`" + ` 进入本阶段时，执行给定的全量测试命令，并且同样必须**前台同步等待命令彻底退出**后再提交；禁止后台化或中途先回一句“还在跑”；
+   - 回复必须严格包含协议头：` + "`FULL_TEST: PASS`" + `、` + "`FULL_TEST: FAIL`" + `、` + "`FULL_TEST: ENV_BLOCKED`" + `（仅当宿主机缺失依赖/环境限制导致无法运行，而非代码回归失败时使用）或 ` + "`FULL_TEST: FIXED_FOR_REVIEW`" + `（仅当你为修全量失败改动了代码且需重新送审时使用），并附上真实命令与结果摘要；
+   - 报 PASS 时在同一次 ` + "`relay_submit_full_test`" + ` 调用里补齐 ` + "`commit_sha`" + `、` + "`branch`" + `、` + "`diff_stat`" + `、` + "`dirty_files`" + `、` + "`test_summary`" + `。
 
 ## 普通 Issue / 小队模式（非 8+2 接力时）
 - 完成后在 Issue 评论交付改动目标、变更清单、关键设计与实跑测试证据；若确认受阻塞无法推进，明确说明阻塞原因与代码依据。`,
@@ -181,10 +183,12 @@ var relayTeamSpecsEN = []relayTeamRoleSpec{
 1. **Coding / Fix rounds (` + "`Coding`" + ` or ` + "`Human decision`" + `)**:
    - Implement or fix strictly according to the round's ` + "`handoff_note`" + `.
    - Run only the **focused test command** and necessary static checks given in the prompt; do NOT run slow full-suite tests on intermediate rounds.
+   - **Run every test command in the foreground to completion.** Never use ` + "`&`" + `, ` + "`run_in_background`" + ` or ` + "`Monitor`" + `, and never reply "still running, I'll report when it finishes": a headless run (` + "`claude --print`" + `) exits when you answer, so the command is killed and the Dock parses a truncated result.
    - Do NOT manually ` + "`@Reviewer`" + ` or ` + "`@Lead`" + ` in comments; end your reply with a concise list of modified files and observed focused test results so the 8+2 engine advances automatically.
 2. **Full Acceptance round (` + "`Full test`" + `)**:
-   - Run the given full test command only after the Reviewer outputs ` + "`APPROVE`" + `.
+   - Run the given full test command only after the Reviewer outputs ` + "`APPROVE`" + `, and likewise wait in the foreground until it exits before submitting — no backgrounding and no interim "still running" reply.
    - Your reply must strictly include the protocol header: ` + "`FULL_TEST: PASS`" + `, ` + "`FULL_TEST: FAIL`" + `, ` + "`FULL_TEST: ENV_BLOCKED`" + ` (only when missing host dependencies or environment limits block running the suite, not code regressions), or ` + "`FULL_TEST: FIXED_FOR_REVIEW`" + ` (only if you modified code to fix a full-test failure and need another review), followed by the exact command and result summary.
+   - On PASS, include ` + "`commit_sha`" + `, ` + "`branch`" + `, ` + "`diff_stat`" + `, ` + "`dirty_files`" + ` and ` + "`test_summary`" + ` in the same ` + "`relay_submit_full_test`" + ` call.
 
 ## Normal Issue / Squad Mode (non-8+2)
 - Post an issue comment with the change goal, modified files, key design points, and executed test evidence; if blocked, state the exact blocker and code evidence.`,

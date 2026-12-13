@@ -30,6 +30,29 @@ func TestUnresumableHistory(t *testing.T) {
 			want:   true,
 		},
 		{
+			// Switching an agent's model under one runtime replays history the
+			// new model cannot read: the reasoning item id encodes the model
+			// that produced it.
+			name:   "openai responses cross-model reasoning id",
+			errMsg: `Bad Request: Invalid 'input[4].id': '076c8b8df9855329c3450e1e10dffc97_rs'. Expected an ID that begins with 'rs'.`,
+			want:   true,
+		},
+		{
+			name:   "openai responses cross-model reasoning id without the envelope",
+			errMsg: "Invalid 'input[2].id': 'abc123_rs'. Expected an ID that begins with 'rs'.",
+			want:   true,
+		},
+		{
+			name:   "anthropic thinking signature from another model",
+			errMsg: `API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"messages.3.content.1: thinking block signature is invalid; it was produced by a different model"}}`,
+			want:   true,
+		},
+		{
+			name:   "anthropic signature produced by a different model",
+			errMsg: "invalid signature: the signature in `thinking` block was produced by a different model",
+			want:   true,
+		},
+		{
 			name:   "kimi wrapped by the acp sniffer",
 			errMsg: "kimi provider error: the message at position 43 with role 'assistant' must not be empty",
 			want:   true,
@@ -114,6 +137,18 @@ func TestUnresumableHistory(t *testing.T) {
 		{
 			name:   "rate limit",
 			errMsg: "API Error: 429 rate_limit_error: too many requests",
+			want:   false,
+		},
+		{
+			// A plain request-shape rejection is not about the transcript: the
+			// next turn that fixes the request resumes the same session.
+			name:   "ordinary 400 invalid request",
+			errMsg: `API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"max_tokens must be positive"}}`,
+			want:   false,
+		},
+		{
+			name:   "unknown field rejection",
+			errMsg: "Invalid 'input[0].foo': unknown parameter. Remove it and retry.",
 			want:   false,
 		},
 		{

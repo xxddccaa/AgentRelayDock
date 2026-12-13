@@ -5066,6 +5066,13 @@ WHERE session_id NOT IN (SELECT session_id FROM retired_sessions)
       -- with "invalid conversation history received" on every prompt) replays
       -- the same failure on every resume. Mirrors taskfailure.UnresumableHistory.
       AND NOT (COALESCE(error, '') ILIKE '%invalid conversation history%')
+      -- A session belongs to the model that wrote it: reasoning ids and
+      -- thinking signatures are model-scoped, so switching an agent's model
+      -- under the same runtime makes every resumed turn replay foreign
+      -- history and be rejected outright. Mirrors
+      -- taskfailure.crossModelHistoryRe.
+      AND NOT (COALESCE(error, '') ILIKE '%expected an id that begins with%'
+               OR COALESCE(error, '') ILIKE '%produced by a different model%')
     )
   )
   -- MUL-5722: a resume that overflowed the reader names no session, so it can
@@ -9819,6 +9826,32 @@ func (q *Queries) RestoreAgent(ctx context.Context, id pgtype.UUID) (Agent, erro
 		&i.ManagementEnabled,
 	)
 	return i, err
+}
+
+const retireAgentSessionsForModelChange = `-- name: RetireAgentSessionsForModelChange :execrows
+UPDATE agent_task_queue
+SET retired_session_id = COALESCE(retired_session_id, session_id)
+WHERE agent_id = $1
+  AND session_id IS NOT NULL
+  AND retired_session_id IS NULL
+  AND COALESCE(context->>'type', '') <> 'triage'
+  AND status IN ('completed', 'failed', 'cancelled')
+`
+
+// A session's transcript is bound to the model that produced it: reasoning
+// item ids and thinking signatures are model-scoped, so replaying them against
+// a different model is rejected outright (OpenAI Responses: "Invalid
+// 'input[4].id'... Expected an ID that begins with 'rs'"). Changing an agent's
+// model or runtime therefore retires every session it could resume from, so
+// the next claim starts a fresh one instead of sending foreign history. Triage
+// sessions are excluded: they never cross into execution, and the resume
+// lookup already ignores them.
+func (q *Queries) RetireAgentSessionsForModelChange(ctx context.Context, agentID pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, retireAgentSessionsForModelChange, agentID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const reviveRelayTeamAgent = `-- name: ReviveRelayTeamAgent :one

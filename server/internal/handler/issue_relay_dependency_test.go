@@ -678,3 +678,123 @@ func TestIssueRelayReleaseDoesNotPersistPrivatePrerequisiteIdentity(t *testing.T
 		t.Fatalf("relay board leaked the private prerequisite: %s", body)
 	}
 }
+
+// A prerequisite relay can be approved while its issue stays open (its own
+// full test accepted as-is, say). Releasing a dependent from that state is
+// already exemption territory, but the run must also be able to finish its own
+// rounds: its later stages are dispatched as ordinary relay stages, and the
+// plain issue-status blocker gate would otherwise refuse reviewing(r1) and
+// leave the run stuck at a stage with no task.
+func TestIssueRelayDependencyReleasesAndFinishesLaterStages(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	upstream := newRelayFixture(t)
+	downstream := newRelayFixture(t)
+	linkRelayBlocker(t, downstream.issueID, upstream.issueID)
+
+	// The prerequisite's relay is approved while its issue is still open.
+	upstream.start(t, false, "")
+	dbfx.Exec(t, `UPDATE issue_relay_run SET stage = 'approved', revision = revision + 1 WHERE issue_id = $1`, upstream.issueID)
+	dbfx.Exec(t, `UPDATE issue SET status = 'in_progress' WHERE id = $1`, upstream.issueID)
+
+	started := startRelayWaiting(t, downstream, true)
+	if started.Run.Stage != issuerelay.StageCoding {
+		t.Fatalf("downstream relay = %q, want coding", started.Run.Stage)
+	}
+
+	// coding(r1) -> reviewing(r1)
+	completeRelayTask(t, uuidToString(downstream.run(t).ActiveTaskID), "implemented")
+	run := downstream.run(t)
+	if run.Stage != issuerelay.StageReviewing {
+		t.Fatalf("after coding the run is %q, want reviewing", run.Stage)
+	}
+	if !run.ActiveTaskID.Valid {
+		t.Fatalf("reviewing was not dispatched: %+v", run)
+	}
+
+	// reviewing(r1) -> full_testing(r1)
+	completeRelayTask(t, uuidToString(downstream.latestTaskFor(t, downstream.reviewerID).ID), "VERDICT: APPROVE")
+	run = downstream.run(t)
+	if run.Stage != issuerelay.StageFullTesting {
+		t.Fatalf("after review the run is %q, want full_testing (blocked: %q)", run.Stage, run.BlockedReason.String)
+	}
+	if !run.ActiveTaskID.Valid {
+		t.Fatalf("full testing was not dispatched: %+v", run)
+	}
+
+	// full_testing(r1) -> approved
+	completeRelayTask(t, uuidToString(downstream.latestTaskFor(t, downstream.coderID).ID), "FULL_TEST: PASS\nall green")
+	if run := downstream.run(t); run.Stage != issuerelay.StageApproved {
+		t.Fatalf("after full test the run is %q, want approved", run.Stage)
+	}
+}
+
+// An unready direct prerequisite still stops the relay's own later stage: the
+// exemption covers approved-but-open prerequisites, not "whatever the gate
+// said before".
+func TestIssueRelayDependencyStillStopsOnAnUnreadyBlocker(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	blocker := dbfx.Issue(t, "unready relay dependency blocker")
+	f.start(t, false, "")
+
+	// Adding the edge after the release is how a prerequisite regresses: the
+	// run is already working a stage when the new blocker appears.
+	linkRelayBlocker(t, f.issueID, blocker)
+
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+	run := f.run(t)
+	if run.Stage != issuerelay.StageFailed {
+		t.Fatalf("run = %q, want failed after a dispatch refused for an unready blocker", run.Stage)
+	}
+	if !strings.Contains(run.BlockedReason.String, "blockers") {
+		t.Fatalf("blocked_reason = %q, want the dispatch failure", run.BlockedReason.String)
+	}
+	if n := f.taskCountFor(t, f.reviewerID); n != 0 {
+		t.Fatalf("dispatch past an unready blocker created %d reviewer tasks", n)
+	}
+}
+
+// A dispatch that fails after its stage transition commits must not leave the
+// run sitting at the new stage with no task: nothing would ever move it, and
+// the panel would show progress that no agent is making. It becomes failed
+// with the reason recorded, and Resume reopens the stage.
+func TestRelayDispatchFailureLandsTheRunInFailed(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.start(t, false, "")
+
+	// Moving the issue into Triage between rounds is a real dispatch refusal
+	// that the stage transition cannot foresee.
+	dbfx.Exec(t, `UPDATE issue SET triage_state = 'pending' WHERE id = $1`, f.issueID)
+	completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageFailed {
+		t.Fatalf("run = %q, want failed", run.Stage)
+	}
+	if run.ActiveTaskID.Valid {
+		t.Fatalf("failed run kept an active task: %s", uuidToString(run.ActiveTaskID))
+	}
+	if !strings.Contains(run.BlockedReason.String, "Dispatch failed") || !strings.Contains(run.LastSummary.String, "Dispatch failed") {
+		t.Fatalf("failed run reason = %q / summary = %q", run.BlockedReason.String, run.LastSummary.String)
+	}
+
+	// Once the cause is gone, Resume reopens the stage it was working.
+	dbfx.Exec(t, `UPDATE issue SET triage_state = NULL WHERE id = $1`, f.issueID)
+	if w := resumeRelay(t, f.issueID); w.Code != http.StatusOK {
+		t.Fatalf("resume failed relay: %d %s", w.Code, w.Body.String())
+	}
+	reopened := f.run(t)
+	if reopened.Stage != issuerelay.StageReviewing || !reopened.ActiveTaskID.Valid {
+		t.Fatalf("reopened run = %q active=%s, want reviewing with a task", reopened.Stage, uuidToString(reopened.ActiveTaskID))
+	}
+	if reopened.BlockedReason.Valid {
+		t.Fatalf("reopened run kept the block: %q", reopened.BlockedReason.String)
+	}
+}

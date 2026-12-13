@@ -2786,6 +2786,20 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 			pendingMovedTo = runtime.ID
 		}
 	}
+	if agentModelBindingChanged(existing, params, targetRuntimeID) {
+		// A session belongs to the model and runtime that wrote it, so either
+		// change retires every resume pointer this agent still holds. Without
+		// it the next claim replays a transcript the new model rejects outright
+		// (reasoning ids and thinking signatures are model-scoped) and the run
+		// wedges on every retry. Retired before the row write, so a failure
+		// here leaves the update unapplied rather than half done.
+		if _, err := updateQueries.RetireAgentSessionsForModelChange(r.Context(), existing.ID); err != nil {
+			slog.Warn("retire agent sessions after a model change failed", append(logger.RequestAttrs(r), "error", err, "agent_id", id)...)
+			writeError(w, http.StatusInternalServerError, "failed to retire the agent's previous sessions")
+			return
+		}
+	}
+
 	updated, err := updateQueries.UpdateAgent(r.Context(), params)
 	if err != nil {
 		// Unique constraint on (workspace_id, name) — mirror CreateAgent and
@@ -2962,14 +2976,26 @@ func thinkingNeedsExplicitModelRejection(provider string) string {
 	)
 }
 
-// effectiveModelValue is the model the update lands on: the requested value
-// when this request sets one (including an explicit clear), otherwise what the
-// agent already holds.
+// effectiveModelValue is the model the update lands on: the request's value
+// when sent (including an explicit clear), otherwise the stored one.
 func effectiveModelValue(params db.UpdateAgentParams, existing db.Agent) string {
 	if params.Model.Valid {
 		return params.Model.String
 	}
 	return existing.Model.String
+}
+
+// agentModelBindingChanged reports whether this update moves the agent onto a
+// different model or runtime. Both comparisons trim surrounding whitespace and
+// treat an explicit clear as a change, because "no model" is its own binding:
+// the runtime then picks the default, which is not the model that wrote the
+// stored sessions. Description, instructions and the other non-model fields
+// never retire anything.
+func agentModelBindingChanged(existing db.Agent, params db.UpdateAgentParams, targetRuntimeID pgtype.UUID) bool {
+	if strings.TrimSpace(effectiveModelValue(params, existing)) != strings.TrimSpace(existing.Model.String) {
+		return true
+	}
+	return targetRuntimeID.Valid && targetRuntimeID != existing.RuntimeID
 }
 
 // effectiveThinkingLevel is the effort the update lands on. An explicit clear

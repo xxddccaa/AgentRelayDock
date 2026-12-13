@@ -1329,6 +1329,10 @@ WHERE session_id NOT IN (SELECT session_id FROM retired_sessions)
       -- with "invalid conversation history received" on every prompt) replays
       -- the same failure on every resume. Mirrors taskfailure.UnresumableHistory.
       AND NOT (COALESCE(error, '') ILIKE '%invalid conversation history%')
+      -- Cross-model transcripts are unreadable too; see
+      -- taskfailure.crossModelHistoryRe and GetLastTaskSession.
+      AND NOT (COALESCE(error, '') ILIKE '%expected an id that begins with%'
+               OR COALESCE(error, '') ILIKE '%produced by a different model%')
     )
   )
   -- MUL-5722, mirroring GetLastTaskSession: an overflowed resume records no

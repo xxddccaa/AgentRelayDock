@@ -876,22 +876,62 @@ func (h *Handler) UpdateIssueRelayDelivery(w http.ResponseWriter, r *http.Reques
 	h.respondRelay(r, w, http.StatusOK, updated)
 }
 
-// relayPlanDelivery serializes the delivery card a transition records. Only an
-// approval carries one; any other stage clears the fields so a card cannot
+// relayDeliveryPayload serializes the delivery card a transition records. Only
+// an approval carries one; any other stage clears the fields so a card cannot
 // outlive the approval that produced it. An approval without metadata still
 // records an empty pending card, which is what gives a person a confirmation
 // entry point after a run that skipped the full test.
-func relayPlanDelivery(plan issuerelay.Plan) ([]byte, pgtype.Text) {
+//
+// An approval reached through a decision (a lead's APPROVE_AS_IS, a person's
+// accept of a blocked B2) has no task of its own carrying the payload: its plan
+// records the approval alone. The coder's full-test report already named the
+// commit, branch and diff, so that submission is read back before falling back
+// to the empty card.
+func (h *Handler) relayDeliveryPayload(ctx context.Context, q *db.Queries, run db.IssueRelayRun, plan issuerelay.Plan) ([]byte, pgtype.Text) {
 	if plan.Stage != issuerelay.StageApproved {
 		return nil, pgtype.Text{}
 	}
+	delivery := plan.Delivery
+	if delivery == nil || delivery.IsZero() {
+		delivery = h.relaySubmittedDelivery(ctx, q, run.ID)
+	}
 	payload := []byte("{}")
-	if plan.Delivery != nil && !plan.Delivery.IsZero() {
-		if encoded, err := json.Marshal(plan.Delivery); err == nil {
+	if delivery != nil && !delivery.IsZero() {
+		if encoded, err := json.Marshal(delivery); err == nil {
 			payload = encoded
 		}
 	}
 	return payload, pgtype.Text{String: issuerelay.DeliveryPendingReview, Valid: true}
+}
+
+// relaySubmittedDelivery reads the Git metadata of the run's latest full-test
+// submission. An absent, undecodable or metadata-free row yields nil, which
+// leaves the approval with its empty card.
+func (h *Handler) relaySubmittedDelivery(ctx context.Context, q *db.Queries, runID pgtype.UUID) *issuerelay.Delivery {
+	submission, err := q.GetLatestIssueRelaySubmissionByRunAndStage(ctx, db.GetLatestIssueRelaySubmissionByRunAndStageParams{
+		RelayRunID: runID,
+		Stage:      issuerelay.StageFullTesting,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		slog.Warn("relay delivery: load the full-test submission failed", "relay_run_id", uuidToString(runID), "error", err)
+		return nil
+	}
+	var payload issuerelay.FullTestSubmission
+	if json.Unmarshal(submission.PayloadJson, &payload) != nil {
+		return nil
+	}
+	normalized, err := payload.Normalize()
+	if err != nil {
+		return nil
+	}
+	delivery := normalized.Delivery()
+	if delivery.IsZero() {
+		return nil
+	}
+	return &delivery
 }
 
 // ResumeIssueRelay restores a paused run, or reopens a blocked or failed one,
@@ -1259,8 +1299,16 @@ func (h *Handler) ResolveIssueRelayDecision(w http.ResponseWriter, r *http.Reque
 			slog.Warn("cancel superseded relay task failed", "task_id", uuidToString(run.ActiveTaskID), "error", err)
 		}
 	}
-	if _, err := h.dispatchRelayStage(r.Context(), issue, advanced, issuerelay.RoleCoder, false, note, actorUserID); err != nil && !errors.Is(err, errRelayRunMoved) {
+	if _, err := h.dispatchRelayStage(r.Context(), issue, advanced, issuerelay.RoleCoder, false, note, actorUserID); err != nil {
 		slog.Warn("dispatch relay round after decision failed", "relay_run_id", uuidToString(advanced.ID), "error", err)
+		if !errors.Is(err, errRelayRunMoved) {
+			// The decision already committed; a run left at coding with no task
+			// would look like progress. Record the failure so it is visible and
+			// Resume can reopen it.
+			if failed, failErr := h.failRelayDispatch(r.Context(), advanced, err); failErr == nil {
+				advanced = failed
+			}
+		}
 	}
 	if reloaded, found, err := h.loadIssueRelayRun(r.Context(), issue.ID); err == nil && found {
 		advanced = reloaded
@@ -1664,13 +1712,51 @@ func (h *Handler) advanceRelayFrom(ctx context.Context, task db.AgentTaskQueue, 
 	}
 	dispatched, err := h.dispatchRelayStage(ctx, issue, advanced, plan.Dispatch, plan.ForceFresh, plan.Handoff, run.CreatedByUserID)
 	if err != nil {
-		// The run already sits at its next stage with no active task, which is
-		// exactly the state Resume repairs. Surface and stop.
 		slog.Warn("relay advance: dispatch failed", "relay_run_id", uuidToString(run.ID), "stage", advanced.Stage, "error", err)
-		h.publishRelayUpdated(ctx, issue, advanced)
+		if errors.Is(err, errRelayRunMoved) {
+			// A concurrent pause or decision moved the run on; its own path owns
+			// whatever it dispatched.
+			h.publishRelayUpdated(ctx, issue, advanced)
+			return
+		}
+		// The transition committed before the task was enqueued, so no terminal
+		// callback will move the run out of this stage. Leaving it there hides
+		// the failure behind a working stage with no task; record it so the
+		// panel, the metrics and a person all see the reason, and Resume can
+		// reopen the stage once it is fixed.
+		failed, failErr := h.failRelayDispatch(ctx, advanced, err)
+		if failErr != nil {
+			h.publishRelayUpdated(ctx, issue, advanced)
+			return
+		}
+		h.publishRelayUpdated(ctx, issue, failed)
 		return
 	}
 	h.publishRelayUpdated(ctx, issue, dispatched)
+}
+
+// failRelayDispatch records a relay whose stage transition committed but whose
+// task could not be dispatched. The failed stage keeps the dispatch reason in
+// blocked_reason and last_summary, which is what a person reads before
+// resuming; the round and commands are left alone so Resume reopens the same
+// stage.
+func (h *Handler) failRelayDispatch(ctx context.Context, run db.IssueRelayRun, dispatchErr error) (db.IssueRelayRun, error) {
+	reason := clipText("Dispatch failed: "+dispatchErr.Error(), 600)
+	failed, err := h.Queries.FailIssueRelayRunOnDispatch(ctx, db.FailIssueRelayRunOnDispatchParams{
+		ID:            run.ID,
+		Revision:      run.Revision,
+		BlockedReason: textOrNull(reason),
+		LastSummary:   textOrNull(reason),
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		// The run moved on again; its owner reports that state.
+		return run, errRelayRunMoved
+	}
+	if err != nil {
+		slog.Warn("relay advance: record dispatch failure failed", "relay_run_id", uuidToString(run.ID), "error", err)
+		return run, err
+	}
+	return failed, nil
 }
 
 // planAndApplyRelay computes the transition for a terminal task of the run's
@@ -1853,7 +1939,7 @@ func (h *Handler) applyRelayPlan(ctx context.Context, task db.AgentTaskQueue, ru
 	defer tx.Rollback(ctx)
 	qtx := h.Queries.WithTx(tx)
 
-	deliveryJSON, deliveryStatus := relayPlanDelivery(plan)
+	deliveryJSON, deliveryStatus := h.relayDeliveryPayload(ctx, qtx, run, plan)
 
 	if plan.NewDecision != nil {
 		options, marshalErr := json.Marshal(plan.NewDecision.Options)

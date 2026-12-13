@@ -15,6 +15,14 @@ import (
 // missing.
 const commentReminder = "If you also post an issue comment, still keep these exact protocol lines, each starting at the beginning of a line, in your final reply."
 
+// foregroundTestReminder is the headless-run constraint every note that asks
+// for a test command has to state. A run launched with --print ends the moment
+// the agent answers, so an agent that backgrounds (or monitors) its test and
+// replies "still running" exits mid-test and the relay reads the truncated
+// answer as the result. The command therefore has to finish inside the same
+// turn that reports it.
+const foregroundTestReminder = "Run every test command in the foreground and wait for it to exit before you reply. Never put one in the background (`&`, run_in_background, Monitor) and report that it is still running: a headless run ends with your answer, so the command would be killed and the result lost. Exactly one final answer, with the real output, after the command has finished."
+
 // StartNote is the first coding round's handoff.
 func StartNote(maxTotalRounds int, focusedTestCmd string) string {
 	return CodingNote(1, maxTotalRounds, focusedTestCmd, "Start", "Implement this issue.")
@@ -41,6 +49,7 @@ func CodingNote(round, maxTotalRounds int, focusedTestCmd, heading, body string)
 	if focusedTestCmd != "" {
 		fmt.Fprintf(&b, "\nRun only the focused tests, not the full suite: %s\n", focusedTestCmd)
 	}
+	b.WriteString("\n" + foregroundTestReminder + "\n")
 	// The coder also runs the full test, so it has to know about the delivery
 	// card early enough to keep its changes as a real local commit.
 	b.WriteString("\nLeave the work as a clean local git commit on the current branch once it is ready. Commit locally only — never git push.")
@@ -125,11 +134,13 @@ func FullTestNote(round, maxTotalRounds int, fullTestCmd string) string {
 	return fmt.Sprintf(`Relay round %d/%d — Full test
 The reviewer approved. Run the full acceptance command: %s
 
+%s
+
 Before reporting FULL_TEST: PASS, commit this round's changes locally on the current branch — never git push. Keep dirty_files as the files still uncommitted after that commit.
 Submit the result by calling the multica-relay MCP tool relay_submit_full_test with the status, a short summary, and for PASS the real commit_sha, branch, diff_stat, dirty_files and test_summary. If that tool is unavailable, reply in exactly this format:
 FULL_TEST: PASS | FAIL | ENV_BLOCKED | FIXED_FOR_REVIEW
 Then a short summary. Use FIXED_FOR_REVIEW only if you changed code to fix a failure and the change needs another review; use FAIL if the failure still needs a coding round. Use ENV_BLOCKED when missing OS dependencies, toolchains, or unrelated baseline build failures prevent the full suite from running (not code regressions).
-`+commentReminder, round, maxTotalRounds, fullTestCmd)
+`+commentReminder, round, maxTotalRounds, fullTestCmd, foregroundTestReminder)
 }
 
 // HumanDecisionNote is the coder's handoff after a person settles a decision.
