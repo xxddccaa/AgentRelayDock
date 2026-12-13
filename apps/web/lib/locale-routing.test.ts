@@ -46,6 +46,36 @@ describe("locale routing", () => {
     ).toBe("en");
   });
 
+  it.each(["fr", "ja", "ko", "es", "ru", "pt-BR"])(
+    "does not let a Chinese browser language override a removed %s cookie",
+    (cookieLocale) => {
+      expect(
+        resolveLocaleFromSignals({
+          cookieLocale,
+          acceptLanguage: "zh-CN,zh;q=0.9,en;q=0.8",
+        }),
+      ).toBe("en");
+    },
+  );
+
+  it("resolves a legacy Chinese cookie before considering the browser list", () => {
+    expect(
+      resolveLocaleFromSignals({
+        cookieLocale: "zh-TW",
+        acceptLanguage: "en-US,en;q=0.9",
+      }),
+    ).toBe("zh-Hans");
+  });
+
+  it("treats an empty cookie as absent", () => {
+    expect(
+      resolveLocaleFromSignals({
+        cookieLocale: "",
+        acceptLanguage: "zh-CN,zh;q=0.9,en;q=0.8",
+      }),
+    ).toBe("zh-Hans");
+  });
+
   it("falls back to Accept-Language when no cookie is set", () => {
     expect(
       resolveLocaleFromSignals({

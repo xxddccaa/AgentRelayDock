@@ -302,6 +302,22 @@ describe("proxy root and locale handling", () => {
       res.headers.get(`x-middleware-request-${MULTICA_LOCALE_HEADER}`),
     ).toBe("zh-Hans");
   });
+
+  it("keeps a removed locale cookie over a Chinese browser language", () => {
+    const res = proxy(
+      new NextRequest("https://app.multica.test/login", {
+        headers: {
+          cookie: "multica-locale=fr",
+          "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
+        },
+      }),
+    );
+
+    expect(res.status).toBe(200);
+    expect(
+      res.headers.get(`x-middleware-request-${MULTICA_LOCALE_HEADER}`),
+    ).toBe("en");
+  });
 });
 
 describe("proxy marketing-site language URLs", () => {
@@ -335,6 +351,36 @@ describe("proxy marketing-site language URLs", () => {
 
     expect(res.headers.get("location")).toBeNull();
     expect(localeOf(res)).toBe("en");
+  });
+
+  it.each(["fr", "ja", "ko"])(
+    "does not let a Chinese browser language override a removed %s cookie",
+    (cookieLocale) => {
+      const res = proxy(
+        new NextRequest("https://www.multica.ai/about", {
+          headers: {
+            cookie: `multica-locale=${cookieLocale}`,
+            "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
+          },
+        }),
+      );
+
+      expect(res.headers.get("location")).toBeNull();
+      expect(localeOf(res)).toBe("en");
+    },
+  );
+
+  it("resolves a legacy Chinese cookie over a non-Chinese browser language", () => {
+    const res = proxy(
+      new NextRequest("https://www.multica.ai/about", {
+        headers: {
+          cookie: "multica-locale=zh-TW",
+          "accept-language": "en-US,en;q=0.9",
+        },
+      }),
+    );
+
+    expect(res.headers.get("location")).toBe("https://www.multica.ai/zh/about");
   });
 
   it.each([
