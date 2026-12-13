@@ -1634,3 +1634,54 @@ type fakeClock struct{ now time.Time }
 
 func (c *fakeClock) Now() time.Time          { return c.now }
 func (c *fakeClock) Advance(d time.Duration) { c.now = c.now.Add(d) }
+
+// TestHTTPClient_SendInteractiveCardToOpenID pins the OpenID transport the
+// relay notifier uses: the card must be addressed by receive_id_type=open_id
+// (not chat_id), carry msg_type=interactive, and return Lark's message id.
+func TestHTTPClient_SendInteractiveCardToOpenID(t *testing.T) {
+	fake := newLarkFake(t)
+	fake.stubToken("tok", 7200)
+	fake.mux.HandleFunc("/open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("send: want POST, got %s", r.Method)
+		}
+		if got := r.URL.Query().Get("receive_id_type"); got != "open_id" {
+			t.Errorf("receive_id_type = %q, want open_id", got)
+		}
+		var body map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		if body["receive_id"] != "ou_target" || body["msg_type"] != "interactive" {
+			t.Errorf("body = %v", body)
+		}
+		if body["content"] != `{"schema":"2.0"}` {
+			t.Errorf("content = %q", body["content"])
+		}
+		writeJSON(w, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{"message_id": "om_sent"}})
+	})
+
+	c := newTestClient(fake, time.Now)
+	id, err := c.SendInteractiveCardToOpenID(context.Background(), SendOpenIDCardParams{
+		InstallationID: testCreds(),
+		OpenID:         "ou_target",
+		CardJSON:       `{"schema":"2.0"}`,
+	})
+	if err != nil {
+		t.Fatalf("SendInteractiveCardToOpenID: %v", err)
+	}
+	if id != "om_sent" {
+		t.Fatalf("message id = %q, want om_sent", id)
+	}
+
+	if _, err := c.SendInteractiveCardToOpenID(context.Background(), SendOpenIDCardParams{
+		InstallationID: testCreds(), CardJSON: `{}`,
+	}); err == nil {
+		t.Fatal("missing open_id must be refused")
+	}
+	if _, err := c.SendInteractiveCardToOpenID(context.Background(), SendOpenIDCardParams{
+		InstallationID: testCreds(), OpenID: "ou_target",
+	}); err == nil {
+		t.Fatal("missing card json must be refused")
+	}
+}

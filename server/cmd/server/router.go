@@ -707,6 +707,26 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 				}
 				patcher.Register(bus)
 
+				// Relay notifier: pushes blocked-B2 approval and approved-
+				// delivery cards to the Feishu users responsible for the
+				// issue. It subscribes to issue_relay:updated and fans out on
+				// a detached goroutine so the synchronous bus never waits on
+				// a Lark HTTP round-trip. Unconfigured installs simply have
+				// no active bindings to find.
+				var relayCardSender lark.OpenIDCardSender
+				if sender, ok := larkClient.(lark.OpenIDCardSender); ok {
+					relayCardSender = sender
+				}
+				larkRelayNotifier := lark.NewRelayNotifier(lark.RelayNotifierConfig{
+					Queries:       queries,
+					Sender:        relayCardSender,
+					Installations: cs,
+					Decrypter:     installSvc,
+					AppURL:        appURLFromEnv(),
+					Logger:        slog.Default(),
+				})
+				larkRelayNotifier.Register(bus)
+
 				// Typing indicator: shows a "processing" reaction on the user's
 				// message while the agent is working. Terminal cleanup has its own
 				// budget, with a durable retry worker for failed or missed cleanup.
@@ -765,7 +785,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 				// Registering the Factory (connect/send) + ResolverSet
 				// (inbound pipeline seams) is all it takes to add the platform
 				// to the engine — no engine edit.
-				connector, connectorLabel := buildLarkConnector(installSvc, larkClient)
+				connector, connectorLabel := buildLarkConnector(installSvc, larkClient, h.HandleLarkRelayCardAction)
 				lark.RegisterFeishu(channelRegistry, lark.FeishuChannelDeps{
 					Connector:   connector,
 					APIClient:   larkClient,
@@ -3044,7 +3064,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 //
 // Returns the connector plus a short label for the boot log:
 // "ws-long-conn" in the healthy case, "noop" in the fallback case.
-func buildLarkConnector(installSvc *lark.InstallationService, apiClient lark.APIClient) (lark.EventConnector, string) {
+func buildLarkConnector(installSvc *lark.InstallationService, apiClient lark.APIClient, cardActionHandler lark.CardActionHandler) (lark.EventConnector, string) {
 	endpointFetcher, err := lark.NewHTTPConnectionTokenFetcher(lark.HTTPConnectionTokenConfig{
 		BaseURL: strings.TrimSpace(os.Getenv("MULTICA_LARK_CALLBACK_BASE_URL")),
 		Logger:  slog.Default(),
@@ -3089,6 +3109,7 @@ func buildLarkConnector(installSvc *lark.InstallationService, apiClient lark.API
 		Enricher:            enricher,
 		CredentialsProvider: credsProvider,
 		InboundVerifier:     installSvc,
+		CardActionHandler:   cardActionHandler,
 		Logger:              slog.Default(),
 	})
 	if err != nil {

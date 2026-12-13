@@ -2148,6 +2148,73 @@ func (q *Queries) ListActiveChannelInstallations(ctx context.Context, channelTyp
 	return items, nil
 }
 
+const listActiveFeishuUserBindingsForUsers = `-- name: ListActiveFeishuUserBindingsForUsers :many
+SELECT b.multica_user_id,
+       b.installation_id,
+       ci.agent_id,
+       b.channel_user_id,
+       a.system_key
+FROM channel_user_binding b
+JOIN channel_installation ci ON ci.id = b.installation_id
+JOIN agent a ON a.id = ci.agent_id
+WHERE b.workspace_id = $1
+  AND ci.workspace_id = $1
+  AND b.channel_type = 'feishu'
+  AND ci.channel_type = 'feishu'
+  AND ci.status = 'active'
+  AND b.multica_user_id = ANY($2::uuid[])
+ORDER BY b.multica_user_id,
+         (a.system_key = 'relay_manager') DESC,
+         b.bound_at DESC,
+         b.installation_id
+`
+
+type ListActiveFeishuUserBindingsForUsersParams struct {
+	WorkspaceID pgtype.UUID   `json:"workspace_id"`
+	UserIds     []pgtype.UUID `json:"user_ids"`
+}
+
+type ListActiveFeishuUserBindingsForUsersRow struct {
+	MulticaUserID  pgtype.UUID `json:"multica_user_id"`
+	InstallationID pgtype.UUID `json:"installation_id"`
+	AgentID        pgtype.UUID `json:"agent_id"`
+	ChannelUserID  string      `json:"channel_user_id"`
+	SystemKey      pgtype.Text `json:"system_key"`
+}
+
+// Relay notifier audience lookup: for each named Multica user, the active Feishu
+// installation that can reach them in this workspace. A member bound through
+// several bots gets one row per installation; the relay-manager bot comes first
+// so the notifier can deterministically pick the bot that owns relay activity,
+// then the most recently bound, then installation id as a stable tiebreak.
+// Rows are filtered on the installation's own channel_type as well as the
+// binding's so an install of another platform can never cross-answer here.
+func (q *Queries) ListActiveFeishuUserBindingsForUsers(ctx context.Context, arg ListActiveFeishuUserBindingsForUsersParams) ([]ListActiveFeishuUserBindingsForUsersRow, error) {
+	rows, err := q.db.Query(ctx, listActiveFeishuUserBindingsForUsers, arg.WorkspaceID, arg.UserIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListActiveFeishuUserBindingsForUsersRow{}
+	for rows.Next() {
+		var i ListActiveFeishuUserBindingsForUsersRow
+		if err := rows.Scan(
+			&i.MulticaUserID,
+			&i.InstallationID,
+			&i.AgentID,
+			&i.ChannelUserID,
+			&i.SystemKey,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listAllActiveChannelInstallations = `-- name: ListAllActiveChannelInstallations :many
 SELECT ci.id, ci.workspace_id, ci.agent_id, ci.channel_type, ci.config, ci.status, ci.ws_lease_token, ci.ws_lease_expires_at, ci.installer_user_id, ci.installed_at, ci.created_at, ci.updated_at FROM channel_installation ci
 JOIN workspace w ON w.id = ci.workspace_id

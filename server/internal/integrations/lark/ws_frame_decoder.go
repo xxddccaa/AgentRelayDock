@@ -139,6 +139,104 @@ func (d *LarkJSONFrameDecoder) Decode(payload []byte, inst Installation) (Inboun
 	return msg, true, nil
 }
 
+// CardActionEvent is one inbound `card.action.trigger` callback: a person
+// pressed a button on an interactive card this app sent. The operator identity
+// is the per-app open_id; the handler resolves it to a Multica member through
+// channel_user_binding and never trusts it for anything else.
+type CardActionEvent struct {
+	EventID         string
+	OperatorOpenID  OpenID
+	OperatorUnionID string
+	OpenMessageID   string
+	OpenChatID      string
+	ActionTag       string
+	// ActionValue is the raw `action.value` the button carried. It is kept as
+	// raw JSON because the button template decides the shape and an unknown
+	// card must not fail decoding — the handler rejects values it cannot parse.
+	ActionValue json.RawMessage
+	// Token is the callback token Lark echoes; the handler does not trust it
+	// for authorization (the operator binding does that) but logs it.
+	Token string
+}
+
+// CardActionToast is the transient message Lark shows the clicking user.
+type CardActionToast struct {
+	Type    string `json:"type"`
+	Content string `json:"content"`
+}
+
+// CardActionCard replaces the card the button lived on. Type is "raw" for a
+// schema-2.0 card whose Data is the complete new card object.
+type CardActionCard struct {
+	Type string          `json:"type"`
+	Data json.RawMessage `json:"data"`
+}
+
+// CardActionResponse is the JSON payload Lark expects in the callback ACK. A
+// nil Toast or Card is omitted; both may be set (toast now, read-only card
+// after it).
+type CardActionResponse struct {
+	Toast *CardActionToast `json:"toast,omitempty"`
+	Card  *CardActionCard  `json:"card,omitempty"`
+}
+
+// MarshalJSONBytes encodes the response for the ACK data field.
+func (r *CardActionResponse) MarshalJSONBytes() ([]byte, error) {
+	return json.Marshal(r)
+}
+
+// DecodeCardAction recognizes and parses a `card.action.trigger` payload.
+// ok=false for any other event type, which keeps the connector's existing
+// "drop and ACK" path for events we do not handle. malformed card payloads
+// return an error so the caller can log and still ACK.
+func DecodeCardAction(payload []byte, inst Installation) (CardActionEvent, bool, error) {
+	if len(payload) == 0 {
+		return CardActionEvent{}, false, nil
+	}
+	var env larkEventEnvelope
+	if err := json.Unmarshal(payload, &env); err != nil {
+		return CardActionEvent{}, false, fmt.Errorf("card action envelope: %w", err)
+	}
+	if env.Header.EventType != "card.action.trigger" {
+		return CardActionEvent{}, false, nil
+	}
+	if len(env.Event) == 0 {
+		return CardActionEvent{}, true, errors.New("card action with empty event payload")
+	}
+	var evt struct {
+		Operator struct {
+			OpenID  string `json:"open_id"`
+			UnionID string `json:"union_id"`
+		} `json:"operator"`
+		Token  string `json:"token"`
+		Action struct {
+			Tag   string          `json:"tag"`
+			Value json.RawMessage `json:"value"`
+		} `json:"action"`
+		Context struct {
+			OpenMessageID string `json:"open_message_id"`
+			OpenChatID    string `json:"open_chat_id"`
+		} `json:"context"`
+	}
+	if err := json.Unmarshal(env.Event, &evt); err != nil {
+		return CardActionEvent{}, true, fmt.Errorf("card action event: %w", err)
+	}
+	out := CardActionEvent{
+		EventID:         env.Header.EventID,
+		OperatorOpenID:  OpenID(evt.Operator.OpenID),
+		OperatorUnionID: evt.Operator.UnionID,
+		OpenMessageID:   evt.Context.OpenMessageID,
+		OpenChatID:      evt.Context.OpenChatID,
+		ActionTag:       evt.Action.Tag,
+		ActionValue:     evt.Action.Value,
+		Token:           evt.Token,
+	}
+	if out.Token == "" {
+		out.Token = env.Header.Token
+	}
+	return out, true, nil
+}
+
 // larkEventEnvelope mirrors the outer JSON Lark wraps every push in.
 type larkEventEnvelope struct {
 	Schema string          `json:"schema"`
@@ -153,6 +251,7 @@ type larkEventHeader struct {
 	CreateTime string `json:"create_time"`
 	AppID      string `json:"app_id"`
 	TenantKey  string `json:"tenant_key"`
+	Token      string `json:"token"`
 }
 
 // larkMessageReceiveEvent is the documented payload of

@@ -342,6 +342,24 @@ type BindingPromptParams struct {
 	BindURL string
 }
 
+// SendOpenIDCardParams is the input shape for posting a pre-rendered
+// interactive card directly to one user's open_id. Unlike SendCardParams it
+// targets a person rather than a chat: relay approvals and delivery notices are
+// addressed to the members responsible for the issue, not to a group.
+type SendOpenIDCardParams struct {
+	InstallationID InstallationCredentials
+	OpenID         OpenID
+	CardJSON       string
+}
+
+// OpenIDCardSender is the narrow capability the relay notifier needs. It is
+// deliberately separate from APIClient: the notifier must be constructible
+// with fakes that do not implement the whole Open Platform surface, and adding
+// a method to APIClient would force every existing fake to grow a stub.
+type OpenIDCardSender interface {
+	SendInteractiveCardToOpenID(ctx context.Context, p SendOpenIDCardParams) (string, error)
+}
+
 // AddReactionParams is the input shape for adding an emoji reaction to
 // a message.
 type AddReactionParams struct {
@@ -457,6 +475,11 @@ func (s *stubAPIClient) SendMarkdownCard(ctx context.Context, p SendMarkdownCard
 func (s *stubAPIClient) SendBindingPromptCard(ctx context.Context, p BindingPromptParams) error {
 	s.log.Warn("lark stub client: SendBindingPromptCard called", "open_id", string(p.OpenID))
 	return ErrAPIClientNotConfigured
+}
+
+func (s *stubAPIClient) SendInteractiveCardToOpenID(ctx context.Context, p SendOpenIDCardParams) (string, error) {
+	s.log.Warn("lark stub client: SendInteractiveCardToOpenID called", "open_id", string(p.OpenID))
+	return "", ErrAPIClientNotConfigured
 }
 
 func (s *stubAPIClient) GetBotInfo(ctx context.Context, creds InstallationCredentials) (BotInfo, error) {

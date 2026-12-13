@@ -1024,3 +1024,164 @@ func TestReadDeadlineForPingInterval(t *testing.T) {
 		}
 	}
 }
+
+// pushCardFrame queues a card callback frame. Lark tags these frames with
+// header type "card"; the payload is the usual v2 event envelope.
+func pushCardFrame(conn *fakeWSConn, payload []byte, messageID string) {
+	conn.Push((&Frame{
+		Method:  FrameMethodData,
+		Service: 7,
+		Headers: []FrameHeader{
+			{Key: FrameHeaderTypeKey, Value: FrameHeaderTypeCard},
+			{Key: FrameHeaderMessageIDKey, Value: messageID},
+		},
+		Payload: payload,
+	}).Marshal())
+}
+
+func cardActionConnector(t *testing.T, conn *fakeWSConn, handler CardActionHandler) *WSLongConnConnector {
+	t.Helper()
+	c, err := NewWSLongConnConnector(WSConnectorConfig{
+		Dialer: &fakeWSDialer{conn: conn},
+		EndpointFetcher: EndpointFetcherFunc(func(context.Context, InstallationCredentials) (WSEndpoint, error) {
+			return WSEndpoint{URL: "wss://test/ignored", ServiceID: 7, PingInterval: time.Hour}, nil
+		}),
+		FrameDecoder: FrameDecoderFunc(func([]byte, Installation) (InboundMessage, bool, error) {
+			t.Error("card frame reached the message decoder")
+			return InboundMessage{}, false, nil
+		}),
+		CredentialsProvider: CredentialsProviderFunc(func(context.Context, Installation) (InstallationCredentials, error) {
+			return InstallationCredentials{AppID: "test_app", AppSecret: "secret"}, nil
+		}),
+		CardActionHandler: handler,
+		PingInterval:      time.Hour,
+		ReadDeadline:      time.Second,
+		WriteTimeout:      time.Second,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewWSLongConnConnector: %v", err)
+	}
+	return c
+}
+
+const cardActionPayload = `{
+	"schema":"2.0",
+	"header":{"event_id":"ev-1","event_type":"card.action.trigger","app_id":"test_app"},
+	"event":{
+		"operator":{"open_id":"ou_operator"},
+		"action":{"tag":"button","value":{"kind":"relay_b2_resolve","workspace_id":"ws","issue_id":"iss","decision_id":"dec","chosen_option":"continue"}},
+		"context":{"open_message_id":"om_card","open_chat_id":"oc_chat"}
+	}
+}`
+
+// TestWSConnectorCardActionAcksWithHandlerResponse covers the inbound card
+// path end to end: the callback must reach the handler, the ACK must carry the
+// handler's toast as `data`, and the frame must never be handed to the message
+// decoder (which would log it as an unhandled event type).
+func TestWSConnectorCardActionAcksWithHandlerResponse(t *testing.T) {
+	t.Parallel()
+	conn := newFakeWSConn()
+	called := make(chan CardActionEvent, 1)
+	c := cardActionConnector(t, conn, func(ctx context.Context, inst Installation, evt CardActionEvent) (*CardActionResponse, error) {
+		called <- evt
+		return &CardActionResponse{Toast: &CardActionToast{Type: "success", Content: "Decision recorded."}}, nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- c.Run(ctx, Installation{AppID: "test_app"}, func(context.Context, InboundMessage) (DispatchResult, error) {
+			t.Error("emit unexpectedly called for a card frame")
+			return DispatchResult{}, nil
+		})
+	}()
+
+	pushCardFrame(conn, []byte(cardActionPayload), "m-card")
+	select {
+	case evt := <-called:
+		if evt.OperatorOpenID != "ou_operator" || evt.EventID != "ev-1" {
+			t.Errorf("handler event = %+v", evt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("card action handler was not called")
+	}
+	waitForWrites(t, conn, 1)
+	writes := conn.snapshot()
+	ack, err := UnmarshalFrame(writes[0])
+	if err != nil {
+		t.Fatalf("ack decode: %v", err)
+	}
+	if !strings.Contains(string(ack.Payload), `"data":{"toast":{"type":"success","content":"Decision recorded."}}`) {
+		t.Errorf("ack payload missing handler data: %s", string(ack.Payload))
+	}
+
+	cancel()
+	<-done
+}
+
+// TestWSConnectorCardActionHandlerErrorNacks keeps a failed action retryable:
+// the person's click did not reach durable state, so Lark must redeliver.
+func TestWSConnectorCardActionHandlerErrorNacks(t *testing.T) {
+	t.Parallel()
+	conn := newFakeWSConn()
+	c := cardActionConnector(t, conn, func(context.Context, Installation, CardActionEvent) (*CardActionResponse, error) {
+		return nil, errors.New("database unavailable")
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- c.Run(ctx, Installation{AppID: "test_app"}, func(context.Context, InboundMessage) (DispatchResult, error) {
+			return DispatchResult{}, nil
+		})
+	}()
+
+	pushCardFrame(conn, []byte(cardActionPayload), "m-card")
+	waitForWrites(t, conn, 1)
+	ack, err := UnmarshalFrame(conn.snapshot()[0])
+	if err != nil {
+		t.Fatalf("ack decode: %v", err)
+	}
+	if !strings.Contains(string(ack.Payload), `"code":500`) {
+		t.Errorf("handler error should NACK: %s", string(ack.Payload))
+	}
+
+	cancel()
+	<-done
+}
+
+// TestWSConnectorCardActionNilHandlerKeepsDropBehavior pins the pre-bridge
+// behavior: without a handler a card frame falls through to the decoder and is
+// dropped, still ACKed 200.
+func TestWSConnectorCardActionNilHandlerKeepsDropBehavior(t *testing.T) {
+	t.Parallel()
+	conn := newFakeWSConn()
+	c := quietConnector(t, conn, FrameDecoderFunc(func([]byte, Installation) (InboundMessage, bool, error) {
+		return InboundMessage{}, false, nil
+	}), time.Hour)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- c.Run(ctx, Installation{AppID: "test_app"}, func(context.Context, InboundMessage) (DispatchResult, error) {
+			return DispatchResult{}, nil
+		})
+	}()
+
+	pushCardFrame(conn, []byte(cardActionPayload), "m-card")
+	waitForWrites(t, conn, 1)
+	ack, err := UnmarshalFrame(conn.snapshot()[0])
+	if err != nil {
+		t.Fatalf("ack decode: %v", err)
+	}
+	if !strings.Contains(string(ack.Payload), `"code":200`) || !strings.Contains(string(ack.Payload), `"data":null`) {
+		t.Errorf("nil handler should drop + ACK 200: %s", string(ack.Payload))
+	}
+
+	cancel()
+	<-done
+}

@@ -103,6 +103,18 @@ type WSConnectorConfig struct {
 	// does not leak memory. Zero defaults to 5 seconds.
 	ChunkTTL time.Duration
 
+	// CardActionHandler processes an inbound interactive-card callback
+	// (`card.action.trigger`) on the same long connection that delivers
+	// messages. Nil keeps the historical behavior: card frames fall through
+	// the decoder, are dropped, and are ACKed 200.
+	CardActionHandler CardActionHandler
+
+	// CardActionTimeout caps one card callback. Lark requires the ACK within
+	// ~3 seconds, so the handler must finish well inside that window; the
+	// default is 2.5 seconds. A timed-out handler is NACKed so Lark retries
+	// rather than silently losing the click.
+	CardActionTimeout time.Duration
+
 	// Now is overridable for deterministic tests. Defaults to time.Now.
 	Now func() time.Time
 
@@ -125,6 +137,9 @@ func (c WSConnectorConfig) withDefaults() WSConnectorConfig {
 	}
 	if c.EnrichTimeout == 0 {
 		c.EnrichTimeout = 2 * time.Second
+	}
+	if c.CardActionTimeout == 0 {
+		c.CardActionTimeout = 2500 * time.Millisecond
 	}
 	if c.Now == nil {
 		c.Now = time.Now
@@ -359,6 +374,61 @@ func (c *WSLongConnConnector) Run(ctx context.Context, inst Installation, emit E
 			)
 		}
 
+		// Card callbacks arrive as data frames whose header type is "card"
+		// (the event subscription form names them by event_type). They are
+		// answered on the ACK channel with the handler's toast / refreshed
+		// card, not dispatched as messages.
+		if c.cfg.CardActionHandler != nil && isCardActionFrame(frame, payload) {
+			evt, cardOK, derr := DecodeCardAction(payload, inst)
+			if derr != nil {
+				log.Warn("lark ws connector: card action decode failed",
+					"err", derr.Error(),
+					"payload_len", len(payload),
+				)
+			}
+			if !cardOK {
+				// A frame typed "card" that is not a card action callback:
+				// acknowledge it so Lark stops resending, handle nothing.
+				if werr := c.writeFrame(&writeMu, conn, NewAckFrame(frame, true)); werr != nil {
+					log.Warn("lark ws connector: card ack write failed", "err", werr.Error())
+					return fmt.Errorf("write ack: %w", werr)
+				}
+				continue
+			}
+			actionCtx, cancelAction := context.WithTimeout(ctx, c.cfg.CardActionTimeout)
+			resp, herr := c.cfg.CardActionHandler(actionCtx, inst, evt)
+			cancelAction()
+			if herr != nil {
+				// The handler only returns an error for infrastructure
+				// failures (DB down); the person's click never reached a
+				// durable state, so NACK to invite a Lark retry. Authorization
+				// refusals are rendered as toasts with a nil error.
+				log.Error("lark ws connector: card action failed",
+					"event_id", evt.EventID,
+					"err", herr.Error(),
+				)
+				if werr := c.writeFrame(&writeMu, conn, NewAckFrame(frame, false)); werr != nil {
+					log.Warn("lark ws connector: card nack write failed", "err", werr.Error())
+					return fmt.Errorf("write nack: %w", werr)
+				}
+				continue
+			}
+			var respJSON []byte
+			if resp != nil {
+				encoded, err := resp.MarshalJSONBytes()
+				if err != nil {
+					log.Warn("lark ws connector: encode card action response failed", "err", err.Error())
+				} else {
+					respJSON = encoded
+				}
+			}
+			if werr := c.writeFrame(&writeMu, conn, NewAckFrameWithData(frame, true, respJSON)); werr != nil {
+				log.Warn("lark ws connector: card action ack write failed", "err", werr.Error())
+				return fmt.Errorf("write ack: %w", werr)
+			}
+			continue
+		}
+
 		// Data frames: hand the (possibly reassembled) JSON payload to
 		// the decoder, emit if it resolved to a message, and ACK back.
 		msg, ok, derr := c.cfg.FrameDecoder.Decode(payload, inst)
@@ -447,6 +517,22 @@ func (c *WSLongConnConnector) Run(ctx context.Context, inst Installation, emit E
 			return fmt.Errorf("write ack: %w", werr)
 		}
 	}
+}
+
+// CardActionHandler handles one inbound interactive-card callback. Returning
+// an error means the action never reached a durable state and the callback is
+// NACKed so Lark retries; authorization refusals belong in the response as a
+// toast with a nil error.
+type CardActionHandler func(ctx context.Context, inst Installation, evt CardActionEvent) (*CardActionResponse, error)
+
+// isCardActionFrame recognizes the two shapes Lark uses for card callbacks:
+// the frame header names the type as "card", or the event envelope names the
+// event type. Either is enough — the decoder then confirms it.
+func isCardActionFrame(frame *Frame, payload []byte) bool {
+	if frame.HeaderValue(FrameHeaderTypeKey) == FrameHeaderTypeCard {
+		return true
+	}
+	return PeekEventType(payload) == "card.action.trigger"
 }
 
 // writeFrame serializes a Frame and writes it as a binary WebSocket

@@ -95,7 +95,7 @@ func TestFrameMarshalIsSDKByteCompatible(t *testing.T) {
 			expected: "08001000182a20002a0c0a04747970651204706f6e6732003a004a00",
 		},
 		{
-			name:  "ack_data_frame",
+			name: "ack_data_frame",
 			frame: NewAckFrame(&Frame{
 				Method:  FrameMethodData,
 				Service: 7,
@@ -246,5 +246,36 @@ func TestUnmarshalFrameSkipsUnknownFields(t *testing.T) {
 	}
 	if f.Service != 5 {
 		t.Errorf("Service = %d; want 5", f.Service)
+	}
+}
+
+// TestNewAckFrameWithDataCarriesHandlerPayload pins the card-callback ACK
+// shape: the SDK envelope keeps its null headers, but `data` becomes the raw
+// JSON object the handler returned instead of null. A nil payload must still
+// serialize as null, matching every non-card event.
+func TestNewAckFrameWithDataCarriesHandlerPayload(t *testing.T) {
+	t.Parallel()
+	inbound := &Frame{
+		Method:  FrameMethodData,
+		Service: 7,
+		Headers: []FrameHeader{{Key: FrameHeaderTypeKey, Value: FrameHeaderTypeCard}},
+	}
+
+	ack := NewAckFrameWithData(inbound, true, []byte(`{"toast":{"type":"success","content":"ok"}}`))
+	if !bytes.Contains(ack.Payload, []byte(`"data":{"toast":{"type":"success","content":"ok"}}`)) {
+		t.Errorf("ack data is not the raw handler payload: %s", string(ack.Payload))
+	}
+	if !bytes.Contains(ack.Payload, []byte(`"headers":null`)) {
+		t.Errorf("ack should keep null headers: %s", string(ack.Payload))
+	}
+
+	plain := NewAckFrameWithData(inbound, true, nil)
+	if !bytes.Contains(plain.Payload, []byte(`"data":null`)) {
+		t.Errorf("nil payload should encode null data: %s", string(plain.Payload))
+	}
+
+	nack := NewAckFrameWithData(inbound, false, nil)
+	if !bytes.Contains(nack.Payload, []byte(`"code":500`)) {
+		t.Errorf("nack payload missing code=500: %s", string(nack.Payload))
 	}
 }

@@ -596,6 +596,33 @@ WHERE b.workspace_id = sqlc.arg('workspace_id')
 ORDER BY b.bound_at DESC
 LIMIT 1;
 
+-- name: ListActiveFeishuUserBindingsForUsers :many
+-- Relay notifier audience lookup: for each named Multica user, the active Feishu
+-- installation that can reach them in this workspace. A member bound through
+-- several bots gets one row per installation; the relay-manager bot comes first
+-- so the notifier can deterministically pick the bot that owns relay activity,
+-- then the most recently bound, then installation id as a stable tiebreak.
+-- Rows are filtered on the installation's own channel_type as well as the
+-- binding's so an install of another platform can never cross-answer here.
+SELECT b.multica_user_id,
+       b.installation_id,
+       ci.agent_id,
+       b.channel_user_id,
+       a.system_key
+FROM channel_user_binding b
+JOIN channel_installation ci ON ci.id = b.installation_id
+JOIN agent a ON a.id = ci.agent_id
+WHERE b.workspace_id = sqlc.arg('workspace_id')
+  AND ci.workspace_id = sqlc.arg('workspace_id')
+  AND b.channel_type = 'feishu'
+  AND ci.channel_type = 'feishu'
+  AND ci.status = 'active'
+  AND b.multica_user_id = ANY(sqlc.arg('user_ids')::uuid[])
+ORDER BY b.multica_user_id,
+         (a.system_key = 'relay_manager') DESC,
+         b.bound_at DESC,
+         b.installation_id;
+
 -- name: FindReusableChannelUserBinding :one
 -- Cross-installation account-link reuse (MUL-3911). When a platform user
 -- messages an installation they have NOT linked, but the SAME user id is already

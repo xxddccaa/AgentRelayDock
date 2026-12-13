@@ -30,6 +30,15 @@ const relayInboxType = "relay_b2_blocked"
 // and acting on it.
 var errRelayRunMoved = errors.New("relay run changed while dispatching")
 
+// The two transitions a person can trigger on an existing decision share their
+// CAS outcome between the HTTP route and the Lark card action: the decision may
+// already have been settled by someone else, or the run may have moved under
+// the decision. Both are conflicts the caller reports without retrying.
+var (
+	errRelayDecisionChanged = errors.New("relay decision changed while resolving")
+	errRelayRunChanged      = errors.New("relay run changed while resolving")
+)
+
 // RelayRunResponse is the relay view clients render.
 type RelayRunResponse struct {
 	ID                string  `json:"id"`
@@ -856,24 +865,38 @@ func (h *Handler) UpdateIssueRelayDelivery(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	updated, err := h.Queries.SetIssueRelayDeliveryReview(r.Context(), db.SetIssueRelayDeliveryReviewParams{
-		Status:            pgtype.Text{String: status, Valid: true},
-		Note:              textOrNull(req.Note),
-		CommitSha:         textOrNull(req.CommitSHA),
-		DeliveredByUserID: parseUUID(userID),
-		ID:                run.ID,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
+	updated, err := h.settleIssueRelayDelivery(r.Context(), issue, run, status, req.Note, req.CommitSHA, parseUUID(userID))
+	switch {
+	case errors.Is(err, errRelayRunChanged):
 		writeError(w, http.StatusConflict, "the relay is no longer approved; reload and retry")
 		return
-	}
-	if err != nil {
+	case err != nil:
 		slog.Warn("update issue relay delivery failed", "relay_run_id", uuidToString(run.ID), "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to update the delivery card")
 		return
 	}
-	h.publishRelayUpdated(r.Context(), issue, updated)
 	h.respondRelay(r, w, http.StatusOK, updated)
+}
+
+// settleIssueRelayDelivery records a person's confirmation or dismissal of an
+// approved run's delivery card. Shared by the HTTP route and the Lark card
+// action so both attribute the same delivered_by_user_id.
+func (h *Handler) settleIssueRelayDelivery(ctx context.Context, issue db.Issue, run db.IssueRelayRun, status, note, commitSHA string, userID pgtype.UUID) (db.IssueRelayRun, error) {
+	updated, err := h.Queries.SetIssueRelayDeliveryReview(ctx, db.SetIssueRelayDeliveryReviewParams{
+		Status:            pgtype.Text{String: status, Valid: true},
+		Note:              textOrNull(note),
+		CommitSha:         textOrNull(commitSHA),
+		DeliveredByUserID: userID,
+		ID:                run.ID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return run, errRelayRunChanged
+	}
+	if err != nil {
+		return run, err
+	}
+	h.publishRelayUpdated(ctx, issue, updated)
+	return updated, nil
 }
 
 // relayDeliveryPayload serializes the delivery card a transition records. Only
@@ -1219,69 +1242,80 @@ func (h *Handler) ResolveIssueRelayDecision(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	tx, err := h.TxStarter.Begin(r.Context())
-	if err != nil {
+	advanced, err := h.applyIssueRelayDecisionChoice(r.Context(), issue, run, decision, fromStatus, newStatus, req.ChosenOption, req.ResolutionNote, actorUserID)
+	switch {
+	case errors.Is(err, errRelayDecisionChanged):
+		writeError(w, http.StatusConflict, "this decision changed while resolving; reload and retry")
+		return
+	case errors.Is(err, errRelayRunChanged):
+		writeError(w, http.StatusConflict, "the relay changed while resolving; reload and retry")
+		return
+	case err != nil:
+		slog.Warn("resolve issue relay decision failed", "decision_id", uuidToString(decision.ID), "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to resolve decision")
 		return
 	}
-	defer tx.Rollback(r.Context())
+	h.respondRelay(r, w, http.StatusOK, advanced)
+}
+
+// applyIssueRelayDecisionChoice records a person's chosen option and moves the
+// run into the next coding round. The HTTP route and the Lark card action share
+// it so both apply the same CAS checks, source attribution, sibling settlement
+// and dispatch.
+func (h *Handler) applyIssueRelayDecisionChoice(ctx context.Context, issue db.Issue, run db.IssueRelayRun, decision db.IssueRelayDecision, fromStatus, newStatus, chosenOption, resolutionNote string, actorUserID pgtype.UUID) (db.IssueRelayRun, error) {
+	tx, err := h.TxStarter.Begin(ctx)
+	if err != nil {
+		return run, err
+	}
+	defer tx.Rollback(ctx)
 	qtx := h.Queries.WithTx(tx)
 
-	if _, err := qtx.ResolveIssueRelayDecision(r.Context(), db.ResolveIssueRelayDecisionParams{
+	if _, err := qtx.ResolveIssueRelayDecision(ctx, db.ResolveIssueRelayDecisionParams{
 		ID:                  decision.ID,
 		Status:              newStatus,
 		DecisionSource:      textOrNull(issuerelay.SourceHuman),
-		ChosenOption:        textOrNull(req.ChosenOption),
-		ResolutionNote:      textOrNull(req.ResolutionNote),
+		ChosenOption:        textOrNull(chosenOption),
+		ResolutionNote:      textOrNull(resolutionNote),
 		ResolvedByActorType: textOrNull("member"),
 		ResolvedByActorID:   actorUserID,
 		FromStatuses:        []string{fromStatus},
 	}); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			writeError(w, http.StatusConflict, "this decision changed while resolving; reload and retry")
-			return
+			return run, errRelayDecisionChanged
 		}
-		slog.Warn("resolve issue relay decision failed", "decision_id", uuidToString(decision.ID), "error", err)
-		writeError(w, http.StatusInternalServerError, "failed to resolve decision")
-		return
+		return run, err
 	}
 	// One person's decision settles the red line for the whole run: leaving a
 	// sibling B2 pending would list a question nobody has to answer any more.
-	if err := qtx.ResolvePendingIssueRelayDecisionsByRun(r.Context(), db.ResolvePendingIssueRelayDecisionsByRunParams{
+	if err := qtx.ResolvePendingIssueRelayDecisionsByRun(ctx, db.ResolvePendingIssueRelayDecisionsByRunParams{
 		RelayRunID:          run.ID,
 		ResolutionNote:      "Settled with another decision on this run",
 		ResolvedByActorType: textOrNull("member"),
 		ResolvedByActorID:   actorUserID,
 	}); err != nil {
-		slog.Warn("settle sibling relay decisions failed", "relay_run_id", uuidToString(run.ID), "error", err)
-		writeError(w, http.StatusInternalServerError, "failed to resolve decision")
-		return
+		return run, err
 	}
 
 	nextRound, budget := issuerelay.ResolveNextRound(int(run.Round), int(run.MaxTotalRounds))
-	note := issuerelay.HumanDecisionNote(nextRound, budget, textToPtrValue(run.FocusedTestCmd), decision.Title, req.ChosenOption, relayOptionLabel(decision, req.ChosenOption), req.ResolutionNote)
-	advanced, err := qtx.AdvanceIssueRelayRunWithRevision(r.Context(), db.AdvanceIssueRelayRunWithRevisionParams{
+	note := issuerelay.HumanDecisionNote(nextRound, budget, textToPtrValue(run.FocusedTestCmd), decision.Title, chosenOption, relayOptionLabel(decision, chosenOption), resolutionNote)
+	advanced, err := qtx.AdvanceIssueRelayRunWithRevision(ctx, db.AdvanceIssueRelayRunWithRevisionParams{
 		ID:                 run.ID,
 		Revision:           run.Revision,
 		Stage:              issuerelay.StageCoding,
 		Round:              int32(nextRound),
 		MaxTotalRounds:     pgtype.Int4{Int32: int32(budget), Valid: true},
 		PendingHandoffNote: textOrNull(note),
-		LastSummary:        textOrNull(clipText("Human decision: "+req.ChosenOption+" "+req.ResolutionNote, 600)),
+		LastSummary:        textOrNull(clipText("Human decision: "+chosenOption+" "+resolutionNote, 600)),
 		SetDelivery:        true,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusConflict, "the relay changed while resolving; reload and retry")
-		return
+		return run, errRelayRunChanged
 	}
 	if err != nil {
-		slog.Warn("advance issue relay after decision failed", "relay_run_id", uuidToString(run.ID), "error", err)
-		writeError(w, http.StatusInternalServerError, "failed to resolve decision")
-		return
+		return run, err
 	}
-	if err := tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to resolve decision")
-		return
+	if err := tx.Commit(ctx); err != nil {
+		return run, err
 	}
 
 	// The round the run was working from is superseded by this decision — an
@@ -1294,27 +1328,27 @@ func (h *Handler) ResolveIssueRelayDecision(w http.ResponseWriter, r *http.Reque
 	// here must not turn the request into an error the client reads as "not
 	// decided": log it, announce the committed state, and let a later resume
 	// dispatch the coding task.
-	if run.ActiveTaskID.Valid && h.relayTaskLive(r.Context(), run.ActiveTaskID) {
-		if _, err := h.TaskService.CancelTask(r.Context(), run.ActiveTaskID); err != nil {
+	if run.ActiveTaskID.Valid && h.relayTaskLive(ctx, run.ActiveTaskID) {
+		if _, err := h.TaskService.CancelTask(ctx, run.ActiveTaskID); err != nil {
 			slog.Warn("cancel superseded relay task failed", "task_id", uuidToString(run.ActiveTaskID), "error", err)
 		}
 	}
-	if _, err := h.dispatchRelayStage(r.Context(), issue, advanced, issuerelay.RoleCoder, false, note, actorUserID); err != nil {
+	if _, err := h.dispatchRelayStage(ctx, issue, advanced, issuerelay.RoleCoder, false, note, actorUserID); err != nil {
 		slog.Warn("dispatch relay round after decision failed", "relay_run_id", uuidToString(advanced.ID), "error", err)
 		if !errors.Is(err, errRelayRunMoved) {
 			// The decision already committed; a run left at coding with no task
 			// would look like progress. Record the failure so it is visible and
 			// Resume can reopen it.
-			if failed, failErr := h.failRelayDispatch(r.Context(), advanced, err); failErr == nil {
+			if failed, failErr := h.failRelayDispatch(ctx, advanced, err); failErr == nil {
 				advanced = failed
 			}
 		}
 	}
-	if reloaded, found, err := h.loadIssueRelayRun(r.Context(), issue.ID); err == nil && found {
+	if reloaded, found, err := h.loadIssueRelayRun(ctx, issue.ID); err == nil && found {
 		advanced = reloaded
 	}
-	h.publishRelayUpdated(r.Context(), issue, advanced)
-	h.respondRelay(r, w, http.StatusOK, advanced)
+	h.publishRelayUpdated(ctx, issue, advanced)
+	return advanced, nil
 }
 
 // acceptIssueRelayDecisionAsIs settles a pending B2 by approving the run where
@@ -1322,48 +1356,62 @@ func (h *Handler) ResolveIssueRelayDecision(w http.ResponseWriter, r *http.Reque
 // round that has nothing to act on: the decision and the approval commit
 // together, and nothing is dispatched.
 func (h *Handler) acceptIssueRelayDecisionAsIs(w http.ResponseWriter, r *http.Request, issue db.Issue, run db.IssueRelayRun, decision db.IssueRelayDecision, req ResolveIssueRelayDecisionRequest, actorUserID pgtype.UUID) {
-	tx, err := h.TxStarter.Begin(r.Context())
-	if err != nil {
+	approved, err := h.approveIssueRelayDecisionAsIs(r.Context(), issue, run, decision, req.ChosenOption, req.ResolutionNote, actorUserID)
+	switch {
+	case errors.Is(err, errRelayDecisionChanged):
+		writeError(w, http.StatusConflict, "this decision changed while resolving; reload and retry")
+		return
+	case errors.Is(err, errRelayRunChanged):
+		writeError(w, http.StatusConflict, "the relay changed while resolving; reload and retry")
+		return
+	case err != nil:
+		slog.Warn("accept issue relay decision failed", "decision_id", uuidToString(decision.ID), "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to resolve decision")
 		return
 	}
-	defer tx.Rollback(r.Context())
+	h.respondRelay(r, w, http.StatusOK, approved)
+}
+
+// approveIssueRelayDecisionAsIs settles a pending B2 by approving the run
+// where it stands. The HTTP route and the Lark card action share it so both
+// record the same decision attribution and release dependents exactly once.
+func (h *Handler) approveIssueRelayDecisionAsIs(ctx context.Context, issue db.Issue, run db.IssueRelayRun, decision db.IssueRelayDecision, chosenOption, resolutionNote string, actorUserID pgtype.UUID) (db.IssueRelayRun, error) {
+	tx, err := h.TxStarter.Begin(ctx)
+	if err != nil {
+		return run, err
+	}
+	defer tx.Rollback(ctx)
 	qtx := h.Queries.WithTx(tx)
 
-	if _, err := qtx.ResolveIssueRelayDecision(r.Context(), db.ResolveIssueRelayDecisionParams{
+	if _, err := qtx.ResolveIssueRelayDecision(ctx, db.ResolveIssueRelayDecisionParams{
 		ID:                  decision.ID,
 		Status:              issuerelay.StatusResolved,
 		DecisionSource:      textOrNull(issuerelay.SourceHuman),
-		ChosenOption:        textOrNull(req.ChosenOption),
-		ResolutionNote:      textOrNull(req.ResolutionNote),
+		ChosenOption:        textOrNull(chosenOption),
+		ResolutionNote:      textOrNull(resolutionNote),
 		ResolvedByActorType: textOrNull("member"),
 		ResolvedByActorID:   actorUserID,
 		FromStatuses:        []string{issuerelay.StatusPending},
 	}); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			writeError(w, http.StatusConflict, "this decision changed while resolving; reload and retry")
-			return
+			return run, errRelayDecisionChanged
 		}
-		slog.Warn("accept issue relay decision failed", "decision_id", uuidToString(decision.ID), "error", err)
-		writeError(w, http.StatusInternalServerError, "failed to resolve decision")
-		return
+		return run, err
 	}
-	if err := qtx.ResolvePendingIssueRelayDecisionsByRun(r.Context(), db.ResolvePendingIssueRelayDecisionsByRunParams{
+	if err := qtx.ResolvePendingIssueRelayDecisionsByRun(ctx, db.ResolvePendingIssueRelayDecisionsByRunParams{
 		RelayRunID:          run.ID,
 		ResolutionNote:      "Settled with another decision on this run",
 		ResolvedByActorType: textOrNull("member"),
 		ResolvedByActorID:   actorUserID,
 	}); err != nil {
-		slog.Warn("settle sibling relay decisions failed", "relay_run_id", uuidToString(run.ID), "error", err)
-		writeError(w, http.StatusInternalServerError, "failed to resolve decision")
-		return
+		return run, err
 	}
 
 	summary := "Accepted as-is by human"
-	if req.ResolutionNote != "" {
-		summary += " " + req.ResolutionNote
+	if resolutionNote != "" {
+		summary += " " + resolutionNote
 	}
-	approved, err := qtx.AdvanceIssueRelayRunWithRevision(r.Context(), db.AdvanceIssueRelayRunWithRevisionParams{
+	approved, err := qtx.AdvanceIssueRelayRunWithRevision(ctx, db.AdvanceIssueRelayRunWithRevisionParams{
 		ID:                 run.ID,
 		Revision:           run.Revision,
 		Stage:              issuerelay.StageApproved,
@@ -1379,32 +1427,28 @@ func (h *Handler) acceptIssueRelayDecisionAsIs(w http.ResponseWriter, r *http.Re
 		DeliveryStatus: pgtype.Text{String: issuerelay.DeliveryPendingReview, Valid: true},
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusConflict, "the relay changed while resolving; reload and retry")
-		return
+		return run, errRelayRunChanged
 	}
 	if err != nil {
-		slog.Warn("approve issue relay after decision failed", "relay_run_id", uuidToString(run.ID), "error", err)
-		writeError(w, http.StatusInternalServerError, "failed to resolve decision")
-		return
+		return run, err
 	}
-	if err := tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to resolve decision")
-		return
+	if err := tx.Commit(ctx); err != nil {
+		return run, err
 	}
 
 	// Accepting as-is approves the run, which completes a prerequisite for any
 	// relay queued behind this issue.
-	h.releaseDependentRelays(r.Context(), issue.WorkspaceID, issue.ID)
+	h.releaseDependentRelays(ctx, issue.WorkspaceID, issue.ID)
 
 	// A run approved in a stage that still had a live task must not leave that
 	// task running against a finished relay.
-	if run.ActiveTaskID.Valid && h.relayTaskLive(r.Context(), run.ActiveTaskID) {
-		if _, err := h.TaskService.CancelTask(r.Context(), run.ActiveTaskID); err != nil {
+	if run.ActiveTaskID.Valid && h.relayTaskLive(ctx, run.ActiveTaskID) {
+		if _, err := h.TaskService.CancelTask(ctx, run.ActiveTaskID); err != nil {
 			slog.Warn("cancel superseded relay task failed", "task_id", uuidToString(run.ActiveTaskID), "error", err)
 		}
 	}
-	h.publishRelayUpdated(r.Context(), issue, approved)
-	h.respondRelay(r, w, http.StatusOK, approved)
+	h.publishRelayUpdated(ctx, issue, approved)
+	return approved, nil
 }
 
 // ResolveIssueRelayPauseConflict is not a route; it documents nothing.

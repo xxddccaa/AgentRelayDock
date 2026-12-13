@@ -1,6 +1,7 @@
 package lark
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -373,15 +374,34 @@ func NewPongFrame(serviceID int32) *Frame {
 // and nil Data slice both marshal to JSON null in stdlib encoding/json,
 // which is what the server expects to receive.
 func NewAckFrame(inbound *Frame, codeOK bool) *Frame {
+	return NewAckFrameWithData(inbound, codeOK, nil)
+}
+
+// NewAckFrameWithData is NewAckFrame with a handler response payload. Card
+// action callbacks answer on the same ACK channel as data frames; the SDK
+// serializes the handler's toast / card-refresh JSON into the envelope's
+// `data` field. A nil payload keeps the historical `"data":null` shape, which
+// is what plain message events send.
+func NewAckFrameWithData(inbound *Frame, codeOK bool, data []byte) *Frame {
 	code := 200
 	if !codeOK {
 		code = 500
 	}
-	payload := fmt.Sprintf(`{"code":%d,"headers":null,"data":null}`, code)
+	payload, err := json.Marshal(struct {
+		Code    int             `json:"code"`
+		Headers any             `json:"headers"`
+		Data    json.RawMessage `json:"data"`
+	}{Code: code, Data: data})
+	if err != nil {
+		// The caller's payload is always produced by json.Marshal, so a
+		// failure here means a programming error; fall back to the plain
+		// envelope rather than dropping the ACK Lark is waiting for.
+		payload = []byte(fmt.Sprintf(`{"code":%d,"headers":null,"data":null}`, code))
+	}
 	return &Frame{
 		Method:  inbound.Method,
 		Service: inbound.Service,
 		Headers: inbound.Headers,
-		Payload: []byte(payload),
+		Payload: payload,
 	}
 }

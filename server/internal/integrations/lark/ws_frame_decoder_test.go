@@ -636,3 +636,56 @@ func TestPeekEventType(t *testing.T) {
 		})
 	}
 }
+
+// TestDecodeCardActionParsesButtonCallback covers the inbound half of the
+// card bridge: operator identity, the button value object, and the callback
+// token must all survive decoding, and a non-card event must stay a no-op so
+// the connector's existing drop-and-ACK path is unchanged.
+func TestDecodeCardActionParsesButtonCallback(t *testing.T) {
+	t.Parallel()
+	payload := []byte(`{
+		"schema":"2.0",
+		"header":{"event_id":"ev-1","event_type":"card.action.trigger","token":"hdr-token","app_id":"cli_x"},
+		"event":{
+			"operator":{"open_id":"ou_operator","union_id":"on_operator"},
+			"token":"evt-token",
+			"action":{"tag":"button","value":{"kind":"relay_b2_resolve","workspace_id":"ws","issue_id":"iss","decision_id":"dec","chosen_option":"continue"}},
+			"context":{"open_message_id":"om_card","open_chat_id":"oc_chat"}
+		}
+	}`)
+	evt, ok, err := DecodeCardAction(payload, Installation{AppID: "cli_x"})
+	if err != nil || !ok {
+		t.Fatalf("DecodeCardAction: ok=%v err=%v", ok, err)
+	}
+	if evt.EventID != "ev-1" || evt.OperatorOpenID != "ou_operator" || evt.OperatorUnionID != "on_operator" {
+		t.Errorf("identity fields = %+v", evt)
+	}
+	if evt.OpenMessageID != "om_card" || evt.OpenChatID != "oc_chat" || evt.ActionTag != "button" {
+		t.Errorf("context fields = %+v", evt)
+	}
+	if evt.Token != "evt-token" {
+		t.Errorf("token = %q, want the event token", evt.Token)
+	}
+	var value struct {
+		Kind         string `json:"kind"`
+		DecisionID   string `json:"decision_id"`
+		ChosenOption string `json:"chosen_option"`
+	}
+	if err := json.Unmarshal(evt.ActionValue, &value); err != nil {
+		t.Fatalf("decode action value: %v", err)
+	}
+	if value.Kind != "relay_b2_resolve" || value.DecisionID != "dec" || value.ChosenOption != "continue" {
+		t.Errorf("action value = %+v", value)
+	}
+
+	// A message event is not a card callback.
+	if _, ok, err := DecodeCardAction([]byte(`{"schema":"2.0","header":{"event_type":"im.message.receive_v1"}}`), Installation{}); ok || err != nil {
+		t.Errorf("message event decoded as card: ok=%v err=%v", ok, err)
+	}
+
+	// A card callback with a broken event payload is recognized but invalid;
+	// the connector logs and ACKs rather than tearing the connection down.
+	if _, ok, err := DecodeCardAction([]byte(`{"schema":"2.0","header":{"event_type":"card.action.trigger"},"event":"nope"}`), Installation{}); !ok || err == nil {
+		t.Errorf("malformed card event: ok=%v err=%v, want ok=true and an error", ok, err)
+	}
+}
