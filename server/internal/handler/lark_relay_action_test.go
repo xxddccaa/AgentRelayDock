@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -495,4 +496,84 @@ func seedApprovedDelivery(t *testing.T, f relayFixture) {
 		delivery_status = 'pending_review',
 		delivery_json = '{"branch":"selfdev/x","commit_sha":"abc123"}'::jsonb
 		WHERE issue_id = $1`, f.issueID)
+}
+
+// TestLarkRelayB2RetryableConflictKeepsApprovalCard covers the reachable CAS
+// conflict that is NOT a settlement: another member edits the relay's test
+// commands between the click's read and write. That bumps the run revision
+// only, so the decision stays pending and the relay stays b2_blocked. The
+// failed click must refresh the approval buttons and ask for a retry instead
+// of claiming the decision was settled.
+func TestLarkRelayB2RetryableConflictKeepsApprovalCard(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	inst, openID := larkRelayInstallation(t)
+	staleRun, decision := f.blockedB2(t)
+	issue, err := testHandler.Queries.GetIssue(context.Background(), parseUUID(f.issueID))
+	if err != nil {
+		t.Fatalf("load issue: %v", err)
+	}
+
+	// Another member edits the commands: revision + 1, same stage, same
+	// pending decision.
+	w := httptest.NewRecorder()
+	testHandler.UpdateIssueRelayCommands(w, relayURLParam("POST", map[string]any{
+		"full_test_cmd": "go test ./changed/...",
+	}, map[string]string{"id": f.issueID}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("update commands: %d %s", w.Code, w.Body.String())
+	}
+	updatedRun := f.run(t)
+	if updatedRun.Revision <= staleRun.Revision || updatedRun.Stage != issuerelay.StageB2Blocked {
+		t.Fatalf("command update changed the wrong state: revision %d -> %d stage %s",
+			staleRun.Revision, updatedRun.Revision, updatedRun.Stage)
+	}
+	if pending, err := testHandler.Queries.GetIssueRelayDecisionByID(context.Background(), decision.ID); err != nil || pending.Status != issuerelay.StatusPending {
+		t.Fatalf("decision after command update = %+v err=%v", pending, err)
+	}
+
+	// The stale click reaches the write with the old revision and loses.
+	if _, err := testHandler.applyIssueRelayDecisionChoice(context.Background(), issue, staleRun, decision,
+		issuerelay.StatusPending, issuerelay.StatusResolved, "A", "", parseUUID(testUserID)); !errors.Is(err, errRelayRunChanged) {
+		t.Fatalf("stale resolution error = %v, want errRelayRunChanged", err)
+	}
+	if pending, err := testHandler.Queries.GetIssueRelayDecisionByID(context.Background(), decision.ID); err != nil || pending.Status != issuerelay.StatusPending {
+		t.Fatalf("failed CAS settled the decision: %+v err=%v", pending, err)
+	}
+
+	// The conflict reply must keep a working approval entry.
+	resp, err := testHandler.larkB2SettledResponse(context.Background(), issue, decision)
+	if err != nil {
+		t.Fatalf("settled response: %v", err)
+	}
+	if resp.Toast == nil || resp.Toast.Type == "success" {
+		t.Fatalf("retryable conflict response = %+v, want a non-success toast", resp)
+	}
+	if !strings.Contains(resp.Toast.Content, "click again") {
+		t.Errorf("toast = %q, want a retry hint", resp.Toast.Content)
+	}
+	if resp.Card == nil {
+		t.Fatal("retryable conflict must refresh the card")
+	}
+	card := string(resp.Card.Data)
+	for _, want := range []string{`"tag":"button"`, lark.RelayActionB2Resolve, uuidToString(decision.ID), "Accept "} {
+		if !strings.Contains(card, want) {
+			t.Errorf("refreshed approval card missing %q: %s", want, card)
+		}
+	}
+
+	// A fresh click (which re-reads the run) still settles the decision.
+	resp, err = testHandler.HandleLarkRelayCardAction(context.Background(), inst,
+		larkCardEvent(openID, larkB2Value(f.issueID, uuidToString(decision.ID), "A", false)))
+	if err != nil {
+		t.Fatalf("retry click: %v", err)
+	}
+	if resp.Toast == nil || resp.Toast.Type != "success" {
+		t.Fatalf("retry click response = %+v", resp)
+	}
+	if settled, err := testHandler.Queries.GetIssueRelayDecisionByID(context.Background(), decision.ID); err != nil || settled.Status != issuerelay.StatusResolved {
+		t.Fatalf("retry click did not settle: %+v err=%v", settled, err)
+	}
 }

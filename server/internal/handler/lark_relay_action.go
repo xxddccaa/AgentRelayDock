@@ -213,8 +213,14 @@ func (h *Handler) larkB2SuccessResponse(ctx context.Context, issue db.Issue, dec
 // larkB2SettledResponse is the graceful path for a duplicate or late click.
 // It re-reads the decision the button named, never "whatever is pending now":
 // a stale snapshot must show the outcome of ITS decision, and a card from an
-// earlier round must not adopt a later, unrelated pending question. The reply
-// always replaces the card with a read-only one so the expired buttons vanish.
+// earlier round must not adopt a later, unrelated pending question.
+//
+// A still-pending decision is not settled. The relay can bump the run revision
+// without touching the stage or the decision (a member editing the test
+// commands), which makes the click's revision CAS fail and roll back while the
+// approval is still owed. That case refreshes the interactive card and asks
+// for a retry; the buttons disappear only once the decision really settled or
+// the relay stopped waiting on a B2.
 func (h *Handler) larkB2SettledResponse(ctx context.Context, issue db.Issue, snapshot db.IssueRelayDecision) (*lark.CardActionResponse, error) {
 	current, err := h.Queries.GetIssueRelayDecisionByID(ctx, snapshot.ID)
 	if err != nil {
@@ -223,27 +229,86 @@ func (h *Handler) larkB2SettledResponse(ctx context.Context, issue db.Issue, sna
 		}
 		return nil, fmt.Errorf("reload decision: %w", err)
 	}
-	label := "Expired — the relay moved on"
-	note := ""
-	resolver := pgtype.UUID{}
-	if current.Status != issuerelay.StatusPending {
-		label = relayOptionLabel(current, current.ChosenOption.String)
-		if current.ChosenOption.String == lark.RelayAcceptApprovedOption {
-			label = "Accept & mark approved"
+	if current.Status == issuerelay.StatusPending {
+		run, found, runErr := h.loadIssueRelayRun(ctx, issue.ID)
+		if runErr != nil {
+			return nil, fmt.Errorf("reload relay: %w", runErr)
 		}
-		if label == "" {
-			label = "Settled"
+		if found && run.Stage == issuerelay.StageB2Blocked {
+			return h.larkB2RetryResponse(ctx, issue, run, current)
 		}
-		note = current.ResolutionNote.String
-		resolver = current.ResolvedByActorID
+		return h.larkB2ExpiredResponse(ctx, issue, current)
+	}
+	return h.larkB2ResolvedResponse(ctx, issue, current)
+}
+
+// larkB2RetryResponse refreshes a still-valid approval card after a transient
+// revision conflict. The decision remains pending, so the approval entry must
+// stay available.
+func (h *Handler) larkB2RetryResponse(ctx context.Context, issue db.Issue, run db.IssueRelayRun, decision db.IssueRelayDecision) (*lark.CardActionResponse, error) {
+	options := decodeRelayOptions(decision.OptionsJson)
+	cardOptions := make([]lark.RelayB2Option, 0, len(options))
+	for _, opt := range options {
+		cardOptions = append(cardOptions, lark.RelayB2Option{ID: opt.ID, Label: opt.Label, Recommended: opt.Recommended})
+	}
+	card, err := lark.RenderRelayB2Card(lark.RelayB2CardData{
+		WorkspaceID:     uuidToString(issue.WorkspaceID),
+		IssueID:         uuidToString(issue.ID),
+		IssueIdentifier: h.larkIssueIdentifier(ctx, issue),
+		IssueTitle:      issue.Title,
+		Round:           int(run.Round),
+		MaxTotalRounds:  int(run.MaxTotalRounds),
+		DecisionID:      uuidToString(decision.ID),
+		Title:           decision.Title,
+		ContextSummary:  decision.ContextSummary,
+		BlockedReason:   run.BlockedReason.String,
+		IssueURL:        h.larkIssueURL(ctx, issue),
+		Options:         cardOptions,
+	})
+	if err != nil {
+		return larkToast("info", "The relay changed meanwhile; please click again."), nil
+	}
+	return &lark.CardActionResponse{
+		Toast: &lark.CardActionToast{Type: "info", Content: "The relay changed meanwhile; please click again."},
+		Card:  &lark.CardActionCard{Type: "raw", Data: json.RawMessage(card)},
+	}, nil
+}
+
+// larkB2ExpiredResponse is for a pending decision the relay no longer waits on
+// (a restart moved the stage away from the red line).
+func (h *Handler) larkB2ExpiredResponse(ctx context.Context, issue db.Issue, decision db.IssueRelayDecision) (*lark.CardActionResponse, error) {
+	card, err := lark.RenderRelayB2ResolvedCard(lark.RelayB2ResolvedCardData{
+		IssueIdentifier: h.larkIssueIdentifier(ctx, issue),
+		IssueTitle:      issue.Title,
+		Title:           decision.Title,
+		ChosenLabel:     "Expired — the relay moved on",
+		IssueURL:        h.larkIssueURL(ctx, issue),
+	})
+	if err != nil {
+		return larkToast("info", "This decision is no longer waiting on an answer."), nil
+	}
+	return &lark.CardActionResponse{
+		Toast: &lark.CardActionToast{Type: "info", Content: "This decision is no longer waiting on an answer."},
+		Card:  &lark.CardActionCard{Type: "raw", Data: json.RawMessage(card)},
+	}, nil
+}
+
+// larkB2ResolvedResponse shows the outcome of a settled decision.
+func (h *Handler) larkB2ResolvedResponse(ctx context.Context, issue db.Issue, decision db.IssueRelayDecision) (*lark.CardActionResponse, error) {
+	label := relayOptionLabel(decision, decision.ChosenOption.String)
+	if decision.ChosenOption.String == lark.RelayAcceptApprovedOption {
+		label = "Accept & mark approved"
+	}
+	if label == "" {
+		label = "Settled"
 	}
 	card, err := lark.RenderRelayB2ResolvedCard(lark.RelayB2ResolvedCardData{
 		IssueIdentifier: h.larkIssueIdentifier(ctx, issue),
 		IssueTitle:      issue.Title,
-		Title:           current.Title,
+		Title:           decision.Title,
 		ChosenLabel:     label,
-		ResolutionNote:  note,
-		ResolvedBy:      h.larkUserName(ctx, resolver),
+		ResolutionNote:  decision.ResolutionNote.String,
+		ResolvedBy:      h.larkUserName(ctx, decision.ResolvedByActorID),
 		IssueURL:        h.larkIssueURL(ctx, issue),
 	})
 	if err != nil {
