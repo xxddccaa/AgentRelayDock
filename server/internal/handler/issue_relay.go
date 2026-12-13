@@ -899,6 +899,29 @@ func (h *Handler) settleIssueRelayDelivery(ctx context.Context, issue db.Issue, 
 	return updated, nil
 }
 
+// settleIssueRelayDeliveryIfPending is the card-driven CAS: it matches only the
+// exact approved revision the button was rendered for and only while delivery
+// is still pending review. A competing click or a card from an earlier
+// delivery (a restart keeps the run id but bumps revision) matches no row, so
+// it cannot overwrite the winner. HTTP keeps its explicit edit semantics in
+// settleIssueRelayDelivery above.
+func (h *Handler) settleIssueRelayDeliveryIfPending(ctx context.Context, issue db.Issue, run db.IssueRelayRun, revision int32, status string, userID pgtype.UUID) (db.IssueRelayRun, error) {
+	updated, err := h.Queries.SetIssueRelayDeliveryReviewIfPending(ctx, db.SetIssueRelayDeliveryReviewIfPendingParams{
+		Status:            pgtype.Text{String: status, Valid: true},
+		DeliveredByUserID: userID,
+		ID:                run.ID,
+		Revision:          revision,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return run, errRelayRunChanged
+	}
+	if err != nil {
+		return run, err
+	}
+	h.publishRelayUpdated(ctx, issue, updated)
+	return updated, nil
+}
+
 // relayDeliveryPayload serializes the delivery card a transition records. Only
 // an approval carries one; any other stage clears the fields so a card cannot
 // outlive the approval that produced it. An approval without metadata still

@@ -348,6 +348,25 @@ UPDATE issue_relay_run SET
 WHERE id = sqlc.arg('id') AND stage = 'approved'
 RETURNING *;
 
+-- name: SetIssueRelayDeliveryReviewIfPending :one
+-- Card-driven settlement CAS. Unlike SetIssueRelayDeliveryReview (whose
+-- explicit edit semantics an HTTP caller keeps), a Lark button names the
+-- approval it was rendered for: revision pins that immutable delivery version
+-- and delivery_status pins the pending state. A second click, a competing
+-- reviewer, or a click on a card from an earlier delivery (a restart keeps the
+-- run id but bumps revision) matches no row, so it cannot overwrite the winner.
+UPDATE issue_relay_run SET
+    delivery_status = sqlc.arg('status'),
+    delivered_by_user_id = sqlc.arg('delivered_by_user_id'),
+    delivered_at = now(),
+    revision = revision + 1,
+    updated_at = now()
+WHERE id = sqlc.arg('id')
+  AND stage = 'approved'
+  AND delivery_status = 'pending_review'
+  AND revision = sqlc.arg('revision')
+RETURNING *;
+
 -- name: GetWorkspaceRelayMetrics :one
 -- Workspace-wide 8+2 observability. Hidden private projects are excluded with
 -- the same predicate ListWorkspaceRelayRuns uses. Tasks and usage stay in

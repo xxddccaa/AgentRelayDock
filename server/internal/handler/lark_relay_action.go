@@ -158,36 +158,36 @@ func (h *Handler) handleLarkB2Action(ctx context.Context, issue db.Issue, action
 	// A decision already settled by someone else, or a run that moved on, is a
 	// conflict, not an error: show the settled state instead of retrying.
 	if run.Stage != issuerelay.StageB2Blocked || decision.Status != issuerelay.StatusPending {
-		return h.larkB2SettledResponse(ctx, issue, run, decision)
+		return h.larkB2SettledResponse(ctx, issue, decision)
 	}
 	if !acceptApproved && !relayDecisionHasOption(decision, chosen) {
 		return larkToast("error", "This option is not valid."), nil
 	}
 
 	if acceptApproved {
-		approved, err := h.approveIssueRelayDecisionAsIs(ctx, issue, run, decision, chosen, "", action.binding.MulticaUserID)
+		_, err = h.approveIssueRelayDecisionAsIs(ctx, issue, run, decision, chosen, "", action.binding.MulticaUserID)
 		switch {
 		case errors.Is(err, errRelayDecisionChanged), errors.Is(err, errRelayRunChanged):
-			return h.larkB2SettledResponse(ctx, issue, run, decision)
+			return h.larkB2SettledResponse(ctx, issue, decision)
 		case err != nil:
 			return nil, fmt.Errorf("accept decision as-is: %w", err)
 		default:
-			return h.larkB2SuccessResponse(ctx, issue, approved, decision, chosen, action.binding.MulticaUserID)
+			return h.larkB2SuccessResponse(ctx, issue, decision, chosen, action.binding.MulticaUserID)
 		}
 	}
 
-	advanced, err := h.applyIssueRelayDecisionChoice(ctx, issue, run, decision, issuerelay.StatusPending, issuerelay.StatusResolved, chosen, "", action.binding.MulticaUserID)
+	_, err = h.applyIssueRelayDecisionChoice(ctx, issue, run, decision, issuerelay.StatusPending, issuerelay.StatusResolved, chosen, "", action.binding.MulticaUserID)
 	switch {
 	case errors.Is(err, errRelayDecisionChanged), errors.Is(err, errRelayRunChanged):
-		return h.larkB2SettledResponse(ctx, issue, run, decision)
+		return h.larkB2SettledResponse(ctx, issue, decision)
 	case err != nil:
 		return nil, fmt.Errorf("apply decision choice: %w", err)
 	default:
-		return h.larkB2SuccessResponse(ctx, issue, advanced, decision, chosen, action.binding.MulticaUserID)
+		return h.larkB2SuccessResponse(ctx, issue, decision, chosen, action.binding.MulticaUserID)
 	}
 }
 
-func (h *Handler) larkB2SuccessResponse(ctx context.Context, issue db.Issue, run db.IssueRelayRun, decision db.IssueRelayDecision, chosen string, actorID pgtype.UUID) (*lark.CardActionResponse, error) {
+func (h *Handler) larkB2SuccessResponse(ctx context.Context, issue db.Issue, decision db.IssueRelayDecision, chosen string, actorID pgtype.UUID) (*lark.CardActionResponse, error) {
 	label := relayOptionLabel(decision, chosen)
 	if chosen == lark.RelayAcceptApprovedOption {
 		label = "Accept & mark approved"
@@ -210,31 +210,40 @@ func (h *Handler) larkB2SuccessResponse(ctx context.Context, issue db.Issue, run
 	}, nil
 }
 
-// larkB2SettledResponse is the graceful path for a duplicate or late click: it
-// reports the settled state and replaces the card with a read-only one.
-func (h *Handler) larkB2SettledResponse(ctx context.Context, issue db.Issue, run db.IssueRelayRun, decision db.IssueRelayDecision) (*lark.CardActionResponse, error) {
-	latest := decision
-	if pending, err := h.Queries.GetLatestPendingIssueRelayDecision(ctx, run.ID); err == nil {
-		latest = pending
+// larkB2SettledResponse is the graceful path for a duplicate or late click.
+// It re-reads the decision the button named, never "whatever is pending now":
+// a stale snapshot must show the outcome of ITS decision, and a card from an
+// earlier round must not adopt a later, unrelated pending question. The reply
+// always replaces the card with a read-only one so the expired buttons vanish.
+func (h *Handler) larkB2SettledResponse(ctx context.Context, issue db.Issue, snapshot db.IssueRelayDecision) (*lark.CardActionResponse, error) {
+	current, err := h.Queries.GetIssueRelayDecisionByID(ctx, snapshot.ID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return larkToast("warning", "This decision no longer exists."), nil
+		}
+		return nil, fmt.Errorf("reload decision: %w", err)
 	}
-	if latest.Status == issuerelay.StatusPending {
-		return larkToast("info", "This decision is no longer waiting on an answer."), nil
-	}
-	chosen := latest.ChosenOption.String
-	label := relayOptionLabel(latest, chosen)
-	if chosen == lark.RelayAcceptApprovedOption {
-		label = "Accept & mark approved"
-	}
-	if label == "" {
-		label = "Settled"
+	label := "Expired — the relay moved on"
+	note := ""
+	resolver := pgtype.UUID{}
+	if current.Status != issuerelay.StatusPending {
+		label = relayOptionLabel(current, current.ChosenOption.String)
+		if current.ChosenOption.String == lark.RelayAcceptApprovedOption {
+			label = "Accept & mark approved"
+		}
+		if label == "" {
+			label = "Settled"
+		}
+		note = current.ResolutionNote.String
+		resolver = current.ResolvedByActorID
 	}
 	card, err := lark.RenderRelayB2ResolvedCard(lark.RelayB2ResolvedCardData{
 		IssueIdentifier: h.larkIssueIdentifier(ctx, issue),
 		IssueTitle:      issue.Title,
-		Title:           latest.Title,
+		Title:           current.Title,
 		ChosenLabel:     label,
-		ResolutionNote:  latest.ResolutionNote.String,
-		ResolvedBy:      h.larkUserName(ctx, latest.ResolvedByActorID),
+		ResolutionNote:  note,
+		ResolvedBy:      h.larkUserName(ctx, resolver),
 		IssueURL:        h.larkIssueURL(ctx, issue),
 	})
 	if err != nil {
@@ -254,7 +263,12 @@ func (h *Handler) handleLarkDeliveryAction(ctx context.Context, issue db.Issue, 
 	if !found {
 		return larkToast("warning", "This relay has not started."), nil
 	}
-	if run.Stage != issuerelay.StageApproved || run.DeliveryStatus.String != issuerelay.DeliveryPendingReview {
+	// The button names the approval revision it was rendered for. A restart
+	// keeps the run id and bumps revision, so an old card's button must not
+	// settle the delivery that replaced it.
+	if run.Stage != issuerelay.StageApproved ||
+		run.DeliveryStatus.String != issuerelay.DeliveryPendingReview ||
+		action.value.DeliveryRevision == 0 || action.value.DeliveryRevision != run.Revision {
 		return h.larkDeliverySettledResponse(ctx, issue, run)
 	}
 	status := ""
@@ -267,10 +281,16 @@ func (h *Handler) handleLarkDeliveryAction(ctx context.Context, issue db.Issue, 
 		return larkToast("error", "This card action is not supported."), nil
 	}
 
-	updated, err := h.settleIssueRelayDelivery(ctx, issue, run, status, "", "", action.binding.MulticaUserID)
+	updated, err := h.settleIssueRelayDeliveryIfPending(ctx, issue, run, action.value.DeliveryRevision, status, action.binding.MulticaUserID)
 	switch {
 	case errors.Is(err, errRelayRunChanged):
-		return h.larkDeliverySettledResponse(ctx, issue, run)
+		// A competing click (or the web route) settled it first; show the
+		// winner's state instead of overwriting it.
+		reloaded, found, loadErr := h.loadIssueRelayRun(ctx, issue.ID)
+		if loadErr == nil && found {
+			return h.larkDeliverySettledResponse(ctx, issue, reloaded)
+		}
+		return larkToast("info", "This delivery is already settled."), nil
 	case err != nil:
 		return nil, fmt.Errorf("settle delivery: %w", err)
 	}
@@ -295,7 +315,13 @@ func (h *Handler) handleLarkDeliveryAction(ctx context.Context, issue db.Issue, 
 func (h *Handler) larkDeliverySettledResponse(ctx context.Context, issue db.Issue, run db.IssueRelayRun) (*lark.CardActionResponse, error) {
 	status := run.DeliveryStatus.String
 	label := "This delivery is already settled."
-	if status == issuerelay.DeliveryDelivered {
+	statusLabel := larkDeliveryStatusLabel(status)
+	if run.Stage != issuerelay.StageApproved {
+		// A restart moved the run out of approved; a card from that delivery
+		// must not describe itself as awaiting review any more.
+		label = "This delivery is no longer pending."
+		statusLabel = "Superseded by a relay restart."
+	} else if status == issuerelay.DeliveryDelivered {
 		label = "Delivery confirmed."
 	} else if status == issuerelay.DeliveryDismissed {
 		label = "Delivery dismissed."
@@ -305,7 +331,7 @@ func (h *Handler) larkDeliverySettledResponse(ctx context.Context, issue db.Issu
 		IssueTitle:      issue.Title,
 		Branch:          relayDeliveryField(run, "branch"),
 		CommitSHA:       relayDeliveryField(run, "commit_sha"),
-		StatusLabel:     larkDeliveryStatusLabel(status),
+		StatusLabel:     statusLabel,
 		ResolvedBy:      h.larkUserName(ctx, run.DeliveredByUserID),
 		IssueURL:        h.larkIssueURL(ctx, issue),
 	})

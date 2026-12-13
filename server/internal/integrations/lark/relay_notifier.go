@@ -255,11 +255,15 @@ func (n *RelayNotifier) notifyDelivery(ctx context.Context, issue db.Issue, run 
 		DirtyFiles:      delivery.DirtyFiles,
 		TestSummary:     delivery.TestSummary,
 		IssueURL:        url,
+		// The approval revision is the immutable identity of this delivery: a
+		// restart keeps the run id but bumps revision, so both the button and
+		// the dedupe key must move with it.
+		DeliveryRevision: run.Revision,
 	})
 	if err != nil {
 		return err
 	}
-	return n.deliver(ctx, issue, run.ID, RelayActionDeliveryReview, "delivery", recipients, cardJSON)
+	return n.deliver(ctx, issue, run.ID, RelayActionDeliveryReview, fmt.Sprintf("delivery:%d", run.Revision), recipients, cardJSON)
 }
 
 // deliver sends one card to every recipient that is visible on the issue and

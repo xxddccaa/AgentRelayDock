@@ -2164,7 +2164,7 @@ WHERE b.workspace_id = $1
   AND ci.status = 'active'
   AND b.multica_user_id = ANY($2::uuid[])
 ORDER BY b.multica_user_id,
-         (a.system_key = 'relay_manager') DESC,
+         COALESCE(a.system_key = 'relay_manager', false) DESC,
          b.bound_at DESC,
          b.installation_id
 `

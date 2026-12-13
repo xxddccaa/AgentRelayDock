@@ -31,6 +31,10 @@ type RelayCardActionValue struct {
 	ChosenOption   string `json:"chosen_option,omitempty"`
 	AcceptApproved bool   `json:"accept_approved,omitempty"`
 	Action         string `json:"action,omitempty"`
+	// DeliveryRevision pins the approved revision the delivery card was
+	// rendered for. A restart keeps the run id and bumps revision, so this is
+	// what stops a button from an earlier delivery settling a later one.
+	DeliveryRevision int32 `json:"delivery_revision,omitempty"`
 }
 
 // RelayB2Option is one candidate answer rendered as a button.
@@ -80,6 +84,8 @@ type RelayDeliveryCardData struct {
 	DirtyFiles      []string
 	TestSummary     string
 	IssueURL        string
+	// DeliveryRevision is the run revision at approval, part of every button.
+	DeliveryRevision int32
 }
 
 // RelayDeliveryResolvedCardData is the read-only delivery card after a person
@@ -153,7 +159,7 @@ func RenderRelayB2Card(d RelayB2CardData) (string, error) {
 		"body": map[string]any{
 			"elements": []any{
 				map[string]any{"tag": "markdown", "content": strings.Join(lines, "\n")},
-				map[string]any{"tag": "action", "actions": actions},
+				buttonRow(actions),
 			},
 		},
 	})
@@ -224,16 +230,18 @@ func RenderRelayDeliveryCard(d RelayDeliveryCardData) (string, error) {
 
 	actions := []any{
 		callbackButton("Confirm delivery", "primary", RelayCardActionValue{
-			Kind:        RelayActionDeliveryReview,
-			WorkspaceID: d.WorkspaceID,
-			IssueID:     d.IssueID,
-			Action:      RelayDeliveryActionConfirm,
+			Kind:             RelayActionDeliveryReview,
+			WorkspaceID:      d.WorkspaceID,
+			IssueID:          d.IssueID,
+			Action:           RelayDeliveryActionConfirm,
+			DeliveryRevision: d.DeliveryRevision,
 		}),
 		callbackButton("Dismiss", "default", RelayCardActionValue{
-			Kind:        RelayActionDeliveryReview,
-			WorkspaceID: d.WorkspaceID,
-			IssueID:     d.IssueID,
-			Action:      RelayDeliveryActionDismiss,
+			Kind:             RelayActionDeliveryReview,
+			WorkspaceID:      d.WorkspaceID,
+			IssueID:          d.IssueID,
+			Action:           RelayDeliveryActionDismiss,
+			DeliveryRevision: d.DeliveryRevision,
 		}),
 	}
 	return marshalCard(map[string]any{
@@ -249,7 +257,7 @@ func RenderRelayDeliveryCard(d RelayDeliveryCardData) (string, error) {
 		"body": map[string]any{
 			"elements": []any{
 				map[string]any{"tag": "markdown", "content": strings.Join(lines, "\n")},
-				map[string]any{"tag": "action", "actions": actions},
+				buttonRow(actions),
 			},
 		},
 	})
@@ -292,9 +300,10 @@ func RenderRelayDeliveryResolvedCard(d RelayDeliveryResolvedCardData) (string, e
 	})
 }
 
-// callbackButton builds a schema-2.0 button whose click posts the value back
-// as card.action.trigger. Card 2.0 moved the value under a callback behavior;
-// a bare `value` field belongs to the legacy schema and is ignored here.
+// buttonRow lays a set of buttons out with the schema-2.0 column_set container.
+// Card JSON 2.0 removed the legacy `action` module, so buttons are elements of
+// a column rather than actions of an action block; a bare `value` field on the
+// button belongs to the legacy schema and is replaced by a callback behavior.
 func callbackButton(label, btnType string, value RelayCardActionValue) map[string]any {
 	return map[string]any{
 		"tag":  "button",
@@ -303,6 +312,24 @@ func callbackButton(label, btnType string, value RelayCardActionValue) map[strin
 		"behaviors": []any{
 			map[string]any{"type": "callback", "value": value},
 		},
+	}
+}
+
+func buttonRow(buttons []any) map[string]any {
+	columns := make([]any, 0, len(buttons))
+	for _, button := range buttons {
+		columns = append(columns, map[string]any{
+			"tag":            "column",
+			"width":          "auto",
+			"vertical_align": "top",
+			"elements":       []any{button},
+		})
+	}
+	return map[string]any{
+		"tag":                "column_set",
+		"flex_mode":          "none",
+		"horizontal_spacing": "medium",
+		"columns":            columns,
 	}
 }
 

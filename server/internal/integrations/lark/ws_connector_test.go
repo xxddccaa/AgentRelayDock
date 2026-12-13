@@ -3,6 +3,8 @@ package lark
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1113,8 +1115,19 @@ func TestWSConnectorCardActionAcksWithHandlerResponse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ack decode: %v", err)
 	}
-	if !strings.Contains(string(ack.Payload), `"data":{"toast":{"type":"success","content":"Decision recorded."}}`) {
-		t.Errorf("ack payload missing handler data: %s", string(ack.Payload))
+	var env ackEnvelope
+	if err := json.Unmarshal(ack.Payload, &env); err != nil {
+		t.Fatalf("decode ack envelope: %v", err)
+	}
+	if env.Data == nil {
+		t.Fatalf("ack data = null, want the handler response: %s", string(ack.Payload))
+	}
+	decoded, err := base64.StdEncoding.DecodeString(*env.Data)
+	if err != nil {
+		t.Fatalf("ack data is not Base64 (SDK wire shape): %q", *env.Data)
+	}
+	if !strings.Contains(string(decoded), `"toast":{"type":"success","content":"Decision recorded."}`) {
+		t.Errorf("decoded ack response missing handler toast: %s", decoded)
 	}
 
 	cancel()

@@ -3,6 +3,9 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -215,9 +218,10 @@ func TestLarkRelayCardActionDeliveryReview(t *testing.T) {
 		f := newRelayFixture(t)
 		inst, openID := larkRelayInstallation(t)
 		f.approvedDelivery(t)
+		run := f.run(t)
 		resp, err := testHandler.HandleLarkRelayCardAction(context.Background(), inst, larkCardEvent(openID, lark.RelayCardActionValue{
 			Kind: lark.RelayActionDeliveryReview, WorkspaceID: testWorkspaceID, IssueID: f.issueID,
-			Action: lark.RelayDeliveryActionConfirm,
+			Action: lark.RelayDeliveryActionConfirm, DeliveryRevision: run.Revision,
 		}))
 		if err != nil {
 			t.Fatalf("confirm: %v", err)
@@ -225,21 +229,22 @@ func TestLarkRelayCardActionDeliveryReview(t *testing.T) {
 		if resp.Toast == nil || resp.Toast.Type != "success" || resp.Card == nil {
 			t.Fatalf("confirm response = %+v", resp)
 		}
-		run := f.run(t)
-		if run.DeliveryStatus.String != issuerelay.DeliveryDelivered {
-			t.Fatalf("delivery status = %q", run.DeliveryStatus.String)
+		settled := f.run(t)
+		if settled.DeliveryStatus.String != issuerelay.DeliveryDelivered {
+			t.Fatalf("delivery status = %q", settled.DeliveryStatus.String)
 		}
-		if !sameUUID(run.DeliveredByUserID, parseUUID(testUserID)) {
-			t.Fatalf("delivered_by = %s", uuidToString(run.DeliveredByUserID))
+		if !sameUUID(settled.DeliveredByUserID, parseUUID(testUserID)) {
+			t.Fatalf("delivered_by = %s", uuidToString(settled.DeliveredByUserID))
 		}
 	}
 	dismiss := func(t *testing.T) {
 		f := newRelayFixture(t)
 		inst, openID := larkRelayInstallation(t)
 		f.approvedDelivery(t)
+		run := f.run(t)
 		resp, err := testHandler.HandleLarkRelayCardAction(context.Background(), inst, larkCardEvent(openID, lark.RelayCardActionValue{
 			Kind: lark.RelayActionDeliveryReview, WorkspaceID: testWorkspaceID, IssueID: f.issueID,
-			Action: lark.RelayDeliveryActionDismiss,
+			Action: lark.RelayDeliveryActionDismiss, DeliveryRevision: run.Revision,
 		}))
 		if err != nil {
 			t.Fatalf("dismiss: %v", err)
@@ -247,8 +252,8 @@ func TestLarkRelayCardActionDeliveryReview(t *testing.T) {
 		if resp.Toast == nil || resp.Toast.Type != "success" {
 			t.Fatalf("dismiss response = %+v", resp)
 		}
-		if run := f.run(t); run.DeliveryStatus.String != issuerelay.DeliveryDismissed {
-			t.Fatalf("delivery status = %q", run.DeliveryStatus.String)
+		if settled := f.run(t); settled.DeliveryStatus.String != issuerelay.DeliveryDismissed {
+			t.Fatalf("delivery status = %q", settled.DeliveryStatus.String)
 		}
 	}
 	t.Run("confirm", confirm)
@@ -356,4 +361,138 @@ func assertLarkRelayUnchanged(t *testing.T, f relayFixture, decisionID pgtype.UU
 	if decision.Status != issuerelay.StatusPending {
 		t.Fatalf("refused action settled the decision: %s", decision.Status)
 	}
+}
+
+// TestLarkRelayCardActionDeliveryRejectsStaleRevision is the restart case: the
+// run id survives a relay restart and only revision changes, so a card from
+// the previous delivery must not settle the new one.
+func TestLarkRelayCardActionDeliveryRejectsStaleRevision(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	inst, openID := larkRelayInstallation(t)
+	f.approvedDelivery(t)
+	oldRun := f.run(t)
+
+	// Restart the relay, then let the new round reach approval again.
+	f.start(t, false, "")
+	seedApprovedDelivery(t, f)
+	newRun := f.run(t)
+	if newRun.Revision <= oldRun.Revision {
+		t.Fatalf("restart did not bump revision: %d -> %d", oldRun.Revision, newRun.Revision)
+	}
+
+	resp, err := testHandler.HandleLarkRelayCardAction(context.Background(), inst, larkCardEvent(openID, lark.RelayCardActionValue{
+		Kind: lark.RelayActionDeliveryReview, WorkspaceID: testWorkspaceID, IssueID: f.issueID,
+		Action: lark.RelayDeliveryActionConfirm, DeliveryRevision: oldRun.Revision,
+	}))
+	if err != nil {
+		t.Fatalf("stale click: %v", err)
+	}
+	if resp.Toast == nil || resp.Toast.Type != "info" || resp.Card == nil {
+		t.Fatalf("stale click response = %+v, want an info toast + read-only card", resp)
+	}
+	unchanged := f.run(t)
+	if unchanged.DeliveryStatus.String != issuerelay.DeliveryPendingReview ||
+		unchanged.DeliveredByUserID.Valid || unchanged.Revision != newRun.Revision {
+		t.Fatalf("stale click wrote the new delivery: %+v", unchanged)
+	}
+
+	// The card rendered for the new approval still works.
+	resp, err = testHandler.HandleLarkRelayCardAction(context.Background(), inst, larkCardEvent(openID, lark.RelayCardActionValue{
+		Kind: lark.RelayActionDeliveryReview, WorkspaceID: testWorkspaceID, IssueID: f.issueID,
+		Action: lark.RelayDeliveryActionConfirm, DeliveryRevision: newRun.Revision,
+	}))
+	if err != nil {
+		t.Fatalf("current click: %v", err)
+	}
+	if resp.Toast == nil || resp.Toast.Type != "success" {
+		t.Fatalf("current click response = %+v", resp)
+	}
+	if run := f.run(t); run.DeliveryStatus.String != issuerelay.DeliveryDelivered {
+		t.Fatalf("current click did not settle: %q", run.DeliveryStatus.String)
+	}
+}
+
+// TestLarkRelayDeliveryCASSettlesOnce forces the interleaving the CAS exists
+// for: two readers hold the same approved revision, and the second write must
+// find no row instead of overwriting the winner.
+func TestLarkRelayDeliveryCASSettlesOnce(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	f.approvedDelivery(t)
+	first := f.run(t)
+	issue, err := testHandler.Queries.GetIssue(context.Background(), parseUUID(f.issueID))
+	if err != nil {
+		t.Fatalf("load issue: %v", err)
+	}
+
+	if _, err := testHandler.settleIssueRelayDeliveryIfPending(context.Background(), issue, first, first.Revision, issuerelay.DeliveryDelivered, parseUUID(testUserID)); err != nil {
+		t.Fatalf("first settlement: %v", err)
+	}
+	// The loser still carries the pre-read snapshot (same revision).
+	if _, err := testHandler.settleIssueRelayDeliveryIfPending(context.Background(), issue, first, first.Revision, issuerelay.DeliveryDismissed, parseUUID(testUserID)); !errors.Is(err, errRelayRunChanged) {
+		t.Fatalf("second settlement error = %v, want errRelayRunChanged", err)
+	}
+
+	final := f.run(t)
+	if final.DeliveryStatus.String != issuerelay.DeliveryDelivered {
+		t.Fatalf("loser overwrote the delivery status: %q", final.DeliveryStatus.String)
+	}
+	if final.Revision != first.Revision+1 {
+		t.Fatalf("revision = %d, want one increment from %d", final.Revision, first.Revision)
+	}
+}
+
+// TestLarkB2SettledResponseUsesClickedDecision guards the conflict reply: a
+// losing click must re-read ITS decision, never "whatever is pending now".
+func TestLarkRelayB2SettledResponseUsesClickedDecision(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	run, decision := f.blockedB2(t)
+	if w := f.resolve(t, uuidToString(decision.ID), map[string]any{"chosen_option": "A"}); w.Code != http.StatusOK {
+		t.Fatalf("resolve: %d %s", w.Code, w.Body.String())
+	}
+	// A later round's pending question must not replace the clicked one.
+	dbfx.Insert(t, "issue_relay_decision", testutil.Cols{
+		"id": uuid.NewString(), "relay_run_id": run.ID, "workspace_id": testWorkspaceID, "issue_id": f.issueID,
+		"round": 11, "category": issuerelay.DecisionB2, "title": "Later question",
+		"context_summary": "", "options_json": testutil.Raw("'[]'::jsonb"), "status": issuerelay.StatusPending,
+	})
+
+	issue, err := testHandler.Queries.GetIssue(context.Background(), parseUUID(f.issueID))
+	if err != nil {
+		t.Fatalf("load issue: %v", err)
+	}
+	resp, err := testHandler.larkB2SettledResponse(context.Background(), issue, decision)
+	if err != nil {
+		t.Fatalf("settled response: %v", err)
+	}
+	if resp.Toast == nil || resp.Toast.Type != "info" || resp.Card == nil {
+		t.Fatalf("response = %+v, want an info toast + read-only card", resp)
+	}
+	card := string(resp.Card.Data)
+	if !strings.Contains(card, "new migration") {
+		t.Errorf("card does not show the clicked decision's result: %s", card)
+	}
+	if strings.Contains(card, "Later question") {
+		t.Errorf("card adopted the later pending decision: %s", card)
+	}
+	if strings.Contains(card, "behaviors") || strings.Contains(card, `"tag":"button"`) {
+		t.Errorf("settled card still carries buttons: %s", card)
+	}
+}
+
+func seedApprovedDelivery(t *testing.T, f relayFixture) {
+	t.Helper()
+	dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'cancelled', completed_at = now() WHERE issue_id = $1`, f.issueID)
+	dbfx.Exec(t, `UPDATE issue_relay_run SET stage = 'approved', active_task_id = NULL, blocked_reason = NULL,
+		delivery_status = 'pending_review',
+		delivery_json = '{"branch":"selfdev/x","commit_sha":"abc123"}'::jsonb
+		WHERE issue_id = $1`, f.issueID)
 }

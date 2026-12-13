@@ -2,7 +2,9 @@ package lark
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"testing"
 )
 
@@ -249,10 +251,17 @@ func TestUnmarshalFrameSkipsUnknownFields(t *testing.T) {
 	}
 }
 
+// ackEnvelope mirrors the SDK's Response JSON as it goes over the wire.
+type ackEnvelope struct {
+	Code    int     `json:"code"`
+	Headers any     `json:"headers"`
+	Data    *string `json:"data"`
+}
+
 // TestNewAckFrameWithDataCarriesHandlerPayload pins the card-callback ACK
-// shape: the SDK envelope keeps its null headers, but `data` becomes the raw
-// JSON object the handler returned instead of null. A nil payload must still
-// serialize as null, matching every non-card event.
+// shape against the official SDK: Response.Data is a []byte field, so Go's
+// encoding/json writes it as a Base64 string that Lark's server decodes back
+// into JSON. A nil payload stays null, matching every non-card event.
 func TestNewAckFrameWithDataCarriesHandlerPayload(t *testing.T) {
 	t.Parallel()
 	inbound := &Frame{
@@ -260,13 +269,28 @@ func TestNewAckFrameWithDataCarriesHandlerPayload(t *testing.T) {
 		Service: 7,
 		Headers: []FrameHeader{{Key: FrameHeaderTypeKey, Value: FrameHeaderTypeCard}},
 	}
+	want := `{"toast":{"type":"success","content":"ok"}}`
 
-	ack := NewAckFrameWithData(inbound, true, []byte(`{"toast":{"type":"success","content":"ok"}}`))
-	if !bytes.Contains(ack.Payload, []byte(`"data":{"toast":{"type":"success","content":"ok"}}`)) {
-		t.Errorf("ack data is not the raw handler payload: %s", string(ack.Payload))
+	ack := NewAckFrameWithData(inbound, true, []byte(want))
+	var env ackEnvelope
+	if err := json.Unmarshal(ack.Payload, &env); err != nil {
+		t.Fatalf("decode ack envelope: %v", err)
 	}
-	if !bytes.Contains(ack.Payload, []byte(`"headers":null`)) {
-		t.Errorf("ack should keep null headers: %s", string(ack.Payload))
+	if env.Code != 200 {
+		t.Errorf("code = %d, want 200", env.Code)
+	}
+	if env.Headers != nil {
+		t.Errorf("headers = %v, want null", env.Headers)
+	}
+	if env.Data == nil {
+		t.Fatalf("data = null, want a Base64 response string: %s", string(ack.Payload))
+	}
+	decoded, err := base64.StdEncoding.DecodeString(*env.Data)
+	if err != nil {
+		t.Fatalf("data is not Base64 (wire-incompatible with the SDK): %q", *env.Data)
+	}
+	if string(decoded) != want {
+		t.Errorf("decoded data = %s, want %s", decoded, want)
 	}
 
 	plain := NewAckFrameWithData(inbound, true, nil)

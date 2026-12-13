@@ -3,6 +3,7 @@ package lark
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -54,53 +55,91 @@ func TestRelayCardB2ButtonsCarryResolvableValues(t *testing.T) {
 		t.Fatalf("card envelope = schema %q template %q", card.Schema, card.Header.Template)
 	}
 
-	var action struct {
-		Tag     string `json:"tag"`
-		Actions []struct {
-			Type      string `json:"type"`
-			Text      struct{ Content string }
-			Behaviors []struct {
-				Type  string               `json:"type"`
-				Value RelayCardActionValue `json:"value"`
-			} `json:"behaviors"`
-		} `json:"actions"`
+	// Card JSON 2.0 removed the legacy action module: buttons are column
+	// elements inside a column_set. Pinning the container (not just the local
+	// value objects) is what catches a template Lark would refuse to render.
+	if strings.Contains(raw, `"tag":"action"`) {
+		t.Fatalf("card 2.0 must not use the removed action module: %s", raw)
 	}
-	if err := json.Unmarshal(card.Body.Elements[len(card.Body.Elements)-1], &action); err != nil {
-		t.Fatalf("decode action element: %v", err)
+	var row cardButtonRow
+	if err := json.Unmarshal(card.Body.Elements[len(card.Body.Elements)-1], &row); err != nil {
+		t.Fatalf("decode button container: %v", err)
 	}
-	if action.Tag != "action" || len(action.Actions) != 3 {
-		t.Fatalf("actions = %+v, want 2 options + accept", action)
+	if row.Tag != "column_set" || len(row.Columns) != 3 {
+		t.Fatalf("button container = %q with %d columns, want column_set with 2 options + accept", row.Tag, len(row.Columns))
 	}
-	if action.Actions[0].Type != "primary" || action.Actions[1].Type != "default" {
-		t.Errorf("recommended option should be primary: %q / %q", action.Actions[0].Type, action.Actions[1].Type)
+	buttons := row.buttons()
+	for i, col := range row.Columns {
+		if col.Tag != "column" || len(col.Elements) != 1 || col.Elements[0].Tag != "button" {
+			t.Fatalf("column %d is not one button: %+v", i, col)
+		}
 	}
-	first := action.Actions[0].Behaviors[0]
+	if buttons[0].Type != "primary" || buttons[1].Type != "default" {
+		t.Errorf("recommended option should be primary: %q / %q", buttons[0].Type, buttons[1].Type)
+	}
+	first := buttons[0].Behaviors[0]
 	if first.Type != "callback" || first.Value.Kind != RelayActionB2Resolve ||
 		first.Value.WorkspaceID != "ws-1" || first.Value.IssueID != "issue-1" ||
 		first.Value.DecisionID != "dec-1" || first.Value.ChosenOption != "continue" {
 		t.Errorf("option button value = %+v", first.Value)
 	}
-	accept := action.Actions[2].Behaviors[0].Value
+	accept := buttons[2].Behaviors[0].Value
 	if !accept.AcceptApproved || accept.ChosenOption != RelayAcceptApprovedOption {
 		t.Errorf("accept button value = %+v", accept)
 	}
-	if action.Actions[2].Text.Content != "Accept & mark approved" {
-		t.Errorf("accept button label = %q", action.Actions[2].Text.Content)
+	if buttons[2].Text.Content != "Accept & mark approved" {
+		t.Errorf("accept button label = %q", buttons[2].Text.Content)
 	}
+}
+
+// cardButtonRow mirrors the schema-2.0 column_set the cards use for buttons.
+type cardButtonRow struct {
+	Tag     string `json:"tag"`
+	Columns []struct {
+		Tag      string `json:"tag"`
+		Elements []struct {
+			Tag       string                   `json:"tag"`
+			Type      string                   `json:"type"`
+			Text      struct{ Content string } `json:"text"`
+			Behaviors []struct {
+				Type  string               `json:"type"`
+				Value RelayCardActionValue `json:"value"`
+			} `json:"behaviors"`
+		} `json:"elements"`
+	} `json:"columns"`
+}
+
+type cardButton = struct {
+	Tag       string                   `json:"tag"`
+	Type      string                   `json:"type"`
+	Text      struct{ Content string } `json:"text"`
+	Behaviors []struct {
+		Type  string               `json:"type"`
+		Value RelayCardActionValue `json:"value"`
+	} `json:"behaviors"`
+}
+
+func (r cardButtonRow) buttons() []cardButton {
+	out := make([]cardButton, 0, len(r.Columns))
+	for _, col := range r.Columns {
+		out = append(out, col.Elements...)
+	}
+	return out
 }
 
 func TestRelayCardDeliveryButtons(t *testing.T) {
 	t.Parallel()
 	raw, err := RenderRelayDeliveryCard(RelayDeliveryCardData{
-		WorkspaceID:     "ws-1",
-		IssueID:         "issue-1",
-		IssueIdentifier: "MUL-42",
-		IssueTitle:      "bridge relay cards",
-		Branch:          "selfdev/x",
-		CommitSHA:       "abc123",
-		DiffStat:        "1 file changed",
-		DirtyFiles:      []string{"scratch.txt"},
-		TestSummary:     "go test ./... pass",
+		WorkspaceID:      "ws-1",
+		IssueID:          "issue-1",
+		IssueIdentifier:  "MUL-42",
+		IssueTitle:       "bridge relay cards",
+		Branch:           "selfdev/x",
+		CommitSHA:        "abc123",
+		DiffStat:         "1 file changed",
+		DirtyFiles:       []string{"scratch.txt"},
+		TestSummary:      "go test ./... pass",
+		DeliveryRevision: 7,
 	})
 	if err != nil {
 		t.Fatalf("render: %v", err)
@@ -108,7 +147,13 @@ func TestRelayCardDeliveryButtons(t *testing.T) {
 	if !strings.Contains(raw, `"template":"green"`) {
 		t.Errorf("delivery card should be green: %s", raw)
 	}
-	for _, want := range []string{`"action":"confirm"`, `"action":"dismiss"`, "Confirm delivery", "Dismiss", "selfdev/x", "abc123"} {
+	if strings.Contains(raw, `"tag":"action"`) {
+		t.Fatalf("card 2.0 must not use the removed action module: %s", raw)
+	}
+	for _, want := range []string{
+		`"tag":"column_set"`, `"action":"confirm"`, `"action":"dismiss"`,
+		`"delivery_revision":7`, "Confirm delivery", "Dismiss", "selfdev/x", "abc123",
+	} {
 		if !strings.Contains(raw, want) {
 			t.Errorf("delivery card missing %q", want)
 		}
@@ -408,5 +453,126 @@ func TestRelayNotifierDedupeCacheIsBounded(t *testing.T) {
 	n.mu.Unlock()
 	if size > 2 {
 		t.Fatalf("dedupe cache size = %d, want <= 2", size)
+	}
+}
+
+// TestRelayNotifierPrefersRelayManagerInstallation guards the SQL NULL
+// ordering: an ordinary agent's system_key is NULL, and PostgreSQL sorts NULL
+// first in a DESC boolean order unless it is coalesced. The member below is
+// bound to both an ordinary bot and the relay-manager bot, and the manager's
+// card must win.
+func TestRelayNotifierPrefersRelayManagerInstallation(t *testing.T) {
+	f := newRelayNotifierFixture(t)
+	ctx := context.Background()
+	if _, err := f.pool.Exec(ctx, `INSERT INTO project_member (project_id, workspace_id, user_id) VALUES ($1, $2, $3)`,
+		f.projectID, f.workspaceID, f.userID); err != nil {
+		t.Fatalf("add project member: %v", err)
+	}
+	const (
+		ordinaryAgentID = "b1000000-0000-4000-8000-000000000001"
+		ordinaryInstID  = "b1000000-0000-4000-8000-000000000002"
+		ordinaryOpenID  = "ou_ordinary_bot"
+	)
+	clean := func() {
+		exec := func(sql string, args ...any) { _, _ = f.pool.Exec(ctx, sql, args...) }
+		exec(`DELETE FROM channel_user_binding WHERE installation_id = $1`, ordinaryInstID)
+		exec(`DELETE FROM channel_installation WHERE id = $1`, ordinaryInstID)
+		exec(`DELETE FROM agent WHERE id = $1`, ordinaryAgentID)
+	}
+	clean()
+	t.Cleanup(clean)
+	exec := func(sql string, args ...any) {
+		if _, err := f.pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatalf("fixture exec: %v\nSQL: %s", err, sql)
+		}
+	}
+	// system_key stays NULL, like every agent the product creates by default.
+	exec(`INSERT INTO agent (id, workspace_id, name, description, runtime_mode, runtime_config, visibility, permission_mode, max_concurrent_tasks, owner_id)
+		VALUES ($1, $2, 'Ordinary Agent', '', 'cloud', '{}'::jsonb, 'private', 'private', 1, $3)`,
+		ordinaryAgentID, f.workspaceID, f.userID)
+	exec(`INSERT INTO channel_installation (id, workspace_id, agent_id, channel_type, config, status, installer_user_id)
+		VALUES ($1, $2, $3, 'feishu', jsonb_build_object('app_id', 'cli_ordinary_bot'), 'active', $4)`,
+		ordinaryInstID, f.workspaceID, ordinaryAgentID, f.userID)
+	// Bind the ordinary bot LATER so bound_at ordering alone would prefer it.
+	exec(`INSERT INTO channel_user_binding (workspace_id, multica_user_id, installation_id, channel_type, channel_user_id)
+		VALUES ($1, $2, $3, 'feishu', $4)`, f.workspaceID, f.userID, ordinaryInstID, ordinaryOpenID)
+
+	sender := &recordingCardSender{}
+	n := f.notifier(sender)
+	run, err := n.cfg.Queries.GetIssueRelayRunByID(ctx, parseTestUUID(f.runID))
+	if err != nil {
+		t.Fatalf("load run: %v", err)
+	}
+	issue, err := n.cfg.Queries.GetIssue(ctx, parseTestUUID(f.issueID))
+	if err != nil {
+		t.Fatalf("load issue: %v", err)
+	}
+	if err := n.notifyB2Blocked(ctx, issue, run); err != nil {
+		t.Fatalf("notify: %v", err)
+	}
+	sent := sender.snapshot()
+	if len(sent) != 1 {
+		t.Fatalf("sent %d cards, want 1", len(sent))
+	}
+	if sent[0].OpenID != OpenID(f.openID) {
+		t.Fatalf("card went to %q, want the relay_manager binding %q", sent[0].OpenID, f.openID)
+	}
+}
+
+// TestRelayNotifierDeliveryRevisionIsDedupeIdentity covers the restart case:
+// the run id survives a restart and only revision changes, so the dedupe key
+// must include it or the second, real delivery card is swallowed.
+func TestRelayNotifierDeliveryRevisionIsDedupeIdentity(t *testing.T) {
+	f := newRelayNotifierFixture(t)
+	ctx := context.Background()
+	if _, err := f.pool.Exec(ctx, `INSERT INTO project_member (project_id, workspace_id, user_id) VALUES ($1, $2, $3)`,
+		f.projectID, f.workspaceID, f.userID); err != nil {
+		t.Fatalf("add project member: %v", err)
+	}
+	seedApproved := func(revision int32) db.IssueRelayRun {
+		if _, err := f.pool.Exec(ctx, `UPDATE issue_relay_run SET stage = 'approved', revision = $2,
+			delivery_status = 'pending_review',
+			delivery_json = jsonb_build_object('branch', 'selfdev/x', 'commit_sha', $3::text)
+			WHERE id = $1`, f.runID, revision, fmt.Sprintf("sha-%d", revision)); err != nil {
+			t.Fatalf("seed approved: %v", err)
+		}
+		run, err := db.New(f.pool).GetIssueRelayRunByID(ctx, parseTestUUID(f.runID))
+		if err != nil {
+			t.Fatalf("load run: %v", err)
+		}
+		return run
+	}
+	before := seedApproved(4)
+
+	sender := &recordingCardSender{}
+	n := f.notifier(sender)
+	issue, err := n.cfg.Queries.GetIssue(ctx, parseTestUUID(f.issueID))
+	if err != nil {
+		t.Fatalf("load issue: %v", err)
+	}
+	if err := n.notifyDelivery(ctx, issue, before); err != nil {
+		t.Fatalf("first notify: %v", err)
+	}
+	if err := n.notifyDelivery(ctx, issue, before); err != nil {
+		t.Fatalf("repeated notify: %v", err)
+	}
+	if got := len(sender.snapshot()); got != 1 {
+		t.Fatalf("sent %d cards for one delivery, want 1 (dedupe)", got)
+	}
+	if !strings.Contains(sender.snapshot()[0].CardJSON, `"delivery_revision":4`) {
+		t.Errorf("first card does not pin the approval revision: %s", sender.snapshot()[0].CardJSON)
+	}
+
+	// Restart keeps the row (same run id) and the next approval bumps revision.
+	after := seedApproved(9)
+	if err := n.notifyDelivery(ctx, issue, after); err != nil {
+		t.Fatalf("second notify: %v", err)
+	}
+	sent := sender.snapshot()
+	if len(sent) != 2 {
+		t.Fatalf("sent %d cards after restart, want 2", len(sent))
+	}
+	if !strings.Contains(sent[1].CardJSON, `"delivery_revision":9`) {
+		t.Errorf("second card does not pin the new revision: %s", sent[1].CardJSON)
 	}
 }

@@ -1534,6 +1534,73 @@ func (q *Queries) SetIssueRelayDeliveryReview(ctx context.Context, arg SetIssueR
 	return i, err
 }
 
+const setIssueRelayDeliveryReviewIfPending = `-- name: SetIssueRelayDeliveryReviewIfPending :one
+UPDATE issue_relay_run SET
+    delivery_status = $1,
+    delivered_by_user_id = $2,
+    delivered_at = now(),
+    revision = revision + 1,
+    updated_at = now()
+WHERE id = $3
+  AND stage = 'approved'
+  AND delivery_status = 'pending_review'
+  AND revision = $4
+RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at, delivery_json, delivery_status, delivery_note, delivered_by_user_id, delivered_at
+`
+
+type SetIssueRelayDeliveryReviewIfPendingParams struct {
+	Status            pgtype.Text `json:"status"`
+	DeliveredByUserID pgtype.UUID `json:"delivered_by_user_id"`
+	ID                pgtype.UUID `json:"id"`
+	Revision          int32       `json:"revision"`
+}
+
+// Card-driven settlement CAS. Unlike SetIssueRelayDeliveryReview (whose
+// explicit edit semantics an HTTP caller keeps), a Lark button names the
+// approval it was rendered for: revision pins that immutable delivery version
+// and delivery_status pins the pending state. A second click, a competing
+// reviewer, or a click on a card from an earlier delivery (a restart keeps the
+// run id but bumps revision) matches no row, so it cannot overwrite the winner.
+func (q *Queries) SetIssueRelayDeliveryReviewIfPending(ctx context.Context, arg SetIssueRelayDeliveryReviewIfPendingParams) (IssueRelayRun, error) {
+	row := q.db.QueryRow(ctx, setIssueRelayDeliveryReviewIfPending,
+		arg.Status,
+		arg.DeliveredByUserID,
+		arg.ID,
+		arg.Revision,
+	)
+	var i IssueRelayRun
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.IssueID,
+		&i.CoderAgentID,
+		&i.ReviewerAgentID,
+		&i.LeadAgentID,
+		&i.Stage,
+		&i.Round,
+		&i.MaxContextRounds,
+		&i.MaxTotalRounds,
+		&i.FocusedTestCmd,
+		&i.FullTestCmd,
+		&i.ActiveTaskID,
+		&i.LastProcessedTaskID,
+		&i.PendingHandoffNote,
+		&i.LastSummary,
+		&i.BlockedReason,
+		&i.PausedFromStage,
+		&i.Revision,
+		&i.CreatedByUserID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeliveryJson,
+		&i.DeliveryStatus,
+		&i.DeliveryNote,
+		&i.DeliveredByUserID,
+		&i.DeliveredAt,
+	)
+	return i, err
+}
+
 const setIssueRelayIssueAgentAssignee = `-- name: SetIssueRelayIssueAgentAssignee :one
 UPDATE issue SET
     assignee_type = 'agent',

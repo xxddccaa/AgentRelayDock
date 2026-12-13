@@ -378,24 +378,26 @@ func NewAckFrame(inbound *Frame, codeOK bool) *Frame {
 }
 
 // NewAckFrameWithData is NewAckFrame with a handler response payload. Card
-// action callbacks answer on the same ACK channel as data frames; the SDK
-// serializes the handler's toast / card-refresh JSON into the envelope's
-// `data` field. A nil payload keeps the historical `"data":null` shape, which
-// is what plain message events send.
+// action callbacks answer on the same ACK channel as data frames.
+//
+// Data is typed []byte and not json.RawMessage on purpose: the official SDK
+// models Response.Data as []byte and marshals the already-encoded callback
+// result into it, so Go's encoding/json emits a base64 string. Lark's server
+// decodes that string back to the JSON response; emitting a raw object instead
+// is wire-incompatible and the toast / card refresh is lost.
 func NewAckFrameWithData(inbound *Frame, codeOK bool, data []byte) *Frame {
 	code := 200
 	if !codeOK {
 		code = 500
 	}
 	payload, err := json.Marshal(struct {
-		Code    int             `json:"code"`
-		Headers any             `json:"headers"`
-		Data    json.RawMessage `json:"data"`
+		Code    int    `json:"code"`
+		Headers any    `json:"headers"`
+		Data    []byte `json:"data"`
 	}{Code: code, Data: data})
 	if err != nil {
-		// The caller's payload is always produced by json.Marshal, so a
-		// failure here means a programming error; fall back to the plain
-		// envelope rather than dropping the ACK Lark is waiting for.
+		// A []byte field cannot fail to marshal; keep the fallback anyway so a
+		// future field change cannot drop the ACK Lark is waiting for.
 		payload = []byte(fmt.Sprintf(`{"code":%d,"headers":null,"data":null}`, code))
 	}
 	return &Frame{
