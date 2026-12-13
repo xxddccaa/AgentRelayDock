@@ -1,11 +1,16 @@
 package handler
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/multica-ai/multica/server/internal/testutil"
 )
@@ -294,6 +299,11 @@ func TestGetLastTaskSessionMatchesTheCrossModelGuard(t *testing.T) {
 			want:   true,
 		},
 		{
+			name:   "nested request field",
+			errMsg: `400 Invalid 'input[0].content[0].file_id': 'not-a-file'. Expected an ID that begins with 'file'.`,
+			want:   true,
+		},
+		{
 			name:   "cross-model reasoning id",
 			errMsg: `Bad Request: Invalid 'input[4].id': '076c8b8df9855329c3450e1e10dffc97_rs'. Expected an ID that begins with 'rs'.`,
 			want:   false,
@@ -326,5 +336,298 @@ func TestGetLastTaskSessionMatchesTheCrossModelGuard(t *testing.T) {
 				t.Fatalf("cross-model rejection stayed resumable: session=%q", session)
 			}
 		})
+	}
+}
+
+// chatResumePointer reads the resume pointer and work directory stored on a
+// chat session, which is what the claim path reads before any history filter.
+func chatResumePointer(t *testing.T, chatSessionID string) (session, workDir string) {
+	t.Helper()
+	dbfx.QueryRow(t, `SELECT COALESCE(session_id, ''), COALESCE(work_dir, '') FROM chat_session WHERE id = $1`, chatSessionID).
+		Scan(&session, &workDir)
+	return session, workDir
+}
+
+func claimOneChatTask(t *testing.T, runtimeID, daemonID string) *claimRuntimeGuardTask {
+	t.Helper()
+	req := newDaemonTokenRequest(http.MethodPost, "/api/daemon/runtimes/"+runtimeID+"/claim", nil, testWorkspaceID, daemonID)
+	req = testutil.WithURLParams(req, "runtimeId", runtimeID)
+	var claimed struct {
+		Task *claimRuntimeGuardTask `json:"task"`
+	}
+	testutil.Call(t, testHandler.ClaimTaskByRuntime, req).Want(http.StatusOK).JSON(&claimed)
+	if claimed.Task == nil {
+		t.Fatal("expected a claimed task")
+	}
+	return claimed.Task
+}
+
+// A chat task that was running when the model changed already carries a
+// persisted retirement marker. Its completion callback must not write that
+// dead session back into the chat pointer: the claim reads the pointer before
+// any history filter, so the old-model transcript would be resumed again. The
+// work directory and transcript stay; only the pointer does.
+func TestUpdateAgentOldChatTaskCompletionDoesNotReviveRetirement(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+	agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+	chatSessionID := dbfx.ChatSession(t, agentID, testutil.Cols{
+		"title":      "old running chat",
+		"session_id": "ses-running-old-model",
+		"runtime_id": runtimeID,
+		"work_dir":   "/model-change-chat-workdir",
+	})
+	dbfx.Insert(t, "chat_message", testutil.Cols{
+		"chat_session_id": chatSessionID, "role": "user", "content": "continue",
+	})
+	taskID := dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id":      runtimeID,
+		"chat_session_id": chatSessionID,
+		"status":          "running",
+		"session_id":      "ses-running-old-model",
+		"work_dir":        "/model-change-chat-workdir",
+		"started_at":      testutil.Raw("now() - interval '4 minutes'"),
+	})
+	if w := updateAgentForTest(t, agentID, map[string]any{"model": "new-model"}); w.Code != http.StatusOK {
+		t.Fatalf("update model: %d %s", w.Code, w.Body.String())
+	}
+	if retired := retiredSessionOf(t, taskID); retired != "ses-running-old-model" {
+		t.Fatalf("retirement precondition: %q", retired)
+	}
+
+	completed, err := testHandler.TaskService.CompleteTask(ctx, parseUUID(taskID),
+		[]byte(`{"output":"done"}`), "ses-running-old-model", "/model-change-chat-workdir", "", false, "", "")
+	if err != nil {
+		t.Fatalf("complete the old-model chat task: %v", err)
+	}
+	if completed.RetiredSessionID.String != "ses-running-old-model" {
+		t.Fatalf("persisted retirement lost: %q", completed.RetiredSessionID.String)
+	}
+	if pointer, workDir := chatResumePointer(t, chatSessionID); pointer != "" {
+		t.Fatalf("completion revived the retired chat session: pointer=%q", pointer)
+	} else if workDir != "/model-change-chat-workdir" {
+		t.Fatalf("completion lost the chat work_dir: %q", workDir)
+	}
+	// The user turn stays, and the completion still writes its assistant
+	// outcome; only the resume pointer is gone.
+	if n := dbfx.Count(t, `SELECT count(*) FROM chat_message WHERE chat_session_id = $1`, chatSessionID); n != 2 {
+		t.Fatalf("chat messages = %d, want the transcript preserved (user turn + assistant outcome)", n)
+	}
+
+	dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id": runtimeID, "chat_session_id": chatSessionID, "priority": 1000,
+	})
+	if claimed := claimOneChatTask(t, runtimeID, daemonID); claimed.PriorSessionID != "" {
+		t.Fatalf("claim resumed the retired chat session: PriorSessionID=%q", claimed.PriorSessionID)
+	}
+}
+
+// The same suppression applies to the failure callback, which writes the chat
+// pointer through its own path.
+func TestUpdateAgentOldChatTaskFailureDoesNotReviveRetirement(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+	agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+	chatSessionID := dbfx.ChatSession(t, agentID, testutil.Cols{
+		"title":      "old failing chat",
+		"session_id": "ses-failing-old-model",
+		"runtime_id": runtimeID,
+		"work_dir":   "/model-change-chat-workdir",
+	})
+	taskID := dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id":      runtimeID,
+		"chat_session_id": chatSessionID,
+		"status":          "running",
+		"session_id":      "ses-failing-old-model",
+		"work_dir":        "/model-change-chat-workdir",
+		"started_at":      testutil.Raw("now() - interval '4 minutes'"),
+	})
+	if w := updateAgentForTest(t, agentID, map[string]any{"model": "new-model"}); w.Code != http.StatusOK {
+		t.Fatalf("update model: %d %s", w.Code, w.Body.String())
+	}
+	failed, err := testHandler.TaskService.FailTask(ctx, parseUUID(taskID),
+		"run died", "ses-failing-old-model", "/model-change-chat-workdir", "", "", false, "", "")
+	if err != nil {
+		t.Fatalf("fail the old-model chat task: %v", err)
+	}
+	if failed.RetiredSessionID.String != "ses-failing-old-model" {
+		t.Fatalf("persisted retirement lost: %q", failed.RetiredSessionID.String)
+	}
+	if pointer, _ := chatResumePointer(t, chatSessionID); pointer != "" {
+		t.Fatalf("failure revived the retired chat session: pointer=%q", pointer)
+	}
+
+	dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id": runtimeID, "chat_session_id": chatSessionID, "priority": 1000,
+	})
+	if claimed := claimOneChatTask(t, runtimeID, daemonID); claimed.PriorSessionID != "" {
+		t.Fatalf("claim resumed the retired chat session: PriorSessionID=%q", claimed.PriorSessionID)
+	}
+}
+
+// A run that reports a genuinely new session still wins: only the retired id
+// is kept out of the pointer.
+func TestUpdateAgentOldChatTaskCompletionPromotesANewSession(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+	agentID, runtimeID, _ := createRuntimeGuardAgent(t, ctx)
+	chatSessionID := dbfx.ChatSession(t, agentID, testutil.Cols{
+		"title":      "recovered chat",
+		"session_id": "ses-running-old-model",
+		"runtime_id": runtimeID,
+		"work_dir":   "/model-change-chat-workdir",
+	})
+	taskID := dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id":      runtimeID,
+		"chat_session_id": chatSessionID,
+		"status":          "running",
+		"session_id":      "ses-running-old-model",
+		"work_dir":        "/model-change-chat-workdir",
+		"started_at":      testutil.Raw("now() - interval '4 minutes'"),
+	})
+	if w := updateAgentForTest(t, agentID, map[string]any{"model": "new-model"}); w.Code != http.StatusOK {
+		t.Fatalf("update model: %d %s", w.Code, w.Body.String())
+	}
+	if _, err := testHandler.TaskService.CompleteTask(ctx, parseUUID(taskID),
+		[]byte(`{"output":"done"}`), "ses-new-model", "/model-change-chat-workdir", "", false, "", ""); err != nil {
+		t.Fatalf("complete the recovered chat task: %v", err)
+	}
+	if pointer, _ := chatResumePointer(t, chatSessionID); pointer != "ses-new-model" {
+		t.Fatalf("genuinely new session was not promoted: pointer=%q", pointer)
+	}
+}
+
+// updateGateStarter pauses the first RetireAgentSessionsForModelChange
+// statement inside a real transaction, so two UpdateAgent calls can be forced
+// into the interleaving that used to deadlock: a runtime edit holding the
+// agent row while a model-only edit took the task rows first.
+type updateGateStarter struct {
+	delegate txStarter
+	before   bool
+	pid      int
+	reached  chan struct{}
+	release  chan struct{}
+}
+
+func (g *updateGateStarter) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := g.delegate.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&g.pid); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+	return &updateGateTx{Tx: tx, gate: g}, nil
+}
+
+type updateGateTx struct {
+	pgx.Tx
+	gate *updateGateStarter
+}
+
+func (tx *updateGateTx) Exec(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error) {
+	if !strings.Contains(query, "-- name: RetireAgentSessionsForModelChange") {
+		return tx.Tx.Exec(ctx, query, args...)
+	}
+	wait := func() error {
+		close(tx.gate.reached)
+		select {
+		case <-tx.gate.release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if tx.gate.before {
+		if err := wait(); err != nil {
+			return pgconn.CommandTag{}, err
+		}
+	}
+	result, err := tx.Tx.Exec(ctx, query, args...)
+	if err != nil {
+		return result, err
+	}
+	if !tx.gate.before {
+		if err := wait(); err != nil {
+			return pgconn.CommandTag{}, err
+		}
+	}
+	return result, nil
+}
+
+// A runtime edit and a model-only edit on the same agent must take the agent
+// row before any task row. When they reversed that order, holding one while
+// waiting for the other produced SQLSTATE 40P01 and a 500. The interleaving is
+// forced: the runtime edit parks inside its retirement statement with the
+// agent row held, the model edit starts and blocks on that agent row, then the
+// runtime edit is released.
+func TestUpdateAgentModelAndRuntimeEditsShareLockOrder(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	agentID := createHandlerTestAgent(t, "lock-order-"+uuid.NewString()[:8], nil)
+	issueID := dbfx.Issue(t, "binding lock order", testutil.Cols{"status": "in_progress"})
+	aSessionProducingTask(t, agentID, issueID, "ses-lock-order")
+	targetRuntimeID := createRuntimeGuardRuntime(t, ctx, "claude")
+
+	gate := &updateGateStarter{
+		delegate: testHandler.TxStarter,
+		before:   true,
+		reached:  make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	gatedHandler := *testHandler
+	gatedHandler.TxStarter = gate
+
+	type result struct {
+		name string
+		code int
+		body string
+	}
+	results := make(chan result, 2)
+	go func() {
+		w := httptest.NewRecorder()
+		body := map[string]any{"runtime_id": targetRuntimeID}
+		gatedHandler.UpdateAgent(w, withURLParam(newRequest(http.MethodPut, "/api/agents/"+agentID, body), "id", agentID))
+		results <- result{name: "runtime edit", code: w.Code, body: w.Body.String()}
+	}()
+	select {
+	case <-gate.reached:
+	case r := <-results:
+		t.Fatalf("runtime edit did not reach retirement: %d %s", r.code, r.body)
+	case <-ctx.Done():
+		t.Fatal("runtime retirement gate timed out")
+	}
+
+	go func() {
+		w := updateAgentForTest(t, agentID, map[string]any{"model": "new-model"})
+		results <- result{name: "model edit", code: w.Code, body: w.Body.String()}
+	}()
+	// Wait until the model edit is actually parked on a lock the runtime
+	// transaction holds, so the release below cannot race ahead of it.
+	runtimePID := gate.pid
+	if pid := waitForWaiterPIDBlockedBy(t, runtimePID, 5*time.Second); pid == 0 {
+		t.Fatal("model edit never blocked on the runtime edit's locks")
+	}
+	close(gate.release)
+
+	for i := 0; i < 2; i++ {
+		select {
+		case r := <-results:
+			if r.code != http.StatusOK {
+				t.Fatalf("%s failed: %d %s", r.name, r.code, r.body)
+			}
+		case <-ctx.Done():
+			t.Fatal("updates did not finish after the gate released")
+		}
 	}
 }

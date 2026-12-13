@@ -1381,7 +1381,7 @@ WHERE session_id NOT IN (SELECT session_id FROM retired_sessions)
       -- history and be rejected outright. Mirrors
       -- taskfailure.crossModelHistoryRe, narrowed to an input-item complaint
       -- so an ordinary request-field error is not treated as unresumable.
-      AND NOT (COALESCE(error, '') ~* 'invalid ''input\[[0-9]+\][^'']*''[^\r\n]{0,200}expected an id that begins with '''
+      AND NOT (COALESCE(error, '') ~* 'invalid ''input\[[0-9]+\]\.id''[^\r\n]{0,200}expected an id that begins with ''rs'''
                OR COALESCE(error, '') ~* '(thinking|signature) block[^.]{0,80}(signature|produced by a different model)[^.]{0,40}invalid'
                OR COALESCE(error, '') ~* 'signature[^.]{0,40}produced by a different model')
     )

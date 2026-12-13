@@ -1088,7 +1088,7 @@ WHERE session_id NOT IN (SELECT session_id FROM retired_sessions)
       -- Cross-model transcripts are unreadable too; see
       -- taskfailure.crossModelHistoryRe and GetLastTaskSession. The reasoning
       -- form requires an input-item complaint, matching the Go guard.
-      AND NOT (COALESCE(error, '') ~* 'invalid ''input\[[0-9]+\][^'']*''[^\r\n]{0,200}expected an id that begins with '''
+      AND NOT (COALESCE(error, '') ~* 'invalid ''input\[[0-9]+\]\.id''[^\r\n]{0,200}expected an id that begins with ''rs'''
                OR COALESCE(error, '') ~* '(thinking|signature) block[^.]{0,80}(signature|produced by a different model)[^.]{0,40}invalid'
                OR COALESCE(error, '') ~* 'signature[^.]{0,40}produced by a different model')
     )

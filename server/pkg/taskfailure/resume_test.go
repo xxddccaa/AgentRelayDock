@@ -148,6 +148,14 @@ func TestUnresumableHistory(t *testing.T) {
 			want:   false,
 		},
 		{
+			// The reasoning guard matches the transcript item id only; a
+			// nested request field that names its own id prefix is still an
+			// ordinary argument error.
+			name:   "nested request file id validation",
+			errMsg: `400 Invalid 'input[0].content[0].file_id': 'not-a-file'. Expected an ID that begins with 'file'.`,
+			want:   false,
+		},
+		{
 			// A plain request-shape rejection is not about the transcript: the
 			// next turn that fixes the request resumes the same session.
 			name:   "ordinary 400 invalid request",

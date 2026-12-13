@@ -108,12 +108,13 @@ var invalidHistoryRe = regexp.MustCompile(`(?i)invalid conversation history`)
 //
 // Keyed on the provider's own diagnostic rather than on our configuration,
 // because the daemon holds only an opaque session id and cannot know which
-// model wrote it. The reasoning-id alternative requires the complaint to name
-// an `input[N]` transcript item: "Expected an ID that begins with ..." alone
-// also rejects ordinary request fields (`Invalid 'file_id': ... Expected an ID
-// that begins with 'file'`), and retrying those on a fresh session would hide a
-// real caller bug.
-var crossModelHistoryRe = regexp.MustCompile(`(?i)invalid 'input\[[0-9]+\][^']*'[^\r\n]{0,200}expected an id that begins with '` +
+// model wrote it. The reasoning alternative requires the exact transcript
+// item id field (`input[N].id`) and the reasoning id prefix the API expects
+// (`'rs'`): a bare "Expected an ID that begins with ..." also rejects ordinary
+// request fields, including nested ones such as
+// `Invalid 'input[0].content[0].file_id': ...`, and retrying those on a fresh
+// session would hide a real caller bug.
+var crossModelHistoryRe = regexp.MustCompile(`(?i)invalid 'input\[[0-9]+\]\.id'[^\r\n]{0,200}expected an id that begins with 'rs'` +
 	`|(?:thinking|signature) block[^.]{0,80}(?:signature|produced by a different model)[^.]{0,40}invalid` +
 	`|signature[^.]{0,40}produced by a different model`)
 

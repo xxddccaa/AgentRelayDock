@@ -5236,19 +5236,28 @@ func (s *TaskService) CompleteTaskWithTransition(ctx context.Context, taskID pgt
 		}
 
 		if t.ChatSessionID.Valid {
+			// A task retired before this callback — a model change while it was
+			// still running — must not write that dead session back. The claim
+			// reads this pointer before any history filter, so promoting it
+			// would resume the transcript the retirement just removed. A
+			// genuinely new id recorded by the run still wins.
+			promotedSessionID := sessionID
+			if t.RetiredSessionID.Valid && promotedSessionID == t.RetiredSessionID.String {
+				promotedSessionID = ""
+			}
 			// Pin the chat_session's runtime_id alongside the session_id so the
 			// next claim can apply the runtime-guard. Both fields move together:
 			// when there's no session_id to record, leave runtime_id untouched
 			// (NULL → COALESCE keeps the existing value).
 			var sessionRuntimeID pgtype.UUID
-			if sessionID != "" {
+			if promotedSessionID != "" {
 				sessionRuntimeID = t.RuntimeID
 			}
 			// COALESCE in SQL guarantees empty inputs don't wipe the
 			// existing resume pointer; we still surface DB errors.
 			if err := qtx.UpdateChatSessionSession(ctx, db.UpdateChatSessionSessionParams{
 				ID:        t.ChatSessionID,
-				SessionID: pgtype.Text{String: sessionID, Valid: sessionID != ""},
+				SessionID: pgtype.Text{String: promotedSessionID, Valid: promotedSessionID != ""},
 				WorkDir:   pgtype.Text{String: workDir, Valid: workDir != ""},
 				RuntimeID: sessionRuntimeID,
 			}); err != nil {
@@ -5258,12 +5267,17 @@ func (s *TaskService) CompleteTaskWithTransition(ctx context.Context, taskID pgt
 			// retire it here. The COALESCE above cannot: a fresh retry that
 			// succeeds without emitting a new id passes sessionID == "", which
 			// preserves the pointer — and the pointer is the poisoned session
-			// (GH #6066). Runs after the update so a real new id wins first and
-			// the match guard then finds nothing to clear.
-			if retiredSessionID != "" {
+			// (GH #6066). The same applies to a retirement this task row already
+			// carried when the callback arrived. Runs after the update so a real
+			// new id wins first and the match guard then finds nothing to clear.
+			retired := retiredSessionID
+			if retired == "" && t.RetiredSessionID.Valid {
+				retired = t.RetiredSessionID.String
+			}
+			if retired != "" {
 				if err := qtx.ClearChatSessionSessionIfMatches(ctx, db.ClearChatSessionSessionIfMatchesParams{
 					ID:        t.ChatSessionID,
-					SessionID: pgtype.Text{String: retiredSessionID, Valid: true},
+					SessionID: pgtype.Text{String: retired, Valid: true},
 					RuntimeID: t.RuntimeID,
 				}); err != nil {
 					return fmt.Errorf("clear retired chat session resume pointer: %w", err)
@@ -5777,6 +5791,16 @@ func (s *TaskService) failTaskWithTransition(ctx context.Context, taskID pgtype.
 		}
 		task = t
 
+		// A task retired before this callback — a model change while it was
+		// still running — must not write that dead session back. The claim
+		// reads this pointer before any history filter, so promoting it would
+		// resume the transcript the retirement just removed. A genuinely new
+		// id recorded by the run still wins.
+		promotedSessionID := report.SessionID
+		if t.RetiredSessionID.Valid && promotedSessionID == t.RetiredSessionID.String {
+			promotedSessionID = ""
+		}
+
 		// Keep resume-unsafe sessions on the task row for observability, but
 		// do not promote them to the chat-level resume pointer.
 		//
@@ -5807,11 +5831,17 @@ func (s *TaskService) failTaskWithTransition(ctx context.Context, taskID pgtype.
 		// A session the run explicitly retired must go too, whatever the
 		// terminal status: the fresh-session retry that replaced it may well
 		// have succeeded, and the pointer would otherwise still name the
-		// transcript it retried away from.
-		if t.ChatSessionID.Valid && report.RetiredSessionID != "" {
+		// transcript it retried away from. The task row may also already carry
+		// a retirement this callback did not report (a model change during the
+		// run), so consult that as well.
+		retired := report.RetiredSessionID
+		if retired == "" && t.RetiredSessionID.Valid {
+			retired = t.RetiredSessionID.String
+		}
+		if t.ChatSessionID.Valid && retired != "" {
 			if err := qtx.ClearChatSessionSessionIfMatches(ctx, db.ClearChatSessionSessionIfMatchesParams{
 				ID:        t.ChatSessionID,
-				SessionID: pgtype.Text{String: report.RetiredSessionID, Valid: true},
+				SessionID: pgtype.Text{String: retired, Valid: true},
 				RuntimeID: t.RuntimeID,
 			}); err != nil {
 				return fmt.Errorf("clear retired chat session resume pointer: %w", err)
@@ -5827,12 +5857,12 @@ func (s *TaskService) failTaskWithTransition(ctx context.Context, taskID pgtype.
 			// when there's no session_id to record, leave runtime_id untouched
 			// (NULL → COALESCE keeps the existing value).
 			var sessionRuntimeID pgtype.UUID
-			if report.SessionID != "" {
+			if promotedSessionID != "" {
 				sessionRuntimeID = t.RuntimeID
 			}
 			if err := qtx.UpdateChatSessionSession(ctx, db.UpdateChatSessionSessionParams{
 				ID:        t.ChatSessionID,
-				SessionID: pgtype.Text{String: report.SessionID, Valid: report.SessionID != ""},
+				SessionID: pgtype.Text{String: promotedSessionID, Valid: promotedSessionID != ""},
 				WorkDir:   pgtype.Text{String: report.WorkDir, Valid: report.WorkDir != ""},
 				RuntimeID: sessionRuntimeID,
 			}); err != nil {
