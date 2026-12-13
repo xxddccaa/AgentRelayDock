@@ -21,7 +21,7 @@ describe("resolveDesktopEmergencyLocale", () => {
   });
 
   it("uses explicit preferredLocale when provided", () => {
-    expect(resolveDesktopEmergencyLocale("ja")).toBe("ja");
+    expect(resolveDesktopEmergencyLocale("zh-Hans")).toBe("zh-Hans");
   });
 
   it("prefers persisted multica-locale over index.html hardcoded lang='en'", () => {
@@ -34,7 +34,7 @@ describe("resolveDesktopEmergencyLocale", () => {
       ...(window.desktopAPI ?? {}),
       systemLocale: "zh_TW",
     } as typeof window.desktopAPI;
-    expect(resolveDesktopEmergencyLocale()).toBe("zh-Hant");
+    expect(resolveDesktopEmergencyLocale()).toBe("zh-Hans");
   });
 
   it("does not misclassify kok as Korean", () => {
@@ -45,11 +45,11 @@ describe("resolveDesktopEmergencyLocale", () => {
     expect(resolveDesktopEmergencyLocale()).toBe("en");
   });
 
-  it("resolves pt-BR and pt system locales to pt-BR", () => {
+  it("resolves removed system locales to English", () => {
     window.desktopAPI = {
       ...(window.desktopAPI ?? {}),
       systemLocale: "pt_BR",
     } as typeof window.desktopAPI;
-    expect(resolveDesktopEmergencyLocale()).toBe("pt-BR");
+    expect(resolveDesktopEmergencyLocale()).toBe("en");
   });
 });

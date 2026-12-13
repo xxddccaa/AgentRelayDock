@@ -16,7 +16,7 @@ describe("siteJsonLd", () => {
 });
 
 describe("faqPageJsonLd", () => {
-  it.each(["en", "zh-Hans", "ja", "ko"] as const)("mirrors the %s home page FAQ", (locale) => {
+  it.each(["en", "zh-Hans"] as const)("mirrors the %s home page FAQ", (locale) => {
     const { faq } = createLandingDict(locale);
     const data = faqPageJsonLd(faq);
 

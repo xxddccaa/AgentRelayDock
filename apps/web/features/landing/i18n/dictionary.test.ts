@@ -4,32 +4,24 @@ import { HERO_CARD_IDS } from "../site/demo/hero-demo";
 import { createLandingDict } from "./dictionary";
 
 describe("createLandingDict", () => {
-  it("reuses the English copy for locales without their own dictionary", () => {
-    expect(createLandingDict("fr")).toEqual(createLandingDict("en"));
-  });
-
-  it("serves translated copy for locales with a dictionary", () => {
+  it("serves translated copy for Chinese", () => {
     const en = createLandingDict("en");
-    for (const locale of ["zh-Hans", "ja", "ko"] as const) {
-      expect(createLandingDict(locale).faq.headline).not.toBe(en.faq.headline);
-    }
+    expect(createLandingDict("zh-Hans").faq.headline).not.toBe(en.faq.headline);
   });
 
   it("translates the home page and site chrome instead of inheriting English", () => {
     const en = createLandingDict("en");
-    for (const locale of ["zh-Hans", "ja", "ko"] as const) {
-      const t = createLandingDict(locale);
-      expect(t.home.hero.lead).not.toBe(en.home.hero.lead);
-      expect(t.home.features.items.skills.body).not.toBe(en.home.features.items.skills.body);
-      expect(t.home.logoWall.title).not.toBe(en.home.logoWall.title);
-      expect(t.site.nav.resources).not.toBe(en.site.nav.resources);
-      expect(t.site.cta.title).not.toBe(en.site.cta.title);
-    }
+    const t = createLandingDict("zh-Hans");
+    expect(t.home.hero.lead).not.toBe(en.home.hero.lead);
+    expect(t.home.features.items.skills.body).not.toBe(en.home.features.items.skills.body);
+    expect(t.home.logoWall.title).not.toBe(en.home.logoWall.title);
+    expect(t.site.nav.resources).not.toBe(en.site.nav.resources);
+    expect(t.site.cta.title).not.toBe(en.site.cta.title);
   });
 
   it("gives every locale the same mockup copy as English, with a title for every hero card", () => {
     const en = createLandingDict("en");
-    for (const locale of ["en", "zh-Hans", "ja", "ko"] as const) {
+    for (const locale of ["en", "zh-Hans"] as const) {
       const t = createLandingDict(locale);
       expect(shape(t.demo)).toEqual(shape(en.demo));
       for (const key of ["ship", "launch", "triage"] as const) {
@@ -44,13 +36,11 @@ describe("createLandingDict", () => {
 
   it("translates every page's title and share card", () => {
     const en = createLandingDict("en");
-    for (const locale of ["zh-Hans", "ja", "ko"] as const) {
-      const meta = createLandingDict(locale).meta;
-      for (const [page, copy] of Object.entries(meta)) {
-        const english = en.meta[page as keyof typeof meta];
-        expect(copy.description).not.toBe(english.description);
-        expect(copy.ogDescription).not.toBe(english.ogDescription);
-      }
+    const meta = createLandingDict("zh-Hans").meta;
+    for (const [page, copy] of Object.entries(meta)) {
+      const english = en.meta[page as keyof typeof meta];
+      expect(copy.description).not.toBe(english.description);
+      expect(copy.ogDescription).not.toBe(english.ogDescription);
     }
   });
 });

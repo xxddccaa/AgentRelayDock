@@ -35,7 +35,7 @@ function Harness({
   );
 }
 
-function renderEditor(props: Parameters<typeof Harness>[0] = {}, locale?: "zh-Hans" | "zh-Hant") {
+function renderEditor(props: Parameters<typeof Harness>[0] = {}, locale?: "en" | "zh-Hans") {
   const onResolved = vi.fn<(resolved: ResolvedEventFilters) => void>();
   const result = renderWithI18n(<Harness {...props} onResolved={onResolved} />, locale ? { locale } : undefined);
   const lastResolved = () => onResolved.mock.calls.at(-1)?.[0];
@@ -183,12 +183,12 @@ describe("WebhookEventFilterSection", () => {
 
   it.each([
     [
-      "zh-Hans",
-      `https://multica.ai/docs/zh/autopilots#${encodeURIComponent("事件过滤")}`,
+      "en",
+      "https://multica.ai/docs/autopilots#event-filters",
     ],
     [
-      "zh-Hant",
-      `https://multica.ai/docs/zh-Hant/autopilots#${encodeURIComponent("事件過濾")}`,
+      "zh-Hans",
+      `https://multica.ai/docs/zh/autopilots#${encodeURIComponent("事件过滤")}`,
     ],
   ] as const)("links the %s event filter docs section", (locale, href) => {
     renderEditor({}, locale);

@@ -312,8 +312,8 @@ describe("proxy marketing-site language URLs", () => {
   it.each([
     ["/zh", "/", "zh-Hans"],
     ["/zh/download", "/download", "zh-Hans"],
-    ["/ko/usecases/auto-data-analysis", "/usecases/auto-data-analysis", "ko"],
-    ["/ja/about?ref=x", "/about?ref=x", "ja"],
+    ["/zh/usecases/auto-data-analysis", "/usecases/auto-data-analysis", "zh-Hans"],
+    ["/zh/about?ref=x", "/about?ref=x", "zh-Hans"],
   ])("serves %s as %s in its language", (path, page, locale) => {
     const res = proxy(makeRequest(path, { "multica-locale": "en" }, "www.multica.ai"));
 
@@ -330,16 +330,16 @@ describe("proxy marketing-site language URLs", () => {
     expect(localeOf(res)).toBe("en");
   });
 
-  it("keeps locales without a translated site on the English URL", () => {
+  it("keeps removed locales on the English URL", () => {
     const res = proxy(makeRequest("/about", { "multica-locale": "fr" }, "www.multica.ai"));
 
     expect(res.headers.get("location")).toBeNull();
-    expect(localeOf(res)).toBe("fr");
+    expect(localeOf(res)).toBe("en");
   });
 
   it.each([
     ["/", { "multica-locale": "zh-Hans" }, "/zh"],
-    ["/download?started=mac", { "multica-locale": "ko" }, "/ko/download?started=mac"],
+    ["/download?started=mac", { "multica-locale": "zh-CN" }, "/zh/download?started=mac"],
     ["/about", { "multica-locale": "zh-Hant" }, "/zh/about"],
   ])("sends %s to the language the visitor picked", (path, cookies, location) => {
     expect(redirectLocation(path, cookies, "www.multica.ai")).toBe(`https://www.multica.ai${location}`);
@@ -349,11 +349,11 @@ describe("proxy marketing-site language URLs", () => {
     const res = proxy(makeRequest("/zh/issues", { "multica-locale": "ja" }));
 
     expect(res.headers.get("x-middleware-rewrite")).toBeNull();
-    expect(localeOf(res)).toBe("ja");
+    expect(localeOf(res)).toBe("en");
   });
 
   it("keeps the bare root of an existing workspace with a language slug", () => {
-    const res = proxy(makeRequest("/ko", { multica_logged_in: "1", last_workspace_slug: "ko" }));
+    const res = proxy(makeRequest("/zh", { multica_logged_in: "1", last_workspace_slug: "zh" }));
 
     expect(res.headers.get("x-middleware-rewrite")).toBeNull();
   });
@@ -429,7 +429,7 @@ describe("proxy AI visit log", () => {
 
   it("records the redirect status the proxy answers with", () => {
     const info = vi.spyOn(console, "info").mockImplementation(() => {});
-    visit("/about", { "user-agent": "GPTBot/1.1", cookie: "multica-locale=ko" });
+    visit("/about", { "user-agent": "GPTBot/1.1", cookie: "multica-locale=zh-Hans" });
     expect(loggedLines(info)).toEqual([expect.objectContaining({ path: "/about", status: 307 })]);
   });
 

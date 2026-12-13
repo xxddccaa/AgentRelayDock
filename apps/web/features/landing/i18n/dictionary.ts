@@ -1,6 +1,4 @@
 import { createEnDict } from "./en";
-import { createJaDict } from "./ja";
-import { createKoDict } from "./ko";
 import { createZhDict } from "./zh";
 import {
   toLandingDictionaryLocale,
@@ -14,12 +12,9 @@ const dictionaryFactories: Record<
   () => LandingDict
 > = {
   en: createEnDict,
-  ja: createJaDict,
-  ko: createKoDict,
   zh: createZhDict,
 };
 
-// Locales without their own landing copy (e.g. French) reuse another dictionary.
 export function createLandingDict(locale: Locale): LandingDict {
   return dictionaryFactories[toLandingDictionaryLocale(locale)]();
 }

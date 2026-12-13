@@ -3,14 +3,7 @@ import { useTranslation } from "react-i18next";
 import type { i18n as I18n } from "i18next";
 import type { SupportedLocale } from "@multica/core/i18n";
 import en from "./locales/en.json";
-import es from "./locales/es.json";
-import fr from "./locales/fr.json";
-import ja from "./locales/ja.json";
-import ko from "./locales/ko.json";
-import ptBR from "./locales/pt-BR.json";
-import ru from "./locales/ru.json";
 import zhHans from "./locales/zh-Hans.json";
-import zhHant from "./locales/zh-Hant.json";
 
 export type FolderMessage = keyof typeof en;
 
@@ -18,14 +11,7 @@ const NAMESPACE = "ee-project-folders";
 
 export const FOLDER_LOCALES: Record<SupportedLocale, Record<FolderMessage, string>> = {
   en,
-  es,
-  fr,
-  ja,
-  ko,
-  "pt-BR": ptBR,
-  ru,
   "zh-Hans": zhHans,
-  "zh-Hant": zhHant,
 };
 
 /**

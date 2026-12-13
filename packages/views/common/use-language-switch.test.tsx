@@ -1,11 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderHook } from "@testing-library/react";
 import { SUPPORTED_LOCALES } from "@multica/core/i18n";
-import settings from "../locales/ru/settings.json";
+import settings from "../locales/zh-Hans/settings.json";
 import { useLanguageSwitch } from "./use-language-switch";
 
 const state = vi.hoisted(() => ({
-  language: "ru",
+  language: "zh-Hans",
   persist: vi.fn(),
   updateMe: vi.fn(),
 }));
@@ -31,7 +31,7 @@ vi.mock("@multica/core/api", () => ({
 }));
 
 beforeEach(() => {
-  state.language = "ru";
+  state.language = "zh-Hans";
   vi.clearAllMocks();
 });
 
@@ -42,39 +42,29 @@ describe("shared language switch", () => {
     expect(result.current.options.map(({ value }) => value)).toEqual(
       [...SUPPORTED_LOCALES],
     );
-    expect(result.current.options.find(({ value }) => value === "ru")).toEqual({
-      value: "ru",
-      label: "Русский",
-    });
-    expect(result.current.options.find(({ value }) => value === "pt-BR")).toEqual({
-      value: "pt-BR",
-      label: "Português (Brasil)",
+    expect(result.current.options.find(({ value }) => value === "zh-Hans")).toEqual({
+      value: "zh-Hans",
+      label: "简体中文",
     });
   });
 
-  it.each(["pt-BR", "pt"])(
-    "recognizes %s and avoids persisting an unchanged Brazilian Portuguese language",
+  it.each(["zh-Hans", "zh-CN", "zh-Hant", "zh-TW"])(
+    "recognizes %s as the Simplified Chinese option without persisting an unchanged language",
     async (language) => {
       state.language = language;
       const { result } = renderHook(() => useLanguageSwitch());
 
-      expect(result.current.currentLocale).toBe("pt-BR");
-      await result.current.changeLanguage("pt-BR");
+      expect(result.current.currentLocale).toBe("zh-Hans");
+      await result.current.changeLanguage("zh-Hans");
       expect(state.persist).not.toHaveBeenCalled();
       expect(state.updateMe).not.toHaveBeenCalled();
     },
   );
 
-  it.each(["ru", "ru-RU"])(
-    "recognizes %s and avoids persisting an unchanged language",
-    async (language) => {
-      state.language = language;
-      const { result } = renderHook(() => useLanguageSwitch());
+  it("treats removed languages as English", () => {
+    state.language = "ja";
+    const { result } = renderHook(() => useLanguageSwitch());
 
-      expect(result.current.currentLocale).toBe("ru");
-      await result.current.changeLanguage("ru");
-      expect(state.persist).not.toHaveBeenCalled();
-      expect(state.updateMe).not.toHaveBeenCalled();
-    },
-  );
+    expect(result.current.currentLocale).toBe("en");
+  });
 });

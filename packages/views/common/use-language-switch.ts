@@ -21,13 +21,6 @@ export function useLanguageSwitch() {
   const options: { value: SupportedLocale; label: string }[] = [
     { value: "en", label: t(($) => $.preferences.language.english) },
     { value: "zh-Hans", label: t(($) => $.preferences.language.chinese) },
-    { value: "zh-Hant", label: t(($) => $.preferences.language.chinese_traditional) },
-    { value: "ko", label: t(($) => $.preferences.language.korean) },
-    { value: "ja", label: t(($) => $.preferences.language.japanese) },
-    { value: "fr", label: t(($) => $.preferences.language.french) },
-    { value: "es", label: t(($) => $.preferences.language.spanish) },
-    { value: "ru", label: t(($) => $.preferences.language.russian) },
-    { value: "pt-BR", label: t(($) => $.preferences.language.portuguese_brazil) },
   ];
 
   // Persist locally → sync to user.language → reload. Reload (vs in-place

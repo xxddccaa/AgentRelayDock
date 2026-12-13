@@ -6,28 +6,13 @@
  * stack and the primary button fill. Import after tokens.css. */
 
 /* ── Type families the Appearance settings can pick ─────────────────────────
- * CJK families per locale, mirroring the sans chains in each app's
- * globals.css: Simplified first by default, Traditional for zh-TW, Japanese
- * Mincho for ja. Kai has no Japanese counterpart and falls back to Mincho. */
+ * CJK families for the Chinese locales. */
 
 :root {
     --font-cjk-serif: "Songti SC", "STSong", "Source Han Serif SC", "Noto Serif CJK SC",
         "Noto Serif SC", "SimSun", "Apple Myungjo", "Noto Serif CJK KR", serif;
     --font-cjk-kai: "LXGW WenKai", "LXGW WenKai Screen", "Kaiti SC", "STKaiti", "KaiTi",
         "Kaiti TC", "BiauKai", var(--font-cjk-serif);
-}
-
-html[lang|="ja"] {
-    --font-cjk-serif: "Hiragino Mincho ProN", "Yu Mincho", "YuMincho", "Noto Serif CJK JP",
-        "Noto Serif JP", "Songti SC", "SimSun", serif;
-    --font-cjk-kai: var(--font-cjk-serif);
-}
-
-html[lang="zh-TW"] {
-    --font-cjk-serif: "Songti TC", "Source Han Serif TC", "Noto Serif CJK TC", "PMingLiU",
-        "Songti SC", "Noto Serif CJK SC", serif;
-    --font-cjk-kai: "LXGW WenKai TC", "Kaiti TC", "BiauKai", "DFKai-SB", "LXGW WenKai",
-        "Kaiti SC", var(--font-cjk-serif);
 }
 
 /* ── Content type ───────────────────────────────────────────────────────────

@@ -416,7 +416,6 @@
     "layout/tab-presentation.test.tsx": 2597,
     "locales/mcp.test.ts": 488,
     "locales/parity.test.ts": 1241,
-    "locales/russian-plurals.test.ts": 1298,
     "members/member-detail-page.test.tsx": 1273,
     "modals/copy-parent-fields.test.tsx": 1714,
     "modals/create-issue-batch-continuation.test.tsx": 2792,

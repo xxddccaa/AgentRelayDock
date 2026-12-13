@@ -317,9 +317,6 @@ describe("AgentTranscriptDialog", () => {
   it.each([
     { locale: "en", label: "Agent", model: "Model" },
     { locale: "zh-Hans", label: "智能体", model: "模型" },
-    { locale: "ja", label: "エージェント", model: "モデル" },
-    { locale: "ko", label: "에이전트", model: "모델" },
-    { locale: "fr", label: "Agent", model: "Modèle" },
   ] as const)("localizes the text step inspector in $locale", ({ locale, label, model }) => {
     renderDialog([
       { seq: 1, type: "text", content: "Final delivered reply", created_at: baseTask.started_at! },

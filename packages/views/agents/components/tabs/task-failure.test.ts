@@ -4,14 +4,7 @@ import { createI18n } from "@multica/core/i18n/react";
 import type { SupportedLocale } from "@multica/core/i18n";
 import { describe, expect, it } from "vitest";
 import enAgents from "../../../locales/en/agents.json";
-import frAgents from "../../../locales/fr/agents.json";
-import esAgents from "../../../locales/es/agents.json";
-import jaAgents from "../../../locales/ja/agents.json";
-import koAgents from "../../../locales/ko/agents.json";
 import zhHansAgents from "../../../locales/zh-Hans/agents.json";
-import ruAgents from "../../../locales/ru/agents.json";
-import zhHantAgents from "../../../locales/zh-Hant/agents.json";
-import ptBRAgents from "../../../locales/pt-BR/agents.json";
 // Generated from server/pkg/taskfailure AllReasons; the Go test
 // TestClientFailureReasonFixture keeps it in step with the backend.
 import serverFailureReasons from "./test-fixtures/server-failure-reasons.json";
@@ -29,24 +22,13 @@ import {
 const AGENT_RESOURCES = {
   en: enAgents,
   "zh-Hans": zhHansAgents,
-  "zh-Hant": zhHantAgents,
-  ja: jaAgents,
-  ko: koAgents,
-  fr: frAgents,
-  es: esAgents,
-  ru: ruAgents,
-  "pt-BR": ptBRAgents,
 } as const;
 
 function fixedT(locale: SupportedLocale): TFunction<"agents"> {
-  const resources =
-    locale === "en"
-      ? { en: { agents: enAgents } }
-      : {
-          en: { agents: enAgents },
-          [locale]: { agents: AGENT_RESOURCES[locale] },
-        };
-  const i18n = createI18n(locale, resources);
+  const i18n = createI18n(locale, {
+    en: { agents: enAgents },
+    "zh-Hans": { agents: zhHansAgents },
+  });
   return i18n.getFixedT(locale, "agents") as TFunction<"agents">;
 }
 
@@ -145,13 +127,6 @@ describe("cancelReasonLabel", () => {
     const expected: Record<SupportedLocale, string> = {
       en: "Cancelled by the system",
       "zh-Hans": "已由系统取消",
-      "zh-Hant": "已由系統取消",
-      ja: "システムによってキャンセルされました",
-      ko: "시스템에서 취소함",
-      fr: "Annulée par le système",
-      es: "Cancelada por el sistema",
-      ru: "Отменено системой",
-      "pt-BR": "Cancelada pelo sistema",
     };
 
     for (const locale of Object.keys(expected) as SupportedLocale[]) {
@@ -244,11 +219,8 @@ describe("failureReasonLabel", () => {
       ),
     ).toBe("提供方额度已用尽");
     expect(
-      failureReasonLabel("agent_error.context_overflow", fixedT("ja")),
-    ).toBe("コンテキストウィンドウを超過しました");
-    expect(
-      failureReasonLabel("agent_error.missing_config", fixedT("ko")),
-    ).toBe("API 키 또는 설정 누락");
+      failureReasonLabel("agent_error.context_overflow", enT),
+    ).toBe("Context window exceeded");
   });
 
   it("still falls back to the raw wire value for unknown reasons", () => {

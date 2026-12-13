@@ -19,7 +19,6 @@ export const tailwindV4Roots = [
   "apps/web",
   "apps/desktop",
   "apps/docs",
-  "apps/storybook",
   "packages/ui",
   "packages/views",
   "packages/ee",

@@ -18,28 +18,29 @@ describe("resolveDialogLocale", () => {
     setAppDialogLocale(null);
     expect(getEffectiveDialogLocale(() => "zh-CN")).toBe("zh-CN");
   });
-  it("parses exact BCP-47 language subtags without prefix collisions", () => {
-    expect(resolveDialogLocale("ko")).toBe("ko");
-    expect(resolveDialogLocale("ko-KR")).toBe("ko");
+
+  it("falls back to English for every non-Chinese language", () => {
+    expect(resolveDialogLocale("ko")).toBe("en");
+    expect(resolveDialogLocale("ko-KR")).toBe("en");
     expect(resolveDialogLocale("kok")).toBe("en");
     expect(resolveDialogLocale("kok-IN")).toBe("en");
-    expect(resolveDialogLocale("ja-JP")).toBe("ja");
-    expect(resolveDialogLocale("fr-CA")).toBe("fr");
-    expect(resolveDialogLocale("es-MX")).toBe("es");
-    expect(resolveDialogLocale("ru-RU")).toBe("ru");
-    expect(resolveDialogLocale("pt")).toBe("pt-BR");
-    expect(resolveDialogLocale("pt-BR")).toBe("pt-BR");
-    expect(resolveDialogLocale("pt_BR")).toBe("pt-BR");
+    expect(resolveDialogLocale("ja-JP")).toBe("en");
+    expect(resolveDialogLocale("fr-CA")).toBe("en");
+    expect(resolveDialogLocale("es-MX")).toBe("en");
+    expect(resolveDialogLocale("ru-RU")).toBe("en");
+    expect(resolveDialogLocale("pt")).toBe("en");
+    expect(resolveDialogLocale("pt-BR")).toBe("en");
+    expect(resolveDialogLocale("pt_BR")).toBe("en");
   });
 
-  it("distinguishes Simplified and Traditional Chinese across hyphen and underscore separators", () => {
+  it("resolves every Chinese variant across hyphen and underscore separators", () => {
     expect(resolveDialogLocale("zh-CN")).toBe("zh-Hans");
     expect(resolveDialogLocale("zh_CN")).toBe("zh-Hans");
     expect(resolveDialogLocale("zh-Hans-SG")).toBe("zh-Hans");
-    expect(resolveDialogLocale("zh-TW")).toBe("zh-Hant");
-    expect(resolveDialogLocale("zh_TW")).toBe("zh-Hant");
-    expect(resolveDialogLocale("zh-Hant-HK")).toBe("zh-Hant");
-    expect(resolveDialogLocale("zh_MO")).toBe("zh-Hant");
+    expect(resolveDialogLocale("zh-TW")).toBe("zh-Hans");
+    expect(resolveDialogLocale("zh_TW")).toBe("zh-Hans");
+    expect(resolveDialogLocale("zh-Hant-HK")).toBe("zh-Hans");
+    expect(resolveDialogLocale("zh_MO")).toBe("zh-Hans");
   });
 
   it("falls back to English for unknown or empty locales", () => {

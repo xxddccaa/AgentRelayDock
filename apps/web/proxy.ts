@@ -2,7 +2,6 @@ import { NextResponse, type NextFetchEvent, type NextRequest } from "next/server
 import { buildAiVisitRecord, reportAiVisit, type AiVisitFormat } from "@multica/core/ai-traffic";
 import { LOCALE_COOKIE, type SupportedLocale } from "@multica/core/i18n";
 import {
-  isSupportedLocale,
   MULTICA_LOCALE_HEADER,
   resolveLocaleFromSignals,
 } from "./lib/locale-routing";
@@ -77,7 +76,11 @@ function routeLandingLocale(
   // root URL stays English — the same page crawlers index — and the page
   // offers the browser's language rather than switching to it.
   const cookie = req.cookies.get(LOCALE_COOKIE)?.value ?? null;
-  const chosen = isSupportedLocale(cookie) ? landingPathLocale(cookie) : "en";
+  // Normalizing here sends legacy zh* cookies to the Chinese site instead of
+  // treating them as no choice at all.
+  const chosen = landingPathLocale(
+    resolveLocaleFromSignals({ cookieLocale: cookie }),
+  );
   if (chosen !== "en") {
     const url = req.nextUrl.clone();
     url.pathname = localizeHref(chosen, pathname);

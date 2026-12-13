@@ -99,16 +99,6 @@ describe("locale copy hygiene and parity", () => {
           if (!expected) continue;
 
           const actual = placeholdersOf(value);
-          // Russian CLDR `_one` is used for 1, 21, 31... so `{{count}}` may appear
-          // alongside English `_one`'s placeholders (e.g. `{{name}}` + `{{count}}`).
-          if (
-            locale === "ru" &&
-            key.endsWith("_one") &&
-            expected.every((p) => actual.includes(p)) &&
-            actual.every((p) => p === "count" || expected.includes(p))
-          ) {
-            continue;
-          }
 
           if (JSON.stringify(actual) !== JSON.stringify(expected)) {
             placeholderViolations.push(

@@ -159,8 +159,7 @@ describe("PreferencesTab — Language switcher", () => {
   });
 
   it.each([
-    { name: "한국어", locale: "ko" },
-    { name: "日本語", locale: "ja" },
+    { name: "简体中文", locale: "zh-Hans" },
   ])("when not logged in: persists $locale and reloads, no PATCH", async ({ name, locale }) => {
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     render(<PreferencesTab />, { wrapper: I18nWrapper });
@@ -177,9 +176,6 @@ describe("PreferencesTab — Language switcher", () => {
 
   it.each([
     { name: "简体中文", locale: "zh-Hans" },
-    { name: "繁體中文", locale: "zh-Hant" },
-    { name: "Français", locale: "fr" },
-    { name: "Español", locale: "es" },
   ])("when logged in: saves $locale before reloading", async ({ name, locale }) => {
     userRef.current = { id: "user-1" };
     mockUpdateMe.mockResolvedValueOnce({});

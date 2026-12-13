@@ -281,11 +281,11 @@ describe("built-in themes", () => {
 
   it("give Pop's options a label in every locale the app ships", () => {
     for (const option of pop.options ?? []) {
-      for (const locale of ["en", "zh-Hans", "zh-Hant", "ja", "ko", "es", "fr"]) {
+      for (const locale of ["en", "zh-Hans"]) {
         expect(localizedText(option.label, locale)).not.toBe("");
       }
     }
-    expect(localizedText(pop.options![0]!.label, "zh-Hant")).toBe("信號色");
+    expect(localizedText(pop.options![0]!.label, "zh-Hans")).toBe("信号色");
     expect(localizedText(pop.options![0]!.label, "de")).toBe("Signal color");
   });
 });

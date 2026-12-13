@@ -65,7 +65,7 @@ const RELEASES: WhatsNewRelease[] = [
       {
         id: "language",
         icon: Globe,
-        copy: { en: { title: "Language title", body: "Language body" }, fr: { title: "Titre langue", body: "Corps" } },
+        copy: { en: { title: "Language title", body: "Language body" }, "zh-Hans": { title: "语言标题", body: "语言正文" } },
       },
     ],
   },
@@ -276,13 +276,13 @@ describe("What's new release history", () => {
   });
 
   it("falls back to English copy for a locale without a translation", () => {
-    i18nState.language = "fr";
+    i18nState.language = "zh-Hans";
     signIn({ whats_new_seen_version: "0.1.0" });
     render(<ReleaseHistoryFixture />);
 
     openHistory();
     expect(screen.getByRole("heading", { name: "Palette title" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Titre langue" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "语言标题" })).toBeInTheDocument();
   });
 
   it("retries recording the dismissal on the next open when it fails", async () => {
