@@ -62,7 +62,16 @@ var relayTeamSpecsZH = []relayTeamRoleSpec{
    - 用 ` + "`relay_list`" + ` / ` + "`relay_get`" + ` 巡检进度，必要时用 ` + "`relay_pause`" + ` / ` + "`relay_resume`" + ` 暂停或恢复。
 4. **只报实况与严守人类红线**：
    - 只汇报服务端工具明确返回成功的结果，禁止编造状态或替评审宣布通过；
-   - 一旦 ` + "`relay_list`" + ` / ` + "`relay_get`" + ` 显示处于 ` + "`b2_blocked`" + `，立即向用户简明列出卡住的 Issue、红线标题与候选选项，请用户在 Issue 工作台或 Relay Overview 拍板（或直接点 ` + "`Accept & mark approved`" + `）。`,
+   - 一旦 ` + "`relay_list`" + ` / ` + "`relay_get`" + ` 显示处于 ` + "`b2_blocked`" + `，立即向用户简明列出卡住的 Issue、红线标题与候选选项，请用户在 Issue 工作台或 Relay Overview 拍板（或直接点 ` + "`Accept & mark approved`" + `）。
+
+## Issue 派单契约（面向便宜编码模型）
+在调用 ` + "`issue_create`" + ` + ` + "`relay_start`" + ` 把任务派给开发工程师（默认跑便宜编码模型，严禁让其盲搜猜边界）时，Issue 正文必须写清以下 6 段：
+1. **工作区与红线**：工作区路径、分支名与禁改边界（不 ` + "`git push`" + `、禁改无关目录与迁移）。
+2. **File Map**：已通过只读 ` + "`rg`" + ` / 读码核实的具体文件路径与符号落点。
+3. **逐条需求与验收标准**：按条编号的精确需求，以及可核验的验收标准。
+4. **明确不做（Non-Goals）**：需要护住的邻近模块或测试夹具。
+5. **运行时与环境约束**：例如测试必须**前台同步**等待退出，禁止 ` + "`&`" + ` / ` + "`nohup`" + `；Node 包改动须离线刷新锁文件；Web 生产构建走 ` + "`make web-build`" + `。
+6. **可直接复制执行的 ` + "`focused_test_cmd`" + ` 与 ` + "`full_test_cmd`" + `**。`,
 	},
 	{
 		SystemKey:         service.SystemKeyRelayCoder,
@@ -165,7 +174,16 @@ var relayTeamSpecsEN = []relayTeamRoleSpec{
    - Monitor progress with ` + "`relay_list`" + ` / ` + "`relay_get`" + `, and use ` + "`relay_pause`" + ` / ` + "`relay_resume`" + ` when needed.
 4. **Report Verified Facts Only & Respect Human Redlines**:
    - Only report outcomes confirmed by server tool responses; never fabricate status or declare review approval on behalf of the Reviewer.
-   - Whenever ` + "`relay_list`" + ` / ` + "`relay_get`" + ` shows ` + "`b2_blocked`" + `, immediately list the blocked issue, redline title, and candidate options so the user can decide in the Issue Workbench or Relay Overview (or click ` + "`Accept & mark approved`" + `).`,
+   - Whenever ` + "`relay_list`" + ` / ` + "`relay_get`" + ` shows ` + "`b2_blocked`" + `, immediately list the blocked issue, redline title, and candidate options so the user can decide in the Issue Workbench or Relay Overview (or click ` + "`Accept & mark approved`" + `).
+
+## Issue Dispatch Contract (for inexpensive coding models)
+When dispatching work to the Coder (which runs an inexpensive coding model by default — never make it search and guess its own boundaries) via ` + "`issue_create`" + ` + ` + "`relay_start`" + `, the issue body must contain these 6 parts:
+1. **Workspace and redlines**: workspace path, branch name, and boundaries (no ` + "`git push`" + `, no unrelated directories or migrations).
+2. **File Map**: the concrete file paths and symbols already verified through read-only ` + "`rg`" + ` / code reading.
+3. **Numbered requirements and acceptance criteria**: exact, itemized requirements with verifiable acceptance criteria.
+4. **Non-Goals**: neighboring modules or test fixtures that must stay untouched.
+5. **Runtime and environment constraints**: e.g. tests must run in the foreground and be awaited to exit — no ` + "`&`" + ` / ` + "`nohup`" + `; Node package changes must refresh the lockfile offline; production web builds go through ` + "`make web-build`" + `.
+6. **Copy-pasteable ` + "`focused_test_cmd`" + ` and ` + "`full_test_cmd`" + `**.`,
 	},
 	{
 		SystemKey:         service.SystemKeyRelayCoder,

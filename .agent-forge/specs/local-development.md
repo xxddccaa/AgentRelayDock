@@ -95,7 +95,13 @@ Release 槽、原子升级和候选沙箱由 `scripts/dock-engine.sh` 提供，�
 | `node scripts/dock-bridge.mjs bootstrap [--project T] [--repo DIR]` | 确保自研项目存在并挂上本地仓库 |
 | `node scripts/dock-bridge.mjs ask --to AGENT --body TEXT [--issue REF] [--wait]` | 向 Agent 提问或派活；`--wait` 等到新 Run 结束并回显回复 |
 | `node scripts/dock-bridge.mjs relays [--stage S]` | 列出 8+2 Relay 与待决 B2 |
+| `node scripts/dock-bridge.mjs metrics [--json]` | 输出工作区级 8+2 可观测性统计指标 |
 | `node scripts/dock-bridge.mjs resolve-b2 --issue REF --decision ID --choice OPT --confirm-human-approval` | 记录人工对 B2 红线的决定；缺少确认参数时拒绝，且不发任何请求 |
+
+关键参数避坑：
+- `ask` 传入长文本正文时用 `--body-file PATH`，不要把多行内容塞进 `--body`。
+- `sandbox merge <slug> --yes` 需要显式 `--yes`；而 `sandbox destroy <slug> --drop-branch` 不带 `--yes`。
+- `GET /api/issues/{id}/relay` 返回 `{ run, decisions }` 两个字段（当前 Run 与决策列表），按此结构解析，不要当成单一 Run 对象。
 
 桥默认读取注册表中稳定环境的 profile，也可用 `--profile`、`--api-url` 加 `--token-file` 或 `DOCK_*` 环境变量指定；凭据文件必须仅属主可读，输出会遮蔽令牌和数据库地址。
 
