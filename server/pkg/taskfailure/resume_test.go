@@ -140,6 +140,14 @@ func TestUnresumableHistory(t *testing.T) {
 			want:   false,
 		},
 		{
+			// A request-field rejection names an expected id prefix too. It is
+			// not transcript history: retrying it on a fresh session would hide
+			// the caller's invalid value instead of fixing it.
+			name:   "ordinary request file id validation",
+			errMsg: `400 Invalid 'file_id': 'not-a-file'. Expected an ID that begins with 'file'.`,
+			want:   false,
+		},
+		{
 			// A plain request-shape rejection is not about the transcript: the
 			// next turn that fixes the request resumes the same session.
 			name:   "ordinary 400 invalid request",

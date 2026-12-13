@@ -132,6 +132,28 @@ func (q *Queries) ChatSessionHasUserMessage(ctx context.Context, chatSessionID p
 	return has_user_message, err
 }
 
+const clearAgentChatSessionResumePointers = `-- name: ClearAgentChatSessionResumePointers :execrows
+UPDATE chat_session
+SET session_id = NULL,
+    runtime_id = NULL,
+    updated_at = now()
+WHERE agent_id = $1
+  AND session_id IS NOT NULL
+`
+
+// Chat turns resume from chat_session.session_id directly, a path that never
+// consults the task-history retirement filters. A provider session is bound to
+// the model that wrote it, so changing an agent's model or runtime must drop
+// every continuation pointer the agent owns or the next chat claim replays
+// foreign history. Messages and work_dir stay: only the conversation is dead.
+func (q *Queries) ClearAgentChatSessionResumePointers(ctx context.Context, agentID pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, clearAgentChatSessionResumePointers, agentID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const clearChatMessageChannelMediaPending = `-- name: ClearChatMessageChannelMediaPending :exec
 UPDATE chat_message
 SET channel_media_pending_until = NULL
@@ -1064,9 +1086,11 @@ WHERE session_id NOT IN (SELECT session_id FROM retired_sessions)
       -- the same failure on every resume. Mirrors taskfailure.UnresumableHistory.
       AND NOT (COALESCE(error, '') ILIKE '%invalid conversation history%')
       -- Cross-model transcripts are unreadable too; see
-      -- taskfailure.crossModelHistoryRe and GetLastTaskSession.
-      AND NOT (COALESCE(error, '') ILIKE '%expected an id that begins with%'
-               OR COALESCE(error, '') ILIKE '%produced by a different model%')
+      -- taskfailure.crossModelHistoryRe and GetLastTaskSession. The reasoning
+      -- form requires an input-item complaint, matching the Go guard.
+      AND NOT (COALESCE(error, '') ~* 'invalid ''input\[[0-9]+\][^'']*''[^\r\n]{0,200}expected an id that begins with '''
+               OR COALESCE(error, '') ~* '(thinking|signature) block[^.]{0,80}(signature|produced by a different model)[^.]{0,40}invalid'
+               OR COALESCE(error, '') ~* 'signature[^.]{0,40}produced by a different model')
     )
   )
   -- MUL-5722, mirroring GetLastTaskSession: an overflowed resume records no
@@ -2910,6 +2934,37 @@ func (q *Queries) LockChatSessionForTask(ctx context.Context, id pgtype.UUID) (p
 	var id_2 pgtype.UUID
 	err := row.Scan(&id_2)
 	return id_2, err
+}
+
+const lockChatSessionsByAgent = `-- name: LockChatSessionsByAgent :many
+SELECT id FROM chat_session
+WHERE agent_id = $1
+ORDER BY id
+FOR UPDATE
+`
+
+// A model or runtime change rewrites every resume pointer this agent owns, so
+// the caller takes them in the normal chat order (chat_session before
+// agent/task). Acquiring them after the agent row would deadlock a concurrent
+// send that already holds its session and is waiting on that agent.
+func (q *Queries) LockChatSessionsByAgent(ctx context.Context, agentID pgtype.UUID) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, lockChatSessionsByAgent, agentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []pgtype.UUID{}
+	for rows.Next() {
+		var id pgtype.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const lockChatSessionsBySystemRuntimeAgents = `-- name: LockChatSessionsBySystemRuntimeAgents :many

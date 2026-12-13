@@ -313,6 +313,29 @@ WHERE id = sqlc.arg('id')
   AND session_id = sqlc.arg('session_id')
   AND runtime_id = sqlc.arg('runtime_id');
 
+-- name: LockChatSessionsByAgent :many
+-- A model or runtime change rewrites every resume pointer this agent owns, so
+-- the caller takes them in the normal chat order (chat_session before
+-- agent/task). Acquiring them after the agent row would deadlock a concurrent
+-- send that already holds its session and is waiting on that agent.
+SELECT id FROM chat_session
+WHERE agent_id = sqlc.arg('agent_id')
+ORDER BY id
+FOR UPDATE;
+
+-- name: ClearAgentChatSessionResumePointers :execrows
+-- Chat turns resume from chat_session.session_id directly, a path that never
+-- consults the task-history retirement filters. A provider session is bound to
+-- the model that wrote it, so changing an agent's model or runtime must drop
+-- every continuation pointer the agent owns or the next chat claim replays
+-- foreign history. Messages and work_dir stay: only the conversation is dead.
+UPDATE chat_session
+SET session_id = NULL,
+    runtime_id = NULL,
+    updated_at = now()
+WHERE agent_id = sqlc.arg('agent_id')
+  AND session_id IS NOT NULL;
+
 -- name: AdvanceCancelledChatSessionPointer :exec
 -- Moves a chat's resume pointer onto the session a CANCELLED task recorded
 -- (GH #6340).
@@ -1330,9 +1353,11 @@ WHERE session_id NOT IN (SELECT session_id FROM retired_sessions)
       -- the same failure on every resume. Mirrors taskfailure.UnresumableHistory.
       AND NOT (COALESCE(error, '') ILIKE '%invalid conversation history%')
       -- Cross-model transcripts are unreadable too; see
-      -- taskfailure.crossModelHistoryRe and GetLastTaskSession.
-      AND NOT (COALESCE(error, '') ILIKE '%expected an id that begins with%'
-               OR COALESCE(error, '') ILIKE '%produced by a different model%')
+      -- taskfailure.crossModelHistoryRe and GetLastTaskSession. The reasoning
+      -- form requires an input-item complaint, matching the Go guard.
+      AND NOT (COALESCE(error, '') ~* 'invalid ''input\[[0-9]+\][^'']*''[^\r\n]{0,200}expected an id that begins with '''
+               OR COALESCE(error, '') ~* '(thinking|signature) block[^.]{0,80}(signature|produced by a different model)[^.]{0,40}invalid'
+               OR COALESCE(error, '') ~* 'signature[^.]{0,40}produced by a different model')
     )
   )
   -- MUL-5722, mirroring GetLastTaskSession: an overflowed resume records no

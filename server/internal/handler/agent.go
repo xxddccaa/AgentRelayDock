@@ -2726,11 +2726,13 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 	// Set when queued/deferred rows were re-stamped, so the new runtime's daemon
 	// is woken after commit instead of waiting out its empty-claim cache.
 	var pendingMovedTo pgtype.UUID
-	if req.RuntimeID != nil {
-		member, ok := h.workspaceMember(w, r, uuidToString(existing.WorkspaceID))
-		if !ok {
-			return
-		}
+	// A model or runtime change invalidates every resume pointer this agent
+	// holds, so those writes share one transaction with the row update: a
+	// request that then fails (a rename collision, say) must leave both the
+	// stored binding and the sessions it never meant to touch intact.
+	bindsModel := agentModelBindingChanged(existing, params, targetRuntimeID)
+	modelChanged := agentModelValueChanged(existing, params)
+	if req.RuntimeID != nil || bindsModel {
 		bindingTx, err = h.TxStarter.Begin(r.Context())
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to start agent binding transaction")
@@ -2746,57 +2748,92 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		runtime, err := updateQueries.LockAgentRuntimeForAccessChange(r.Context(), params.RuntimeID)
-		if err != nil || runtime.WorkspaceID != existing.WorkspaceID {
-			writeError(w, http.StatusBadRequest, "invalid runtime_id")
-			return
+		if req.RuntimeID != nil {
+			member, ok := h.workspaceMember(w, r, uuidToString(existing.WorkspaceID))
+			if !ok {
+				return
+			}
+			runtime, err := updateQueries.LockAgentRuntimeForAccessChange(r.Context(), params.RuntimeID)
+			if err != nil || runtime.WorkspaceID != existing.WorkspaceID {
+				writeError(w, http.StatusBadRequest, "invalid runtime_id")
+				return
+			}
+			if !h.canUseRuntimeForAgent(r, member, runtime) {
+				writeError(w, http.StatusForbidden, "this runtime is private; ask its owner to grant you access before moving agents onto it")
+				return
+			}
+			if runtime.Visibility == "private" && !service.RuntimeAllowsUser(runtime, existing.OwnerID) {
+				writeError(w, http.StatusForbidden, "the agent owner does not have access to this runtime")
+				return
+			}
+			params.RuntimeMode = pgtype.Text{String: runtime.RuntimeMode, Valid: true}
 		}
-		if !h.canUseRuntimeForAgent(r, member, runtime) {
-			writeError(w, http.StatusForbidden, "this runtime is private; ask its owner to grant you access before moving agents onto it")
-			return
-		}
-		if runtime.Visibility == "private" && !service.RuntimeAllowsUser(runtime, existing.OwnerID) {
-			writeError(w, http.StatusForbidden, "the agent owner does not have access to this runtime")
-			return
-		}
-		params.RuntimeMode = pgtype.Text{String: runtime.RuntimeMode, Valid: true}
 
-		// Runtime row, then agent row: the order teardown and revocation use.
-		// FOR UPDATE waits out an enqueue holding the agent FOR KEY SHARE, so its
-		// row is committed with the old runtime before the re-stamp below sees it.
-		locked, err := updateQueries.GetAgentForUpdate(r.Context(), existing.ID)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to lock agent")
-			return
+		if modelChanged {
+			// Sessions before the agent row: the normal chat order is
+			// chat_session -> agent/task, so taking them after the agent lock
+			// below would deadlock a concurrent send that already holds one.
+			if _, err := updateQueries.LockChatSessionsByAgent(r.Context(), existing.ID); err != nil {
+				slog.Warn("lock agent chat sessions failed", append(logger.RequestAttrs(r), "error", err, "agent_id", id)...)
+				writeError(w, http.StatusInternalServerError, "failed to lock the agent's previous sessions")
+				return
+			}
 		}
-		if locked.RuntimeID != runtime.ID {
-			reassignment, err := updateQueries.ReassignPendingAgentTasksToRuntime(r.Context(), db.ReassignPendingAgentTasksToRuntimeParams{
-				AgentID:      existing.ID,
-				NewRuntimeID: runtime.ID,
-			})
+
+		if req.RuntimeID != nil {
+			// Runtime row, then agent row: the order teardown and revocation use.
+			// FOR UPDATE waits out an enqueue holding the agent FOR KEY SHARE, so its
+			// row is committed with the old runtime before the re-stamp below sees it.
+			locked, err := updateQueries.GetAgentForUpdate(r.Context(), existing.ID)
 			if err != nil {
-				slog.Warn("update agent: reassign pending tasks failed", append(logger.RequestAttrs(r), "error", err, "agent_id", id)...)
-				writeError(w, http.StatusInternalServerError, "failed to move queued tasks to the new runtime")
+				writeError(w, http.StatusInternalServerError, "failed to lock agent")
 				return
 			}
-			if !reassignment.FenceOk {
-				writeError(w, http.StatusConflict, "the agent or runtime was removed while switching runtimes")
-				return
+			if locked.RuntimeID != params.RuntimeID {
+				reassignment, err := updateQueries.ReassignPendingAgentTasksToRuntime(r.Context(), db.ReassignPendingAgentTasksToRuntimeParams{
+					AgentID:      existing.ID,
+					NewRuntimeID: params.RuntimeID,
+				})
+				if err != nil {
+					slog.Warn("update agent: reassign pending tasks failed", append(logger.RequestAttrs(r), "error", err, "agent_id", id)...)
+					writeError(w, http.StatusInternalServerError, "failed to move queued tasks to the new runtime")
+					return
+				}
+				if !reassignment.FenceOk {
+					writeError(w, http.StatusConflict, "the agent or runtime was removed while switching runtimes")
+					return
+				}
+				pendingMovedTo = params.RuntimeID
 			}
-			pendingMovedTo = runtime.ID
 		}
-	}
-	if agentModelBindingChanged(existing, params, targetRuntimeID) {
-		// A session belongs to the model and runtime that wrote it, so either
-		// change retires every resume pointer this agent still holds. Without
-		// it the next claim replays a transcript the new model rejects outright
-		// (reasoning ids and thinking signatures are model-scoped) and the run
-		// wedges on every retry. Retired before the row write, so a failure
-		// here leaves the update unapplied rather than half done.
-		if _, err := updateQueries.RetireAgentSessionsForModelChange(r.Context(), existing.ID); err != nil {
-			slog.Warn("retire agent sessions after a model change failed", append(logger.RequestAttrs(r), "error", err, "agent_id", id)...)
-			writeError(w, http.StatusInternalServerError, "failed to retire the agent's previous sessions")
-			return
+
+		if bindsModel {
+			// A session belongs to the model and runtime that wrote it, so either
+			// change retires every resume pointer this agent still holds. Without
+			// it the next claim replays a transcript the new model rejects outright
+			// (reasoning ids and thinking signatures are model-scoped) and the run
+			// wedges on every retry. Both writes commit with the row update below;
+			// any failure rolls the whole edit back.
+			if _, err := updateQueries.RetireAgentSessionsForModelChange(r.Context(), db.RetireAgentSessionsForModelChangeParams{
+				AgentID:       existing.ID,
+				IncludeActive: modelChanged,
+			}); err != nil {
+				slog.Warn("retire agent sessions after a model change failed", append(logger.RequestAttrs(r), "error", err, "agent_id", id)...)
+				writeError(w, http.StatusInternalServerError, "failed to retire the agent's previous sessions")
+				return
+			}
+			// Chat turns resume from chat_session.session_id directly, a path
+			// the task-history retirement does not cover. Clearing the pointer
+			// keeps the messages and work_dir while forcing a fresh provider
+			// session for the new model. A runtime-only change leaves it alone:
+			// the claim path already gates chat resume on a matching runtime.
+			if modelChanged {
+				if _, err := updateQueries.ClearAgentChatSessionResumePointers(r.Context(), existing.ID); err != nil {
+					slog.Warn("clear agent chat resume pointers after a model change failed", append(logger.RequestAttrs(r), "error", err, "agent_id", id)...)
+					writeError(w, http.StatusInternalServerError, "failed to clear the agent's previous chat sessions")
+					return
+				}
+			}
 		}
 	}
 
@@ -2992,10 +3029,18 @@ func effectiveModelValue(params db.UpdateAgentParams, existing db.Agent) string 
 // stored sessions. Description, instructions and the other non-model fields
 // never retire anything.
 func agentModelBindingChanged(existing db.Agent, params db.UpdateAgentParams, targetRuntimeID pgtype.UUID) bool {
-	if strings.TrimSpace(effectiveModelValue(params, existing)) != strings.TrimSpace(existing.Model.String) {
+	if agentModelValueChanged(existing, params) {
 		return true
 	}
 	return targetRuntimeID.Valid && targetRuntimeID != existing.RuntimeID
+}
+
+// agentModelValueChanged isolates the model half of the binding. A model change
+// invalidates sessions that are still running (the next turn runs the new
+// model); a runtime-only change does not, because those rows keep executing on
+// the old runtime and the claim path gates resume on a matching runtime.
+func agentModelValueChanged(existing db.Agent, params db.UpdateAgentParams) bool {
+	return strings.TrimSpace(effectiveModelValue(params, existing)) != strings.TrimSpace(existing.Model.String)
 }
 
 // effectiveThinkingLevel is the effort the update lands on. An explicit clear

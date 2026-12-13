@@ -1379,9 +1379,11 @@ WHERE session_id NOT IN (SELECT session_id FROM retired_sessions)
       -- thinking signatures are model-scoped, so switching an agent's model
       -- under the same runtime makes every resumed turn replay foreign
       -- history and be rejected outright. Mirrors
-      -- taskfailure.crossModelHistoryRe.
-      AND NOT (COALESCE(error, '') ILIKE '%expected an id that begins with%'
-               OR COALESCE(error, '') ILIKE '%produced by a different model%')
+      -- taskfailure.crossModelHistoryRe, narrowed to an input-item complaint
+      -- so an ordinary request-field error is not treated as unresumable.
+      AND NOT (COALESCE(error, '') ~* 'invalid ''input\[[0-9]+\][^'']*''[^\r\n]{0,200}expected an id that begins with '''
+               OR COALESCE(error, '') ~* '(thinking|signature) block[^.]{0,80}(signature|produced by a different model)[^.]{0,40}invalid'
+               OR COALESCE(error, '') ~* 'signature[^.]{0,40}produced by a different model')
     )
   )
   -- MUL-5722: a resume that overflowed the reader names no session, so it can
@@ -3164,10 +3166,19 @@ SELECT (
 -- the next claim starts a fresh one instead of sending foreign history. Triage
 -- sessions are excluded: they never cross into execution, and the resume
 -- lookup already ignores them.
+--
+-- Every row with a session is covered when the model changed, terminal or not:
+-- a running task has already recorded its session_id, and the completion
+-- callback only COALESCEs the retirement marker, so marking it now keeps the
+-- session out of the next claim once the old-model turn finally ends. A
+-- runtime-only change leaves active rows alone: they keep running on the old
+-- runtime, and the claim path already refuses to resume a session recorded on
+-- another runtime, so its retries have to keep the pointer.
 UPDATE agent_task_queue
 SET retired_session_id = COALESCE(retired_session_id, session_id)
 WHERE agent_id = sqlc.arg('agent_id')
   AND session_id IS NOT NULL
   AND retired_session_id IS NULL
   AND COALESCE(context->>'type', '') <> 'triage'
-  AND status IN ('completed', 'failed', 'cancelled');
+  AND (sqlc.arg('include_active')::boolean
+       OR status IN ('completed', 'failed', 'cancelled'));
