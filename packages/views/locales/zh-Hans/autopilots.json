@@ -627,5 +627,36 @@
     "title": "让智能体自主开工",
     "description": "设好时间表或 Webhook，每次触发都会自动建任务交给智能体，也可以直接运行。挑一个模板，改改就能用。",
     "templates": "从模板开始"
+  },
+  "patrol_presets": {
+    "heading": "Dock 定时巡检模板",
+    "list_aria": "Dock 定时巡检模板",
+    "read_only_badge": "只读",
+    "safety_note": "仅输出报告，严禁自动 git push",
+    "use_template": "使用模板",
+    "show_presets": "展开巡检模板",
+    "hide_presets": "收起巡检模板",
+    "items": {
+      "daily_dependency_security": {
+        "title": "每日依赖与安全漏洞巡检",
+        "summary": "工作日早晨检查依赖安全公告、过期包版本与锁文件风险。",
+        "safety_boundary": "只读巡检：仅在任务评论中输出报告，严禁自动 git push。"
+      },
+      "nightly_core_regression": {
+        "title": "夜间核心回归测试与慢测试预警",
+        "summary": "夜间运行核心回归测试，标记失败用例与耗时异常的慢测试。",
+        "safety_boundary": "只读巡检：仅收集测试诊断信息，不修改分支、不自动 git push。"
+      },
+      "board_stale_b2_reminder": {
+        "title": "看板僵尸单与 B2 长时间滞留提醒",
+        "summary": "每 4 小时扫描长时间无进展的任务与滞留的 B2 人工审批单。",
+        "safety_boundary": "只读巡检：仅发送提醒摘要，不代签 B2 门禁、不自动 git push。"
+      },
+      "weekly_dead_code_cleanup": {
+        "title": "每周死代码（knip/lint）清理提案",
+        "summary": "每周一上午扫描未使用导出、孤立文件与 Lint 忽略项，输出清理提案。",
+        "safety_boundary": "只读巡检：仅输出清理清单提案，不直接删代码、不自动 git push。"
+      }
+    }
   }
 }

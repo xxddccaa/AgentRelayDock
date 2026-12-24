@@ -6,6 +6,7 @@ import {
   Clock,
   Code,
   Pause,
+  ShieldCheck,
   Webhook,
   Zap,
 } from "@multica/ui/icons";
@@ -54,6 +55,11 @@ import {
   AutopilotRowActions,
 } from "./autopilot-list-actions";
 import { AUTOPILOT_TEMPLATES, type AutopilotTemplate } from "./autopilot-templates";
+import {
+  AutopilotPatrolPresets,
+  type AutopilotPatrolPresetDraft,
+} from "./autopilot-patrol-presets";
+import type { ScheduleConfig } from "./schedule-editor/model";
 import { isWakeupsTab } from "./wakeups-tab";
 import { AutopilotsIntro } from "./autopilots-intro";
 import { useLocale, useT, useTimeAgo } from "../../i18n";
@@ -233,8 +239,12 @@ function AutopilotList() {
   });
 
   const [createOpen, setCreateOpen] = useState(false);
-  const [selectedTemplate, setSelectedTemplate] =
-    useState<AutopilotTemplate | null>(null);
+  const [createDraft, setCreateDraft] = useState<{
+    title: string;
+    description: string;
+    schedule: Pick<ScheduleConfig, "time" | "days">;
+  } | null>(null);
+  const [patrolPresetsOpen, setPatrolPresetsOpen] = useState(false);
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(
     new Set(),
   );
@@ -429,7 +439,27 @@ function AutopilotList() {
   };
 
   const openCreate = (template?: AutopilotTemplate) => {
-    setSelectedTemplate(template ?? null);
+    setCreateDraft(
+      template
+        ? {
+            // Template title pulls from i18n so the user-visible default
+            // matches their locale, while the prompt body stays raw EN
+            // since it's injected directly into the agent task.
+            title: t(($) => $.templates[template.id].title),
+            description: template.prompt,
+            schedule: template.schedule,
+          }
+        : null,
+    );
+    setCreateOpen(true);
+  };
+
+  const openCreateFromPatrol = (draft: AutopilotPatrolPresetDraft) => {
+    setCreateDraft({
+      title: draft.title,
+      description: draft.description,
+      schedule: draft.schedule,
+    });
     setCreateOpen(true);
   };
 
@@ -438,7 +468,16 @@ function AutopilotList() {
   const templateParam = navigation.searchParams.get("template");
   useEffect(() => {
     if (createParam === null && templateParam === null) return;
-    setSelectedTemplate(AUTOPILOT_TEMPLATES.find((tpl) => tpl.id === templateParam) ?? null);
+    const matched = AUTOPILOT_TEMPLATES.find((tpl) => tpl.id === templateParam);
+    setCreateDraft(
+      matched
+        ? {
+            title: t(($) => $.templates[matched.id].title),
+            description: matched.prompt,
+            schedule: matched.schedule,
+          }
+        : null,
+    );
     setCreateOpen(true);
     const params = new URLSearchParams(navigation.searchParams);
     params.delete("create");
@@ -516,28 +555,68 @@ function AutopilotList() {
           }
         />
       ) : showEmpty ? (
-        <AutopilotsIntro onCreate={openCreate} />
-      ) : (
-        <CollectionList
-          label={scopeLabels[scope]}
-          columns={columns}
-          hiddenColumns={hiddenColumns}
-          rows={rows}
-          loading={isLoading}
-          getRowId={(a) => a.id}
-          getRowHref={(a) => wsPaths.autopilotDetail(a.id)}
-          getRowTitle={(a) => a.title}
-          rowMenu={(a) => <AutopilotRowActions row={a} />}
-          sort={sort}
-          selection={{ selectedIds, onChange: setSelectedIds }}
-          empty={
-            <CollectionNoMatches
-              title={t(($) => $.page.no_matches)}
-              onReset={clearFilters}
-              hasFilters={narrowed}
-            />
-          }
+        <AutopilotsIntro
+          onCreate={openCreate}
+          onUsePatrolPreset={openCreateFromPatrol}
         />
+      ) : (
+        <>
+          <CollectionList
+            label={scopeLabels[scope]}
+            columns={columns}
+            hiddenColumns={hiddenColumns}
+            rows={rows}
+            loading={isLoading}
+            getRowId={(a) => a.id}
+            getRowHref={(a) => wsPaths.autopilotDetail(a.id)}
+            getRowTitle={(a) => a.title}
+            rowMenu={(a) => <AutopilotRowActions row={a} />}
+            sort={sort}
+            selection={{ selectedIds, onChange: setSelectedIds }}
+            empty={
+              <CollectionNoMatches
+                title={t(($) => $.page.no_matches)}
+                onReset={clearFilters}
+                hasFilters={narrowed}
+              />
+            }
+          />
+          <section
+            aria-label={t(($) => $.patrol_presets.heading)}
+            className="shrink-0 border-t border-border bg-background px-4 py-2"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <ShieldCheck
+                  aria-hidden="true"
+                  className="size-3.5 shrink-0 text-muted-foreground"
+                />
+                <span className="truncate text-caption font-medium">
+                  {t(($) => $.patrol_presets.heading)}
+                </span>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                aria-expanded={patrolPresetsOpen}
+                onClick={() => setPatrolPresetsOpen((prev) => !prev)}
+              >
+                {patrolPresetsOpen
+                  ? t(($) => $.patrol_presets.hide_presets)
+                  : t(($) => $.patrol_presets.show_presets)}
+              </Button>
+            </div>
+            {patrolPresetsOpen && (
+              <div className="mt-3 max-h-72 overflow-y-auto pb-2">
+                <AutopilotPatrolPresets
+                  showHeading={false}
+                  onUsePreset={openCreateFromPatrol}
+                />
+              </div>
+            )}
+          </section>
+        </>
       )}
 
       <AutopilotBatchToolbar
@@ -551,19 +630,14 @@ function AutopilotList() {
           open={createOpen}
           onOpenChange={setCreateOpen}
           initial={
-            selectedTemplate
+            createDraft
               ? {
-                  // Template title pulls from i18n so the user-visible default
-                  // matches their locale, while the prompt body stays raw EN
-                  // since it's injected directly into the agent task.
-                  title: t(($) => $.templates[selectedTemplate.id].title),
-                  description: selectedTemplate.prompt,
+                  title: createDraft.title,
+                  description: createDraft.description,
                 }
               : undefined
           }
-          initialSchedule={
-            selectedTemplate ? selectedTemplate.schedule : undefined
-          }
+          initialSchedule={createDraft ? createDraft.schedule : undefined}
         />
       )}
     </div>

@@ -631,5 +631,36 @@
     "title": "Let agents start work on their own",
     "description": "Set a schedule or a webhook. Each time it fires, Multica creates an issue for an agent, or runs the agent directly. Pick a template and adjust it.",
     "templates": "Start from a template"
+  },
+  "patrol_presets": {
+    "heading": "Dock patrol presets",
+    "list_aria": "Dock patrol presets",
+    "read_only_badge": "Read-only",
+    "safety_note": "Reports findings only — never runs git push",
+    "use_template": "Use template",
+    "show_presets": "Show presets",
+    "hide_presets": "Hide presets",
+    "items": {
+      "daily_dependency_security": {
+        "title": "Daily dependency & security audit",
+        "summary": "Check dependency advisories, outdated packages, and lockfile risks every weekday morning.",
+        "safety_boundary": "Read-only patrol: reports findings in an issue comment and never runs git push."
+      },
+      "nightly_core_regression": {
+        "title": "Nightly core regression & slow-test alert",
+        "summary": "Run core regression checks overnight and flag failing or unusually slow test suites.",
+        "safety_boundary": "Read-only patrol: collects test diagnostics only; never modifies branches or runs git push."
+      },
+      "board_stale_b2_reminder": {
+        "title": "Stale board issues & B2 hold reminder",
+        "summary": "Scan for inactive issues and long-pending B2 human approvals every four hours.",
+        "safety_boundary": "Read-only patrol: posts reminder digests only; never approves B2 gates or runs git push."
+      },
+      "weekly_dead_code_cleanup": {
+        "title": "Weekly dead-code (knip/lint) cleanup proposal",
+        "summary": "Identify unused exports, files, and lint suppressions every Monday morning as a proposal.",
+        "safety_boundary": "Read-only patrol: drafts a cleanup checklist only; never deletes code or runs git push."
+      }
+    }
   }
 }

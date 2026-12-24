@@ -5,12 +5,16 @@ import { Button } from "@multica/ui/components/ui/button";
 import { FeatureIntro } from "../../layout/feature-intro";
 import { useT } from "../../i18n";
 import { AUTOPILOT_TEMPLATES, type AutopilotTemplate } from "./autopilot-templates";
+import { AutopilotPatrolPresets } from "./autopilot-patrol-presets";
+import type { AutopilotPatrolPresetDraft } from "./autopilot-patrol-presets";
 import { useDescribeSchedule } from "./schedule-editor/describe";
 
 export function AutopilotsIntro({
   onCreate,
+  onUsePatrolPreset,
 }: {
   onCreate: (template?: AutopilotTemplate) => void;
+  onUsePatrolPreset: (draft: AutopilotPatrolPresetDraft) => void;
 }) {
   const { t } = useT("autopilots");
   const describeSchedule = useDescribeSchedule();
@@ -77,6 +81,9 @@ export function AutopilotsIntro({
           );
         })}
       </ul>
+      <div className="mt-6">
+        <AutopilotPatrolPresets onUsePreset={onUsePatrolPreset} />
+      </div>
     </FeatureIntro>
   );
 }
