@@ -16,6 +16,7 @@ import type {
   AgentBuilderSession,
   AgentBuilderSessionSummary,
   AgentRelayPresetResponse,
+  ApplyRelayTeamTierResponse,
   Attachment,
   AutopilotRun,
   BillingBalance,
@@ -2979,6 +2980,28 @@ export const EMPTY_AGENT_RELAY_PRESET_RESPONSE: AgentRelayPresetResponse = {
   preset_instructions: "",
   current_instructions: "",
   matches_preset: false,
+};
+
+const RelayTeamTierAgentSchema = z.custom<Agent>(
+  (val) =>
+    typeof val === "object" &&
+    val !== null &&
+    "id" in val &&
+    typeof val.id === "string",
+);
+
+export const ApplyRelayTeamTierResponseSchema = z.object({
+  tier_name: z
+    .enum(["economy", "balanced", "flagship", "custom"])
+    .catch("custom"),
+  updated_agents: z.array(RelayTeamTierAgentSchema).default([]),
+  agents: z.array(RelayTeamTierAgentSchema).default([]),
+}).loose();
+
+export const EMPTY_APPLY_RELAY_TEAM_TIER_RESPONSE: ApplyRelayTeamTierResponse = {
+  tier_name: "custom",
+  updated_agents: [],
+  agents: [],
 };
 
 // This endpoint returns 2xx only after the carrier has been bound to the

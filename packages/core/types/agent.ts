@@ -985,6 +985,27 @@ export interface AgentRelayPresetResponse {
   matches_preset: boolean;
 }
 
+export type RelayTeamTierName = "economy" | "balanced" | "flagship" | "custom";
+
+export type RelayTeamTierRole = "manager" | "lead" | "coder" | "reviewer";
+
+export interface RelayTeamTierRoleUpdate {
+  runtime_id: string;
+  model?: string;
+  max_concurrent_tasks?: number;
+}
+
+export interface ApplyRelayTeamTierRequest {
+  tier_name?: RelayTeamTierName;
+  roles: Partial<Record<RelayTeamTierRole, RelayTeamTierRoleUpdate>>;
+}
+
+export interface ApplyRelayTeamTierResponse {
+  tier_name: RelayTeamTierName;
+  updated_agents: Agent[];
+  agents: Agent[];
+}
+
 // Skills
 
 /**

@@ -1138,5 +1138,56 @@
     "clone_label": "Clone parallel slot",
     "clone_hint": "Opens agent creation prefilled with this runtime, model, and prompt as {{name}}.",
     "clone_action": "Clone parallel slot"
+  },
+  "relay_team_tier": {
+    "title": "8+2 team tier",
+    "description": "Prefill a tier preset, adjust any role, then apply atomically.",
+    "admin_only": "Only workspace owners and admins can switch team tiers.",
+    "no_team": "Provision the 8+2 relay team before switching tiers.",
+    "no_online_runtimes": "No eligible online runtimes available.",
+    "runtime_default_model": "Runtime default",
+    "current_custom_model": "{{model}} (current)",
+    "tiers": {
+      "economy": {
+        "label": "Economy",
+        "hint": "Lightest model, concurrency 1"
+      },
+      "balanced": {
+        "label": "Balanced",
+        "hint": "Mid-tier model, coder ×2"
+      },
+      "flagship": {
+        "label": "Flagship",
+        "hint": "Top model, cross-runtime review"
+      },
+      "custom": {
+        "label": "Custom"
+      }
+    },
+    "roles": {
+      "manager": "Manager",
+      "lead": "Lead",
+      "coder": "Coder",
+      "reviewer": "Reviewer"
+    },
+    "columns": {
+      "role": "Role",
+      "runtime": "Runtime",
+      "model": "Model",
+      "concurrency": "Parallel"
+    },
+    "runtime_aria": "Runtime for {{role}}",
+    "model_aria": "Model for {{role}}",
+    "concurrency_aria": "Set {{role}} parallel tasks to {{value}}",
+    "apply_action": "Apply tier",
+    "applying": "Applying…",
+    "reset_action": "Reset",
+    "confirm_title": "Apply {{tier}} tier atomically?",
+    "confirm_description": "All listed roles update in one transaction. If any role fails validation, no changes are saved.",
+    "confirm_summary": "{{runtime}} · {{model}} · ×{{concurrency}}",
+    "confirm_cancel": "Cancel",
+    "confirm_submit": "Confirm switch",
+    "success_toast": "Switched 8+2 team to {{tier}} ({{count}} updated).",
+    "error_toast": "Failed to switch team tier."
   }
 }

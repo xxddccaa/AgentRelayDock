@@ -2769,6 +2769,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 				// as Mika's.
 				r.Get("/relay-team/presets", h.GetRelayTeamPresets)
 				r.Post("/relay-team", h.BootstrapRelayTeam)
+				r.With(handler.RequireHumanActor).Post("/relay-team/tier", h.ApplyRelayTeamTier)
 				r.Route("/{id}", func(r chi.Router) {
 					r.Get("/", h.GetAgent)
 					r.Put("/", h.UpdateAgent)

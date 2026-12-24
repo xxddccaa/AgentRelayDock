@@ -268,3 +268,82 @@ describe("parallel slots i18n parity across both locales", () => {
     }
   });
 });
+
+describe("relay team tier i18n parity across both locales", () => {
+  const REQUIRED_KEYS = [
+    "relay_team_tier.title",
+    "relay_team_tier.description",
+    "relay_team_tier.admin_only",
+    "relay_team_tier.no_team",
+    "relay_team_tier.no_online_runtimes",
+    "relay_team_tier.runtime_default_model",
+    "relay_team_tier.current_custom_model",
+    "relay_team_tier.tiers.economy.label",
+    "relay_team_tier.tiers.economy.hint",
+    "relay_team_tier.tiers.balanced.label",
+    "relay_team_tier.tiers.balanced.hint",
+    "relay_team_tier.tiers.flagship.label",
+    "relay_team_tier.tiers.flagship.hint",
+    "relay_team_tier.tiers.custom.label",
+    "relay_team_tier.roles.manager",
+    "relay_team_tier.roles.lead",
+    "relay_team_tier.roles.coder",
+    "relay_team_tier.roles.reviewer",
+    "relay_team_tier.columns.role",
+    "relay_team_tier.columns.runtime",
+    "relay_team_tier.columns.model",
+    "relay_team_tier.columns.concurrency",
+    "relay_team_tier.runtime_aria",
+    "relay_team_tier.model_aria",
+    "relay_team_tier.concurrency_aria",
+    "relay_team_tier.apply_action",
+    "relay_team_tier.applying",
+    "relay_team_tier.reset_action",
+    "relay_team_tier.confirm_title",
+    "relay_team_tier.confirm_description",
+    "relay_team_tier.confirm_summary",
+    "relay_team_tier.confirm_cancel",
+    "relay_team_tier.confirm_submit",
+    "relay_team_tier.success_toast",
+    "relay_team_tier.error_toast",
+  ];
+
+  const read = (loc: object, key: string): unknown =>
+    key.split(".").reduce<unknown>(
+      (node, part) =>
+        node !== null && typeof node === "object"
+          ? (node as Record<string, unknown>)[part]
+          : undefined,
+      loc,
+    );
+
+  it("ships every relay_team_tier key non-empty in both locales", () => {
+    for (const [name, loc] of Object.entries(LOCALES)) {
+      for (const key of REQUIRED_KEYS) {
+        const value = read(loc, key);
+        expect(typeof value, `${name}: ${key} missing`).toBe("string");
+        expect(String(value).length, `${name}: ${key} is empty`).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it("preserves interpolation tokens in both locales", () => {
+    const tokenExpectations: Array<[string, string[]]> = [
+      ["relay_team_tier.current_custom_model", ["{{model}}"]],
+      ["relay_team_tier.runtime_aria", ["{{role}}"]],
+      ["relay_team_tier.model_aria", ["{{role}}"]],
+      ["relay_team_tier.concurrency_aria", ["{{role}}", "{{value}}"]],
+      ["relay_team_tier.confirm_title", ["{{tier}}"]],
+      ["relay_team_tier.confirm_summary", ["{{runtime}}", "{{model}}", "{{concurrency}}"]],
+      ["relay_team_tier.success_toast", ["{{tier}}", "{{count}}"]],
+    ];
+    for (const [name, loc] of Object.entries(LOCALES)) {
+      for (const [key, tokens] of tokenExpectations) {
+        const phrase = String(read(loc, key));
+        for (const token of tokens) {
+          expect(phrase.includes(token), `${name}: ${key} lost ${token}`).toBe(true);
+        }
+      }
+    }
+  });
+});

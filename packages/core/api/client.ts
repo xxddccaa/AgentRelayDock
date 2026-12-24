@@ -76,6 +76,8 @@ import type {
   AgentEnvResponse,
   UpdateAgentEnvRequest,
   AgentRelayPresetResponse,
+  ApplyRelayTeamTierRequest,
+  ApplyRelayTeamTierResponse,
   AgentTask,
   AgentActivityBucket,
   AgentRunCount,
@@ -365,8 +367,10 @@ import {
   AgentBuilderSessionSchema,
   AgentBuilderSessionListSchema,
   AgentRelayPresetResponseSchema,
+  ApplyRelayTeamTierResponseSchema,
   EMPTY_AGENT_BUILDER_SESSION_LIST,
   EMPTY_AGENT_RELAY_PRESET_RESPONSE,
+  EMPTY_APPLY_RELAY_TEAM_TIER_RESPONSE,
   agentBuilderRuntimeSwitchFallback,
   DashboardAgentRunTimeListSchema,
   DashboardSquadRunTimeListSchema,
@@ -2696,6 +2700,25 @@ export class ApiClient {
       method: "POST",
       body: JSON.stringify(data),
     });
+  }
+
+  /**
+   * Atomically updates runtime, model, and optional concurrency across the
+   * built-in 8+2 relay team roles.
+   */
+  async applyRelayTeamTier(
+    data: ApplyRelayTeamTierRequest,
+  ): Promise<ApplyRelayTeamTierResponse> {
+    const raw = await this.fetch<unknown>("/api/agents/relay-team/tier", {
+      method: "POST",
+      body: JSON.stringify(data),
+    });
+    return parseWithFallback(
+      raw,
+      ApplyRelayTeamTierResponseSchema,
+      EMPTY_APPLY_RELAY_TEAM_TIER_RESPONSE,
+      { endpoint: "POST /api/agents/relay-team/tier" },
+    );
   }
 
   async restoreAgent(id: string): Promise<Agent> {
