@@ -985,6 +985,52 @@ require_contains "$out" "restored $stable_db from $backup_b"
 [ "$(api_commit_now)" = "$short_a" ] || fail "rollback with --restore-db left the api on $(api_commit_now)"
 echo "✓ rollback returns to the previous release and restores data only when asked"
 
+# -------------------------------------------------- release stop / start ---
+
+stop_start_backups_before="$(backup_count)"
+stop_start_versions_before="$(state_versions "$stable_db")"
+stop_start_current_before="$(current_id)"
+engine release stop > "$out" 2>&1 || { sed 's/^/  /' "$out" >&2; fail "release stop failed"; }
+require_contains "$out" "preserving database and releases/current"
+[ "$(current_id)" = "$stop_start_current_before" ] || fail "release stop changed releases/current"
+[ "$(state_versions "$stable_db")" = "$stop_start_versions_before" ] || fail "release stop altered database versions"
+[ "$(local_curl -s -o /dev/null -w '%{http_code}' "http://localhost:$backend_port/health" || true)" != 200 ] || fail "release stop left api running"
+[ "$(local_curl -s -o /dev/null -w '%{http_code}' "http://localhost:$frontend_port/" || true)" != 200 ] || fail "release stop left web running"
+[ ! -f "$STUB_STATE/daemon/stable-test" ] || fail "release stop left daemon running"
+assert_no_secret "release stop"
+
+# release start brings api/web/daemon back from releases/current without
+# taking a backup, running migrations, or re-promoting.
+engine release start > "$out" 2>&1 || { sed 's/^/  /' "$out" >&2; fail "release start failed"; }
+require_contains "$out" "started from $stop_start_current_before"
+require_contains "$out" "business smoke checks pass"
+[ "$(current_id)" = "$stop_start_current_before" ] || fail "release start moved releases/current"
+[ "$(api_commit_now)" = "$short_a" ] || fail "release start brought up api commit $(api_commit_now), want $short_a"
+[ "$(daemon_commit_now)" = "$commit_a" ] || fail "release start brought up daemon commit $(daemon_commit_now), want $commit_a"
+[ "$(local_curl -s -o /dev/null -w '%{http_code}' "http://localhost:$frontend_port/")" = 200 ] || fail "release start did not bring up web"
+[ "$(backup_count)" = "$stop_start_backups_before" ] || fail "release start unexpectedly took a backup"
+[ "$(state_versions "$stable_db")" = "$stop_start_versions_before" ] || fail "release start unexpectedly changed database versions"
+assert_no_secret "release start"
+
+# Second release start is idempotent.
+engine release start > "$out" 2>&1 || { sed 's/^/  /' "$out" >&2; fail "idempotent release start failed"; }
+require_contains "$out" "is already running"
+
+# Reject unknown flags and missing current link.
+status=0
+engine release start --bogus > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "release start accepted unknown flag"
+status=0
+engine release stop --bogus > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "release stop accepted unknown flag"
+rm -f "$runtime/releases/current"
+status=0
+engine release start > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "release start succeeded without releases/current"
+require_contains "$out" "no current release"
+ln -sfn "$stop_start_current_before" "$runtime/releases/current"
+echo "✓ release stop and release start preserve DB/current and recover the stack idempotently"
+
 # ----------------------------------------------------- drift and mutual exclusion ---
 
 web_pid="$(lsof -nP -iTCP:"$frontend_port" -sTCP:LISTEN -t | head -1)"

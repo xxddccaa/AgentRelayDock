@@ -5,6 +5,8 @@
 #   dock-engine.sh release build    [--source DIR]
 #   dock-engine.sh release promote  [RELEASE] [--drain-timeout SEC] [--force]
 #   dock-engine.sh release rollback [--restore-db BACKUP]
+#   dock-engine.sh release start
+#   dock-engine.sh release stop
 #   dock-engine.sh release status   [--json]
 #   dock-engine.sh sandbox create|up|down|status|test|destroy|merge SLUG ...
 #
@@ -1322,6 +1324,127 @@ cmd_release_rollback() {
   info "database head: ${after_versions:-unknown}"
 }
 
+# ------------------------------------------------------------- release: start ---
+
+api_collab_configured() {
+  local val
+  val="$(tr -d '[:space:]' < "$(api_collab_file)" 2>/dev/null || true)"
+  [ -n "$val" ]
+}
+
+cmd_release_start() {
+  local current_id release problem short full api_pid web_pid started_any=0
+  local api_ok=0 web_ok=0 daemon_ok=0 collab_ok=0 daemon_status daemon_state daemon_commit
+  while [ $# -gt 0 ]; do
+    die "Unknown flag for release start: $1"
+  done
+  need_tool node; need_tool curl
+  stable_load
+  engine_lock
+
+  current_id="$(link_id current)"
+  [ -n "$current_id" ] || die "There is no current release. Run 'dock-engine.sh release promote' first."
+  release="$(resolve_release_dir current)"
+  problem="$(release_problem "$release")"
+  [ -z "$problem" ] || die "Current release $release is unusable: $problem."
+  short="$(release_field "$release" short_commit)"
+  full="$(release_field "$release" commit)"
+
+  capture_stack_state
+  case "${DOCK_COLLAB:-auto}" in
+    on) WANT_COLLAB=1 ;;
+    off) WANT_COLLAB=0 ;;
+    *) if [ "$RUN_COLLAB" = 1 ] || api_collab_configured; then WANT_COLLAB=1; else WANT_COLLAB=0; fi ;;
+  esac
+  case "${DOCK_DAEMON:-auto}" in
+    on) WANT_DAEMON=1 ;;
+    off) WANT_DAEMON=0 ;;
+    *) if [ "$RUN_DAEMON" = 1 ] || [ -f "$MULTICA_DEV_PROFILES_HOME/$PROFILE/config.json" ]; then WANT_DAEMON=1; else WANT_DAEMON=0; fi ;;
+  esac
+
+  api_pid="$(port_listener_pid "$BACKEND_PORT")"
+  if [ -n "$api_pid" ]; then
+    if ! process_belongs_to_release "$api_pid" "$release"; then
+      die "api pid $api_pid on :$BACKEND_PORT does not run current release $current_id; run 'dock-engine.sh release stop' or 'release promote' first."
+    fi
+    if gate_api "$short" 0; then
+      api_ok=1
+    else
+      die "api pid $api_pid on :$BACKEND_PORT does not report commit $short; run 'dock-engine.sh release stop' first."
+    fi
+  fi
+
+  web_pid="$(port_listener_pid "$FRONTEND_PORT")"
+  if [ -n "$web_pid" ]; then
+    if ! process_belongs_to_release "$web_pid" "$release"; then
+      die "web pid $web_pid on :$FRONTEND_PORT does not serve current release $current_id; run 'dock-engine.sh release stop' or 'release promote' first."
+    fi
+    if gate_web; then web_ok=1; fi
+  fi
+
+  if [ "$WANT_COLLAB" = 1 ] && gate_collab; then collab_ok=1; fi
+
+  if [ "$WANT_DAEMON" = 1 ]; then
+    daemon_status="$(daemon_status_json)"
+    daemon_state="$(json_field "$daemon_status" status || true)"
+    daemon_commit="$(json_field "$daemon_status" cli_commit || true)"
+    case "$daemon_state" in
+      running|starting)
+        if [ "$daemon_commit" = "$full" ]; then
+          daemon_ok=1
+        else
+          die "daemon is running commit $(short_commit "${daemon_commit:-unknown}"), not current release $short; run 'dock-engine.sh release stop' or 'release promote' first."
+        fi
+        ;;
+    esac
+  fi
+
+  step "Starting $STABLE_NAME from current release $current_id (commit $short)"
+  mkdir -p "$STATE_DIR" "$LOG_DIR"
+  GATE_LOCK_FILE=""
+  MULTICA_BIN="$release/bin/multica"
+  API_LAUNCHED_AT=0
+
+  if [ "$api_ok" != 1 ]; then
+    start_api_release "$release" "$short"
+    started_any=1
+  fi
+  if [ "$WANT_COLLAB" = 1 ] && [ "$collab_ok" != 1 ]; then
+    start_collab_stable || die "The collab service failed to start."
+    started_any=1
+  fi
+  if [ "$web_ok" != 1 ]; then
+    if [ -n "$web_pid" ]; then stop_component web || die "Could not stop unhealthy web pid $web_pid."; fi
+    start_web_release "$release"
+    started_any=1
+  fi
+  if [ "$WANT_DAEMON" = 1 ] && [ "$daemon_ok" != 1 ]; then
+    start_daemon_release "$release"
+    started_any=1
+  fi
+
+  run_gates "$release" || die "Current release $current_id failed its health gates: $GATE_FAILURE${SMOKE_GATE_REASON:+ ($SMOKE_GATE_REASON)}"
+  if [ "$started_any" = 1 ]; then
+    printf '\n%s✓ %s started from %s.%s\n' "$C_GREEN" "$STABLE_NAME" "$current_id" "$C_OFF"
+  else
+    printf '\n%s✓ %s is already running.%s\n' "$C_GREEN" "$current_id" "$C_OFF"
+  fi
+}
+
+# -------------------------------------------------------------- release: stop ---
+
+cmd_release_stop() {
+  while [ $# -gt 0 ]; do
+    die "Unknown flag for release stop: $1"
+  done
+  need_tool node
+  stable_load
+  engine_lock
+  step "Stopping $STABLE_NAME (preserving database and releases/current)"
+  stop_stack || die "Some components of $STABLE_NAME could not be stopped."
+  ok "$STABLE_NAME stopped (database and releases/current preserved)"
+}
+
 # ------------------------------------------------------------ release: status ---
 
 cmd_release_status() {
@@ -1662,6 +1785,8 @@ Release slots and candidate sandboxes for AgentRelayDock.
   dock-engine.sh release build    [--source DIR]
   dock-engine.sh release promote  [RELEASE] [--drain-timeout SEC] [--force]
   dock-engine.sh release rollback [--restore-db BACKUP]
+  dock-engine.sh release start
+  dock-engine.sh release stop
   dock-engine.sh release status   [--json]
 
   dock-engine.sh sandbox create  SLUG [--base REF] [--no-install]
@@ -1686,6 +1811,8 @@ main() {
     release:build) cmd_release_build "$@" ;;
     release:promote) cmd_release_promote "$@" ;;
     release:rollback) cmd_release_rollback "$@" ;;
+    release:start) cmd_release_start "$@" ;;
+    release:stop) cmd_release_stop "$@" ;;
     release:status) cmd_release_status "$@" ;;
     sandbox:create) cmd_sandbox_create "$@" ;;
     sandbox:up) cmd_sandbox_up "$@" ;;

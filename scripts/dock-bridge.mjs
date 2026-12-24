@@ -4,8 +4,10 @@
 //
 //   node scripts/dock-bridge.mjs doctor
 //   node scripts/dock-bridge.mjs bootstrap [--project TITLE] [--repo DIR]
+//   node scripts/dock-bridge.mjs rebind --project TITLE --repo DIR [--daemon-id ID] [--execution-mode in_place|worktree]
 //   node scripts/dock-bridge.mjs ask --to AGENT --body TEXT [--issue REF] [--wait]
 //   node scripts/dock-bridge.mjs relays [--stage STAGE]
+//   node scripts/dock-bridge.mjs watch --issue REF [--issue REF2 ...] [--interval SEC] [--timeout SEC] [--orphan-grace SEC]
 //   node scripts/dock-bridge.mjs metrics [--json]
 //   node scripts/dock-bridge.mjs resolve-b2 --issue REF --decision ID --choice OPTION \
 //        --confirm-human-approval
@@ -25,11 +27,16 @@ import { parseArgs } from "node:util";
 const MANAGER_SYSTEM_KEY = "relay_manager";
 const RELAY_TEAM_KEYS = [MANAGER_SYSTEM_KEY, "relay_coder", "relay_reviewer", "relay_lead"];
 const RELAY_STAGES = ["coding", "reviewing", "b1_pending", "b2_blocked", "full_testing", "approved", "paused", "failed", "queued_dependency"];
+const WORKING_RELAY_STAGES = new Set(["coding", "reviewing", "b1_pending", "full_testing"]);
+const BLOCKED_OR_FAILED_STAGES = new Set(["b2_blocked", "failed", "paused"]);
+const EXECUTION_MODES = new Set(["in_place", "worktree"]);
 // Mirrors relayTaskLive on the server: these statuses can still reach a terminal one.
 const LIVE_TASK_STATUSES = new Set(["queued", "dispatched", "running", "waiting_local_directory"]);
 const DEFAULT_PROJECT_TITLE = "AgentRelayDock-SelfDev";
 const REQUEST_TIMEOUT_MS = 15_000;
 const DEFAULT_WAIT_SECONDS = 300;
+const DEFAULT_WATCH_INTERVAL_SECONDS = 15;
+const DEFAULT_ORPHAN_GRACE_SECONDS = 45;
 const NO_RUN_GRACE_MS = 20_000;
 // "approve_as_is" is the value the server records for an accepted B2; both names are taken so a
 // copied relay record can be replayed as-is.
@@ -82,8 +89,10 @@ const USAGE = `Usage: dock-bridge.mjs <command> [options]
 Commands:
   doctor      Check the API, the credential, the relay team and the project
   bootstrap   Ensure the self-development project exists and has a repository
+  rebind      Replace all local_directory resources on a project with a new repo path
   ask         Send a question or task to an agent, optionally waiting for its run
   relays      List 8+2 relay runs, with pending red-line (B2) decisions
+  watch       Poll one or more relay issues until approved, blocked, failed, or orphaned
   metrics     Show workspace-wide 8+2 observability totals
   resolve-b2  Record a human decision on a pending B2 red line
 
@@ -97,10 +106,13 @@ Options accepted by every command (give them after the command):
 
 doctor      [--project TITLE]
 bootstrap   [--project TITLE] [--repo DIR] [--daemon-id ID]
+rebind      --project TITLE --repo DIR [--daemon-id ID] [--execution-mode in_place|worktree] [--json]
 ask         --to AGENT (--body TEXT | --body-file PATH)
             [--issue REF | --project TITLE_OR_ID] [--title TEXT]
             [--wait] [--timeout SEC] [--poll-interval SEC]
 relays      [--stage ${RELAY_STAGES.join("|")}]
+watch       --issue REF [--issue REF2 ...] [--interval SEC] [--timeout SEC]
+            [--orphan-grace SEC] [--json]
 metrics     [--json]
 resolve-b2  --issue REF --decision ID --choice OPTION_ID|${ACCEPT_AS_IS_CHOICES[0]} [--instruction TEXT]
             --confirm-human-approval
@@ -126,6 +138,7 @@ const GLOBAL_OPTIONS = {
 const COMMAND_OPTIONS = {
   doctor: { project: STRING },
   bootstrap: { project: STRING, repo: STRING, "daemon-id": STRING },
+  rebind: { project: STRING, repo: STRING, "daemon-id": STRING, "execution-mode": STRING },
   ask: {
     to: STRING,
     issue: STRING,
@@ -138,6 +151,12 @@ const COMMAND_OPTIONS = {
     "poll-interval": STRING,
   },
   relays: { stage: STRING },
+  watch: {
+    issue: { type: "string", multiple: true },
+    interval: STRING,
+    timeout: STRING,
+    "orphan-grace": STRING,
+  },
   metrics: {},
   "resolve-b2": {
     issue: STRING,
@@ -363,6 +382,7 @@ function createClient(connection) {
     },
     get: (path, options) => request("GET", path, options),
     post: (path, body, options) => request("POST", path, { ...options, body }),
+    del: (path, options) => request("DELETE", path, options),
   };
 }
 
@@ -555,6 +575,60 @@ async function cmdBootstrap({ client, opts }) {
   else for (const line of [...actions, team]) print(line);
 }
 
+// ----------------------------------------------------------------- rebind ---
+
+async function cmdRebind({ client, opts }) {
+  const projectRef = requireOpt(opts, "project");
+  const repoInput = requireOpt(opts, "repo");
+  const executionMode = opts["execution-mode"] === undefined ? "in_place" : opts["execution-mode"].trim();
+  if (!EXECUTION_MODES.has(executionMode)) {
+    throw new BridgeError("--execution-mode must be 'in_place' or 'worktree'", EXIT_USAGE);
+  }
+  const repo = realOrResolved(repoInput);
+  if (!existsSync(repo) || !statSync(repo).isDirectory()) {
+    throw new BridgeError(`--repo ${repoInput} is not a directory`);
+  }
+
+  await ensureWorkspace(client);
+  const project = findProject(await listProjects(client), projectRef);
+  if (!project) throw new BridgeError(`no project matches '${projectRef}'`);
+
+  // Resolve the target daemon before removing any existing bindings so an
+  // ambiguous or missing daemon never leaves the project detached.
+  const daemonId = pickDaemonId(list(await client.get("/api/runtimes?owner=me")), opts["daemon-id"]);
+  const resources = list((await client.get(`/api/projects/${enc(project.id)}/resources`))?.resources);
+  const localDirs = resources.filter((r) => r.resource_type === "local_directory");
+
+  const removed = [];
+  for (const r of localDirs) {
+    if (!r.id) throw new BridgeError("existing local_directory resource is missing its id");
+    await client.del(`/api/projects/${enc(project.id)}/resources/${enc(r.id)}`);
+    removed.push({ id: r.id, local_path: r.resource_ref?.local_path ?? null, daemon_id: r.resource_ref?.daemon_id ?? null });
+  }
+
+  const label = basename(repo);
+  const created = await client.post(`/api/projects/${enc(project.id)}/resources`, {
+    resource_type: "local_directory",
+    resource_ref: { local_path: repo, daemon_id: daemonId, execution_mode: executionMode },
+    label,
+  });
+
+  const bound = {
+    id: created?.id ?? null,
+    local_path: repo,
+    daemon_id: daemonId,
+    execution_mode: executionMode,
+    label,
+  };
+  if (opts.json) {
+    printJson({ project: { id: project.id, title: project.title }, removed, bound });
+    return;
+  }
+  print(`project '${project.title}' (${project.id}): removed ${removed.length} local director${removed.length === 1 ? "y" : "ies"}`);
+  for (const r of removed) print(`  removed ${r.local_path || shortId(r.id)} (${shortId(r.id)})`);
+  print(`  bound ${bound.local_path} (daemon=${bound.daemon_id}, mode=${bound.execution_mode})`);
+}
+
 // -------------------------------------------------------------------- ask ---
 
 // The server wakes an agent from a mention link, not from its plain name, so a
@@ -735,6 +809,200 @@ async function cmdRelays({ client, opts }) {
   }
 }
 
+// ------------------------------------------------------------------ watch ---
+
+function parseIssueRefs(raw) {
+  const values = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  const seen = new Set();
+  const refs = [];
+  for (const entry of values) {
+    for (const part of String(entry).split(",")) {
+      const ref = part.trim();
+      if (!ref || seen.has(ref)) continue;
+      seen.add(ref);
+      refs.push(ref);
+    }
+  }
+  if (refs.length === 0) throw new BridgeError("--issue is required", EXIT_USAGE);
+  return refs;
+}
+
+function summarizeWatchState(refs, states) {
+  return refs.map((ref) => {
+    const s = states.get(ref);
+    return {
+      issue: ref,
+      stage: s.stage,
+      round: s.round,
+      max_total_rounds: s.maxTotalRounds,
+      active_task_id: s.activeTaskId,
+      blocked_reason: s.blockedReason,
+      pending_decisions: s.pendingDecisions.length,
+    };
+  });
+}
+
+function serializeB2Decision(d) {
+  return {
+    id: d.id,
+    title: d.title,
+    context_summary: d.context_summary ?? null,
+    options: list(d.options).map((o) => ({ id: o.id, label: o.label, recommended: Boolean(o.recommended) })),
+  };
+}
+
+async function cmdWatch({ client, opts }) {
+  const refs = parseIssueRefs(opts.issue);
+  const intervalMs = positiveSeconds(opts.interval, "interval", DEFAULT_WATCH_INTERVAL_SECONDS) * 1000;
+  const orphanGraceMs = positiveSeconds(opts["orphan-grace"], "orphan-grace", DEFAULT_ORPHAN_GRACE_SECONDS) * 1000;
+  const timeoutMs = opts.timeout === undefined ? null : positiveSeconds(opts.timeout, "timeout", 0) * 1000;
+
+  await ensureWorkspace(client);
+  const states = new Map(
+    refs.map((ref) => [
+      ref,
+      {
+        stage: null,
+        round: null,
+        maxTotalRounds: 0,
+        activeTaskId: null,
+        blockedReason: null,
+        pendingDecisions: [],
+        orphanSince: null,
+      },
+    ]),
+  );
+  const events = [];
+  const startedAt = Date.now();
+
+  for (;;) {
+    for (const ref of refs) {
+      const payload = await client.get(`/api/issues/${enc(ref)}/relay`);
+      const run = payload?.run ?? null;
+      const decisions = list(payload?.decisions);
+      const pendingDecisions = decisions.filter((d) => d.status === "pending");
+      const pendingB2 = pendingDecisions.filter((d) => d.category === "b2");
+
+      const stage = run ? String(run.stage || "unknown") : "none";
+      const round = run ? (run.round ?? 0) : 0;
+      const maxTotalRounds = run ? (run.max_total_rounds ?? 0) : 0;
+      const activeTaskId = run ? (run.active_task_id ?? null) : null;
+      const blockedReason = run ? (run.blocked_reason || run.last_summary || null) : null;
+
+      const s = states.get(ref);
+      const changed = s.stage !== stage || s.round !== round;
+      s.stage = stage;
+      s.round = round;
+      s.maxTotalRounds = maxTotalRounds;
+      s.activeTaskId = activeTaskId;
+      s.blockedReason = blockedReason;
+      s.pendingDecisions = pendingDecisions;
+
+      if (changed) {
+        const at = new Date().toISOString();
+        events.push({
+          at,
+          issue: ref,
+          stage,
+          round,
+          max_total_rounds: maxTotalRounds,
+          active_task_id: activeTaskId,
+          pending_decisions: pendingDecisions.length,
+        });
+        if (!opts.json) {
+          const roundLabel = run ? `round ${round}/${maxTotalRounds}` : "no relay";
+          const taskLabel = activeTaskId ? `  task=${shortId(activeTaskId)}` : "";
+          const reasonLabel = blockedReason ? `  reason: ${blockedReason}` : "";
+          print(`[${at}] ${ref}  ${stage}  ${roundLabel}${taskLabel}${reasonLabel}`);
+        }
+      }
+
+      if (BLOCKED_OR_FAILED_STAGES.has(stage)) {
+        const reasonText = blockedReason || "(no reason recorded)";
+        if (opts.json) {
+          printJson({
+            ok: false,
+            status: stage,
+            issue: ref,
+            blocked_reason: blockedReason,
+            pending_b2: pendingB2.map(serializeB2Decision),
+            issues: summarizeWatchState(refs, states),
+            events,
+          });
+        } else {
+          print(`${ref} entered ${stage}: ${reasonText}`);
+          for (const d of pendingB2) {
+            print(`  B2 ${d.id}  ${d.title}`);
+            if (d.context_summary) print(`     ${d.context_summary}`);
+            const options = describeOptions(d);
+            if (options) print(`     options: ${options}`);
+          }
+        }
+        throw new BridgeError(`${ref} stopped in ${stage}: ${reasonText}`, EXIT_FAILURE);
+      }
+
+      const now = Date.now();
+      if (WORKING_RELAY_STAGES.has(stage) && !activeTaskId && pendingDecisions.length === 0) {
+        if (s.orphanSince === null) {
+          s.orphanSince = now;
+        } else if (now - s.orphanSince >= orphanGraceMs) {
+          const orphanSeconds = Math.round(((now - s.orphanSince) / 1000) * 10) / 10;
+          if (opts.json) {
+            printJson({
+              ok: false,
+              status: "orphaned",
+              issue: ref,
+              stage,
+              round,
+              orphan_seconds: orphanSeconds,
+              issues: summarizeWatchState(refs, states),
+              events,
+            });
+          } else {
+            print(`${ref} is orphaned in ${stage} (round ${round}/${maxTotalRounds}): no active task or pending decision for ${orphanSeconds}s`);
+          }
+          throw new BridgeError(
+            `${ref} is orphaned in ${stage} round ${round}: no active task or pending decision for ${orphanSeconds}s`,
+            EXIT_FAILURE,
+          );
+        }
+      } else {
+        s.orphanSince = null;
+      }
+    }
+
+    if (refs.every((ref) => states.get(ref).stage === "approved")) {
+      if (opts.json) {
+        printJson({
+          ok: true,
+          status: "approved",
+          issues: summarizeWatchState(refs, states),
+          events,
+        });
+      } else {
+        print(`all watched issues approved: ${refs.join(", ")}`);
+      }
+      return;
+    }
+
+    const elapsed = Date.now() - startedAt;
+    if (timeoutMs !== null && elapsed >= timeoutMs) {
+      if (opts.json) {
+        printJson({
+          ok: false,
+          status: "timeout",
+          issues: summarizeWatchState(refs, states),
+          events,
+        });
+      }
+      throw new BridgeError("timed out waiting for watched relays to approve", EXIT_NO_RESULT);
+    }
+
+    const sleepMs = timeoutMs === null ? intervalMs : Math.min(intervalMs, Math.max(timeoutMs - elapsed, 1));
+    await sleep(sleepMs);
+  }
+}
+
 // ---------------------------------------------------------------- metrics ---
 
 const percent = (part, total) => (total > 0 ? `${Math.round((part / total) * 100)}%` : "—");
@@ -807,8 +1075,10 @@ async function cmdResolveB2({ client, opts }) {
 const HANDLERS = {
   doctor: cmdDoctor,
   bootstrap: cmdBootstrap,
+  rebind: cmdRebind,
   ask: cmdAsk,
   relays: cmdRelays,
+  watch: cmdWatch,
   metrics: cmdMetrics,
   "resolve-b2": cmdResolveB2,
 };

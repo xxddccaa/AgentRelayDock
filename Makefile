@@ -1,4 +1,4 @@
-.PHONY: help makehelp dev server daemon cli multica build test migrate-up migrate-down sqlc seed clean setup start stop check worktree-env setup-main start-main stop-main check-main setup-worktree start-worktree stop-worktree check-worktree remove-worktree db-up db-down db-drop db-reset selfhost selfhost-start selfhost-build selfhost-build-start selfhost-stop up down status list destroy gc env-exec web-prod api-dev web-dev web-build web-start collab-dev desktop-dev dock-build dock-promote dock-rollback dock-status sandbox-create sandbox-up sandbox-down sandbox-status sandbox-test sandbox-destroy sandbox-merge
+.PHONY: help makehelp dev server daemon cli multica build test migrate-up migrate-down sqlc seed clean setup start stop check worktree-env setup-main start-main stop-main check-main setup-worktree start-worktree stop-worktree check-worktree remove-worktree db-up db-down db-drop db-reset selfhost selfhost-start selfhost-build selfhost-build-start selfhost-stop up down status list destroy gc env-exec web-prod api-dev web-dev web-build web-start collab-dev desktop-dev dock-build dock-promote dock-rollback dock-start dock-stop dock-install dock-status sandbox-create sandbox-up sandbox-down sandbox-status sandbox-test sandbox-destroy sandbox-merge
 
 MAIN_ENV_FILE ?= .env
 WORKTREE_ENV_FILE ?= .env.worktree
@@ -223,6 +223,15 @@ dock-promote: ## Drain, back up, migrate, swap and health-check a release (ARGS=
 
 dock-rollback: ## Return to the previous release (ARGS='--restore-db BACKUP' also restores data)
 	@bash scripts/dock-engine.sh release rollback $(ARGS)
+
+dock-start: ## Start the current release's stable stack and run health gates
+	@bash scripts/dock-engine.sh release start $(ARGS)
+
+dock-stop: ## Stop the current release's stable stack, keeping the database and current link
+	@bash scripts/dock-engine.sh release stop $(ARGS)
+
+dock-install: ## Idempotently check, bootstrap, build, promote and recover the local runtime
+	@bash scripts/dock-install.sh $(ARGS)
 
 dock-status: ## Show current/previous release, live component identities and drift
 	@bash scripts/dock-engine.sh release status $(ARGS)

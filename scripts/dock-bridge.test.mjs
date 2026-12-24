@@ -855,3 +855,238 @@ describe("connection sources", () => {
     });
   });
 });
+
+describe("rebind", () => {
+  it("removes all existing local_directory resources and binds the new repo with default in_place mode", async () => {
+    const newRepo = join(sandbox, "rebind-repo");
+    mkdirSync(newRepo);
+    const routes = healthyRoutes({
+      [`GET /api/projects/${PROJECT.id}/resources`]: {
+        resources: [
+          { id: "res-local-1", resource_type: "local_directory", resource_ref: { local_path: "/old/one", daemon_id: "daemon-old" } },
+          { id: "res-local-2", resource_type: "local_directory", resource_ref: { local_path: "/old/two", daemon_id: "daemon-old" } },
+          { id: "res-git-1", resource_type: "github_repo", resource_ref: { url: "https://github.com/org/repo.git" } },
+        ],
+        total: 3,
+      },
+      [`DELETE /api/projects/${PROJECT.id}/resources/res-local-1`]: [204, {}],
+      [`DELETE /api/projects/${PROJECT.id}/resources/res-local-2`]: [204, {}],
+      [`POST /api/projects/${PROJECT.id}/resources`]: [201, { id: "res-new-1" }],
+    });
+    await withMock(routes, async (mock) => {
+      const result = await bridge(mock, "rebind", ["--project", PROJECT.title, "--repo", newRepo, "--json"]);
+      assert.equal(result.code, 0, result.all);
+      const parsed = JSON.parse(result.stdout);
+      assert.equal(parsed.removed.length, 2);
+      assert.equal(parsed.bound.id, "res-new-1");
+      assert.equal(parsed.bound.local_path, newRepo);
+      assert.equal(parsed.bound.daemon_id, "daemon-1");
+      assert.equal(parsed.bound.execution_mode, "in_place");
+      assert.deepEqual(mock.seen("DELETE", `/api/projects/${PROJECT.id}/resources/res-git-1`), []);
+      assert.equal(mock.seen("DELETE", `/api/projects/${PROJECT.id}/resources/res-local-1`).length, 1);
+      assert.equal(mock.seen("DELETE", `/api/projects/${PROJECT.id}/resources/res-local-2`).length, 1);
+      const post = mock.seen("POST", `/api/projects/${PROJECT.id}/resources`)[0].body;
+      assert.deepEqual(post.resource_ref, { local_path: newRepo, daemon_id: "daemon-1", execution_mode: "in_place" });
+    });
+  });
+
+  it("accepts explicit --daemon-id and --execution-mode worktree and prints text summary", async () => {
+    const newRepo = join(sandbox, "rebind-worktree");
+    mkdirSync(newRepo);
+    const routes = healthyRoutes({
+      "GET /api/runtimes": [RUNTIME, { ...RUNTIME, id: "bbbbbbbb-0000-4000-8000-000000000002", daemon_id: "daemon-2" }],
+      [`GET /api/projects/${PROJECT.id}/resources`]: { resources: [], total: 0 },
+      [`POST /api/projects/${PROJECT.id}/resources`]: [201, { id: "res-wt-1" }],
+    });
+    await withMock(routes, async (mock) => {
+      const result = await bridge(mock, "rebind", [
+        "--project",
+        PROJECT.title,
+        "--repo",
+        newRepo,
+        "--daemon-id",
+        "daemon-2",
+        "--execution-mode",
+        "worktree",
+      ]);
+      assert.equal(result.code, 0, result.all);
+      const post = mock.seen("POST", `/api/projects/${PROJECT.id}/resources`)[0].body;
+      assert.deepEqual(post.resource_ref, { local_path: newRepo, daemon_id: "daemon-2", execution_mode: "worktree" });
+      assert.match(result.stdout, /mode=worktree/);
+      assert.match(result.stdout, /daemon=daemon-2/);
+    });
+  });
+
+  it("does not delete existing bindings when daemon selection is ambiguous", async () => {
+    const newRepo = join(sandbox, "rebind-ambiguous");
+    mkdirSync(newRepo);
+    const routes = healthyRoutes({
+      "GET /api/runtimes": [RUNTIME, { ...RUNTIME, id: "bbbbbbbb-0000-4000-8000-000000000002", daemon_id: "daemon-2" }],
+      [`GET /api/projects/${PROJECT.id}/resources`]: {
+        resources: [{ id: "res-local-1", resource_type: "local_directory", resource_ref: { local_path: "/old/one", daemon_id: "daemon-1" } }],
+        total: 1,
+      },
+    });
+    await withMock(routes, async (mock) => {
+      const result = await bridge(mock, "rebind", ["--project", PROJECT.title, "--repo", newRepo]);
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /2 daemons are online/);
+      assert.deepEqual(mock.writes(), []);
+    });
+  });
+
+  it("rejects invalid --repo and invalid --execution-mode before sending any request", async () => {
+    await withMock(healthyRoutes(), async (mock) => {
+      const badMode = await bridge(mock, "rebind", ["--project", PROJECT.title, "--repo", sandbox, "--execution-mode", "copy"]);
+      assert.equal(badMode.code, 2);
+      assert.match(badMode.stderr, /execution-mode/);
+
+      const badRepo = await bridge(mock, "rebind", ["--project", PROJECT.title, "--repo", join(sandbox, "no-such-dir")]);
+      assert.equal(badRepo.code, 1);
+      assert.match(badRepo.stderr, /is not a directory/);
+      assert.equal(mock.requests.length, 0);
+    });
+  });
+});
+
+describe("watch", () => {
+  it("watches multiple issues (comma-separated and repeated) until all are approved", async () => {
+    let pollsA = 0;
+    let pollsB = 0;
+    const routes = healthyRoutes({
+      "GET /api/issues/AGEN-1/relay": () => {
+        pollsA += 1;
+        return {
+          run: { stage: pollsA < 2 ? "coding" : "approved", round: pollsA < 2 ? 1 : 2, max_total_rounds: 10, active_task_id: pollsA < 2 ? "t-a" : null },
+          decisions: [],
+        };
+      },
+      "GET /api/issues/AGEN-2/relay": () => {
+        pollsB += 1;
+        return {
+          run: { stage: pollsB < 2 ? "reviewing" : "approved", round: 1, max_total_rounds: 10, active_task_id: pollsB < 2 ? "t-b" : null },
+          decisions: [],
+        };
+      },
+      "GET /api/issues/AGEN-3/relay": {
+        run: { stage: "approved", round: 1, max_total_rounds: 10, active_task_id: null },
+        decisions: [],
+      },
+    });
+    await withMock(routes, async (mock) => {
+      const result = await bridge(mock, "watch", [
+        "--issue",
+        "AGEN-1,AGEN-2",
+        "--issue",
+        "AGEN-3",
+        "--interval",
+        "0.05",
+        "--orphan-grace",
+        "2",
+        "--json",
+      ]);
+      assert.equal(result.code, 0, result.all);
+      const parsed = JSON.parse(result.stdout);
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.status, "approved");
+      assert.equal(parsed.issues.length, 3);
+      assert.ok(parsed.events.length >= 4);
+    });
+  });
+
+  it("exits non-zero immediately with reason and pending B2 options on b2_blocked, failed, or paused", async () => {
+    const b2 = {
+      id: B2_ID,
+      category: "b2",
+      status: "pending",
+      title: "Breaking API change",
+      context_summary: "Needs human decision",
+      options: [
+        { id: "keep", label: "Keep API", recommended: true },
+        { id: "break", label: "Allow break", recommended: false },
+      ],
+    };
+    const cases = [
+      ["b2_blocked", { run: { stage: "b2_blocked", round: 3, max_total_rounds: 10, blocked_reason: "B2 triggered" }, decisions: [b2] }, /B2 triggered/],
+      ["failed", { run: { stage: "failed", round: 2, max_total_rounds: 10, blocked_reason: "task crashed" }, decisions: [] }, /task crashed/],
+      ["paused", { run: { stage: "paused", round: 1, max_total_rounds: 10, blocked_reason: "operator pause" }, decisions: [] }, /operator pause/],
+    ];
+    for (const [stage, payload, expected] of cases) {
+      await withMock(healthyRoutes({ "GET /api/issues/AGEN-9/relay": payload }), async (mock) => {
+        const result = await bridge(mock, "watch", ["--issue", "AGEN-9", "--interval", "0.05"]);
+        assert.equal(result.code, 1, stage);
+        assert.match(result.stdout, expected, stage);
+        if (stage === "b2_blocked") {
+          assert.match(result.stdout, new RegExp(`B2 ${B2_ID}`));
+          assert.match(result.stdout, /options: keep\) Keep API \(recommended\); break\) Allow break/);
+        }
+      });
+    }
+  });
+
+  it("detects an orphaned working stage with no active task and no pending decisions after orphan-grace", async () => {
+    const routes = healthyRoutes({
+      "GET /api/issues/AGEN-7/relay": {
+        run: { stage: "coding", round: 2, max_total_rounds: 10, active_task_id: null },
+        decisions: [],
+      },
+    });
+    await withMock(routes, async (mock) => {
+      const result = await bridge(mock, "watch", [
+        "--issue",
+        "AGEN-7",
+        "--interval",
+        "0.05",
+        "--orphan-grace",
+        "0.12",
+        "--timeout",
+        "3",
+        "--json",
+      ]);
+      assert.equal(result.code, 1, result.all);
+      const parsed = JSON.parse(result.stdout);
+      assert.equal(parsed.ok, false);
+      assert.equal(parsed.status, "orphaned");
+      assert.equal(parsed.issue, "AGEN-7");
+    });
+  });
+
+  it("does not trigger orphan detection when a pending decision is present", async () => {
+    let polls = 0;
+    const routes = healthyRoutes({
+      "GET /api/issues/AGEN-8/relay": () => {
+        polls += 1;
+        return {
+          run: { stage: polls < 4 ? "b1_pending" : "approved", round: 1, max_total_rounds: 10, active_task_id: null },
+          decisions: polls < 4 ? [{ id: B1_ID, category: "b1", status: "pending" }] : [],
+        };
+      },
+    });
+    await withMock(routes, async (mock) => {
+      const result = await bridge(mock, "watch", ["--issue", "AGEN-8", "--interval", "0.05", "--orphan-grace", "0.08"]);
+      assert.equal(result.code, 0, result.all);
+      assert.match(result.stdout, /all watched issues approved: AGEN-8/);
+    });
+  });
+
+  it("exits 3 on timeout and exits 2 on invalid arguments", async () => {
+    await withMock(
+      healthyRoutes({
+        "GET /api/issues/AGEN-6/relay": { run: { stage: "coding", round: 1, max_total_rounds: 10, active_task_id: "t-live" }, decisions: [] },
+      }),
+      async (mock) => {
+        const timedOut = await bridge(mock, "watch", ["--issue", "AGEN-6", "--interval", "0.05", "--timeout", "0.18"]);
+        assert.equal(timedOut.code, 3, timedOut.all);
+        assert.match(timedOut.stderr, /timed out/);
+      },
+    );
+
+    const bad = await runBridge(["watch"]);
+    assert.equal(bad.code, 2);
+    assert.match(bad.stderr, /--issue is required/);
+
+    const badGrace = await runBridge(["watch", "--issue", "AGEN-6", "--orphan-grace", "0"]);
+    assert.equal(badGrace.code, 2);
+    assert.match(badGrace.stderr, /orphan-grace/);
+  });
+});
