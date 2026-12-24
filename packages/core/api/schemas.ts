@@ -15,6 +15,7 @@ import type {
   AgentBuilderRuntimeSwitch,
   AgentBuilderSession,
   AgentBuilderSessionSummary,
+  AgentRelayPresetResponse,
   Attachment,
   AutopilotRun,
   BillingBalance,
@@ -2965,6 +2966,20 @@ export const EMPTY_AGENT_BUILDER_SESSION_LIST: {
 export const AgentBuilderRuntimeSwitchSchema = z.object({
   runtime_id: z.string(),
 }).loose();
+
+export const AgentRelayPresetResponseSchema = z.object({
+  system_key: z.string().default(""),
+  preset_instructions: z.string().default(""),
+  current_instructions: z.string().default(""),
+  matches_preset: z.boolean().default(false),
+}).loose();
+
+export const EMPTY_AGENT_RELAY_PRESET_RESPONSE: AgentRelayPresetResponse = {
+  system_key: "",
+  preset_instructions: "",
+  current_instructions: "",
+  matches_preset: false,
+};
 
 // This endpoint returns 2xx only after the carrier has been bound to the
 // runtime the caller asked for; anything else is a thrown error and no commit.

@@ -75,6 +75,7 @@ import type {
   UpdateAgentRequest,
   AgentEnvResponse,
   UpdateAgentEnvRequest,
+  AgentRelayPresetResponse,
   AgentTask,
   AgentActivityBucket,
   AgentRunCount,
@@ -363,7 +364,9 @@ import {
   AgentBuilderRuntimeSwitchSchema,
   AgentBuilderSessionSchema,
   AgentBuilderSessionListSchema,
+  AgentRelayPresetResponseSchema,
   EMPTY_AGENT_BUILDER_SESSION_LIST,
+  EMPTY_AGENT_RELAY_PRESET_RESPONSE,
   agentBuilderRuntimeSwitchFallback,
   DashboardAgentRunTimeListSchema,
   DashboardSquadRunTimeListSchema,
@@ -2655,6 +2658,42 @@ export class ApiClient {
   async updateAgentEnv(id: string, data: UpdateAgentEnvRequest): Promise<AgentEnvResponse> {
     return this.fetch(`/api/agents/${id}/env`, {
       method: "PUT",
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Returns the latest official preset and comparison status for a built-in
+   * 8+2 relay team agent. Non-relay agents return 404.
+   */
+  async getAgentRelayPreset(
+    id: string,
+    language?: string,
+  ): Promise<AgentRelayPresetResponse> {
+    const search = new URLSearchParams();
+    if (language) search.set("language", language);
+    const query = search.toString();
+    const raw = await this.fetch<unknown>(
+      `/api/agents/${id}/relay-preset${query ? `?${query}` : ""}`,
+    );
+    return parseWithFallback(
+      raw,
+      AgentRelayPresetResponseSchema,
+      EMPTY_AGENT_RELAY_PRESET_RESPONSE,
+      { endpoint: "GET /api/agents/{id}/relay-preset" },
+    );
+  }
+
+  /**
+   * Overwrites a built-in 8+2 relay team agent's instructions with the latest
+   * official preset and returns the updated agent.
+   */
+  async resetAgentRelayPreset(
+    id: string,
+    data: { language?: string } = {},
+  ): Promise<Agent> {
+    return this.fetch(`/api/agents/${id}/relay-preset/reset`, {
+      method: "POST",
       body: JSON.stringify(data),
     });
   }

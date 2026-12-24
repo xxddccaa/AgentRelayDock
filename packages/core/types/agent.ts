@@ -973,6 +973,18 @@ export interface UpdateAgentEnvRequest {
   custom_env: Record<string, string>;
 }
 
+/**
+ * Wire shape for `GET /api/agents/{id}/relay-preset`.
+ * Compares a built-in 8+2 relay team agent's live instructions against the
+ * latest official preset served by the backend.
+ */
+export interface AgentRelayPresetResponse {
+  system_key: string;
+  preset_instructions: string;
+  current_instructions: string;
+  matches_preset: boolean;
+}
+
 // Skills
 
 /**

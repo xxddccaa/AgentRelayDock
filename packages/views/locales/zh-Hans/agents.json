@@ -487,7 +487,27 @@
       "mode_write": "编辑",
       "mode_preview": "预览",
       "preview_empty": "还没有可预览的内容。",
-      "char_count_other": "{{count}} 个字符"
+      "char_count_other": "{{count}} 个字符",
+      "relay_preset": {
+        "section_label": "官方 8+2 预设",
+        "status_matches": "与官方预设一致",
+        "status_customized": "已自定义",
+        "compare_show": "查看官方预设对比",
+        "compare_hide": "收起官方预设对比",
+        "compare_current_label": "当前指令",
+        "compare_official_label": "官方预设",
+        "compare_empty": "空",
+        "restore_action": "一键恢复官方预设",
+        "restoring": "正在恢复...",
+        "undo_hint": "已恢复为官方预设。",
+        "undo_action": "撤回恢复",
+        "dialog_title": "恢复官方预设？",
+        "dialog_description": "这会将该智能体的当前指令替换为最新内置官方预设。恢复前的版本会暂存在当前会话中，方便你随时撤回。",
+        "dialog_cancel": "取消",
+        "dialog_confirm": "确认恢复",
+        "reset_success_toast": "已恢复为官方预设",
+        "reset_failed_toast": "恢复官方预设失败"
+      }
     },
     "env": {
       "intro_prefix": "在智能体进程启动时注入（例如 ",

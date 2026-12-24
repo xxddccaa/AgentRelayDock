@@ -73,6 +73,7 @@ export type {
   UpdateAgentRequest,
   AgentEnvResponse,
   UpdateAgentEnvRequest,
+  AgentRelayPresetResponse,
   Skill,
   SkillSummary,
   AgentSkillSummary,

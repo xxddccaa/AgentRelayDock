@@ -30,10 +30,12 @@ export function AgentInstructionsSection({
   agent,
   canEdit,
   onUpdate,
+  onAgentUpdated,
 }: {
   agent: Agent;
   canEdit: boolean;
   onUpdate: (id: string, data: Record<string, unknown>) => Promise<void>;
+  onAgentUpdated?: (agent: Agent) => void;
 }) {
   const { t } = useT("agents");
   const [editing, setEditing] = useState(false);
@@ -70,6 +72,7 @@ export function AgentInstructionsSection({
             await onUpdate(agent.id, updates);
             stopEditing();
           }}
+          onPresetReset={onAgentUpdated}
           onDirtyChange={setDirty}
         />
       ) : (

@@ -711,6 +711,14 @@ export function AgentDetailPage({ agentId }: AgentDetailPageProps) {
             agent={agent}
             canEdit={canEdit.allowed}
             onUpdate={handleUpdate}
+            onAgentUpdated={(updatedAgent) => {
+              cacheAgentResponse(qc, wsId, updatedAgent, {
+                insertIntoList: false,
+              });
+              void qc.invalidateQueries({
+                queryKey: workspaceKeys.agents(wsId),
+              });
+            }}
           />
 
           {/* Qoder agents take their skills and apps from Qoder Cloud Agents. */}

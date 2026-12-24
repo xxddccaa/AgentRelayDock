@@ -507,7 +507,27 @@
       "mode_preview": "Preview",
       "preview_empty": "Nothing to preview yet.",
       "char_count_one": "{{count}} character",
-      "char_count_other": "{{count}} characters"
+      "char_count_other": "{{count}} characters",
+      "relay_preset": {
+        "section_label": "Official 8+2 preset",
+        "status_matches": "Matches official preset",
+        "status_customized": "Customized",
+        "compare_show": "Compare with preset",
+        "compare_hide": "Hide comparison",
+        "compare_current_label": "Current instructions",
+        "compare_official_label": "Official preset",
+        "compare_empty": "Empty",
+        "restore_action": "Restore official preset",
+        "restoring": "Restoring...",
+        "undo_hint": "Restored to official preset.",
+        "undo_action": "Undo restore",
+        "dialog_title": "Restore official preset?",
+        "dialog_description": "This replaces this agent's current instructions with the latest built-in preset. Your previous version is kept in this session so you can undo.",
+        "dialog_cancel": "Cancel",
+        "dialog_confirm": "Restore preset",
+        "reset_success_toast": "Restored to official preset",
+        "reset_failed_toast": "Failed to restore official preset"
+      }
     },
     "env": {
       "intro_prefix": "Injected into the agent process at launch (e.g. ",
