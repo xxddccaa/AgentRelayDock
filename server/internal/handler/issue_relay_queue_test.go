@@ -384,3 +384,75 @@ func TestIssueRelayQueueSkipReconnectsAndReleasesNext(t *testing.T) {
 		t.Fatalf("skip coding head status = %d %s, want 409", w3.Code, w3.Body.String())
 	}
 }
+
+func TestIssueRelayQueueSkipIgnoresHiddenPrivateDependents(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	privateProj := dbfx.Project(t, "Skip hidden dependent proj", testutil.Cols{"visibility": "private"})
+	outsider := dbfx.User(t, "Skip outsider", "skip-outsider@example.test")
+	dbfx.Member(t, testWorkspaceID, outsider, "member")
+
+	// Visible target paused/queued; blocks both a visible dependent and a private-project dependent.
+	target := newRelayFixture(t)
+	targetStart := startRelayWaiting(t, target, false)
+	dbfx.Exec(t, `UPDATE issue_relay_run SET stage = 'b2_blocked', active_task_id = NULL WHERE id = $1`, targetStart.Run.ID)
+
+	visibleDep := newRelayFixture(t)
+	linkRelayBlocker(t, visibleDep.issueID, target.issueID)
+	startRelayWaiting(t, visibleDep, true)
+
+	hiddenDep := newRelayFixture(t)
+	linkRelayBlocker(t, hiddenDep.issueID, target.issueID)
+	startRelayWaiting(t, hiddenDep, true)
+	dbfx.Exec(t, `UPDATE issue SET project_id = $1 WHERE id = $2`, privateProj, hiddenDep.issueID)
+
+	var hiddenRevBefore int32
+	dbfx.QueryRow(t, `SELECT revision FROM issue WHERE id = $1`, hiddenDep.issueID).Scan(&hiddenRevBefore)
+
+	// Non-member skips the visible target.
+	req := testutil.WithURLParams(
+		newRequestAsUser(outsider, http.MethodPost, "/api/workspaces/"+testWorkspaceID+"/relays/queue/skip", map[string]any{"issue_id": target.issueID}),
+		"id", testWorkspaceID,
+	)
+	w := httptest.NewRecorder()
+	testHandler.SkipWorkspaceRelayQueueItem(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("outsider skip visible target: %d %s", w.Code, w.Body.String())
+	}
+	var resp SkipWorkspaceRelayQueueResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode skip response: %v", err)
+	}
+
+	if !reflect.DeepEqual(resp.ReconnectedIDs, []string{visibleDep.issueID}) {
+		t.Fatalf("reconnected_issue_ids = %v, want [%s]", resp.ReconnectedIDs, visibleDep.issueID)
+	}
+	if !reflect.DeepEqual(resp.ReleasedIDs, []string{visibleDep.issueID}) {
+		t.Fatalf("released_issue_ids = %v, want [%s]", resp.ReleasedIDs, visibleDep.issueID)
+	}
+	for _, item := range resp.Items {
+		if item.IssueID == hiddenDep.issueID {
+			t.Fatalf("private dependent leaked in queue items: %+v", item)
+		}
+	}
+
+	// Hidden dependent must remain untouched: still queued_dependency, still blocked by target, same revision, no active task.
+	var hiddenStage string
+	var hiddenTaskID *string
+	dbfx.QueryRow(t, `SELECT stage, active_task_id::text FROM issue_relay_run WHERE issue_id = $1`, hiddenDep.issueID).Scan(&hiddenStage, &hiddenTaskID)
+	if hiddenStage != issuerelay.StageQueuedDependency || hiddenTaskID != nil {
+		t.Fatalf("hidden dependent run mutated: stage=%q active_task_id=%v", hiddenStage, hiddenTaskID)
+	}
+	var hiddenRevAfter int32
+	dbfx.QueryRow(t, `SELECT revision FROM issue WHERE id = $1`, hiddenDep.issueID).Scan(&hiddenRevAfter)
+	if hiddenRevAfter != hiddenRevBefore {
+		t.Fatalf("hidden dependent revision mutated: before=%d after=%d", hiddenRevBefore, hiddenRevAfter)
+	}
+	var blockerCount int
+	dbfx.QueryRow(t, `SELECT count(*) FROM issue_blocker WHERE workspace_id = $1 AND issue_id = $2 AND blocker_issue_id = $3`,
+		testWorkspaceID, hiddenDep.issueID, target.issueID).Scan(&blockerCount)
+	if blockerCount != 1 {
+		t.Fatalf("hidden dependent blocker edge removed: count=%d, want 1", blockerCount)
+	}
+}

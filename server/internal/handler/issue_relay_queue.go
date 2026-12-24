@@ -765,7 +765,7 @@ func (h *Handler) SkipWorkspaceRelayQueueItem(w http.ResponseWriter, r *http.Req
 
 	manualDepIDs := make([]pgtype.UUID, 0, len(dependents))
 	for _, dep := range dependents {
-		if dep.Via == "manual" {
+		if dep.Via == "manual" && hidden.CanSeeProject(dep.ProjectID) {
 			manualDepIDs = append(manualDepIDs, dep.ID)
 		}
 	}
