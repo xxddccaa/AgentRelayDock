@@ -1,10 +1,11 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
+  Activity,
   AlertTriangle,
   Copy,
   FolderOpen,
@@ -17,6 +18,7 @@ import {
   Square,
 } from "@multica/ui/icons";
 import { dispatchReasonCode, errorCode } from "@multica/core/api";
+import { useTaskMessages } from "@multica/core/chat/queries";
 import { createSafeId } from "@multica/core/utils";
 import { issueRelayOptions, issueTasksOptions } from "@multica/core/issues/queries";
 import { issueKeys } from "@multica/core/issues/queries";
@@ -32,10 +34,12 @@ import { Input } from "@multica/ui/components/ui/input";
 import { IconButton } from "@multica/ui/components/common/icon-button";
 import { TruncatedTooltip } from "@multica/ui/components/common/truncated-tooltip";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@multica/ui/components/ui/tooltip";
+import { cn } from "@multica/ui/lib/utils";
 import { ActorAvatar } from "../../common/actor-avatar";
 import { TranscriptButton } from "../../common/task-transcript";
 import { useT } from "../../i18n";
 import { compareActiveIssueTasks } from "./active-task-order";
+import { computeRelayHeartbeat, formatRelayElapsedSeconds } from "./issue-relay-meta";
 import { IssueRelayPanel } from "./issue-relay-panel";
 import { IssueRelayStartBar } from "./issue-relay-start-form";
 import { TaskStatusIcon } from "./task-status-icon";
@@ -45,6 +49,7 @@ import { TerminateTaskConfirmDialog } from "./terminate-task-confirm-dialog";
 const LIVE_STATUSES: readonly AgentTask["status"][] = ["running", "dispatched", "waiting_local_directory", "queued"];
 const TERMINAL_STATUSES: readonly AgentTask["status"][] = ["completed", "failed", "cancelled"];
 const SHORT_SESSION_ID_LENGTH = 8;
+const HEARTBEAT_TICK_MS = 1000;
 
 /**
  * The run this issue's workbench describes: the one doing work now (running,
@@ -216,6 +221,8 @@ function WorkbenchBody({ issueId, task, steerable, draft, onDraftChange, onSteer
         <SessionContinuity task={task} />
       </div>
 
+      {live && <RelayHeartbeatBar task={task} />}
+
       {steerable && (
         <SteerInput
           issueId={issueId}
@@ -237,6 +244,66 @@ function WorkbenchBody({ issueId, task, steerable, draft, onDraftChange, onSteer
         />
       )}
     </section>
+  );
+}
+
+function RelayHeartbeatBar({ task }: { task: AgentTask }) {
+  const { t } = useT("issues");
+  const isRunning = task.status === "running" && !task.restricted;
+  const { data: messages } = useTaskMessages(task.id, isRunning, isRunning);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), HEARTBEAT_TICK_MS);
+    return () => clearInterval(timer);
+  }, [task.id]);
+
+  const heartbeat = useMemo(
+    () => computeRelayHeartbeat(task, messages, nowMs),
+    [task, messages, nowMs],
+  );
+
+  if (heartbeat.elapsedSeconds === null) return null;
+
+  const elapsedLabel = formatRelayElapsedSeconds(heartbeat.elapsedSeconds) ?? "0s";
+  const idleLabel = heartbeat.idleSeconds !== null
+    ? (formatRelayElapsedSeconds(heartbeat.idleSeconds) ?? "0s")
+    : null;
+
+  return (
+    <div
+      data-workbench-heartbeat={task.id}
+      data-heartbeat-stale={heartbeat.stale ? "true" : undefined}
+      className={cn(
+        "flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 rounded-md border px-2 py-1 text-caption tabular-nums",
+        heartbeat.stale
+          ? "border-warning/40 bg-warning/10 text-warning"
+          : "bg-background/60 text-muted-foreground",
+      )}
+    >
+      {heartbeat.stale
+        ? <AlertTriangle aria-hidden className="size-3.5 shrink-0" />
+        : <Activity aria-hidden className="size-3.5 shrink-0 text-info" />}
+      <span data-heartbeat-elapsed>
+        {t(($) => $.relay_workbench.heartbeat_elapsed, { duration: elapsedLabel })}
+      </span>
+      {isRunning && idleLabel !== null && (
+        <>
+          <span aria-hidden>·</span>
+          <span data-heartbeat-idle>
+            {heartbeat.hasEvent
+              ? t(($) => $.relay_workbench.heartbeat_last_event, { duration: idleLabel })
+              : t(($) => $.relay_workbench.heartbeat_no_output, { duration: idleLabel })}
+          </span>
+        </>
+      )}
+      {heartbeat.stale && (
+        <span data-heartbeat-warning role="status" className="font-medium">
+          {t(($) => $.relay_workbench.heartbeat_stale)}
+        </span>
+      )}
+    </div>
   );
 }
 

@@ -2,7 +2,7 @@
 
 import { useMemo, useState, type ReactNode } from "react";
 import { toast } from "sonner";
-import { ChevronDown, ChevronRight, Copy, Loader2, Pencil, Save, Sparkles, Terminal, Workflow } from "@multica/ui/icons";
+import { BarChart3, ChevronDown, ChevronRight, Copy, Loader2, Pencil, Save, Sparkles, Terminal, Workflow } from "@multica/ui/icons";
 import type { Agent, AgentRuntime, AgentTask, RelayRun, UpdateIssueRelayCommandsInput } from "@multica/core/types";
 import { useUpdateIssueRelayCommands } from "@multica/core/issues/mutations";
 import { useActorName } from "@multica/core/workspace/hooks";
@@ -10,16 +10,23 @@ import { Button } from "@multica/ui/components/ui/button";
 import { Input } from "@multica/ui/components/ui/input";
 import { cn } from "@multica/ui/lib/utils";
 import { useT } from "../../i18n";
+import { formatTokens, formatUsd } from "../../runtimes/utils";
 import {
+  buildRelayRoundBreakdown,
   formatRelayDuration,
+  formatRelayElapsedSeconds,
   relayAgentMeta,
   relayHistoryTasks,
   relayPipelinePhase,
   relayRoleForAgent,
   useRoleLabel,
+  useRoundRoleLabel,
   useStageLabel,
   type RelayPhase,
   type RelayRole,
+  type RelayRoundBreakdown,
+  type RelayRoundBreakdownItem,
+  type RelayRoundRole,
 } from "./issue-relay-meta";
 import { useStatusLabel } from "./task-run-labels";
 
@@ -470,6 +477,165 @@ function HistoryRow({ task, index, run, agents, runtimes }: {
   );
 }
 
+const ROUND_ROLE_BAR_CLASS: Record<RelayRoundRole, string> = {
+  coding: "bg-chart-1",
+  review: "bg-priority-high",
+  lead: "bg-warning",
+  full_test: "bg-success",
+};
+
+const ROUND_ROLE_ORDER: readonly RelayRoundRole[] = ["coding", "review", "lead", "full_test"];
+
+function formatSharePercent(share: number): string {
+  return `${Math.round(share * 100)}%`;
+}
+
+function RelaySwimlane({ breakdown }: { breakdown: RelayRoundBreakdown }) {
+  const { t } = useT("issues");
+  const roundRoleLabel = useRoundRoleLabel();
+  const maxDuration = useMemo(
+    () => breakdown.items.reduce((max, item) => Math.max(max, item.durationSeconds ?? 0), 0),
+    [breakdown.items],
+  );
+  const presentRoles = useMemo(() => {
+    const seen = new Set(breakdown.items.map((item) => item.role));
+    return ROUND_ROLE_ORDER.filter((role) => seen.has(role));
+  }, [breakdown.items]);
+
+  const totalDurationLabel = breakdown.totalDurationSeconds > 0
+    ? formatRelayElapsedSeconds(breakdown.totalDurationSeconds)
+    : null;
+
+  return (
+    <div data-relay-swimlane className="min-w-0 space-y-2 rounded-md border bg-background/60 px-2.5 py-2">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-caption">
+        <div className="flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+          <BarChart3 aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+          <span>{t(($) => $.relay.details.swimlane_title)}</span>
+        </div>
+        {totalDurationLabel && (
+          <span data-relay-swimlane-total-duration className="font-mono tabular-nums text-muted-foreground">
+            {t(($) => $.relay.details.swimlane_total_duration, { duration: totalDurationLabel })}
+          </span>
+        )}
+        {breakdown.hasUsage && breakdown.totalTokens !== null && (
+          <span data-relay-swimlane-total-tokens className="font-mono tabular-nums text-muted-foreground">
+            {t(($) => $.relay.details.swimlane_tokens, { tokens: formatTokens(breakdown.totalTokens) })}
+          </span>
+        )}
+        {breakdown.hasUsage && breakdown.totalCostUsd !== null && (
+          <span data-relay-swimlane-total-cost className="font-mono tabular-nums text-muted-foreground">
+            {t(($) => $.relay.details.swimlane_cost, { cost: formatUsd(breakdown.totalCostUsd) })}
+          </span>
+        )}
+        <div className="ml-auto flex flex-wrap items-center gap-x-2.5 gap-y-1 text-micro text-muted-foreground">
+          {presentRoles.map((role) => (
+            <span key={role} className="inline-flex items-center gap-1">
+              <span aria-hidden className={cn("size-2 rounded-full", ROUND_ROLE_BAR_CLASS[role])} />
+              <span>{roundRoleLabel(role)}</span>
+            </span>
+          ))}
+        </div>
+      </div>
+
+      <div
+        data-relay-swimlane-bar
+        className="flex h-2 w-full overflow-hidden rounded-full bg-muted"
+      >
+        {breakdown.items.map((item) => {
+          const widthPct = breakdown.totalDurationSeconds > 0
+            ? (item.durationShare > 0 ? item.durationShare * 100 : 0)
+            : 100 / breakdown.items.length;
+          if (widthPct <= 0) return null;
+          const durText = item.durationSeconds !== null
+            ? (formatRelayElapsedSeconds(item.durationSeconds) ?? "0s")
+            : t(($) => $.relay.details.swimlane_no_duration);
+          const tokenText = item.tokens !== null
+            ? ` · ${t(($) => $.relay.details.swimlane_tokens, { tokens: formatTokens(item.tokens) })}`
+            : "";
+          return (
+            <span
+              key={item.task.id}
+              data-relay-swimlane-segment={item.role}
+              title={`#${item.index} ${roundRoleLabel(item.role)} · ${durText}${tokenText}`}
+              className={cn(
+                "h-full border-r border-background/60 last:border-r-0",
+                ROUND_ROLE_BAR_CLASS[item.role],
+                item.status === "failed" && "opacity-75",
+              )}
+              style={{ width: `${widthPct}%` }}
+            />
+          );
+        })}
+      </div>
+
+      <ul className="min-w-0 space-y-1">
+        {breakdown.items.map((item) => (
+          <RelaySwimlaneRow key={item.task.id} item={item} maxDuration={maxDuration} />
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function RelaySwimlaneRow({ item, maxDuration }: {
+  item: RelayRoundBreakdownItem;
+  maxDuration: number;
+}) {
+  const { t } = useT("issues");
+  const roundRoleLabel = useRoundRoleLabel();
+  const statusLabel = useStatusLabel(item.status);
+  const widthPct = maxDuration > 0 && item.durationSeconds !== null
+    ? Math.max(4, (item.durationSeconds / maxDuration) * 100)
+    : 0;
+  const durationText = item.durationSeconds !== null
+    ? (formatRelayElapsedSeconds(item.durationSeconds) ?? "0s")
+    : t(($) => $.relay.details.swimlane_no_duration);
+
+  return (
+    <li
+      data-relay-swimlane-row={item.task.id}
+      data-relay-swimlane-role={item.role}
+      className="grid min-w-0 grid-cols-[auto_4.5rem_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5 text-caption"
+    >
+      <span className="font-mono text-micro text-muted-foreground tabular-nums">#{item.index}</span>
+      <span className="inline-flex min-w-0 items-center gap-1 text-foreground">
+        <span aria-hidden className={cn("size-2 shrink-0 rounded-full", ROUND_ROLE_BAR_CLASS[item.role])} />
+        <span className="truncate">{roundRoleLabel(item.role)}</span>
+      </span>
+      <div className="min-w-0">
+        <div
+          className={cn(
+            "h-2 w-full overflow-hidden rounded-full bg-muted",
+            item.status === "failed" && "ring-1 ring-destructive/50",
+          )}
+          title={`${roundRoleLabel(item.role)} · ${statusLabel} · ${durationText}`}
+        >
+          {widthPct > 0 && (
+            <div
+              className={cn("h-full rounded-full", ROUND_ROLE_BAR_CLASS[item.role])}
+              style={{ width: `${widthPct}%` }}
+            />
+          )}
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-1.5 font-mono text-micro tabular-nums text-muted-foreground">
+        <span className="text-foreground">{durationText}</span>
+        {item.tokens !== null && (
+          <span title={`${formatSharePercent(item.tokenShare)}`}>
+            {formatTokens(item.tokens)}
+          </span>
+        )}
+        {item.costUsd !== null && (
+          <span title={`${formatSharePercent(item.costShare)}`}>
+            {formatUsd(item.costUsd)}
+          </span>
+        )}
+      </div>
+    </li>
+  );
+}
+
 function RelayHistory({ run, tasks, agents, runtimes }: {
   run: RelayRun;
   tasks: readonly AgentTask[];
@@ -478,16 +644,20 @@ function RelayHistory({ run, tasks, agents, runtimes }: {
 }) {
   const { t } = useT("issues");
   const history = useMemo(() => relayHistoryTasks(tasks, run), [tasks, run]);
+  const breakdown = useMemo(() => buildRelayRoundBreakdown(tasks, run), [tasks, run]);
   return (
     <div className="min-w-0 space-y-1.5">
       <SectionTitle icon={<Terminal />} title={t(($) => $.relay.details.history_title)} />
       {history.length > 0 ? (
-        <ol className="min-w-0 space-y-1">
-          {history.map((task, index) => (
-            <HistoryRow key={task.id} task={task} index={index + 1} run={run}
-              agents={agents} runtimes={runtimes} />
-          ))}
-        </ol>
+        <>
+          <RelaySwimlane breakdown={breakdown} />
+          <ol className="min-w-0 space-y-1">
+            {history.map((task, index) => (
+              <HistoryRow key={task.id} task={task} index={index + 1} run={run}
+                agents={agents} runtimes={runtimes} />
+            ))}
+          </ol>
+        </>
       ) : (
         <p className="min-w-0 break-words text-caption text-muted-foreground">
           {t(($) => $.relay.details.history_empty)}

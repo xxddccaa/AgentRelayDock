@@ -7,6 +7,8 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
+  FileText,
   GitBranch,
   ListChecks,
   Loader2,
@@ -41,7 +43,13 @@ import { cn } from "@multica/ui/lib/utils";
 import { ActorAvatar } from "../../common/actor-avatar";
 import { useT } from "../../i18n";
 import { IssueRelayDetails } from "./issue-relay-details";
-import { relayAgentMeta, useStageLabel } from "./issue-relay-meta";
+import {
+  parseDiffStatFiles,
+  relayAgentMeta,
+  sanitizeDirtyFileEntry,
+  sanitizeDisplayText,
+  useStageLabel,
+} from "./issue-relay-meta";
 import { RelayStartForm } from "./issue-relay-start-form";
 
 const ACTIVE_STAGES = new Set(["coding", "reviewing", "b1_pending", "full_testing"]);
@@ -235,11 +243,16 @@ function DeliveryCard({ issueId, delivery }: { issueId: string; delivery: RelayD
           title={delivery.commit_sha || undefined} />
         <DeliveryField label={t(($) => $.relay.delivery.tests_label)} value={delivery.test_summary}
           className="sm:col-span-2" testId="relay-delivery-tests" />
-        <DeliveryField label={t(($) => $.relay.delivery.diff_stat_label)} value={delivery.diff_stat}
-          className="sm:col-span-2" mono testId="relay-delivery-diff" />
+        <div className="min-w-0 sm:col-span-2">
+          <dt className="text-muted-foreground">{t(($) => $.relay.delivery.diff_stat_label)}</dt>
+          <dd className="mt-0.5 min-w-0">
+            <DeliveryDiffStat diffStat={delivery.diff_stat} />
+          </dd>
+        </div>
       </dl>
       {delivery.dirty_files.length > 0 && (
-        <div data-relay-delivery-dirty className="flex min-w-0 items-start gap-1.5 text-caption text-warning">
+        <div data-relay-delivery-dirty
+          className="flex min-w-0 items-start gap-1.5 rounded-md border border-warning/40 bg-warning/10 px-2.5 py-2 text-caption text-warning">
           <AlertTriangle aria-hidden className="mt-0.5 size-3.5 shrink-0" />
           <div className="min-w-0">
             <span className="font-medium">
@@ -247,7 +260,7 @@ function DeliveryCard({ issueId, delivery }: { issueId: string; delivery: RelayD
             </span>
             <ul className="mt-0.5 space-y-0.5 font-mono">
               {delivery.dirty_files.map((file, index) => (
-                <li key={`${index}-${file}`} className="break-all">{file}</li>
+                <li key={`${index}-${file}`} className="break-all">{sanitizeDirtyFileEntry(file)}</li>
               ))}
             </ul>
           </div>
@@ -278,6 +291,117 @@ function DeliveryCard({ issueId, delivery }: { issueId: string; delivery: RelayD
           <Button type="button" size="xs" variant="outline" disabled={update.isPending} onClick={() => settle("dismiss")}>
             <XCircle />{t(($) => $.relay.delivery.dismiss)}
           </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DeliveryDiffStat({ diffStat }: { diffStat: string }) {
+  const { t } = useT("issues");
+  const [expanded, setExpanded] = useState(true);
+  const [mode, setMode] = useState<"files" | "raw">("files");
+  const parsed = useMemo(() => parseDiffStatFiles(diffStat), [diffStat]);
+  const safeRaw = useMemo(() => sanitizeDisplayText(diffStat), [diffStat]);
+
+  if (!diffStat.trim()) {
+    return <span className="text-muted-foreground">{t(($) => $.relay.delivery.unknown)}</span>;
+  }
+
+  if (!parsed) {
+    return (
+      <pre data-testid="relay-delivery-diff"
+        className="whitespace-pre-wrap break-words font-mono text-caption text-foreground">
+        {safeRaw}
+      </pre>
+    );
+  }
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(safeRaw);
+      toast.success(t(($) => $.relay.delivery.diff_copied));
+    } catch (error) {
+      console.error("copy diff stat failed", error);
+      toast.error(t(($) => $.relay.delivery.diff_copy_failed));
+    }
+  };
+
+  return (
+    <div className="min-w-0 space-y-1.5 rounded-md border bg-muted/20 px-2 py-1.5" data-relay-diff-structured>
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+        <Button type="button" size="xs" variant="ghost" data-relay-diff-toggle
+          aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>
+          {expanded ? <ChevronDown /> : <ChevronRight />}
+          <span className="font-medium">
+            {t(($) => $.relay.delivery.diff_files, { count: parsed.fileCount })}
+          </span>
+        </Button>
+        {parsed.totalInsertions !== null && (
+          <span className="font-mono text-caption tabular-nums text-success">+{parsed.totalInsertions}</span>
+        )}
+        {parsed.totalDeletions !== null && (
+          <span className="font-mono text-caption tabular-nums text-destructive">-{parsed.totalDeletions}</span>
+        )}
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          <Button type="button" size="xs" variant="ghost" data-relay-diff-mode-toggle
+            onClick={() => {
+              setExpanded(true);
+              setMode((current) => (current === "files" ? "raw" : "files"));
+            }}>
+            {mode === "files"
+              ? t(($) => $.relay.delivery.diff_show_raw)
+              : t(($) => $.relay.delivery.diff_show_files)}
+          </Button>
+          <Button type="button" size="xs" variant="ghost" data-relay-diff-copy onClick={() => void copy()}>
+            <Copy />{t(($) => $.relay.delivery.diff_copy)}
+          </Button>
+        </div>
+      </div>
+
+      {expanded && mode === "raw" && (
+        <pre data-testid="relay-delivery-diff"
+          className="max-h-48 min-w-0 overflow-auto whitespace-pre-wrap break-words rounded-sm border bg-background/60 px-2 py-1.5 font-mono text-caption text-foreground">
+          {safeRaw}
+        </pre>
+      )}
+
+      {expanded && mode === "files" && (
+        <div data-relay-diff-list className="min-w-0 space-y-1">
+          <ul className="min-w-0 space-y-1">
+            {parsed.files.map((file, index) => (
+              <li key={`${index}-${file.path}`} data-relay-diff-file
+                className="flex min-w-0 items-center gap-2 rounded-sm bg-background/60 px-2 py-1 font-mono text-caption">
+                <FileText aria-hidden className="size-3 shrink-0 text-muted-foreground" />
+                <span className="min-w-0 flex-1 truncate text-foreground" title={file.path}>
+                  {file.path}
+                </span>
+                {file.binary ? (
+                  <span className="shrink-0 rounded-full border px-1.5 text-micro text-muted-foreground">
+                    {t(($) => $.relay.delivery.diff_binary)}
+                  </span>
+                ) : (
+                  <span className="flex shrink-0 items-center gap-1.5 tabular-nums">
+                    <span className="text-muted-foreground">{file.changes ?? 0}</span>
+                    <span
+                      aria-label={`+${file.additions} -${file.deletions}`}
+                      className="flex h-1.5 w-16 overflow-hidden rounded-full bg-muted"
+                    >
+                      {file.addRatio > 0 && (
+                        <span className="h-full bg-success" style={{ width: `${file.addRatio * 100}%` }} />
+                      )}
+                      {file.deleteRatio > 0 && (
+                        <span className="h-full bg-destructive" style={{ width: `${file.deleteRatio * 100}%` }} />
+                      )}
+                    </span>
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+          {parsed.summary && (
+            <p className="px-1 font-mono text-caption text-muted-foreground">{parsed.summary}</p>
+          )}
         </div>
       )}
     </div>

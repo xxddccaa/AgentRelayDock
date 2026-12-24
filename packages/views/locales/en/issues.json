@@ -2330,6 +2330,15 @@
       "contract_full_test_title": "Full test",
       "history_title": "Relay task timeline",
       "history_empty": "No relay tasks yet.",
+      "swimlane_title": "Round breakdown",
+      "swimlane_total_duration": "Total {{duration}}",
+      "swimlane_role_coding": "Coding",
+      "swimlane_role_review": "Review",
+      "swimlane_role_lead": "Lead",
+      "swimlane_role_full_test": "Full test",
+      "swimlane_tokens": "{{tokens}} tokens",
+      "swimlane_cost": "{{cost}}",
+      "swimlane_no_duration": "—",
       "runtime_online": "Online",
       "runtime_offline": "Offline"
     },
@@ -2341,6 +2350,14 @@
       "branch_label": "Branch",
       "commit_label": "Commit",
       "diff_stat_label": "Diff",
+      "diff_files_one": "{{count}} file changed",
+      "diff_files_other": "{{count}} files changed",
+      "diff_show_raw": "Raw",
+      "diff_show_files": "Files",
+      "diff_copy": "Copy",
+      "diff_copied": "Diff stat copied",
+      "diff_copy_failed": "Could not copy the diff stat",
+      "diff_binary": "Binary",
       "tests_label": "Tests",
       "dirty_badge_one": "{{count}} uncommitted file",
       "dirty_badge_other": "{{count}} uncommitted files",
@@ -2384,6 +2401,10 @@
     "unsent_dismiss": "Dismiss",
     "unsent_copied": "Unsent steer draft copied",
     "unsent_copy_failed": "Could not copy the draft",
-    "unsent_post_failed": "Could not post the draft"
+    "unsent_post_failed": "Could not post the draft",
+    "heartbeat_elapsed": "Elapsed {{duration}}",
+    "heartbeat_last_event": "Last event {{duration}} ago",
+    "heartbeat_no_output": "No output yet ({{duration}})",
+    "heartbeat_stale": "Waiting for output for a while (a long test may still be running)"
   }
 }

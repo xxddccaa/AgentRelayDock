@@ -2235,6 +2235,15 @@
       "contract_full_test_title": "全量测试",
       "history_title": "接力任务时间线",
       "history_empty": "暂无接力任务。",
+      "swimlane_title": "每轮耗时与用量",
+      "swimlane_total_duration": "合计 {{duration}}",
+      "swimlane_role_coding": "编码",
+      "swimlane_role_review": "评审",
+      "swimlane_role_lead": "总控",
+      "swimlane_role_full_test": "全量测试",
+      "swimlane_tokens": "{{tokens}} Token",
+      "swimlane_cost": "{{cost}}",
+      "swimlane_no_duration": "—",
       "runtime_online": "在线",
       "runtime_offline": "离线"
     },
@@ -2246,6 +2255,13 @@
       "branch_label": "分支",
       "commit_label": "提交",
       "diff_stat_label": "差异",
+      "diff_files_other": "{{count}} 个变更文件",
+      "diff_show_raw": "原始文本",
+      "diff_show_files": "文件列表",
+      "diff_copy": "复制",
+      "diff_copied": "已复制差异统计",
+      "diff_copy_failed": "无法复制差异统计",
+      "diff_binary": "二进制",
       "tests_label": "测试",
       "dirty_badge_other": "{{count}} 个未提交文件",
       "unknown": "未报告",
@@ -2288,6 +2304,10 @@
     "unsent_dismiss": "忽略",
     "unsent_copied": "已复制未送达的草稿",
     "unsent_copy_failed": "无法复制草稿",
-    "unsent_post_failed": "无法发布草稿"
+    "unsent_post_failed": "无法发布草稿",
+    "heartbeat_elapsed": "已运行 {{duration}}",
+    "heartbeat_last_event": "距上次事件 {{duration}}",
+    "heartbeat_no_output": "尚无输出（{{duration}}）",
+    "heartbeat_stale": "等待输出较久（长测试可能仍在执行）"
   }
 }
