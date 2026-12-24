@@ -33,9 +33,14 @@ import {
 } from "@multica/ui/icons";
 import { AppLink } from "../../navigation";
 import { IssueRelayBadge } from "./issue-relay-badge";
+import { RelayHealthPanel } from "./relay-health-panel";
 import { RelayPipelineGraph } from "./relay-pipeline-graph";
 import { useT } from "../../i18n";
-import { useWorkspaceRelayMap, useWorkspaceRelayMetrics } from "../hooks/use-workspace-relays";
+import {
+  useWorkspaceRelayHealth,
+  useWorkspaceRelayMap,
+  useWorkspaceRelayMetrics,
+} from "../hooks/use-workspace-relays";
 
 function decisionOptionText(option: RelayDecision["options"][number]): string {
   return option.label ? `${option.id} — ${option.label}` : option.id;
@@ -564,6 +569,7 @@ export function RelayOverviewDialog({
   const paths = useWorkspacePaths();
   const { relays } = useWorkspaceRelayMap(wsId);
   const { metrics } = useWorkspaceRelayMetrics(wsId);
+  const { health } = useWorkspaceRelayHealth(wsId, { enabled: open });
 
   const [viewMode, setViewMode] = useState<"list" | "pipeline">("list");
 
@@ -631,6 +637,7 @@ export function RelayOverviewDialog({
             <RelayPipelineGraph relays={relays} />
           ) : (
             <>
+              {health && <RelayHealthPanel health={health} />}
               {metrics && <RelayMetricsPanel metrics={metrics} />}
 
               <OverviewSection

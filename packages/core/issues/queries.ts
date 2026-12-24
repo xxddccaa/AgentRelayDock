@@ -61,6 +61,16 @@ export function workspaceRelayMetricsOptions(wsId: string) {
   });
 }
 
+/** Workspace-wide Dock runtime, directory lock queue, and alert health. */
+export function workspaceRelayHealthOptions(wsId: string) {
+  return queryOptions({
+    queryKey: issueKeys.workspaceRelayHealth(wsId),
+    queryFn: () => api.getWorkspaceRelayHealth(wsId),
+    enabled: !!wsId,
+    refetchInterval: 15_000,
+  });
+}
+
 export interface IssueSortParam {
   sort_by?: ListIssuesParams["sort_by"];
   sort_direction?: ListIssuesParams["sort_direction"];
@@ -236,6 +246,10 @@ export const issueKeys = {
   workspaceRelayMetricsAll: () => ["issues", "workspace-relay-metrics"] as const,
   workspaceRelayMetrics: (wsId: string) =>
     [...issueKeys.workspaceRelayMetricsAll(), wsId] as const,
+  /** Workspace-wide Dock runtime, directory lock queue, and alert health. */
+  workspaceRelayHealthAll: () => ["issues", "workspace-relay-health"] as const,
+  workspaceRelayHealth: (wsId: string) =>
+    [...issueKeys.workspaceRelayHealthAll(), wsId] as const,
   sourceContextPreview: (wsId: string, anchorCommentId: string) =>
     ["source-context", "preview", wsId, anchorCommentId] as const,
 };

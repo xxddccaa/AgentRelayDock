@@ -220,3 +220,46 @@ export interface WorkspaceRelaySummary extends RelayRun {
 export interface WorkspaceRelaysResponse {
   relays: WorkspaceRelaySummary[];
 }
+
+/** One visible runtime row in the workspace Dock health snapshot. */
+export interface RelayHealthRuntime {
+  id: string;
+  name: string;
+  provider: string;
+  status: string;
+  cli_version: string;
+  last_seen_at: string | null;
+  active_task_count: number;
+}
+
+/** Active or queued local_directory lock entry with host paths redacted. */
+export interface RelayHealthDirectoryLock {
+  lock_key: string;
+  label: string;
+  project_name: string | null;
+  runtime_id: string | null;
+  runtime_name: string | null;
+  execution_mode: string;
+  restricted: boolean;
+  holder_issue_id: string | null;
+  holder_issue_identifier: string | null;
+  holder_task_status: string | null;
+  waiting_issue_ids: string[];
+  waiting_issue_identifiers: string[];
+}
+
+/** Workspace-wide Dock runtime, directory lock, and alert counters. */
+export interface RelayHealthSummary {
+  online_runtimes: number;
+  total_runtimes: number;
+  active_tasks: number;
+  waiting_directory_tasks: number;
+  orphaned_relays: number;
+  pending_b2_decisions: number;
+}
+
+export interface WorkspaceRelayHealth {
+  runtimes: RelayHealthRuntime[];
+  directory_locks: RelayHealthDirectoryLock[];
+  summary: RelayHealthSummary;
+}

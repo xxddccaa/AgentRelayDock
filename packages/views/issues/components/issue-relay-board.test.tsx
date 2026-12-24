@@ -1,7 +1,13 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Issue, RelayDecision, WorkspaceRelayMetrics, WorkspaceRelaySummary } from "@multica/core/types";
+import type {
+  Issue,
+  RelayDecision,
+  WorkspaceRelayHealth,
+  WorkspaceRelayMetrics,
+  WorkspaceRelaySummary,
+} from "@multica/core/types";
 import { NavigationProvider, type NavigationAdapter } from "../../navigation";
 import { IssueSurfaceActionsProvider, type IssueSurfaceActions } from "../surface/actions-context";
 import { BoardCardContent } from "./board-card";
@@ -11,6 +17,7 @@ import { RelayHeaderControls, RelayOverviewDialog } from "./relay-overview-dialo
 const relayState = vi.hoisted(() => ({
   relays: [] as WorkspaceRelaySummary[],
   metrics: null as WorkspaceRelayMetrics | null,
+  health: null as WorkspaceRelayHealth | null,
   toggleB2BlockedFilter: vi.fn(),
   b2BlockedFilter: false,
 }));
@@ -179,6 +186,12 @@ vi.mock("../hooks/use-workspace-relays", () => ({
     isLoading: false,
     isError: false,
   }),
+  useWorkspaceRelayHealth: () => ({
+    health: relayState.health,
+    isLoading: false,
+    isError: false,
+    refetch: vi.fn(),
+  }),
 }));
 
 vi.mock("../../i18n", () => ({
@@ -251,6 +264,7 @@ function wrap(children: ReactNode) {
 beforeEach(() => {
   relayState.relays = [];
   relayState.metrics = null;
+  relayState.health = null;
   relayState.b2BlockedFilter = false;
   relayState.toggleB2BlockedFilter.mockClear();
   resolveMutation.isPending = false;
@@ -540,5 +554,97 @@ describe("relay overview dialog", () => {
     fireEvent.click(listBtn);
     expect(screen.getByTestId("relay-overview-all-section")).toBeTruthy();
     expect(screen.queryByTestId("relay-pipeline-graph")).toBeNull();
+  });
+
+  it("renders the collapsible Dock health panel with runtimes, locks, and alerts", () => {
+    relayState.relays = [relay({})];
+    relayState.health = {
+      runtimes: [
+        {
+          id: "rt-1",
+          name: "Mac Studio",
+          provider: "claude",
+          status: "online",
+          cli_version: "0.5.3",
+          last_seen_at: "2026-12-25T00:00:00Z",
+          active_task_count: 2,
+        },
+        {
+          id: "rt-2",
+          name: "Backup Box",
+          provider: "codex",
+          status: "offline",
+          cli_version: "",
+          last_seen_at: null,
+          active_task_count: 0,
+        },
+      ],
+      directory_locks: [
+        {
+          lock_key: "dir-aaa111",
+          label: "dock-hardening",
+          project_name: "Dock Hardening",
+          runtime_id: "rt-1",
+          runtime_name: "Mac Studio",
+          execution_mode: "in_place",
+          restricted: false,
+          holder_issue_id: "issue-1",
+          holder_issue_identifier: "AGEN-14",
+          holder_task_status: "running",
+          waiting_issue_ids: ["issue-2"],
+          waiting_issue_identifiers: ["AGEN-15"],
+        },
+        {
+          lock_key: "dir-bbb222",
+          label: "Public App",
+          project_name: "Public App",
+          runtime_id: "rt-1",
+          runtime_name: "Mac Studio",
+          execution_mode: "in_place",
+          restricted: true,
+          holder_issue_id: null,
+          holder_issue_identifier: null,
+          holder_task_status: null,
+          waiting_issue_ids: ["issue-3"],
+          waiting_issue_identifiers: ["AGEN-16"],
+        },
+      ],
+      summary: {
+        online_runtimes: 1,
+        total_runtimes: 2,
+        active_tasks: 2,
+        waiting_directory_tasks: 2,
+        orphaned_relays: 1,
+        pending_b2_decisions: 1,
+      },
+    };
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+
+    expect(screen.getByTestId("relay-health-panel")).toBeTruthy();
+    expect(screen.getByTestId("relay-health-waiting-count")).toBeTruthy();
+    expect(screen.getByTestId("relay-health-orphan-count")).toBeTruthy();
+    expect(screen.getByTestId("relay-health-b2-count")).toBeTruthy();
+    expect(screen.queryByTestId("relay-health-details")).toBeNull();
+
+    const toggle = screen.getByTestId("relay-health-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+
+    const details = screen.getByTestId("relay-health-details");
+    expect(details).toHaveTextContent("Mac Studio");
+    expect(details).toHaveTextContent("v0.5.3");
+    expect(details).toHaveTextContent("claude");
+    expect(details).toHaveTextContent("Backup Box");
+    expect(details).toHaveTextContent("dock-hardening");
+    expect(details).toHaveTextContent("AGEN-14");
+    expect(details).toHaveTextContent("AGEN-15");
+    expect(details).toHaveTextContent("AGEN-16");
+  });
+
+  it("hides the Dock health panel until health data arrives", () => {
+    relayState.relays = [relay({})];
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+    expect(screen.queryByTestId("relay-health-panel")).toBeNull();
   });
 });

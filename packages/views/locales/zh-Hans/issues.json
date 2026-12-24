@@ -2137,6 +2137,24 @@
         "cache_hint": "缓存 {{tokens}}",
         "cost": "成本",
         "ratio": "{{part}}/{{total}}"
+      },
+      "health": {
+        "title": "Dock 运行健康",
+        "runtimes_ratio": "{{online}}/{{total}} 在线",
+        "active_tasks": "{{count}} 活跃",
+        "waiting_locks": "{{count}} 目录排队",
+        "orphaned_count": "{{count}} 孤立",
+        "b2_count": "{{count}} B2",
+        "runtimes_section": "运行时与心跳",
+        "empty_runtimes": "当前工作区暂无可见运行时。",
+        "never_seen": "暂无心跳",
+        "locks_section": "本地目录锁队列",
+        "empty_locks": "当前无活跃目录锁。",
+        "restricted_badge": "受限",
+        "restricted_holder": "受限任务占用",
+        "holder_label": "占用",
+        "no_holder": "空闲",
+        "queue_label": "排队"
       }
     },
     "start_button": "启动 8+2 接力",

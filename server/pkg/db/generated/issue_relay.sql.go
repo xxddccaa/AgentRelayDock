@@ -611,6 +611,65 @@ func (q *Queries) GetLatestPendingIssueRelayDecision(ctx context.Context, relayR
 	return i, err
 }
 
+const getWorkspaceRelayHealthCounts = `-- name: GetWorkspaceRelayHealthCounts :one
+WITH visible_runs AS (
+    SELECT r.id, r.stage, r.active_task_id, r.updated_at
+    FROM issue_relay_run r
+    JOIN issue i ON i.id = r.issue_id
+    WHERE r.workspace_id = $2
+      AND ($3::uuid[] IS NULL OR NOT (COALESCE(i.project_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY($3::uuid[])))
+)
+SELECT
+    (
+        SELECT COUNT(*)::bigint
+        FROM visible_runs r
+        LEFT JOIN agent_task_queue t ON t.id = r.active_task_id
+        WHERE r.stage IN ('coding', 'reviewing', 'b1_pending', 'full_testing')
+          AND r.updated_at <= $1::timestamptz
+          AND (
+              r.active_task_id IS NULL
+              OR t.id IS NULL
+              OR (
+                  t.status NOT IN ('queued', 'deferred', 'dispatched', 'running', 'waiting_local_directory')
+                  AND (t.completed_at IS NULL OR t.completed_at <= $1::timestamptz)
+              )
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM issue_relay_decision d
+              WHERE d.relay_run_id = r.id
+                AND LOWER(d.category) = 'b2'
+                AND d.status = 'pending'
+          )
+    )::bigint AS orphaned_relays,
+    (
+        SELECT COUNT(*)::bigint
+        FROM issue_relay_decision d
+        JOIN visible_runs r ON r.id = d.relay_run_id
+        WHERE LOWER(d.category) = 'b2'
+          AND d.status = 'pending'
+    )::bigint AS pending_b2_decisions
+`
+
+type GetWorkspaceRelayHealthCountsParams struct {
+	OrphanCutoff     pgtype.Timestamptz `json:"orphan_cutoff"`
+	WorkspaceID      pgtype.UUID        `json:"workspace_id"`
+	HiddenProjectIds []pgtype.UUID      `json:"hidden_project_ids"`
+}
+
+type GetWorkspaceRelayHealthCountsRow struct {
+	OrphanedRelays     int64 `json:"orphaned_relays"`
+	PendingB2Decisions int64 `json:"pending_b2_decisions"`
+}
+
+// Counts orphaned working relays (past the grace cutoff and without a pending
+// B2 redline) and open B2 decisions on relays visible to the caller.
+func (q *Queries) GetWorkspaceRelayHealthCounts(ctx context.Context, arg GetWorkspaceRelayHealthCountsParams) (GetWorkspaceRelayHealthCountsRow, error) {
+	row := q.db.QueryRow(ctx, getWorkspaceRelayHealthCounts, arg.OrphanCutoff, arg.WorkspaceID, arg.HiddenProjectIds)
+	var i GetWorkspaceRelayHealthCountsRow
+	err := row.Scan(&i.OrphanedRelays, &i.PendingB2Decisions)
+	return i, err
+}
+
 const getWorkspaceRelayMetrics = `-- name: GetWorkspaceRelayMetrics :one
 WITH visible_runs AS (
     SELECT r.id, r.issue_id, r.stage, r.round, r.max_context_rounds,
@@ -1100,6 +1159,88 @@ func (q *Queries) ListRelayActiveTasksByIDs(ctx context.Context, taskIds []pgtyp
 			&i.WorkDir,
 			&i.StartedAt,
 			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWorkspaceActiveTasksForRelayHealth = `-- name: ListWorkspaceActiveTasksForRelayHealth :many
+SELECT t.id, t.status, t.runtime_id, t.issue_id, t.work_dir,
+       t.dispatched_at, t.started_at, t.created_at,
+       rt.daemon_id AS runtime_daemon_id,
+       rt.owner_id AS runtime_owner_id,
+       i.number AS issue_number,
+       i.project_id AS project_id,
+       w.issue_prefix AS issue_prefix,
+       p.title AS project_title,
+       p.visibility AS project_visibility
+FROM agent_task_queue t
+JOIN agent_runtime rt ON rt.id = t.runtime_id
+JOIN workspace w ON w.id = rt.workspace_id
+LEFT JOIN issue i ON i.id = t.issue_id AND i.workspace_id = rt.workspace_id
+LEFT JOIN project p ON p.id = i.project_id AND p.workspace_id = rt.workspace_id
+WHERE rt.workspace_id = $1
+  AND t.status IN ('dispatched', 'running', 'waiting_local_directory')
+ORDER BY (CASE t.status WHEN 'running' THEN 0 WHEN 'dispatched' THEN 1 ELSE 2 END) ASC,
+         COALESCE(t.started_at, t.dispatched_at, t.created_at) ASC,
+         t.created_at ASC,
+         t.id ASC
+`
+
+type ListWorkspaceActiveTasksForRelayHealthRow struct {
+	ID                pgtype.UUID        `json:"id"`
+	Status            string             `json:"status"`
+	RuntimeID         pgtype.UUID        `json:"runtime_id"`
+	IssueID           pgtype.UUID        `json:"issue_id"`
+	WorkDir           pgtype.Text        `json:"work_dir"`
+	DispatchedAt      pgtype.Timestamptz `json:"dispatched_at"`
+	StartedAt         pgtype.Timestamptz `json:"started_at"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	RuntimeDaemonID   pgtype.Text        `json:"runtime_daemon_id"`
+	RuntimeOwnerID    pgtype.UUID        `json:"runtime_owner_id"`
+	IssueNumber       pgtype.Int4        `json:"issue_number"`
+	ProjectID         pgtype.UUID        `json:"project_id"`
+	IssuePrefix       string             `json:"issue_prefix"`
+	ProjectTitle      pgtype.Text        `json:"project_title"`
+	ProjectVisibility pgtype.Text        `json:"project_visibility"`
+}
+
+// Active tasks across the workspace for the Dock health panel's runtime load
+// and local_directory lock queue. Project visibility filtering happens in Go
+// so a visible task waiting on a directory held by a hidden private project
+// can surface an opaque restricted holder without leaking the private issue,
+// project name, or host path.
+func (q *Queries) ListWorkspaceActiveTasksForRelayHealth(ctx context.Context, workspaceID pgtype.UUID) ([]ListWorkspaceActiveTasksForRelayHealthRow, error) {
+	rows, err := q.db.Query(ctx, listWorkspaceActiveTasksForRelayHealth, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListWorkspaceActiveTasksForRelayHealthRow{}
+	for rows.Next() {
+		var i ListWorkspaceActiveTasksForRelayHealthRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Status,
+			&i.RuntimeID,
+			&i.IssueID,
+			&i.WorkDir,
+			&i.DispatchedAt,
+			&i.StartedAt,
+			&i.CreatedAt,
+			&i.RuntimeDaemonID,
+			&i.RuntimeOwnerID,
+			&i.IssueNumber,
+			&i.ProjectID,
+			&i.IssuePrefix,
+			&i.ProjectTitle,
+			&i.ProjectVisibility,
 		); err != nil {
 			return nil, err
 		}

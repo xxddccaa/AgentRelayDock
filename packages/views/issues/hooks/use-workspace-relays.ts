@@ -2,7 +2,11 @@
 
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { workspaceRelayMetricsOptions, workspaceRelaysOptions } from "@multica/core/issues/queries";
+import {
+  workspaceRelayHealthOptions,
+  workspaceRelayMetricsOptions,
+  workspaceRelaysOptions,
+} from "@multica/core/issues/queries";
 import type { WorkspaceRelaySummary } from "@multica/core/types";
 
 const EMPTY_RELAYS: readonly WorkspaceRelaySummary[] = [];
@@ -73,5 +77,23 @@ export function useWorkspaceRelayMetrics(wsId: string) {
     metrics: query.data,
     isLoading: query.isLoading,
     isError: query.isError,
+  };
+}
+
+/**
+ * Workspace-wide Dock runtime, directory lock queue, and alert health.
+ * `health` stays undefined until the first response so callers can skip or
+ * show a quiet state instead of flashing zeroed counters while loading.
+ */
+export function useWorkspaceRelayHealth(wsId: string, options?: { enabled?: boolean }) {
+  const query = useQuery({
+    ...workspaceRelayHealthOptions(wsId),
+    enabled: !!wsId && (options?.enabled ?? true),
+  });
+  return {
+    health: query.data,
+    isLoading: query.isLoading,
+    isError: query.isError,
+    refetch: query.refetch,
   };
 }

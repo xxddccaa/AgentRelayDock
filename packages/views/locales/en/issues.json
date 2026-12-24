@@ -2232,6 +2232,24 @@
         "cache_hint": "{{tokens}} cached",
         "cost": "Cost",
         "ratio": "{{part}}/{{total}}"
+      },
+      "health": {
+        "title": "Dock Health",
+        "runtimes_ratio": "{{online}}/{{total}} runtimes online",
+        "active_tasks": "{{count}} active",
+        "waiting_locks": "{{count}} waiting dir",
+        "orphaned_count": "{{count}} orphaned",
+        "b2_count": "{{count}} B2",
+        "runtimes_section": "Runtimes & Heartbeat",
+        "empty_runtimes": "No visible runtime in this workspace.",
+        "never_seen": "No heartbeat",
+        "locks_section": "Local Directory Locks",
+        "empty_locks": "No active local directory lock.",
+        "restricted_badge": "Restricted",
+        "restricted_holder": "Restricted task",
+        "holder_label": "Holder",
+        "no_holder": "Idle",
+        "queue_label": "Waiting"
       }
     },
     "start_button": "Start 8+2 Relay",

@@ -2054,6 +2054,8 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Get("/relays", h.ListWorkspaceRelays)
 					// Workspace-wide 8+2 observability, filtered the same way.
 					r.Get("/relays/metrics", h.GetWorkspaceRelayMetrics)
+					// Dock runtime, local_directory lock queue, and orphan/B2 health.
+					r.Get("/relays/health", h.GetWorkspaceRelayHealth)
 				})
 				// Admin-level access
 				r.Group(func(r chi.Router) {

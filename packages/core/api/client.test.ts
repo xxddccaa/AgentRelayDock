@@ -4011,4 +4011,100 @@ describe("ApiClient 8+2 relay", () => {
     expect(metrics.total_runs).toBe(0);
     expect(metrics.total_cost_usd_ticks).toBe(0);
   });
+
+  it("fetches workspace relay health and defaults optional fields", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({
+        runtimes: [
+          {
+            id: "rt-1",
+            name: "Mac Studio",
+            provider: "claude",
+            status: "online",
+            cli_version: "0.5.3",
+            last_seen_at: "2026-12-25T00:00:00Z",
+            active_task_count: 2,
+          },
+          { id: "rt-2" },
+        ],
+        directory_locks: [
+          {
+            lock_key: "dir-abc123",
+            label: "dock-hardening",
+            holder_issue_id: "issue-1",
+            holder_issue_identifier: "AGEN-14",
+            holder_task_status: "running",
+            waiting_issue_ids: ["issue-2"],
+            waiting_issue_identifiers: ["AGEN-15"],
+          },
+        ],
+        summary: {
+          online_runtimes: 1,
+          total_runtimes: 2,
+          active_tasks: 2,
+          waiting_directory_tasks: 1,
+          orphaned_relays: 1,
+          pending_b2_decisions: 3,
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    ));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ApiClient("https://api.example.test");
+    const health = await client.getWorkspaceRelayHealth("ws-1");
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.example.test/api/workspaces/ws-1/relays/health");
+    expect(health.runtimes[0]).toMatchObject({
+      id: "rt-1",
+      name: "Mac Studio",
+      provider: "claude",
+      status: "online",
+      cli_version: "0.5.3",
+      active_task_count: 2,
+    });
+    expect(health.runtimes[1]).toMatchObject({
+      id: "rt-2",
+      name: "",
+      status: "offline",
+      cli_version: "",
+      last_seen_at: null,
+      active_task_count: 0,
+    });
+    expect(health.directory_locks[0]).toMatchObject({
+      lock_key: "dir-abc123",
+      label: "dock-hardening",
+      execution_mode: "in_place",
+      restricted: false,
+      holder_issue_identifier: "AGEN-14",
+      waiting_issue_identifiers: ["AGEN-15"],
+    });
+    expect(health.summary).toEqual({
+      online_runtimes: 1,
+      total_runtimes: 2,
+      active_tasks: 2,
+      waiting_directory_tasks: 1,
+      orphaned_relays: 1,
+      pending_b2_decisions: 3,
+    });
+  });
+
+  it("falls back to an empty health snapshot on a malformed response", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ runtimes: "bad", directory_locks: 42, summary: "nope" }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    )));
+    const client = new ApiClient("https://api.example.test");
+    await expect(client.getWorkspaceRelayHealth("ws-1")).resolves.toEqual({
+      runtimes: [],
+      directory_locks: [],
+      summary: {
+        online_runtimes: 0,
+        total_runtimes: 0,
+        active_tasks: 0,
+        waiting_directory_tasks: 0,
+        orphaned_relays: 0,
+        pending_b2_decisions: 0,
+      },
+    });
+  });
 });

@@ -527,3 +527,70 @@ WHERE id = sqlc.arg('id')
   AND stage IN ('coding', 'reviewing', 'b1_pending', 'full_testing')
   AND active_task_id IS NOT DISTINCT FROM sqlc.narg('expected_active_task_id')::uuid
 RETURNING *;
+
+-- name: ListWorkspaceActiveTasksForRelayHealth :many
+-- Active tasks across the workspace for the Dock health panel's runtime load
+-- and local_directory lock queue. Project visibility filtering happens in Go
+-- so a visible task waiting on a directory held by a hidden private project
+-- can surface an opaque restricted holder without leaking the private issue,
+-- project name, or host path.
+SELECT t.id, t.status, t.runtime_id, t.issue_id, t.work_dir,
+       t.dispatched_at, t.started_at, t.created_at,
+       rt.daemon_id AS runtime_daemon_id,
+       rt.owner_id AS runtime_owner_id,
+       i.number AS issue_number,
+       i.project_id AS project_id,
+       w.issue_prefix AS issue_prefix,
+       p.title AS project_title,
+       p.visibility AS project_visibility
+FROM agent_task_queue t
+JOIN agent_runtime rt ON rt.id = t.runtime_id
+JOIN workspace w ON w.id = rt.workspace_id
+LEFT JOIN issue i ON i.id = t.issue_id AND i.workspace_id = rt.workspace_id
+LEFT JOIN project p ON p.id = i.project_id AND p.workspace_id = rt.workspace_id
+WHERE rt.workspace_id = sqlc.arg('workspace_id')
+  AND t.status IN ('dispatched', 'running', 'waiting_local_directory')
+ORDER BY (CASE t.status WHEN 'running' THEN 0 WHEN 'dispatched' THEN 1 ELSE 2 END) ASC,
+         COALESCE(t.started_at, t.dispatched_at, t.created_at) ASC,
+         t.created_at ASC,
+         t.id ASC;
+
+-- name: GetWorkspaceRelayHealthCounts :one
+-- Counts orphaned working relays (past the grace cutoff and without a pending
+-- B2 redline) and open B2 decisions on relays visible to the caller.
+WITH visible_runs AS (
+    SELECT r.id, r.stage, r.active_task_id, r.updated_at
+    FROM issue_relay_run r
+    JOIN issue i ON i.id = r.issue_id
+    WHERE r.workspace_id = sqlc.arg('workspace_id')
+      AND (sqlc.narg('hidden_project_ids')::uuid[] IS NULL OR NOT (COALESCE(i.project_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY(sqlc.narg('hidden_project_ids')::uuid[])))
+)
+SELECT
+    (
+        SELECT COUNT(*)::bigint
+        FROM visible_runs r
+        LEFT JOIN agent_task_queue t ON t.id = r.active_task_id
+        WHERE r.stage IN ('coding', 'reviewing', 'b1_pending', 'full_testing')
+          AND r.updated_at <= sqlc.arg('orphan_cutoff')::timestamptz
+          AND (
+              r.active_task_id IS NULL
+              OR t.id IS NULL
+              OR (
+                  t.status NOT IN ('queued', 'deferred', 'dispatched', 'running', 'waiting_local_directory')
+                  AND (t.completed_at IS NULL OR t.completed_at <= sqlc.arg('orphan_cutoff')::timestamptz)
+              )
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM issue_relay_decision d
+              WHERE d.relay_run_id = r.id
+                AND LOWER(d.category) = 'b2'
+                AND d.status = 'pending'
+          )
+    )::bigint AS orphaned_relays,
+    (
+        SELECT COUNT(*)::bigint
+        FROM issue_relay_decision d
+        JOIN visible_runs r ON r.id = d.relay_run_id
+        WHERE LOWER(d.category) = 'b2'
+          AND d.status = 'pending'
+    )::bigint AS pending_b2_decisions;

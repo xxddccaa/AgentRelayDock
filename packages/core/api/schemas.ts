@@ -131,6 +131,7 @@ import type {
   WorkspaceRelaysResponse,
   WorkspaceRelayMetrics,
   WorkspaceRelayMetricsResponse,
+  WorkspaceRelayHealth,
 } from "../types";
 import type { CreateFeedbackResponse } from "../feedback/types";
 
@@ -5576,3 +5577,56 @@ export const EMPTY_WORKSPACE_RELAY_METRICS: WorkspaceRelayMetrics = Object.fromE
 export const EMPTY_WORKSPACE_RELAY_METRICS_RESPONSE: WorkspaceRelayMetricsResponse = {
   metrics: EMPTY_WORKSPACE_RELAY_METRICS,
 };
+
+export const RelayHealthRuntimeSchema = z.object({
+  id: z.string(),
+  name: z.string().default(""),
+  provider: z.string().default(""),
+  status: z.string().default("offline"),
+  cli_version: z.string().default(""),
+  last_seen_at: z.string().nullable().default(null),
+  active_task_count: z.number().int().nonnegative().default(0),
+}).loose();
+
+export const RelayHealthDirectoryLockSchema = z.object({
+  lock_key: z.string().default(""),
+  label: z.string().default(""),
+  project_name: z.string().nullable().default(null),
+  runtime_id: z.string().nullable().default(null),
+  runtime_name: z.string().nullable().default(null),
+  execution_mode: z.string().default("in_place"),
+  restricted: z.boolean().default(false),
+  holder_issue_id: z.string().nullable().default(null),
+  holder_issue_identifier: z.string().nullable().default(null),
+  holder_task_status: z.string().nullable().default(null),
+  waiting_issue_ids: z.array(z.string()).default([]),
+  waiting_issue_identifiers: z.array(z.string()).default([]),
+}).loose();
+
+export const RelayHealthSummarySchema = z.object({
+  online_runtimes: z.number().int().nonnegative().default(0),
+  total_runtimes: z.number().int().nonnegative().default(0),
+  active_tasks: z.number().int().nonnegative().default(0),
+  waiting_directory_tasks: z.number().int().nonnegative().default(0),
+  orphaned_relays: z.number().int().nonnegative().default(0),
+  pending_b2_decisions: z.number().int().nonnegative().default(0),
+}).loose();
+
+export const EMPTY_WORKSPACE_RELAY_HEALTH: WorkspaceRelayHealth = {
+  runtimes: [],
+  directory_locks: [],
+  summary: {
+    online_runtimes: 0,
+    total_runtimes: 0,
+    active_tasks: 0,
+    waiting_directory_tasks: 0,
+    orphaned_relays: 0,
+    pending_b2_decisions: 0,
+  },
+};
+
+export const WorkspaceRelayHealthSchema = z.object({
+  runtimes: z.array(RelayHealthRuntimeSchema).default([]),
+  directory_locks: z.array(RelayHealthDirectoryLockSchema).default([]),
+  summary: RelayHealthSummarySchema.default(() => ({ ...EMPTY_WORKSPACE_RELAY_HEALTH.summary })),
+}).loose();
