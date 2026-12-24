@@ -131,6 +131,7 @@ import type {
   WorkspaceRelaysResponse,
   WorkspaceRelayMetrics,
   WorkspaceRelayMetricsResponse,
+  WorkspaceRelayAnalytics,
   WorkspaceRelayHealth,
   WorkspaceRelayQueueResponse,
   SkipWorkspaceRelayQueueResponse,
@@ -5580,6 +5581,59 @@ export const EMPTY_WORKSPACE_RELAY_METRICS: WorkspaceRelayMetrics = Object.fromE
 export const EMPTY_WORKSPACE_RELAY_METRICS_RESPONSE: WorkspaceRelayMetricsResponse = {
   metrics: EMPTY_WORKSPACE_RELAY_METRICS,
 };
+
+export const RelayRevisionBreakdownSchema = z.object({
+  item_a_count: z.number().int().nonnegative().default(0),
+  b1_count: z.number().int().nonnegative().default(0),
+  b2_count: z.number().int().nonnegative().default(0),
+  full_test_fail_count: z.number().int().nonnegative().default(0),
+}).loose();
+
+export const RelayReworkHotspotSchema = z.object({
+  issue_id: z.string(),
+  identifier: z.string().default(""),
+  title: z.string().default(""),
+  stage: z.string().default("coding"),
+  round: z.number().int().nonnegative().default(1),
+  b1_count: z.number().int().nonnegative().default(0),
+  b2_count: z.number().int().nonnegative().default(0),
+}).loose();
+
+export const RelayDailyTrendPointSchema = z.object({
+  date: z.string().default(""),
+  approved_count: z.number().int().nonnegative().default(0),
+  first_pass_count: z.number().int().nonnegative().default(0),
+  failed_count: z.number().int().nonnegative().default(0),
+}).loose();
+
+export const EMPTY_WORKSPACE_RELAY_ANALYTICS: WorkspaceRelayAnalytics = {
+  first_pass_rate: 0,
+  avg_rounds_approved: 0,
+  multi_round_runs: 0,
+  failed_runs: 0,
+  b2_blocked_runs: 0,
+  revision_breakdown: {
+    item_a_count: 0,
+    b1_count: 0,
+    b2_count: 0,
+    full_test_fail_count: 0,
+  },
+  rework_hotspots: [],
+  daily_trend: [],
+};
+
+export const WorkspaceRelayAnalyticsSchema = z.object({
+  first_pass_rate: z.number().nonnegative().default(0),
+  avg_rounds_approved: z.number().nonnegative().default(0),
+  multi_round_runs: z.number().int().nonnegative().default(0),
+  failed_runs: z.number().int().nonnegative().default(0),
+  b2_blocked_runs: z.number().int().nonnegative().default(0),
+  revision_breakdown: RelayRevisionBreakdownSchema.default(() => ({
+    ...EMPTY_WORKSPACE_RELAY_ANALYTICS.revision_breakdown,
+  })),
+  rework_hotspots: z.array(RelayReworkHotspotSchema).default([]),
+  daily_trend: z.array(RelayDailyTrendPointSchema).default([]),
+}).loose();
 
 export const RelayHealthRuntimeSchema = z.object({
   id: z.string(),

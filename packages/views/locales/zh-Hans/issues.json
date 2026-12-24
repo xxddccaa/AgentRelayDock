@@ -2112,7 +2112,43 @@
         "list": "列表",
         "pipeline": "流水线",
         "queue": "有序队列",
-        "digest": "晨报"
+        "digest": "晨报",
+        "analytics": "质量复盘"
+      },
+      "analytics": {
+        "loading": "正在加载质量复盘...",
+        "load_failed": "加载质量复盘数据失败。",
+        "retry": "重试",
+        "empty": "暂无接力运行记录。",
+        "summary": {
+          "first_pass_rate": "首轮直过率",
+          "avg_rounds": "平均通过轮次",
+          "multi_round": "多轮返工",
+          "failed": "失败接力",
+          "b2_blocked": "B2 阻塞"
+        },
+        "breakdown": {
+          "title": "打回归因分布",
+          "total": "共 {{count}} 项",
+          "item_a": "[A] 代码问题打回",
+          "b1": "[B1] 总控权衡决策",
+          "b2": "[B2] 人类红线阻塞",
+          "full_test_fail": "全量测试失败"
+        },
+        "trend": {
+          "title": "近 14 天直过趋势（UTC）",
+          "first_pass": "首轮直过",
+          "reworked_approved": "返工后通过",
+          "failed": "失败",
+          "tooltip": "{{date}}：通过 {{approved}}（首轮直过 {{firstPass}}），失败 {{failed}}"
+        },
+        "hotspots": {
+          "title": "返工热点 Issue（Top 10）",
+          "empty": "暂无多轮返工或失败的接力。",
+          "round_label": "R{{round}}",
+          "b1_label": "B1: {{count}}",
+          "b2_label": "B2: {{count}}"
+        }
       },
       "digest": {
         "window_label": "时间窗口",

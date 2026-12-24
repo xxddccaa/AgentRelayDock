@@ -13,6 +13,7 @@ import type {
   RelayDelivery,
   RelayQueueItem,
   SkipWorkspaceRelayQueueResponse,
+  WorkspaceRelayAnalytics,
   WorkspaceRelayHealth,
   WorkspaceRelayMetrics,
   WorkspaceRelayQueueResponse,
@@ -27,6 +28,7 @@ import { RelayHeaderControls, RelayOverviewDialog } from "./relay-overview-dialo
 const relayState = vi.hoisted(() => ({
   relays: [] as WorkspaceRelaySummary[],
   metrics: null as WorkspaceRelayMetrics | null,
+  analytics: undefined as WorkspaceRelayAnalytics | undefined,
   health: null as WorkspaceRelayHealth | null,
   queue: [] as RelayQueueItem[],
   toggleB2BlockedFilter: vi.fn(),
@@ -229,6 +231,12 @@ vi.mock("../hooks/use-workspace-relays", () => ({
     isLoading: false,
     isError: false,
   }),
+  useWorkspaceRelayAnalytics: () => ({
+    analytics: relayState.analytics,
+    isLoading: false,
+    isError: false,
+    refetch: vi.fn(),
+  }),
   useWorkspaceRelayHealth: () => ({
     health: relayState.health,
     isLoading: false,
@@ -347,6 +355,7 @@ beforeEach(() => {
   });
   relayState.relays = [];
   relayState.metrics = null;
+  relayState.analytics = undefined;
   relayState.health = null;
   relayState.queue = [];
   relayState.b2BlockedFilter = false;
@@ -1198,5 +1207,48 @@ describe("RelayDigestPanel in overview dialog", () => {
     expect(document.querySelector('[data-digest-stat="cost-tokens"]')).toHaveTextContent(
       "$0.50 / 2.0K",
     );
+  });
+});
+
+describe("RelayAnalyticsPanel in overview dialog", () => {
+  it("switches to the analytics view and renders attribution data", () => {
+    relayState.relays = [relay({})];
+    relayState.analytics = {
+      first_pass_rate: 0.5,
+      avg_rounds_approved: 2,
+      multi_round_runs: 1,
+      failed_runs: 1,
+      b2_blocked_runs: 0,
+      revision_breakdown: {
+        item_a_count: 2,
+        b1_count: 1,
+        b2_count: 0,
+        full_test_fail_count: 1,
+      },
+      rework_hotspots: [
+        {
+          issue_id: "i-hot-1",
+          identifier: "AGEN-32",
+          title: "Quality analytics",
+          stage: "failed",
+          round: 4,
+          b1_count: 1,
+          b2_count: 0,
+        },
+      ],
+      daily_trend: [
+        { date: "2026-12-25", approved_count: 2, first_pass_count: 1, failed_count: 1 },
+      ],
+    };
+
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+    fireEvent.click(screen.getByTestId("relay-overview-view-analytics"));
+
+    expect(screen.getByTestId("relay-overview-view-analytics")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByTestId("relay-analytics-panel")).toBeInTheDocument();
+    expect(screen.getByTestId("relay-analytics-hotspots")).toHaveTextContent("AGEN-32");
   });
 });

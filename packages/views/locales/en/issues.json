@@ -2206,7 +2206,43 @@
         "list": "List",
         "pipeline": "Pipeline",
         "queue": "Queue",
-        "digest": "Digest"
+        "digest": "Digest",
+        "analytics": "Analytics"
+      },
+      "analytics": {
+        "loading": "Loading analytics...",
+        "load_failed": "Could not load relay analytics.",
+        "retry": "Retry",
+        "empty": "No relay activity recorded yet.",
+        "summary": {
+          "first_pass_rate": "First-pass rate",
+          "avg_rounds": "Avg approved rounds",
+          "multi_round": "Multi-round runs",
+          "failed": "Failed runs",
+          "b2_blocked": "B2 blocked"
+        },
+        "breakdown": {
+          "title": "Revision Attribution",
+          "total": "{{count}} total",
+          "item_a": "[A] Correctness / review items",
+          "b1": "[B1] Lead trade-off calls",
+          "b2": "[B2] Human redlines",
+          "full_test_fail": "Full-test failures"
+        },
+        "trend": {
+          "title": "14-Day Outcome Trend (UTC)",
+          "first_pass": "First-pass",
+          "reworked_approved": "Reworked approved",
+          "failed": "Failed",
+          "tooltip": "{{date}}: {{approved}} approved ({{firstPass}} first-pass), {{failed}} failed"
+        },
+        "hotspots": {
+          "title": "Rework Hotspots (Top 10)",
+          "empty": "No multi-round or failed relays.",
+          "round_label": "R{{round}}",
+          "b1_label": "B1: {{count}}",
+          "b2_label": "B2: {{count}}"
+        }
       },
       "digest": {
         "window_label": "Time window",

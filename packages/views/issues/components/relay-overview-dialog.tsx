@@ -36,6 +36,7 @@ import {
 } from "@multica/ui/components/ui/dialog";
 import {
   AlertTriangle,
+  BarChart3,
   Check,
   CheckCheck,
   List,
@@ -49,6 +50,7 @@ import {
 } from "@multica/ui/icons";
 import { AppLink } from "../../navigation";
 import { IssueRelayBadge } from "./issue-relay-badge";
+import { RelayAnalyticsPanel } from "./relay-analytics-panel";
 import { RelayDigestPanel } from "./relay-digest-panel";
 import { RelayHealthPanel } from "./relay-health-panel";
 import { RelayPipelineGraph } from "./relay-pipeline-graph";
@@ -731,7 +733,9 @@ export function RelayOverviewDialog({
   const { metrics } = useWorkspaceRelayMetrics(wsId);
   const { health } = useWorkspaceRelayHealth(wsId, { enabled: open });
 
-  const [viewMode, setViewMode] = useState<"list" | "pipeline" | "queue" | "digest">("list");
+  const [viewMode, setViewMode] = useState<
+    "list" | "pipeline" | "queue" | "digest" | "analytics"
+  >("list");
 
   const b2Relays = useMemo(
     () =>
@@ -754,7 +758,7 @@ export function RelayOverviewDialog({
         className={`flex max-h-[85%] flex-col ${
           viewMode === "pipeline"
             ? "sm:max-w-4xl"
-            : viewMode === "digest"
+            : viewMode === "digest" || viewMode === "analytics"
               ? "sm:max-w-3xl"
               : "sm:max-w-2xl"
         }`}
@@ -815,6 +819,17 @@ export function RelayOverviewDialog({
                 <Newspaper className="size-3.5" />
                 {t(($) => $.relay.overview.view.digest)}
               </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant={viewMode === "analytics" ? "default" : "ghost"}
+                aria-pressed={viewMode === "analytics"}
+                data-testid="relay-overview-view-analytics"
+                onClick={() => setViewMode("analytics")}
+              >
+                <BarChart3 className="size-3.5" />
+                {t(($) => $.relay.overview.view.analytics)}
+              </Button>
             </div>
           </div>
           <RelayBatchDeliverControl relays={relays} />
@@ -826,6 +841,8 @@ export function RelayOverviewDialog({
             <RelayQueuePanel wsId={wsId} />
           ) : viewMode === "digest" ? (
             <RelayDigestPanel relays={relays} metrics={metrics ?? null} />
+          ) : viewMode === "analytics" ? (
+            <RelayAnalyticsPanel wsId={wsId} />
           ) : (
             <>
               {health && <RelayHealthPanel health={health} />}

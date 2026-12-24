@@ -115,6 +115,48 @@ export interface WorkspaceRelayMetricsResponse {
   metrics: WorkspaceRelayMetrics;
 }
 
+/** Failure attribution totals across visible workspace relays. */
+export interface RelayRevisionBreakdown {
+  item_a_count: number;
+  b1_count: number;
+  b2_count: number;
+  full_test_fail_count: number;
+}
+
+/** High-rework or failed relay issue summary. */
+export interface RelayReworkHotspot {
+  issue_id: string;
+  identifier: string;
+  title: string;
+  stage: RelayStage;
+  round: number;
+  b1_count: number;
+  b2_count: number;
+}
+
+/** UTC daily outcome bucket for the 14-day relay trend. */
+export interface RelayDailyTrendPoint {
+  date: string;
+  approved_count: number;
+  first_pass_count: number;
+  failed_count: number;
+}
+
+/**
+ * Workspace-wide 8+2 quality review analytics. `first_pass_rate` is a ratio in
+ * [0, 1] (0 when no visible run is approved).
+ */
+export interface WorkspaceRelayAnalytics {
+  first_pass_rate: number;
+  avg_rounds_approved: number;
+  multi_round_runs: number;
+  failed_runs: number;
+  b2_blocked_runs: number;
+  revision_breakdown: RelayRevisionBreakdown;
+  rework_hotspots: RelayReworkHotspot[];
+  daily_trend: RelayDailyTrendPoint[];
+}
+
 export interface RelayDecision {
   id: string;
   relay_run_id: string;

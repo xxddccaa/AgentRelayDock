@@ -61,6 +61,15 @@ export function workspaceRelayMetricsOptions(wsId: string) {
   });
 }
 
+/** Workspace-wide 8+2 failure attribution, rework hotspots, and 14-day trend. */
+export function workspaceRelayAnalyticsOptions(wsId: string) {
+  return queryOptions({
+    queryKey: issueKeys.workspaceRelayAnalytics(wsId),
+    queryFn: () => api.getWorkspaceRelayAnalytics(wsId),
+    enabled: !!wsId,
+  });
+}
+
 /** Workspace-wide Dock runtime, directory lock queue, and alert health. */
 export function workspaceRelayHealthOptions(wsId: string) {
   return queryOptions({
@@ -255,6 +264,10 @@ export const issueKeys = {
   workspaceRelayMetricsAll: () => ["issues", "workspace-relay-metrics"] as const,
   workspaceRelayMetrics: (wsId: string) =>
     [...issueKeys.workspaceRelayMetricsAll(), wsId] as const,
+  /** Workspace-wide 8+2 quality review analytics. */
+  workspaceRelayAnalyticsAll: () => ["issues", "workspace-relay-analytics"] as const,
+  workspaceRelayAnalytics: (wsId: string) =>
+    [...issueKeys.workspaceRelayAnalyticsAll(), wsId] as const,
   /** Workspace-wide Dock runtime, directory lock queue, and alert health. */
   workspaceRelayHealthAll: () => ["issues", "workspace-relay-health"] as const,
   workspaceRelayHealth: (wsId: string) =>

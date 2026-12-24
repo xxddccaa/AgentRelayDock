@@ -1,5 +1,5 @@
 import type { ListWeixinInstallationsResponse, WeixinLogin } from "../types/weixin";
-import type { IssueRelayState, ResolveIssueRelayDecisionInput, SkipWorkspaceRelayQueueResponse, StartIssueRelayInput, UpdateIssueRelayCommandsInput, UpdateIssueRelayDeliveryInput, WorkspaceRelayHealth, WorkspaceRelayMetrics, WorkspaceRelayQueueResponse, WorkspaceRelaysResponse } from "../types/relay";
+import type { IssueRelayState, ResolveIssueRelayDecisionInput, SkipWorkspaceRelayQueueResponse, StartIssueRelayInput, UpdateIssueRelayCommandsInput, UpdateIssueRelayDeliveryInput, WorkspaceRelayAnalytics, WorkspaceRelayHealth, WorkspaceRelayMetrics, WorkspaceRelayQueueResponse, WorkspaceRelaysResponse } from "../types/relay";
 import type { AccountDeletionPreflight } from "../types/account-deletion";
 import { ListWeixinInstallationsSchema, WeixinLoginSchema, EMPTY_WEIXIN_INSTALLATIONS, INVALID_WEIXIN_LOGIN } from "../weixin/schema";
 import {
@@ -426,6 +426,8 @@ import {
   EMPTY_WORKSPACE_RELAYS_RESPONSE,
   WorkspaceRelayMetricsResponseSchema,
   EMPTY_WORKSPACE_RELAY_METRICS_RESPONSE,
+  WorkspaceRelayAnalyticsSchema,
+  EMPTY_WORKSPACE_RELAY_ANALYTICS,
   WorkspaceRelayHealthSchema,
   EMPTY_WORKSPACE_RELAY_HEALTH,
   WorkspaceRelayQueueResponseSchema,
@@ -3816,6 +3818,16 @@ export class ApiClient {
     return parseWithFallback<IssueRelayState>(raw, IssueRelayStateSchema, EMPTY_ISSUE_RELAY_STATE, {
       endpoint: "POST /api/issues/:id/relay/delivery",
     });
+  }
+
+  async getWorkspaceRelayAnalytics(workspaceId: string): Promise<WorkspaceRelayAnalytics> {
+    const raw = await this.fetch<unknown>(`/api/workspaces/${workspaceId}/relays/analytics`);
+    return parseWithFallback<WorkspaceRelayAnalytics>(
+      raw,
+      WorkspaceRelayAnalyticsSchema,
+      EMPTY_WORKSPACE_RELAY_ANALYTICS,
+      { endpoint: "GET /api/workspaces/:id/relays/analytics" },
+    );
   }
 
   async retryTaskSupplement(issueId: string, taskId: string, commentId: string): Promise<void> {    await this.fetch(`/api/issues/${issueId}/tasks/${taskId}/supplements/${commentId}/retry`, {

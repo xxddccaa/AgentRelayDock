@@ -3,6 +3,7 @@
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
+  workspaceRelayAnalyticsOptions,
   workspaceRelayHealthOptions,
   workspaceRelayMetricsOptions,
   workspaceRelayQueueOptions,
@@ -79,6 +80,27 @@ export function useWorkspaceRelayMetrics(wsId: string) {
     metrics: query.data,
     isLoading: query.isLoading,
     isError: query.isError,
+  };
+}
+
+/**
+ * Workspace-wide 8+2 failure attribution, rework hotspots, and 14-day trend.
+ * `analytics` stays undefined until the first answer so callers render loading
+ * or error states rather than zero-filled charts.
+ */
+export function useWorkspaceRelayAnalytics(
+  wsId: string,
+  options?: { enabled?: boolean },
+) {
+  const query = useQuery({
+    ...workspaceRelayAnalyticsOptions(wsId),
+    enabled: !!wsId && (options?.enabled ?? true),
+  });
+  return {
+    analytics: query.data,
+    isLoading: query.isLoading,
+    isError: query.isError,
+    refetch: query.refetch,
   };
 }
 
