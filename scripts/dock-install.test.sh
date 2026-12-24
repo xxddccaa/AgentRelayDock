@@ -86,17 +86,33 @@ case "$t" in
     esac
     ;;
   psql)
+    printf 'psql_args %s\n' "\$*" >> "\$STUB_STATE/psql.log"
     sql=""
     while [ \$# -gt 0 ]; do
       case "\$1" in -c|-Atqc) sql=\$2; shift 2 ;; *) shift ;; esac
     done
-    case "\$sql" in
-      *"FROM pg_database"*) [ ! -f "\$STUB_STATE/db.exists" ] || echo 1 ;;
-      "CREATE DATABASE "*) touch "\$STUB_STATE/db.exists" ;;
-    esac
+    if [ -z "\$sql" ]; then
+      sql="\$(cat)"
+      printf 'psql_stdin %s\n' "\$sql" >> "\$STUB_STATE/psql.log"
+      if [ -e "\$STUB_STATE/psql_alter_fail" ]; then
+        echo "ERROR: could not alter role using \$(cat "\$STUB_STATE/psql_alter_fail")" >&2
+        exit 1
+      fi
+    else
+      case "\$sql" in
+        *"FROM pg_database"*)
+          if [ -e "\$STUB_STATE/psql_check_fail" ]; then
+            echo "FATAL: password authentication failed" >&2
+            exit 2
+          fi
+          [ ! -f "\$STUB_STATE/db.exists" ] || echo 1 ;;
+        "CREATE DATABASE "*) touch "\$STUB_STATE/db.exists" ;;
+      esac
+    fi
     ;;
   make)
     target="\${1:-}"
+    printf 'make_env %s DOCK_SMOKE_GATE=%s\n' "\$*" "\${DOCK_SMOKE_GATE-<unset>}" >> "\$STUB_STATE/calls.log"
     case "\$target" in
       up)
         mkdir -p "\$DOCK_RUNTIME_HOME/dev/envs/stable-test"
@@ -123,7 +139,7 @@ done
 cat > "$tmp_dir/repo/scripts/dock-engine.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-printf 'dock-engine %s\n' "$*" >> "$STUB_STATE/calls.log"
+printf 'dock-engine %s DOCK_SMOKE_GATE=%s\n' "$*" "${DOCK_SMOKE_GATE-<unset>}" >> "$STUB_STATE/calls.log"
 EOF
 cat > "$tmp_dir/repo/scripts/dock-bridge.mjs" <<'EOF'
 import { appendFileSync } from "node:fs";
@@ -219,17 +235,29 @@ grep -Fq "pnpm install --frozen-lockfile" "$STUB_STATE/calls.log" || fail "pnpm 
 grep -Fq "make up" "$STUB_STATE/calls.log" || fail "make up was not invoked"
 grep -Fq "make dock-build" "$STUB_STATE/calls.log" || fail "make dock-build was not invoked"
 grep -Fq "make dock-promote ARGS=20261224T000000Z-abc1234" "$STUB_STATE/calls.log" || fail "make dock-promote was not invoked"
-echo "✓ fresh install initializes runtime, bash/zsh activate.sh, postgres-ctl.sh, and release"
+grep -Fq "make_env dock-promote ARGS=20261224T000000Z-abc1234 DOCK_SMOKE_GATE=off" "$STUB_STATE/calls.log" \
+  || fail "fresh install without profile token did not defer business smoke gate"
+require_contains "$out" "deferring business smoke gate (DOCK_SMOKE_GATE=off)"
+
+expected_sock="$runtime/postgres"
+if [ "${#expected_sock}" -gt 80 ]; then expected_sock="/tmp"; fi
+require_contains "$runtime/postgres/data/postgresql.conf" "unix_socket_directories = '$expected_sock'"
+grep -Fq "psql_args -h $expected_sock -p 5432 -U multica -d postgres -v ON_ERROR_STOP=1" "$STUB_STATE/psql.log" \
+  || fail "init_fresh_postgres_db did not connect over configured unix socket $expected_sock"
+grep -Fq "SET standard_conforming_strings = on;" "$STUB_STATE/psql.log" \
+  || fail "init_fresh_postgres_db did not set standard_conforming_strings"
+require_absent "$STUB_STATE/psql.log" "psql_args -h $expected_sock -p 5432 -U multica -d postgres -v ON_ERROR_STOP=1 $pg_pass"
+echo "✓ fresh install initializes runtime, bash/zsh activate.sh, postgres-ctl.sh, writable socket, smoke deferral, and release"
 
 # 4. Idempotency: existing credentials/scripts/cluster/release are preserved,
-# and bootstrap runs once a profile token exists.
+# and bootstrap + default smoke gate run once a profile token exists.
 printf '# custom sentinel\n' >> "$runtime/activate.sh"
 printf '# custom pg sentinel\n' >> "$runtime/postgres-ctl.sh"
 activate_sum="$(cksum < "$runtime/activate.sh")"
 pgctl_sum="$(cksum < "$runtime/postgres-ctl.sh")"
 devenv_sum="$(cksum < "$runtime/config/development.env")"
 mkdir -p "$runtime/profiles/stable-test"
-printf '{"token":"stub-profile-token"}\n' > "$runtime/profiles/stable-test/config.json"
+printf '{"token":"stub-profile-token","workspace_id":"ws-stub"}\n' > "$runtime/profiles/stable-test/config.json"
 chmod 600 "$runtime/profiles/stable-test/config.json"
 profile_sum="$(cksum < "$runtime/profiles/stable-test/config.json")"
 
@@ -245,9 +273,84 @@ require_absent "$out" "stub-profile-token"
 ! grep -Fq "make up" "$STUB_STATE/calls.log" || fail "second install re-ran make up"
 ! grep -Fq "make dock-build" "$STUB_STATE/calls.log" || fail "second install re-ran make dock-build"
 ! grep -Fq "make dock-promote" "$STUB_STATE/calls.log" || fail "second install re-ran make dock-promote"
-grep -Fq "dock-engine release start" "$STUB_STATE/calls.log" || fail "second install did not call release start"
+grep -Fq "dock-engine release start DOCK_SMOKE_GATE=<unset>" "$STUB_STATE/calls.log" \
+  || fail "second install with profile token should not override DOCK_SMOKE_GATE"
 grep -Fq "dock-bridge bootstrap --project AgentRelayDock-SelfDev --repo $tmp_dir/repo" "$STUB_STATE/calls.log" || fail "second install did not bootstrap project"
-echo "✓ second run is idempotent, honors --skip-install, and never overwrites credentials"
+echo "✓ second run is idempotent, honors --skip-install, keeps smoke gate on with token, and never overwrites credentials"
+
+# 5. Explicit DOCK_SMOKE_GATE=on is preserved even without a profile token.
+rt_explicit="$tmp_dir/runtime-explicit"
+mkdir -p "$rt_explicit/releases/existing"
+ln -sfn "$rt_explicit/releases/existing" "$rt_explicit/releases/current"
+: > "$STUB_STATE/calls.log"
+DOCK_SMOKE_GATE=on run_install --skip-install --runtime-home "$rt_explicit" --repo "$tmp_dir/repo" > "$out" 2>&1 \
+  || { sed 's/^/  /' "$out" >&2; fail "explicit DOCK_SMOKE_GATE=on install failed"; }
+grep -Fq "dock-engine release start DOCK_SMOKE_GATE=on" "$STUB_STATE/calls.log" \
+  || fail "explicit DOCK_SMOKE_GATE=on was overridden"
+require_absent "$out" "deferring business smoke gate"
+echo "✓ explicit DOCK_SMOKE_GATE override is preserved"
+
+# 6. Long runtime path (>80 chars) uses /tmp for unix_socket_directories,
+# short path (<=80 chars) uses <runtime>/postgres.
+short_rt="$(mktemp -d /tmp/di-s.XXXXXX)"
+long_rt="$tmp_dir/$(printf 'l%.0s' {1..90})/runtime"
+trap 'rm -rf "$tmp_dir" "$short_rt"' EXIT
+: > "$STUB_STATE/psql.log"
+run_install --skip-install --runtime-home "$short_rt" --repo "$tmp_dir/repo" > "$out" 2>&1 \
+  || { sed 's/^/  /' "$out" >&2; fail "short-path install failed"; }
+require_contains "$short_rt/postgres/data/postgresql.conf" "unix_socket_directories = '$short_rt/postgres'"
+grep -Fq "psql_args -h $short_rt/postgres -p 5432" "$STUB_STATE/psql.log" \
+  || fail "short-path install did not pass matching socket dir to psql"
+: > "$STUB_STATE/psql.log"
+run_install --skip-install --runtime-home "$long_rt" --repo "$tmp_dir/repo" > "$out" 2>&1 \
+  || { sed 's/^/  /' "$out" >&2; fail "long-path install failed"; }
+require_contains "$long_rt/postgres/data/postgresql.conf" "unix_socket_directories = '/tmp'"
+grep -Fq "psql_args -h /tmp -p 5432" "$STUB_STATE/psql.log" \
+  || fail "long-path install did not pass /tmp socket dir to psql"
+echo "✓ unix_socket_directories respects socket path-length limits"
+
+# 7. SQL escaping and non-swallowed errors (without leaking passwords) on fresh cluster.
+rt_escape="$tmp_dir/runtime-escape"
+mkdir -p "$rt_escape/config"
+cat > "$rt_escape/config/development.env" <<'EOF'
+POSTGRES_DB=my"db'test
+POSTGRES_USER=my"user
+POSTGRES_PASSWORD=pa'ss%word!
+POSTGRES_PORT=5432
+EOF
+chmod 600 "$rt_escape/config/development.env"
+: > "$STUB_STATE/psql.log"
+run_install --skip-install --runtime-home "$rt_escape" --repo "$tmp_dir/repo" > "$out" 2>&1 \
+  || { sed 's/^/  /' "$out" >&2; fail "escaped-credentials install failed"; }
+grep -Fq "ALTER USER \"my\"\"user\" WITH PASSWORD 'pa''ss%word!';" "$STUB_STATE/psql.log" \
+  || fail "init_fresh_postgres_db did not properly escape role/password SQL"
+
+rt_alter_fail="$tmp_dir/runtime-alter-fail"
+mkdir -p "$rt_alter_fail/config"
+cat > "$rt_alter_fail/config/development.env" <<'EOF'
+POSTGRES_DB=multica
+POSTGRES_USER=multica
+POSTGRES_PASSWORD=top-secret-pw'value
+POSTGRES_PORT=5432
+EOF
+chmod 600 "$rt_alter_fail/config/development.env"
+printf "%s" "top-secret-pw'value" > "$STUB_STATE/psql_alter_fail"
+status=0
+run_install --skip-install --runtime-home "$rt_alter_fail" --repo "$tmp_dir/repo" > "$out" 2>&1 || status=$?
+rm -f "$STUB_STATE/psql_alter_fail"
+[ "$status" -ne 0 ] || fail "install succeeded even though ALTER USER failed"
+require_contains "$out" "failed to set password for PostgreSQL role"
+require_absent "$out" "top-secret-pw"
+require_contains "$out" "[redacted]"
+
+rt_check_fail="$tmp_dir/runtime-check-fail"
+touch "$STUB_STATE/psql_check_fail"
+status=0
+run_install --skip-install --runtime-home "$rt_check_fail" --repo "$tmp_dir/repo" > "$out" 2>&1 || status=$?
+rm -f "$STUB_STATE/psql_check_fail"
+[ "$status" -ne 0 ] || fail "install succeeded even though pg_database check failed"
+require_contains "$out" "failed to check existence of PostgreSQL database"
+echo "✓ init_fresh_postgres_db escapes SQL identifiers/literals and surfaces errors safely"
 
 [ ! -e "$HOME/.local/share/agentrelaydock" ] || fail "something wrote to HOME/.local/share/agentrelaydock"
 echo "✓ dock-install.sh tests verified"

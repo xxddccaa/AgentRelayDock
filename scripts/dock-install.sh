@@ -348,12 +348,20 @@ case "\${1:-status}" in
     fi
     (umask 077; mkdir -p "\$RUNTIME_HOME/postgres" "\$PGDATA")
     mkdir -p "\$RUNTIME_HOME/logs"
+    _sock_dir="\$RUNTIME_HOME/postgres"
+    # Keep "<socket_dir>/.s.PGSQL.<port>" within macOS/Linux sun_path limits (104/108 bytes),
+    # while avoiding /var/run/postgresql (often not writable by non-root on Debian/Ubuntu).
+    if [ "\${#_sock_dir}" -gt 80 ]; then
+      _sock_dir="/tmp"
+    fi
+    _sock_dir_sql="\$(printf '%s' "\$_sock_dir" | sed "s/'/''/g")"
     initdb -D "\$PGDATA" -U "\$PGUSER" --encoding=UTF8 --locale=C --auth-local=trust --auth-host=scram-sha-256 >/dev/null
     {
-      printf '\nlisten_addresses = '\''127.0.0.1'\''\n'
+      printf "\nlisten_addresses = '127.0.0.1'\n"
       printf 'port = %s\n' "\$PGPORT"
+      printf "unix_socket_directories = '%s'\n" "\$_sock_dir_sql"
     } >> "\$PGDATA/postgresql.conf"
-    echo "PostgreSQL initialized at \$PGDATA (port \$PGPORT)."
+    echo "PostgreSQL initialized at \$PGDATA (port \$PGPORT, socket \$_sock_dir)."
     ;;
   start)
     mkdir -p "\$RUNTIME_HOME/logs"
@@ -422,8 +430,51 @@ env_value() {
   sed -n "s/^${key}=//p" "$file" | head -1
 }
 
+sql_escape_literal() {
+  printf '%s' "$1" | sed "s/'/''/g"
+}
+
+sql_escape_ident() {
+  printf '%s' "$1" | sed 's/"/""/g'
+}
+
+redact_secret() {
+  DOCK_REDACT_TEXT="$1" DOCK_REDACT_SECRET="${2:-}" DOCK_REDACT_SECRET_ALT="${3:-}" node -e '
+    let out = process.env.DOCK_REDACT_TEXT || "";
+    for (const secret of [process.env.DOCK_REDACT_SECRET, process.env.DOCK_REDACT_SECRET_ALT]) {
+      if (secret) out = out.split(secret).join("[redacted]");
+    }
+    process.stdout.write(out);
+  '
+}
+
+pg_socket_dir_from_conf() {
+  local conf="$RUNTIME_HOME/postgres/data/postgresql.conf" dir=""
+  if [ -f "$conf" ]; then
+    dir="$(DOCK_PG_CONF="$conf" node <<'NODE'
+const fs = require("node:fs");
+const lines = fs.readFileSync(process.env.DOCK_PG_CONF, "utf8").split(/\r?\n/);
+let found = "";
+for (const line of lines) {
+  const m = /^\s*unix_socket_directories\s*=\s*'((?:[^']|'')*)'/.exec(line);
+  if (m) found = m[1].replaceAll("''", "'");
+}
+process.stdout.write(found);
+NODE
+)"
+  fi
+  if [ -n "$dir" ]; then
+    printf '%s' "$dir"
+  elif [ "${#RUNTIME_HOME}" -le 71 ]; then
+    printf '%s/postgres' "$RUNTIME_HOME"
+  else
+    printf '/tmp'
+  fi
+}
+
 init_fresh_postgres_db() {
-  local env_file="$RUNTIME_HOME/config/development.env" pg_user pg_db pg_port pg_pass exists
+  local env_file="$RUNTIME_HOME/config/development.env" pg_user pg_db pg_port pg_pass sock_dir
+  local pg_user_ident pg_db_ident pg_db_lit pg_pass_lit exists err_file safe_err
   pg_user="$(env_value "$env_file" POSTGRES_USER)"
   pg_db="$(env_value "$env_file" POSTGRES_DB)"
   pg_port="$(env_value "$env_file" POSTGRES_PORT)"
@@ -432,17 +483,42 @@ init_fresh_postgres_db() {
   [ -n "$pg_db" ] || pg_db="multica"
   [ -n "$pg_port" ] || pg_port="$POSTGRES_PORT"
 
+  sock_dir="$(pg_socket_dir_from_conf)"
+  pg_user_ident="$(sql_escape_ident "$pg_user")"
+  pg_db_ident="$(sql_escape_ident "$pg_db")"
+  pg_db_lit="$(sql_escape_literal "$pg_db")"
+  pg_pass_lit="$(sql_escape_literal "$pg_pass")"
+
+  err_file="$(mktemp "$RUNTIME_HOME/tmp/dock-install-pg.XXXXXX")"
   if [ -n "$pg_pass" ]; then
-    # Connect over the local Unix socket (auth-local=trust) so the password
-    # can be set via stdin without prompting or appearing in process argv.
-    printf "ALTER USER \"%s\" WITH PASSWORD '%s';\n" "$pg_user" "$pg_pass" \
-      | psql -p "$pg_port" -U "$pg_user" -d postgres -v ON_ERROR_STOP=1 >/dev/null 2>&1 || true
+    # Connect over the configured writable Unix socket (auth-local=trust) so the
+    # password travels via stdin without prompting or appearing in process argv.
+    if ! printf "SET standard_conforming_strings = on;\nALTER USER \"%s\" WITH PASSWORD '%s';\n" \
+      "$pg_user_ident" "$pg_pass_lit" \
+      | psql -h "$sock_dir" -p "$pg_port" -U "$pg_user" -d postgres -v ON_ERROR_STOP=1 >/dev/null 2>"$err_file"; then
+      safe_err="$(redact_secret "$(cat "$err_file" 2>/dev/null || true)" "$pg_pass" "$pg_pass_lit")"
+      rm -f "$err_file"
+      [ -z "$safe_err" ] || printf '%s\n' "$safe_err" >&2
+      die "failed to set password for PostgreSQL role '$pg_user' via socket $sock_dir (port $pg_port)"
+    fi
   fi
-  exists="$(PGPASSWORD="$pg_pass" psql -h 127.0.0.1 -p "$pg_port" -U "$pg_user" -d postgres -Atqc "SELECT 1 FROM pg_database WHERE datname = '$pg_db'" 2>/dev/null || true)"
+
+  if ! exists="$(PGPASSWORD="$pg_pass" psql -h 127.0.0.1 -p "$pg_port" -U "$pg_user" -d postgres -v ON_ERROR_STOP=1 -Atqc "SELECT 1 FROM pg_database WHERE datname = '$pg_db_lit'" 2>"$err_file")"; then
+    safe_err="$(redact_secret "$(cat "$err_file" 2>/dev/null || true)" "$pg_pass" "$pg_pass_lit")"
+    rm -f "$err_file"
+    [ -z "$safe_err" ] || printf '%s\n' "$safe_err" >&2
+    die "failed to check existence of PostgreSQL database '$pg_db' on 127.0.0.1:$pg_port"
+  fi
   if [ "$exists" != "1" ]; then
-    PGPASSWORD="$pg_pass" psql -h 127.0.0.1 -p "$pg_port" -U "$pg_user" -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$pg_db\"" >/dev/null
+    if ! PGPASSWORD="$pg_pass" psql -h 127.0.0.1 -p "$pg_port" -U "$pg_user" -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE \"$pg_db_ident\"" >/dev/null 2>"$err_file"; then
+      safe_err="$(redact_secret "$(cat "$err_file" 2>/dev/null || true)" "$pg_pass" "$pg_pass_lit")"
+      rm -f "$err_file"
+      [ -z "$safe_err" ] || printf '%s\n' "$safe_err" >&2
+      die "failed to create PostgreSQL database '$pg_db' on 127.0.0.1:$pg_port"
+    fi
     ok "created database $pg_db"
   fi
+  rm -f "$err_file"
 }
 
 stable_env_registered() {
@@ -527,9 +603,18 @@ else
 fi
 
 step "Ensuring current release"
+smoke_gate_override=""
+if [ -z "${DOCK_SMOKE_GATE+x}" ] && ! profile_has_token; then
+  warn_line "no authenticated profile yet; deferring business smoke gate (DOCK_SMOKE_GATE=off) until after sign-in"
+  smoke_gate_override="off"
+fi
 if [ -e "$RUNTIME_HOME/releases/current" ]; then
   ok "releases/current already exists; starting current release"
-  (cd "$REPO_ROOT" && bash scripts/dock-engine.sh release start)
+  if [ -n "$smoke_gate_override" ]; then
+    (cd "$REPO_ROOT" && DOCK_SMOKE_GATE="$smoke_gate_override" bash scripts/dock-engine.sh release start)
+  else
+    (cd "$REPO_ROOT" && bash scripts/dock-engine.sh release start)
+  fi
 else
   build_out="$(mktemp "$RUNTIME_HOME/tmp/dock-install-build.XXXXXX")"
   trap 'rm -f "$build_out"' EXIT
@@ -538,7 +623,11 @@ else
   [ -n "$release_id" ] || die "make dock-build did not report a release id"
   rm -f "$build_out"
   trap - EXIT
-  (cd "$REPO_ROOT" && make dock-promote ARGS="$release_id")
+  if [ -n "$smoke_gate_override" ]; then
+    (cd "$REPO_ROOT" && DOCK_SMOKE_GATE="$smoke_gate_override" make dock-promote ARGS="$release_id")
+  else
+    (cd "$REPO_ROOT" && make dock-promote ARGS="$release_id")
+  fi
 fi
 
 step "Bootstrapping project '$PROJECT_TITLE'"
