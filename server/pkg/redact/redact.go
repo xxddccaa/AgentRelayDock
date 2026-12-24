@@ -50,6 +50,12 @@ var patterns = []secretPattern{
 	// GitLab personal access tokens
 	{regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}\b`), "[REDACTED GITLAB TOKEN]"},
 
+	// DigitalOcean personal access, OAuth, and refresh tokens (64 lowercase hex
+	// chars after do[por]_v1_). Preserve short JSON control escapes that act as
+	// token separators; the space-free placeholder lets the generic TOKEN= rule
+	// below replace it in one piece.
+	{regexp.MustCompile(`(?:\b|(\\[bfnrt]))do[por]_v1_[0-9a-f]{64}\b`), "${1}[REDACTED_DIGITALOCEAN_TOKEN]"},
+
 	// Multica user PATs, daemon tokens, task tokens, and cloud-node PATs.
 	// Preserve short JSON control escapes that act as token separators.
 	// The space-free placeholder lets the generic TOKEN= rule below

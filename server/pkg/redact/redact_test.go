@@ -222,6 +222,60 @@ func TestRedactGitLabToken(t *testing.T) {
 	}
 }
 
+func TestRedactDigitalOceanTokens(t *testing.T) {
+	t.Parallel()
+	const hex64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	prefixes := []string{"dop_v1_", "doo_v1_", "dor_v1_"}
+	for _, prefix := range prefixes {
+		token := asm(prefix, hex64)
+		got := Text("using --token " + token + " for api")
+		if strings.Contains(got, token) || strings.Contains(got, hex64) {
+			t.Fatalf("%s token not redacted: %s", prefix, got)
+		}
+		if got != "using --token [REDACTED_DIGITALOCEAN_TOKEN] for api" {
+			t.Fatalf("%s: surrounding text not preserved: %s", prefix, got)
+		}
+	}
+
+	token := asm("dop_v1_", hex64)
+	if got := Text("DIGITALOCEAN_TOKEN=" + token); got != "DIGITALOCEAN_[REDACTED CREDENTIAL]" {
+		t.Fatalf("env assignment = %q, want %q", got, "DIGITALOCEAN_[REDACTED CREDENTIAL]")
+	}
+	if got := Text(`{"value":"line1\n` + token + `\t` + asm("dor_v1_", hex64) + `"}`); got != `{"value":"line1\n[REDACTED_DIGITALOCEAN_TOKEN]\t[REDACTED_DIGITALOCEAN_TOKEN]"}` {
+		t.Fatalf("escaped JSON = %q, want placeholders with escapes preserved", got)
+	}
+
+	nested := InputMap(map[string]any{
+		"token": asm("doo_v1_", hex64),
+		"args":  []any{"--token", token},
+	})
+	if nested["token"] != "[REDACTED_DIGITALOCEAN_TOKEN]" {
+		t.Fatalf("InputMap token = %#v, want placeholder", nested["token"])
+	}
+	args, ok := nested["args"].([]any)
+	if !ok || len(args) != 2 || args[1] != "[REDACTED_DIGITALOCEAN_TOKEN]" {
+		t.Fatalf("InputMap args = %#v, want redacted token", nested["args"])
+	}
+
+	untouched := []string{
+		asm("dop_v1_", hex64[:63]),                                // too short (63 hex)
+		asm("dop_v1_", hex64, "0"),                                // too long (65 hex)
+		asm("dop_v1_", hex64[:63], "g"),                           // non-hex char
+		asm("dop_v1_", strings.ToUpper(hex64)),                    // uppercase hex
+		asm("dox_v1_", hex64),                                     // unknown prefix
+		asm("dop_v2_", hex64),                                     // unknown version
+		"prefix_" + token,                                         // embedded with leading underscore
+		"x" + token,                                               // embedded with leading letter
+		token + "_suffix",                                         // embedded with trailing underscore
+		"ordinary text mentioning dop_v1_not_a_real_token config", // normal text
+	}
+	for _, input := range untouched {
+		if got := Text(input); got != input {
+			t.Fatalf("false positive redaction:\n  input:  %s\n  output: %s", input, got)
+		}
+	}
+}
+
 // TestRedactMulticaTokens guards the mat_/mul_/mdt_/mcn_ credentials minted
 // by auth.GeneratePATToken and siblings (prefix + 40 hex characters). The
 // generic TOKEN=/Bearer rules only cover some surrounding syntax, so a bare
