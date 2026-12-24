@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
@@ -173,9 +174,9 @@ func relayActiveTaskResponse(task db.ListRelayActiveTasksByIDsRow) *RelayActiveT
 }
 
 // relayActiveTasksByRun loads every bound task in one query and indexes it by
-// run id. The anchor is diagnostic, so a failed lookup leaves the field null
-// instead of failing the whole board.
-func (h *Handler) relayActiveTasksByRun(ctx context.Context, runs []db.IssueRelayRun) map[string]*RelayActiveTaskResponse {
+// run id. The boolean reports whether the lookup succeeded so callers can tell
+// a missing task row (orphaned) apart from a transient DB error.
+func (h *Handler) relayActiveTasksByRun(ctx context.Context, runs []db.IssueRelayRun) (map[string]*RelayActiveTaskResponse, bool) {
 	taskIDs := make([]pgtype.UUID, 0, len(runs))
 	for _, run := range runs {
 		if run.ActiveTaskID.Valid {
@@ -183,12 +184,12 @@ func (h *Handler) relayActiveTasksByRun(ctx context.Context, runs []db.IssueRela
 		}
 	}
 	if len(taskIDs) == 0 {
-		return nil
+		return nil, true
 	}
 	tasks, err := h.Queries.ListRelayActiveTasksByIDs(ctx, taskIDs)
 	if err != nil {
 		slog.Warn("load relay active tasks failed", "task_count", len(taskIDs), "error", err)
-		return nil
+		return nil, false
 	}
 	byTaskID := make(map[string]*RelayActiveTaskResponse, len(tasks))
 	for _, task := range tasks {
@@ -200,7 +201,7 @@ func (h *Handler) relayActiveTasksByRun(ctx context.Context, runs []db.IssueRela
 			byRunID[uuidToString(run.ID)] = task
 		}
 	}
-	return byRunID
+	return byRunID, true
 }
 
 // relayDeliveryResponse renders the stored delivery card. A run that never
@@ -367,9 +368,18 @@ func (h *Handler) ListWorkspaceRelays(w http.ResponseWriter, r *http.Request) {
 	for i, row := range runs {
 		boundRuns[i] = row.IssueRelayRun
 	}
-	if active := h.relayActiveTasksByRun(r.Context(), boundRuns); active != nil {
-		for i := range summaries {
-			summaries[i].ActiveTask = active[summaries[i].ID]
+	active, activeOK := h.relayActiveTasksByRun(r.Context(), boundRuns)
+	for i, row := range runs {
+		var task *RelayActiveTaskResponse
+		if active != nil {
+			task = active[summaries[i].ID]
+			summaries[i].ActiveTask = task
+		}
+		if activeOK {
+			summaries[i].CanResume = relayCanResumeWithTask(row.IssueRelayRun, task, true)
+		}
+		if relayStageWorking(row.IssueRelayRun.Stage) && summaries[i].PendingB2Count > 0 {
+			summaries[i].CanResume = false
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"relays": summaries})
@@ -410,6 +420,25 @@ func relayStageWorking(stage string) bool {
 	return false
 }
 
+// relayCanResumeWithTask refines relayCanResume once the bound active task has
+// been looked up. When the lookup succeeded and the task is missing or already
+// terminal, a working stage is orphaned and can be resumed.
+func relayCanResumeWithTask(run db.IssueRelayRun, task *RelayActiveTaskResponse, taskLookupOK bool) bool {
+	if relayCanResume(run) {
+		return true
+	}
+	return taskLookupOK && relayStageWorking(run.Stage) && (task == nil || !relayTaskStatusLive(task.Status))
+}
+
+func hasPendingB2Decision(decisions []db.IssueRelayDecision) bool {
+	for _, d := range decisions {
+		if strings.EqualFold(d.Category, issuerelay.DecisionB2) && d.Status == issuerelay.StatusPending {
+			return true
+		}
+	}
+	return false
+}
+
 // respondRelay writes the run and its decisions as {run, decisions}.
 func (h *Handler) respondRelay(r *http.Request, w http.ResponseWriter, status int, run db.IssueRelayRun) {
 	decisions, err := h.Queries.ListIssueRelayDecisionsByRun(r.Context(), run.ID)
@@ -419,8 +448,13 @@ func (h *Handler) respondRelay(r *http.Request, w http.ResponseWriter, status in
 		return
 	}
 	resp := relayRunResponse(run, decisions)
-	if active := h.relayActiveTasksByRun(r.Context(), []db.IssueRelayRun{run}); active != nil {
-		resp.ActiveTask = active[uuidToString(run.ID)]
+	if active, activeOK := h.relayActiveTasksByRun(r.Context(), []db.IssueRelayRun{run}); activeOK {
+		task := active[uuidToString(run.ID)]
+		resp.ActiveTask = task
+		resp.CanResume = relayCanResumeWithTask(run, task, true)
+	}
+	if relayStageWorking(run.Stage) && hasPendingB2Decision(decisions) {
+		resp.CanResume = false
 	}
 	if relayShowsWaiting(run) {
 		resp.WaitingOnBlockers = h.waitingBlockerResponsesForRequest(r, run)
@@ -1028,19 +1062,45 @@ func (h *Handler) ResumeIssueRelay(w http.ResponseWriter, r *http.Request) {
 	case issuerelay.StageFailed:
 		h.reopenRelayStage(w, r, issue, run, actorUserID)
 	default:
-		if !relayStageWorking(run.Stage) || run.ActiveTaskID.Valid {
+		if !relayStageWorking(run.Stage) {
 			writeError(w, http.StatusConflict, "the relay is not paused or blocked")
 			return
 		}
-		// The transition committed but binding its task did not, so no terminal
-		// callback will move the run. Dispatch the same stage again with the
-		// note it should have carried.
+		if hasB2, b2Err := h.Queries.HasPendingB2IssueRelayDecision(r.Context(), run.ID); b2Err != nil {
+			slog.Warn("resume issue relay: load pending B2 decision failed", "relay_run_id", uuidToString(run.ID), "error", b2Err)
+			writeError(w, http.StatusInternalServerError, "failed to resume relay")
+			return
+		} else if hasB2 {
+			writeError(w, http.StatusConflict, "resolve the pending B2 decision to resume")
+			return
+		}
+		if run.ActiveTaskID.Valid && h.relayTaskLive(r.Context(), run.ActiveTaskID) {
+			writeError(w, http.StatusConflict, "the relay is not paused or blocked")
+			return
+		}
 		role, fresh := issuerelay.ResumeStage(run.Stage, int(run.Round), int(run.MaxContextRounds))
 		if role == issuerelay.RoleNone {
 			writeError(w, http.StatusConflict, "the relay is not paused or blocked")
 			return
 		}
-		dispatched, dispatchErr := h.dispatchRelayStage(r.Context(), issue, run, role, fresh, h.relayStageResumeNote(r.Context(), run, role), actorUserID)
+		// Claim the orphaned working stage under revision CAS before
+		// dispatching so any dead active_task_id is cleared and concurrent
+		// resume/sweep calls cannot both dispatch the stage.
+		claimed, clearErr := h.Queries.ClearOrphanedIssueRelayActiveTask(r.Context(), db.ClearOrphanedIssueRelayActiveTaskParams{
+			ID:                   run.ID,
+			Revision:             run.Revision,
+			ExpectedActiveTaskID: run.ActiveTaskID,
+		})
+		if errors.Is(clearErr, pgx.ErrNoRows) {
+			writeError(w, http.StatusConflict, "the relay changed while resuming; reload and retry")
+			return
+		}
+		if clearErr != nil {
+			slog.Warn("resume issue relay: clear orphaned active task failed", "relay_run_id", uuidToString(run.ID), "error", clearErr)
+			writeError(w, http.StatusInternalServerError, "failed to resume relay")
+			return
+		}
+		dispatched, dispatchErr := h.dispatchRelayStage(r.Context(), issue, claimed, role, fresh, h.relayStageResumeNote(r.Context(), claimed, role), actorUserID)
 		if dispatchErr != nil && !errors.Is(dispatchErr, errRelayRunMoved) {
 			h.writeRelayDispatchError(w, r, issue, dispatched, dispatchErr)
 			return
@@ -1591,17 +1651,96 @@ func (h *Handler) bindRelayStageTask(ctx context.Context, run db.IssueRelayRun, 
 	return bound, nil
 }
 
+// relayTaskStatusLive reports whether a task status can still reach a
+// terminal callback.
+func relayTaskStatusLive(status string) bool {
+	switch status {
+	case "queued", "dispatched", "running", "waiting_local_directory":
+		return true
+	}
+	return false
+}
+
 // relayTaskLive reports whether taskID can still reach a terminal state.
 func (h *Handler) relayTaskLive(ctx context.Context, taskID pgtype.UUID) bool {
 	task, err := h.Queries.GetAgentTask(ctx, taskID)
 	if err != nil {
 		return false
 	}
-	switch task.Status {
-	case "queued", "dispatched", "running", "waiting_local_directory":
-		return true
+	return relayTaskStatusLive(task.Status)
+}
+
+const (
+	relayOrphanGracePeriod = 60 * time.Second
+	relayOrphanSweepLimit  = 50
+)
+
+// SweepOrphanedIssueRelays finds working relay runs whose bound task is
+// missing or already terminal past the grace window and re-dispatches their
+// stage under revision CAS. Pending B2 decisions are never bypassed, and
+// dispatch failures move the run to failed so the sweep does not loop.
+func (h *Handler) SweepOrphanedIssueRelays(ctx context.Context) error {
+	cutoff := pgtype.Timestamptz{Time: time.Now().Add(-relayOrphanGracePeriod), Valid: true}
+	runs, err := h.Queries.ListOrphanedIssueRelayRuns(ctx, db.ListOrphanedIssueRelayRunsParams{
+		Cutoff:     cutoff,
+		LimitCount: relayOrphanSweepLimit,
+	})
+	if err != nil {
+		return err
 	}
-	return false
+	for _, run := range runs {
+		h.healOrphanedIssueRelay(ctx, run)
+	}
+	return nil
+}
+
+func (h *Handler) healOrphanedIssueRelay(ctx context.Context, run db.IssueRelayRun) {
+	if hasB2, err := h.Queries.HasPendingB2IssueRelayDecision(ctx, run.ID); err != nil {
+		slog.Warn("relay orphan sweep: check pending B2 failed", "relay_run_id", uuidToString(run.ID), "error", err)
+		return
+	} else if hasB2 {
+		return
+	}
+	if run.ActiveTaskID.Valid && h.relayTaskLive(ctx, run.ActiveTaskID) {
+		return
+	}
+	role, fresh := issuerelay.ResumeStage(run.Stage, int(run.Round), int(run.MaxContextRounds))
+	if role == issuerelay.RoleNone {
+		return
+	}
+	claimed, err := h.Queries.ClearOrphanedIssueRelayActiveTask(ctx, db.ClearOrphanedIssueRelayActiveTaskParams{
+		ID:                   run.ID,
+		Revision:             run.Revision,
+		ExpectedActiveTaskID: run.ActiveTaskID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return
+	}
+	if err != nil {
+		slog.Warn("relay orphan sweep: clear active task failed", "relay_run_id", uuidToString(run.ID), "error", err)
+		return
+	}
+	issue, err := h.Queries.GetIssue(ctx, claimed.IssueID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			_, _ = h.failRelayDispatch(ctx, claimed, err)
+		} else {
+			slog.Warn("relay orphan sweep: load issue failed", "relay_run_id", uuidToString(claimed.ID), "error", err)
+		}
+		return
+	}
+	dispatched, dispatchErr := h.dispatchRelayStage(ctx, issue, claimed, role, fresh, h.relayStageResumeNote(ctx, claimed, role), claimed.CreatedByUserID)
+	if dispatchErr != nil {
+		slog.Warn("relay orphan sweep: redispatch failed", "relay_run_id", uuidToString(claimed.ID), "stage", claimed.Stage, "error", dispatchErr)
+		if errors.Is(dispatchErr, errRelayRunMoved) {
+			return
+		}
+		if failed, failErr := h.failRelayDispatch(ctx, claimed, dispatchErr); failErr == nil {
+			h.publishRelayUpdated(ctx, issue, failed)
+		}
+		return
+	}
+	h.publishRelayUpdated(ctx, issue, dispatched)
 }
 
 func relayAgentForRole(run db.IssueRelayRun, role string) pgtype.UUID {

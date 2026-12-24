@@ -542,6 +542,42 @@ describe("8+2 relay", () => {
     await waitFor(() => expect(api.resumeIssueRelay).toHaveBeenCalledWith("issue-1"));
   });
 
+  it("resumes an orphaned working stage when can_resume is true and no B2 is pending", async () => {
+    vi.mocked(api.resumeIssueRelay).mockResolvedValue({ run: relayRun({ stage: "reviewing", can_resume: false }), decisions: [] });
+    setup([], { relay: { run: relayRun({ stage: "reviewing", active_task_id: "task-dead", can_resume: true }), decisions: [] } });
+
+    expect(await screen.findByRole("button", { name: "Pause" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(api.resumeIssueRelay).toHaveBeenCalledWith("issue-1"));
+  });
+
+  it("hides resume on a working stage while a B2 decision is pending", async () => {
+    setup([], {
+      relay: {
+        run: relayRun({ stage: "coding", active_task_id: "task-dead", can_resume: true }),
+        decisions: [decision()],
+      },
+    });
+
+    expect(await screen.findByTestId("relay-b2-card")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Resume" })).not.toBeInTheDocument();
+  });
+
+  it("still reports a failed resume after the panel unmounts", async () => {
+    let reject!: (error: Error) => void;
+    vi.mocked(api.resumeIssueRelay).mockReturnValue(new Promise((_, fail) => { reject = fail; }));
+    const { container } = setup([], {
+      relay: { run: relayRun({ stage: "coding", active_task_id: "task-dead", can_resume: true }), decisions: [] },
+    });
+
+    await userEvent.click(await screen.findByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(api.resumeIssueRelay).toHaveBeenCalledWith("issue-1"));
+    cleanup();
+    expect(container.querySelector("[data-relay-panel]")).toBeNull();
+    reject(new Error("boom"));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Could not update the relay"));
+  });
+
   it("leaves a pending B2 decision to its card instead of offering a second resume", async () => {
     setup([], {
       relay: { run: relayRun({ stage: "b2_blocked", can_resume: true }), decisions: [decision()] },

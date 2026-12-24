@@ -108,6 +108,62 @@ func (q *Queries) AdvanceIssueRelayRunWithRevision(ctx context.Context, arg Adva
 	return i, err
 }
 
+const clearOrphanedIssueRelayActiveTask = `-- name: ClearOrphanedIssueRelayActiveTask :one
+UPDATE issue_relay_run SET
+    active_task_id = NULL,
+    revision = revision + 1,
+    updated_at = now()
+WHERE id = $1
+  AND revision = $2
+  AND stage IN ('coding', 'reviewing', 'b1_pending', 'full_testing')
+  AND active_task_id IS NOT DISTINCT FROM $3::uuid
+RETURNING id, workspace_id, issue_id, coder_agent_id, reviewer_agent_id, lead_agent_id, stage, round, max_context_rounds, max_total_rounds, focused_test_cmd, full_test_cmd, active_task_id, last_processed_task_id, pending_handoff_note, last_summary, blocked_reason, paused_from_stage, revision, created_by_user_id, created_at, updated_at, delivery_json, delivery_status, delivery_note, delivered_by_user_id, delivered_at
+`
+
+type ClearOrphanedIssueRelayActiveTaskParams struct {
+	ID                   pgtype.UUID `json:"id"`
+	Revision             int32       `json:"revision"`
+	ExpectedActiveTaskID pgtype.UUID `json:"expected_active_task_id"`
+}
+
+// Claims an orphaned working relay under revision CAS, clearing any dead
+// active_task_id (or bumping revision/updated_at when it is already NULL) so
+// concurrent resume/sweep calls cannot both re-dispatch the stage.
+func (q *Queries) ClearOrphanedIssueRelayActiveTask(ctx context.Context, arg ClearOrphanedIssueRelayActiveTaskParams) (IssueRelayRun, error) {
+	row := q.db.QueryRow(ctx, clearOrphanedIssueRelayActiveTask, arg.ID, arg.Revision, arg.ExpectedActiveTaskID)
+	var i IssueRelayRun
+	err := row.Scan(
+		&i.ID,
+		&i.WorkspaceID,
+		&i.IssueID,
+		&i.CoderAgentID,
+		&i.ReviewerAgentID,
+		&i.LeadAgentID,
+		&i.Stage,
+		&i.Round,
+		&i.MaxContextRounds,
+		&i.MaxTotalRounds,
+		&i.FocusedTestCmd,
+		&i.FullTestCmd,
+		&i.ActiveTaskID,
+		&i.LastProcessedTaskID,
+		&i.PendingHandoffNote,
+		&i.LastSummary,
+		&i.BlockedReason,
+		&i.PausedFromStage,
+		&i.Revision,
+		&i.CreatedByUserID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeliveryJson,
+		&i.DeliveryStatus,
+		&i.DeliveryNote,
+		&i.DeliveredByUserID,
+		&i.DeliveredAt,
+	)
+	return i, err
+}
+
 const createIssueRelayDecision = `-- name: CreateIssueRelayDecision :one
 INSERT INTO issue_relay_decision (
     id, relay_run_id, workspace_id, issue_id, round, category, title,
@@ -698,6 +754,24 @@ func (q *Queries) GetWorkspaceRelayMetrics(ctx context.Context, arg GetWorkspace
 	return i, err
 }
 
+const hasPendingB2IssueRelayDecision = `-- name: HasPendingB2IssueRelayDecision :one
+SELECT EXISTS (
+    SELECT 1 FROM issue_relay_decision
+    WHERE relay_run_id = $1
+      AND LOWER(category) = 'b2'
+      AND status = 'pending'
+) AS exists
+`
+
+// Checks only B2 human redlines; a pending B1 decision is expected while the
+// lead agent works in b1_pending and must not block recovery.
+func (q *Queries) HasPendingB2IssueRelayDecision(ctx context.Context, relayRunID pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, hasPendingB2IssueRelayDecision, relayRunID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const listIssueRelayDecisionsByRun = `-- name: ListIssueRelayDecisionsByRun :many
 SELECT id, relay_run_id, workspace_id, issue_id, round, category, title, context_summary, options_json, status, decision_source, chosen_option, resolution_note, resolved_by_actor_type, resolved_by_actor_id, created_at, resolved_at FROM issue_relay_decision
 WHERE relay_run_id = $1
@@ -838,6 +912,88 @@ func (q *Queries) ListIssueRelayTaskCommentContents(ctx context.Context, arg Lis
 			return nil, err
 		}
 		items = append(items, content)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOrphanedIssueRelayRuns = `-- name: ListOrphanedIssueRelayRuns :many
+SELECT r.id, r.workspace_id, r.issue_id, r.coder_agent_id, r.reviewer_agent_id, r.lead_agent_id, r.stage, r.round, r.max_context_rounds, r.max_total_rounds, r.focused_test_cmd, r.full_test_cmd, r.active_task_id, r.last_processed_task_id, r.pending_handoff_note, r.last_summary, r.blocked_reason, r.paused_from_stage, r.revision, r.created_by_user_id, r.created_at, r.updated_at, r.delivery_json, r.delivery_status, r.delivery_note, r.delivered_by_user_id, r.delivered_at
+FROM issue_relay_run r
+LEFT JOIN agent_task_queue t ON t.id = r.active_task_id
+WHERE r.stage IN ('coding', 'reviewing', 'b1_pending', 'full_testing')
+  AND r.updated_at <= $1::timestamptz
+  AND (
+      r.active_task_id IS NULL
+      OR t.id IS NULL
+      OR (
+          t.status NOT IN ('queued', 'dispatched', 'running', 'waiting_local_directory')
+          AND (t.completed_at IS NULL OR t.completed_at <= $1::timestamptz)
+      )
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM issue_relay_decision d
+      WHERE d.relay_run_id = r.id
+        AND LOWER(d.category) = 'b2'
+        AND d.status = 'pending'
+  )
+ORDER BY r.updated_at ASC, r.id ASC
+LIMIT $2::integer
+`
+
+type ListOrphanedIssueRelayRunsParams struct {
+	Cutoff     pgtype.Timestamptz `json:"cutoff"`
+	LimitCount int32              `json:"limit_count"`
+}
+
+// Working relays whose bound task is missing or already terminal and that have
+// stayed untouched past the grace window. Pending B2 decisions are human
+// redlines and must never be swept; pending B1 decisions are expected while
+// the lead agent works in b1_pending. Checking completed_at when a task row
+// exists avoids racing a terminal callback that just finished.
+func (q *Queries) ListOrphanedIssueRelayRuns(ctx context.Context, arg ListOrphanedIssueRelayRunsParams) ([]IssueRelayRun, error) {
+	rows, err := q.db.Query(ctx, listOrphanedIssueRelayRuns, arg.Cutoff, arg.LimitCount)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []IssueRelayRun{}
+	for rows.Next() {
+		var i IssueRelayRun
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.IssueID,
+			&i.CoderAgentID,
+			&i.ReviewerAgentID,
+			&i.LeadAgentID,
+			&i.Stage,
+			&i.Round,
+			&i.MaxContextRounds,
+			&i.MaxTotalRounds,
+			&i.FocusedTestCmd,
+			&i.FullTestCmd,
+			&i.ActiveTaskID,
+			&i.LastProcessedTaskID,
+			&i.PendingHandoffNote,
+			&i.LastSummary,
+			&i.BlockedReason,
+			&i.PausedFromStage,
+			&i.Revision,
+			&i.CreatedByUserID,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.DeliveryJson,
+			&i.DeliveryStatus,
+			&i.DeliveryNote,
+			&i.DeliveredByUserID,
+			&i.DeliveredAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

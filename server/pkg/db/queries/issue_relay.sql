@@ -475,3 +475,55 @@ UPDATE issue_relay_run SET
     updated_at = now()
 WHERE id = sqlc.arg('id') AND revision = sqlc.arg('revision')
 RETURNING *;
+
+-- name: HasPendingB2IssueRelayDecision :one
+-- Checks only B2 human redlines; a pending B1 decision is expected while the
+-- lead agent works in b1_pending and must not block recovery.
+SELECT EXISTS (
+    SELECT 1 FROM issue_relay_decision
+    WHERE relay_run_id = sqlc.arg('relay_run_id')
+      AND LOWER(category) = 'b2'
+      AND status = 'pending'
+) AS exists;
+
+-- name: ListOrphanedIssueRelayRuns :many
+-- Working relays whose bound task is missing or already terminal and that have
+-- stayed untouched past the grace window. Pending B2 decisions are human
+-- redlines and must never be swept; pending B1 decisions are expected while
+-- the lead agent works in b1_pending. Checking completed_at when a task row
+-- exists avoids racing a terminal callback that just finished.
+SELECT r.*
+FROM issue_relay_run r
+LEFT JOIN agent_task_queue t ON t.id = r.active_task_id
+WHERE r.stage IN ('coding', 'reviewing', 'b1_pending', 'full_testing')
+  AND r.updated_at <= sqlc.arg('cutoff')::timestamptz
+  AND (
+      r.active_task_id IS NULL
+      OR t.id IS NULL
+      OR (
+          t.status NOT IN ('queued', 'dispatched', 'running', 'waiting_local_directory')
+          AND (t.completed_at IS NULL OR t.completed_at <= sqlc.arg('cutoff')::timestamptz)
+      )
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM issue_relay_decision d
+      WHERE d.relay_run_id = r.id
+        AND LOWER(d.category) = 'b2'
+        AND d.status = 'pending'
+  )
+ORDER BY r.updated_at ASC, r.id ASC
+LIMIT sqlc.arg('limit_count')::integer;
+
+-- name: ClearOrphanedIssueRelayActiveTask :one
+-- Claims an orphaned working relay under revision CAS, clearing any dead
+-- active_task_id (or bumping revision/updated_at when it is already NULL) so
+-- concurrent resume/sweep calls cannot both re-dispatch the stage.
+UPDATE issue_relay_run SET
+    active_task_id = NULL,
+    revision = revision + 1,
+    updated_at = now()
+WHERE id = sqlc.arg('id')
+  AND revision = sqlc.arg('revision')
+  AND stage IN ('coding', 'reviewing', 'b1_pending', 'full_testing')
+  AND active_task_id IS NOT DISTINCT FROM sqlc.narg('expected_active_task_id')::uuid
+RETURNING *;
