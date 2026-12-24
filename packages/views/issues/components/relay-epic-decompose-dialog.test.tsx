@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { ReactNode } from "react";
+import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import { setApiInstance } from "@multica/core/api";
@@ -247,7 +247,40 @@ describe("buildEpicDecomposePrompt", () => {
   });
 });
 
+function invokeToastAction(options: Parameters<typeof toast.success>[1]): void {
+  const action = options?.action;
+  if (
+    !action ||
+    typeof action !== "object" ||
+    !("onClick" in action) ||
+    typeof action.onClick !== "function"
+  ) {
+    throw new Error("Expected toast action with an onClick handler");
+  }
+  action.onClick({} as ReactMouseEvent<HTMLButtonElement>);
+}
+
 describe("RelayEpicDecomposeDialog", () => {
+  it("shows a load error instead of manager_missing and disables submission when agents query fails", async () => {
+    apiMocks.listAgents.mockRejectedValue(new Error("network failure"));
+
+    render(
+      wrap(<RelayEpicDecomposeDialog open onOpenChange={() => {}} wsId="ws-1" />),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("relay-epic-manager-error")).toHaveTextContent(
+        "Could not load workspace Management AI. Please try again.",
+      );
+    });
+    expect(screen.queryByTestId("relay-epic-manager-missing")).toBeNull();
+
+    fireEvent.change(screen.getByTestId("relay-epic-title-input"), {
+      target: { value: "Epic when agents fail to load" },
+    });
+    expect(screen.getByTestId("relay-epic-submit")).toBeDisabled();
+  });
+
   it("warns and disables submission when no active relay_manager exists", async () => {
     apiMocks.listAgents.mockResolvedValue([
       makeAgent({ id: "archived-mgr", archived_at: "2026-12-20T00:00:00Z" }),
@@ -383,10 +416,7 @@ describe("RelayEpicDecomposeDialog", () => {
         }),
       }),
     );
-    const toastOptions = vi.mocked(toast.success).mock.calls[0]![1] as {
-      action: { onClick: () => void };
-    };
-    toastOptions.action.onClick();
+    invokeToastAction(vi.mocked(toast.success).mock.calls[0]?.[1]);
     expect(navigation.push).toHaveBeenCalledWith("/acme/issues/AGEN-42");
   });
 
@@ -460,10 +490,7 @@ describe("RelayEpicDecomposeDialog", () => {
     });
     expect(onOpenChange).not.toHaveBeenCalled();
 
-    const toastOptions = vi.mocked(toast.success).mock.calls[0]![1] as {
-      action: { onClick: () => void };
-    };
-    toastOptions.action.onClick();
+    invokeToastAction(vi.mocked(toast.success).mock.calls[0]?.[1]);
     expect(navigation.push).toHaveBeenCalledWith("/acme/issues/AGEN-77");
   });
 });

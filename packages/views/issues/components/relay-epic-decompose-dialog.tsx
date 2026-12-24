@@ -222,7 +222,9 @@ export function RelayEpicDecomposeDialog({
     [agentsQuery.data],
   );
   const agentsLoading = open && agentsQuery.isPending;
-  const managerMissing = open && !agentsQuery.isPending && !managerAgent;
+  const agentsError = open && agentsQuery.isError;
+  const managerMissing =
+    open && !agentsQuery.isPending && !agentsQuery.isError && !managerAgent;
 
   const activeProjects = useMemo(
     () =>
@@ -274,6 +276,7 @@ export function RelayEpicDecomposeDialog({
   const canSubmit =
     Boolean(managerAgent) &&
     !agentsLoading &&
+    !agentsError &&
     title.trim().length > 0 &&
     activePrompt.trim().length > 0 &&
     !createIssue.isPending;
@@ -360,6 +363,15 @@ export function RelayEpicDecomposeDialog({
                   aria-hidden
                 />
                 <span>{t(($) => $.relay.overview.queue.epic_decompose.manager_loading)}</span>
+              </div>
+            ) : agentsError ? (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-caption text-destructive"
+                data-testid="relay-epic-manager-error"
+              >
+                <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+                <span>{t(($) => $.relay.overview.queue.epic_decompose.manager_load_failed)}</span>
               </div>
             ) : managerMissing ? (
               <div

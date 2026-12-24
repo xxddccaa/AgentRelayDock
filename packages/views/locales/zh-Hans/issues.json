@@ -2225,6 +2225,7 @@
           "description": "生成 6 段式拆解指令单并指派给管理 AI（relay_manager）。",
           "manager_label": "指派给",
           "manager_loading": "正在检查工作区管理 AI...",
+          "manager_load_failed": "加载工作区管理 AI 失败，请稍后重试。",
           "manager_missing": "当前工作区未配置活跃的管理 AI（relay_manager）机器人，请先配置后再提交。",
           "epic_title_label": "大需求标题",
           "epic_title_placeholder": "例如：统一接力可观测性工作台",

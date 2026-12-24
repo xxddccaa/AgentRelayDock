@@ -2319,6 +2319,7 @@
           "description": "Generate a 6-section orchestration brief and assign it to Management AI.",
           "manager_label": "Assigned to",
           "manager_loading": "Checking workspace Management AI...",
+          "manager_load_failed": "Could not load workspace Management AI. Please try again.",
           "manager_missing": "No active Management AI (relay_manager) agent is configured in this workspace. Configure one before submitting.",
           "epic_title_label": "Epic title",
           "epic_title_placeholder": "e.g. Unified relay observability dashboard",
