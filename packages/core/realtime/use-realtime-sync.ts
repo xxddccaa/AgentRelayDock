@@ -1350,6 +1350,7 @@ export function useRealtimeSync(
         qc.invalidateQueries({ queryKey: issueKeys.relayAll() });
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetricsAll() });
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayQueueAll() });
         return;
       }
       qc.invalidateQueries({ queryKey: issueKeys.relay(issue_id) });
@@ -1360,9 +1361,11 @@ export function useRealtimeSync(
       if (workspace_id) {
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelays(workspace_id) });
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetrics(workspace_id) });
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayQueue(workspace_id) });
       } else {
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetricsAll() });
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayQueueAll() });
       }
     });
 

@@ -2204,7 +2204,28 @@
       "view": {
         "label": "Overview layout",
         "list": "List",
-        "pipeline": "Pipeline"
+        "pipeline": "Pipeline",
+        "queue": "Queue"
+      },
+      "queue": {
+        "title": "Ordered Queue",
+        "count": "{{count}} items",
+        "loading": "Loading queue...",
+        "load_failed": "Could not load relay queue.",
+        "empty": "No active or queued relays in this workspace.",
+        "running_head": "Running head",
+        "b2_pending": "B2 ({{count}})",
+        "after_label": "After {{blockers}}",
+        "move_to_top": "Move {{identifier}} to front of queue",
+        "move_up": "Move {{identifier}} up",
+        "move_down": "Move {{identifier}} down",
+        "skip": "Skip",
+        "skip_label": "Skip {{identifier}}",
+        "reorder_success": "Queue order updated.",
+        "reorder_failed": "Could not reorder queue.",
+        "skip_success": "Skipped {{identifier}}.",
+        "skip_success_released": "Skipped {{identifier}}; started {{count}} waiting relay(s).",
+        "skip_failed": "Could not skip queue item."
       },
       "pipeline": {
         "dag_section": "Dependency Pipeline",

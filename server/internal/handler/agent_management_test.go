@@ -69,8 +69,8 @@ func TestManagementRunPermissionsAndToolCalls(t *testing.T) {
 	testutil.Call(t, router.ServeHTTP, wrongWorkspace).Want(http.StatusForbidden)
 	var listed managementTestResponse
 	testutil.Call(t, router.ServeHTTP, request(managerToken, "tools/list", nil)).Want(http.StatusOK).JSON(&listed)
-	if len(listed.Result.Tools) != 39 {
-		t.Fatalf("got %d management tools, want 39", len(listed.Result.Tools))
+	if len(listed.Result.Tools) != 42 {
+		t.Fatalf("got %d management tools, want 42", len(listed.Result.Tools))
 	}
 	listedNames := make(map[string]bool, len(listed.Result.Tools))
 	for _, tool := range listed.Result.Tools {
@@ -79,6 +79,7 @@ func TestManagementRunPermissionsAndToolCalls(t *testing.T) {
 	for _, name := range []string{
 		"project_resources", "project_resource_add", "project_resource_remove", "issue_get", "issue_update",
 		"comment_list", "squad_list", "task_list", "task_messages", "relay_update_commands", "relay_metrics",
+		"relay_queue_list", "relay_queue_reorder", "relay_queue_skip",
 		"autopilot_list", "autopilot_get", "autopilot_create", "autopilot_update", "autopilot_trigger", "autopilot_runs",
 		"usage_summary",
 	} {
@@ -1806,5 +1807,124 @@ func TestAgentManagementUsageSummary(t *testing.T) {
 	}
 	if sum60.Days != 60 || sum60.CostUSDTicks != 52_500_000_000 || sum60.TotalCostUSD != 5.25 {
 		t.Fatalf("60d summary = days %d ticks %d ($%v), want 60 / 52500000000 ($5.25)", sum60.Days, sum60.CostUSDTicks, sum60.TotalCostUSD)
+	}
+}
+
+func TestAgentManagementRelayQueueTools(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	manager := createHandlerTestAgent(t, "Queue manager bot", nil)
+	dbfx.Exec(t, `UPDATE agent SET management_enabled = true WHERE id = $1`, manager)
+	hostIssue := dbfx.Issue(t, "Queue manager host issue")
+	managerToken := managementTaskToken(t, manager, hostIssue, testUserID)
+
+	router := chi.NewRouter()
+	router.Use(middleware.Auth(testHandler.Queries, nil, nil))
+	router.Use(middleware.RequireWorkspaceRole(testHandler.Queries, "owner", "admin"))
+	router.HandleFunc("/api/management/mcp", testHandler.AgentManagementMCP)
+
+	call := func(name string, args map[string]any) managementTestResponse {
+		t.Helper()
+		req := newRequest(http.MethodPost, "/api/management/mcp", map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": name, "arguments": args},
+		})
+		req.Header.Set("Authorization", "Bearer "+managerToken)
+		var resp managementTestResponse
+		testutil.Call(t, router.ServeHTTP, req).Want(http.StatusOK).JSON(&resp)
+		return resp
+	}
+
+	proj := dbfx.Project(t, "MCP queue project")
+	head := newRelayFixture(t)
+	q1 := newRelayFixture(t)
+	q2 := newRelayFixture(t)
+	b2 := newRelayFixture(t)
+	afterB2 := newRelayFixture(t)
+	for _, f := range []relayFixture{head, q1, q2, b2, afterB2} {
+		dbfx.Exec(t, `UPDATE issue SET project_id = $1 WHERE id = $2`, proj, f.issueID)
+	}
+
+	startRelayWaiting(t, head, false)
+	linkRelayBlocker(t, q1.issueID, head.issueID)
+	startRelayWaiting(t, q1, true)
+	linkRelayBlocker(t, q2.issueID, q1.issueID)
+	startRelayWaiting(t, q2, true)
+
+	b2Start := startRelayWaiting(t, b2, false)
+	dbfx.Exec(t, `UPDATE issue_relay_run SET stage = 'b2_blocked', active_task_id = NULL WHERE id = $1`, b2Start.Run.ID)
+	decisionID := dbfx.Insert(t, "issue_relay_decision", testutil.Cols{
+		"id":              uuid.NewString(),
+		"relay_run_id":    b2Start.Run.ID,
+		"workspace_id":    testWorkspaceID,
+		"issue_id":        b2.issueID,
+		"round":           1,
+		"category":        "b2",
+		"title":           "Pending B2 in MCP skip",
+		"context_summary": "Must stay pending",
+		"options_json":    `[{"id":"A","label":"Proceed","recommended":true}]`,
+		"status":          "pending",
+	})
+	linkRelayBlocker(t, afterB2.issueID, b2.issueID)
+	startRelayWaiting(t, afterB2, true)
+
+	// List
+	listResp := call("relay_queue_list", map[string]any{"project_id": proj})
+	if listResp.Error != nil || listResp.Result.IsError {
+		t.Fatalf("relay_queue_list failed: %+v", listResp)
+	}
+	var queueOut WorkspaceRelayQueueResponse
+	if err := json.Unmarshal([]byte(listResp.Result.Content[0].Text), &queueOut); err != nil {
+		t.Fatalf("decode relay_queue_list: %v", err)
+	}
+	if len(queueOut.Items) != 5 {
+		t.Fatalf("queue items = %d, want 5", len(queueOut.Items))
+	}
+
+	// Reorder invalid JSON string refused
+	badReorder := call("relay_queue_reorder", map[string]any{"issue_ids": "not-json"})
+	if !badReorder.Result.IsError {
+		t.Fatalf("expected invalid issue_ids refusal, got %+v", badReorder)
+	}
+
+	// Reorder [q2, q1]
+	encoded, _ := json.Marshal([]string{q2.issueID, q1.issueID})
+	reorderResp := call("relay_queue_reorder", map[string]any{"issue_ids": string(encoded)})
+	if reorderResp.Error != nil || reorderResp.Result.IsError {
+		t.Fatalf("relay_queue_reorder failed: %+v", reorderResp)
+	}
+	afterReorder := getRelayQueueForTest(t, testWorkspaceID, "project_id="+proj)
+	q2Idx, q1Idx := -1, -1
+	for i, item := range afterReorder.Items {
+		if item.IssueID == q2.issueID {
+			q2Idx = i
+		}
+		if item.IssueID == q1.issueID {
+			q1Idx = i
+		}
+	}
+	if q2Idx < 0 || q1Idx < 0 || q2Idx >= q1Idx {
+		t.Fatalf("expected q2 before q1 after reorder, got %v", queueIssueIDs(afterReorder.Items))
+	}
+
+	// Skip b2_blocked via MCP -> pauses b2, keeps decision pending, releases afterB2
+	skipResp := call("relay_queue_skip", map[string]any{"issue_id": b2.issueID})
+	if skipResp.Error != nil || skipResp.Result.IsError {
+		t.Fatalf("relay_queue_skip failed: %+v", skipResp)
+	}
+	var skipOut SkipWorkspaceRelayQueueResponse
+	if err := json.Unmarshal([]byte(skipResp.Result.Content[0].Text), &skipOut); err != nil {
+		t.Fatalf("decode relay_queue_skip: %v", err)
+	}
+	if skipOut.SkippedStage != "paused" || !reflect.DeepEqual(skipOut.ReleasedIDs, []string{afterB2.issueID}) {
+		t.Fatalf("unexpected skip output: %+v", skipOut)
+	}
+	var dStatus string
+	dbfx.QueryRow(t, `SELECT status FROM issue_relay_decision WHERE id = $1`, decisionID).Scan(&dStatus)
+	if dStatus != "pending" {
+		t.Fatalf("MCP skip mutated B2 decision status to %q", dStatus)
 	}
 }

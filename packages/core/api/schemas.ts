@@ -132,6 +132,8 @@ import type {
   WorkspaceRelayMetrics,
   WorkspaceRelayMetricsResponse,
   WorkspaceRelayHealth,
+  WorkspaceRelayQueueResponse,
+  SkipWorkspaceRelayQueueResponse,
 } from "../types";
 import type { CreateFeedbackResponse } from "../feedback/types";
 
@@ -5629,4 +5631,46 @@ export const WorkspaceRelayHealthSchema = z.object({
   runtimes: z.array(RelayHealthRuntimeSchema).default([]),
   directory_locks: z.array(RelayHealthDirectoryLockSchema).default([]),
   summary: RelayHealthSummarySchema.default(() => ({ ...EMPTY_WORKSPACE_RELAY_HEALTH.summary })),
+}).loose();
+
+export const RelayQueueItemSchema = z.object({
+  issue_id: z.string(),
+  issue_identifier: z.string().default(""),
+  issue_title: z.string().default(""),
+  issue_status: z.string().default(""),
+  relay_run_id: z.string().default(""),
+  stage: z.string().default("queued_dependency"),
+  paused_from_stage: z.string().nullable().default(null),
+  round: z.number().int().nonnegative().default(1),
+  max_total_rounds: z.number().int().positive().default(10),
+  position: z.number().int().positive().default(1),
+  blocked_by_issue_ids: z.array(z.string()).default([]),
+  can_reorder: z.boolean().default(false),
+  can_skip: z.boolean().default(false),
+  pending_b2_count: z.number().int().nonnegative().default(0),
+  blocked_reason: z.string().nullable().default(null),
+}).loose();
+
+export const EMPTY_WORKSPACE_RELAY_QUEUE_RESPONSE: WorkspaceRelayQueueResponse = {
+  items: [],
+};
+
+export const WorkspaceRelayQueueResponseSchema = z.object({
+  items: z.array(RelayQueueItemSchema).default([]),
+}).loose();
+
+export const EMPTY_SKIP_WORKSPACE_RELAY_QUEUE_RESPONSE: SkipWorkspaceRelayQueueResponse = {
+  skipped_issue_id: "",
+  skipped_stage: "paused",
+  reconnected_issue_ids: [],
+  released_issue_ids: [],
+  items: [],
+};
+
+export const SkipWorkspaceRelayQueueResponseSchema = z.object({
+  skipped_issue_id: z.string().default(""),
+  skipped_stage: z.string().default("paused"),
+  reconnected_issue_ids: z.array(z.string()).default([]),
+  released_issue_ids: z.array(z.string()).default([]),
+  items: z.array(RelayQueueItemSchema).default([]),
 }).loose();

@@ -2056,6 +2056,10 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Get("/relays/metrics", h.GetWorkspaceRelayMetrics)
 					// Dock runtime, local_directory lock queue, and orphan/B2 health.
 					r.Get("/relays/health", h.GetWorkspaceRelayHealth)
+					// Ordered 8+2 relay queue backed by issue_blocker edges.
+					r.Get("/relays/queue", h.GetWorkspaceRelayQueue)
+					r.Post("/relays/queue/reorder", h.ReorderWorkspaceRelayQueue)
+					r.Post("/relays/queue/skip", h.SkipWorkspaceRelayQueueItem)
 				})
 				// Admin-level access
 				r.Group(func(r chi.Router) {

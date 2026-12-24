@@ -40,6 +40,7 @@ import {
   CheckCheck,
   List,
   ListChecks,
+  ListOrdered,
   Loader2,
   Play,
   Shield,
@@ -49,6 +50,7 @@ import { AppLink } from "../../navigation";
 import { IssueRelayBadge } from "./issue-relay-badge";
 import { RelayHealthPanel } from "./relay-health-panel";
 import { RelayPipelineGraph } from "./relay-pipeline-graph";
+import { RelayQueuePanel } from "./relay-queue-panel";
 import { useT } from "../../i18n";
 import {
   useWorkspaceRelayHealth,
@@ -727,7 +729,7 @@ export function RelayOverviewDialog({
   const { metrics } = useWorkspaceRelayMetrics(wsId);
   const { health } = useWorkspaceRelayHealth(wsId, { enabled: open });
 
-  const [viewMode, setViewMode] = useState<"list" | "pipeline">("list");
+  const [viewMode, setViewMode] = useState<"list" | "pipeline" | "queue">("list");
 
   const b2Relays = useMemo(
     () =>
@@ -785,6 +787,17 @@ export function RelayOverviewDialog({
                 <Workflow className="size-3.5" />
                 {t(($) => $.relay.overview.view.pipeline)}
               </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant={viewMode === "queue" ? "default" : "ghost"}
+                aria-pressed={viewMode === "queue"}
+                data-testid="relay-overview-view-queue"
+                onClick={() => setViewMode("queue")}
+              >
+                <ListOrdered className="size-3.5" />
+                {t(($) => $.relay.overview.view.queue)}
+              </Button>
             </div>
           </div>
           <RelayBatchDeliverControl relays={relays} />
@@ -792,6 +805,8 @@ export function RelayOverviewDialog({
         <div className="min-h-0 flex-1 space-y-5 overflow-y-auto pr-1">
           {viewMode === "pipeline" ? (
             <RelayPipelineGraph relays={relays} />
+          ) : viewMode === "queue" ? (
+            <RelayQueuePanel wsId={wsId} />
           ) : (
             <>
               {health && <RelayHealthPanel health={health} />}

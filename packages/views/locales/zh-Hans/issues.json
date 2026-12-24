@@ -2110,7 +2110,28 @@
       "view": {
         "label": "总览视图",
         "list": "列表",
-        "pipeline": "流水线"
+        "pipeline": "流水线",
+        "queue": "有序队列"
+      },
+      "queue": {
+        "title": "有序研发队列",
+        "count": "共 {{count}} 项",
+        "loading": "正在加载队列...",
+        "load_failed": "加载有序队列失败。",
+        "empty": "当前工作区暂无活跃或排队中的接力。",
+        "running_head": "运行头单",
+        "b2_pending": "待决 B2 ({{count}})",
+        "after_label": "等待 {{blockers}}",
+        "move_to_top": "将 {{identifier}} 置顶插队",
+        "move_up": "上移 {{identifier}}",
+        "move_down": "下移 {{identifier}}",
+        "skip": "跳过",
+        "skip_label": "跳过 {{identifier}}",
+        "reorder_success": "队列顺序已更新。",
+        "reorder_failed": "调整队列顺序失败。",
+        "skip_success": "已跳过并暂停 {{identifier}}。",
+        "skip_success_released": "已跳过 {{identifier}}，并拉起 {{count}} 个下游接力。",
+        "skip_failed": "跳过队列项失败。"
       },
       "pipeline": {
         "dag_section": "依赖编排流水线",

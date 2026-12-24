@@ -71,6 +71,15 @@ export function workspaceRelayHealthOptions(wsId: string) {
   });
 }
 
+/** Workspace-wide ordered 8+2 relay queue backed by issue_blocker edges. */
+export function workspaceRelayQueueOptions(wsId: string, projectId?: string) {
+  return queryOptions({
+    queryKey: issueKeys.workspaceRelayQueue(wsId, projectId),
+    queryFn: () => api.getWorkspaceRelayQueue(wsId, projectId),
+    enabled: !!wsId,
+  });
+}
+
 export interface IssueSortParam {
   sort_by?: ListIssuesParams["sort_by"];
   sort_direction?: ListIssuesParams["sort_direction"];
@@ -250,6 +259,12 @@ export const issueKeys = {
   workspaceRelayHealthAll: () => ["issues", "workspace-relay-health"] as const,
   workspaceRelayHealth: (wsId: string) =>
     [...issueKeys.workspaceRelayHealthAll(), wsId] as const,
+  /** Workspace-wide ordered 8+2 relay queue. */
+  workspaceRelayQueueAll: () => ["issues", "workspace-relay-queue"] as const,
+  workspaceRelayQueue: (wsId: string, projectId?: string) =>
+    projectId
+      ? ([...issueKeys.workspaceRelayQueueAll(), wsId, projectId] as const)
+      : ([...issueKeys.workspaceRelayQueueAll(), wsId] as const),
   sourceContextPreview: (wsId: string, anchorCommentId: string) =>
     ["source-context", "preview", wsId, anchorCommentId] as const,
 };

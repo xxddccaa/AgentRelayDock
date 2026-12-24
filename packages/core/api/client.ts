@@ -1,5 +1,5 @@
 import type { ListWeixinInstallationsResponse, WeixinLogin } from "../types/weixin";
-import type { IssueRelayState, ResolveIssueRelayDecisionInput, StartIssueRelayInput, UpdateIssueRelayCommandsInput, UpdateIssueRelayDeliveryInput, WorkspaceRelayHealth, WorkspaceRelayMetrics, WorkspaceRelaysResponse } from "../types/relay";
+import type { IssueRelayState, ResolveIssueRelayDecisionInput, SkipWorkspaceRelayQueueResponse, StartIssueRelayInput, UpdateIssueRelayCommandsInput, UpdateIssueRelayDeliveryInput, WorkspaceRelayHealth, WorkspaceRelayMetrics, WorkspaceRelayQueueResponse, WorkspaceRelaysResponse } from "../types/relay";
 import type { AccountDeletionPreflight } from "../types/account-deletion";
 import { ListWeixinInstallationsSchema, WeixinLoginSchema, EMPTY_WEIXIN_INSTALLATIONS, INVALID_WEIXIN_LOGIN } from "../weixin/schema";
 import {
@@ -428,6 +428,10 @@ import {
   EMPTY_WORKSPACE_RELAY_METRICS_RESPONSE,
   WorkspaceRelayHealthSchema,
   EMPTY_WORKSPACE_RELAY_HEALTH,
+  WorkspaceRelayQueueResponseSchema,
+  EMPTY_WORKSPACE_RELAY_QUEUE_RESPONSE,
+  SkipWorkspaceRelayQueueResponseSchema,
+  EMPTY_SKIP_WORKSPACE_RELAY_QUEUE_RESPONSE,
   SourceContextPreviewSchema,
   CommentSubIssueTaskResponseSchema,
   ListWebhookDeliveriesResponseSchema,
@@ -3709,6 +3713,43 @@ export class ApiClient {
       WorkspaceRelayHealthSchema,
       EMPTY_WORKSPACE_RELAY_HEALTH,
       { endpoint: "GET /api/workspaces/:id/relays/health" },
+    );
+  }
+
+  async getWorkspaceRelayQueue(workspaceId: string, projectId?: string): Promise<WorkspaceRelayQueueResponse> {
+    const query = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
+    const raw = await this.fetch<unknown>(`/api/workspaces/${workspaceId}/relays/queue${query}`);
+    return parseWithFallback<WorkspaceRelayQueueResponse>(
+      raw,
+      WorkspaceRelayQueueResponseSchema,
+      EMPTY_WORKSPACE_RELAY_QUEUE_RESPONSE,
+      { endpoint: "GET /api/workspaces/:id/relays/queue" },
+    );
+  }
+
+  async reorderWorkspaceRelayQueue(workspaceId: string, issueIds: string[]): Promise<WorkspaceRelayQueueResponse> {
+    const raw = await this.fetch<unknown>(`/api/workspaces/${workspaceId}/relays/queue/reorder`, {
+      method: "POST",
+      body: JSON.stringify({ issue_ids: issueIds }),
+    });
+    return parseWithFallback<WorkspaceRelayQueueResponse>(
+      raw,
+      WorkspaceRelayQueueResponseSchema,
+      EMPTY_WORKSPACE_RELAY_QUEUE_RESPONSE,
+      { endpoint: "POST /api/workspaces/:id/relays/queue/reorder" },
+    );
+  }
+
+  async skipWorkspaceRelayQueueItem(workspaceId: string, issueId: string): Promise<SkipWorkspaceRelayQueueResponse> {
+    const raw = await this.fetch<unknown>(`/api/workspaces/${workspaceId}/relays/queue/skip`, {
+      method: "POST",
+      body: JSON.stringify({ issue_id: issueId }),
+    });
+    return parseWithFallback<SkipWorkspaceRelayQueueResponse>(
+      raw,
+      SkipWorkspaceRelayQueueResponseSchema,
+      EMPTY_SKIP_WORKSPACE_RELAY_QUEUE_RESPONSE,
+      { endpoint: "POST /api/workspaces/:id/relays/queue/skip" },
     );
   }
 

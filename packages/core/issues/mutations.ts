@@ -1394,6 +1394,7 @@ function useIssueRelayWrite<TVars>(
       // workspace, so name the workspace instead of the whole prefix.
       void client.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
       void client.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetrics(wsId) });
+      void client.invalidateQueries({ queryKey: issueKeys.workspaceRelayQueueAll() });
     },
     // A failed or interrupted write can still have changed server state (for
     // example a decision committed before a later dispatch failed), so drop
@@ -1403,6 +1404,7 @@ function useIssueRelayWrite<TVars>(
       void client.invalidateQueries({ queryKey: issueKeys.tasks(issueId) });
       void client.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
       void client.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetrics(wsId) });
+      void client.invalidateQueries({ queryKey: issueKeys.workspaceRelayQueueAll() });
     },
   });
 }
@@ -1474,12 +1476,58 @@ export function useBatchMarkRelaysDelivered() {
       void qc.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
       void qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetrics(wsId) });
       void qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayHealth(wsId) });
+      void qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayQueueAll() });
       void qc.invalidateQueries({ queryKey: issueKeys.list(wsId) });
       void qc.invalidateQueries({ queryKey: issueKeys.myAll(wsId) });
       void qc.invalidateQueries({ queryKey: issueKeys.flatAll(wsId) });
       void qc.invalidateQueries({ queryKey: issueKeys.tableAll(wsId) });
       invalidateIssueDerivatives(qc, wsId, { statusOrProjectChanged: true });
       flushIssueProjectionRefresh(qc, wsId);
+    },
+  });
+}
+
+/** Reorders queued/paused/failed 8+2 relays by rewriting their linear dependency chain. */
+export function useReorderWorkspaceRelayQueue(wsId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationKey: issueWriteMutationKey(wsId),
+    mutationFn: (issueIds: string[]) => api.reorderWorkspaceRelayQueue(wsId, issueIds),
+    onSuccess: (data) => {
+      qc.setQueryData(issueKeys.workspaceRelayQueue(wsId), data);
+    },
+    onSettled: (_data, _err, issueIds) => {
+      for (const issueId of issueIds) {
+        void qc.invalidateQueries({ queryKey: issueKeys.relay(issueId) });
+      }
+      void qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayQueueAll() });
+      void qc.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
+      void qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetrics(wsId) });
+      void qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayHealth(wsId) });
+    },
+  });
+}
+
+/** Skips a queued, paused, failed, or B2-blocked relay item and releases ready dependents. */
+export function useSkipWorkspaceRelayQueueItem(wsId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationKey: issueWriteMutationKey(wsId),
+    mutationFn: (issueId: string) => api.skipWorkspaceRelayQueueItem(wsId, issueId),
+    onSuccess: (data) => {
+      qc.setQueryData(issueKeys.workspaceRelayQueue(wsId), { items: data.items });
+    },
+    onSettled: (data, _err, issueId) => {
+      void qc.invalidateQueries({ queryKey: issueKeys.relay(issueId) });
+      void qc.invalidateQueries({ queryKey: issueKeys.tasks(issueId) });
+      for (const releasedId of data?.released_issue_ids ?? []) {
+        void qc.invalidateQueries({ queryKey: issueKeys.relay(releasedId) });
+        void qc.invalidateQueries({ queryKey: issueKeys.tasks(releasedId) });
+      }
+      void qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayQueueAll() });
+      void qc.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
+      void qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetrics(wsId) });
+      void qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayHealth(wsId) });
     },
   });
 }

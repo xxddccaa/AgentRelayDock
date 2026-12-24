@@ -11,8 +11,11 @@ import type {
   IssueRelayState,
   RelayDecision,
   RelayDelivery,
+  RelayQueueItem,
+  SkipWorkspaceRelayQueueResponse,
   WorkspaceRelayHealth,
   WorkspaceRelayMetrics,
+  WorkspaceRelayQueueResponse,
   WorkspaceRelaySummary,
 } from "@multica/core/types";
 import { NavigationProvider, type NavigationAdapter } from "../../navigation";
@@ -25,6 +28,7 @@ const relayState = vi.hoisted(() => ({
   relays: [] as WorkspaceRelaySummary[],
   metrics: null as WorkspaceRelayMetrics | null,
   health: null as WorkspaceRelayHealth | null,
+  queue: [] as RelayQueueItem[],
   toggleB2BlockedFilter: vi.fn(),
   b2BlockedFilter: false,
 }));
@@ -148,6 +152,8 @@ vi.mock("@multica/core/paths", () => ({
 const apiMocks = vi.hoisted(() => ({
   updateIssueRelayDelivery: vi.fn(),
   updateIssue: vi.fn(),
+  reorderWorkspaceRelayQueue: vi.fn(),
+  skipWorkspaceRelayQueueItem: vi.fn(),
 }));
 
 let queryClient: QueryClient;
@@ -226,6 +232,14 @@ vi.mock("../hooks/use-workspace-relays", () => ({
   useWorkspaceRelayHealth: () => ({
     health: relayState.health,
     isLoading: false,
+    isError: false,
+    refetch: vi.fn(),
+  }),
+  useWorkspaceRelayQueue: () => ({
+    items: relayState.queue,
+    data: { items: relayState.queue },
+    isLoading: false,
+    isPending: false,
     isError: false,
     refetch: vi.fn(),
   }),
@@ -334,12 +348,15 @@ beforeEach(() => {
   relayState.relays = [];
   relayState.metrics = null;
   relayState.health = null;
+  relayState.queue = [];
   relayState.b2BlockedFilter = false;
   relayState.toggleB2BlockedFilter.mockClear();
   resolveMutation.isPending = false;
   resolveMutation.mutateAsync.mockReset().mockResolvedValue(undefined);
   apiMocks.updateIssueRelayDelivery.mockReset();
   apiMocks.updateIssue.mockReset();
+  apiMocks.reorderWorkspaceRelayQueue.mockReset();
+  apiMocks.skipWorkspaceRelayQueueItem.mockReset();
   setApiInstance(apiMocks as unknown as ApiClient);
   vi.mocked(toast.success).mockClear();
   vi.mocked(toast.warning).mockClear();
@@ -968,5 +985,181 @@ describe("relay overview dialog", () => {
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.relay("i1") });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.detail("ws-1", "i1") });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.list("ws-1") });
+  });
+});
+
+function queueItem(overrides: Partial<RelayQueueItem>): RelayQueueItem {
+  return {
+    issue_id: "q-1",
+    issue_identifier: "AGEN-1",
+    issue_title: "Queue item",
+    issue_status: "todo",
+    relay_run_id: "run-q1",
+    stage: "queued_dependency",
+    paused_from_stage: null,
+    round: 1,
+    max_total_rounds: 10,
+    position: 1,
+    blocked_by_issue_ids: [],
+    can_reorder: true,
+    can_skip: true,
+    pending_b2_count: 0,
+    blocked_reason: null,
+    ...overrides,
+  };
+}
+
+describe("RelayQueuePanel in overview dialog", () => {
+  it("renders active head locked at top and allows reorder on queued items", async () => {
+    const items: RelayQueueItem[] = [
+      queueItem({
+        issue_id: "head",
+        issue_identifier: "AGEN-10",
+        issue_title: "Running head",
+        stage: "coding",
+        position: 1,
+        can_reorder: false,
+        can_skip: false,
+      }),
+      queueItem({
+        issue_id: "b2",
+        issue_identifier: "AGEN-11",
+        issue_title: "B2 blocked item",
+        stage: "b2_blocked",
+        position: 2,
+        can_reorder: false,
+        can_skip: true,
+        pending_b2_count: 1,
+      }),
+      queueItem({
+        issue_id: "q1",
+        issue_identifier: "AGEN-12",
+        issue_title: "First queued",
+        position: 3,
+        blocked_by_issue_ids: ["head"],
+      }),
+      queueItem({
+        issue_id: "q2",
+        issue_identifier: "AGEN-13",
+        issue_title: "Second queued",
+        position: 4,
+        blocked_by_issue_ids: ["q1"],
+      }),
+      queueItem({
+        issue_id: "q3",
+        issue_identifier: "AGEN-14",
+        issue_title: "Third queued",
+        position: 5,
+        blocked_by_issue_ids: ["q2"],
+      }),
+    ];
+    relayState.queue = items;
+    apiMocks.reorderWorkspaceRelayQueue.mockResolvedValue({
+      items,
+    } satisfies WorkspaceRelayQueueResponse);
+
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+    fireEvent.click(screen.getByTestId("relay-overview-view-queue"));
+
+    expect(screen.getByTestId("relay-queue-panel")).toBeInTheDocument();
+    expect(screen.getByTestId("relay-queue-head-badge-head")).toBeInTheDocument();
+    expect(screen.queryByTestId("relay-queue-up-head")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("relay-queue-skip-head")).not.toBeInTheDocument();
+
+    // B2 item offers skip, never reorder.
+    expect(screen.queryByTestId("relay-queue-up-b2")).not.toBeInTheDocument();
+    expect(screen.getByTestId("relay-queue-skip-b2")).toBeInTheDocument();
+
+    // First queued cannot move up; last queued cannot move down.
+    expect(screen.getByTestId("relay-queue-up-q1")).toBeDisabled();
+    expect(screen.getByTestId("relay-queue-down-q3")).toBeDisabled();
+
+    // Move q3 to front of queue.
+    fireEvent.click(screen.getByTestId("relay-queue-top-q3"));
+    await waitFor(() => {
+      expect(apiMocks.reorderWorkspaceRelayQueue).toHaveBeenCalledWith("ws-1", [
+        "q3",
+        "q1",
+        "q2",
+      ]);
+    });
+    expect(toast.success).toHaveBeenCalledWith("Queue order updated.");
+
+    // Move q2 up.
+    fireEvent.click(screen.getByTestId("relay-queue-up-q2"));
+    await waitFor(() => {
+      expect(apiMocks.reorderWorkspaceRelayQueue).toHaveBeenCalledWith("ws-1", [
+        "q2",
+        "q1",
+        "q3",
+      ]);
+    });
+
+    // Move q1 down.
+    fireEvent.click(screen.getByTestId("relay-queue-down-q1"));
+    await waitFor(() => {
+      expect(apiMocks.reorderWorkspaceRelayQueue).toHaveBeenCalledWith("ws-1", [
+        "q2",
+        "q1",
+        "q3",
+      ]);
+    });
+  });
+
+  it("skips an item and delivers unmount-safe toast notification", async () => {
+    let resolveSkip!: (value: SkipWorkspaceRelayQueueResponse) => void;
+    apiMocks.skipWorkspaceRelayQueueItem.mockImplementation(
+      () =>
+        new Promise<SkipWorkspaceRelayQueueResponse>((resolve) => {
+          resolveSkip = resolve;
+        }),
+    );
+
+    relayState.queue = [
+      queueItem({
+        issue_id: "b2",
+        issue_identifier: "AGEN-21",
+        issue_title: "Blocked item",
+        stage: "b2_blocked",
+        position: 1,
+        can_reorder: false,
+        can_skip: true,
+        pending_b2_count: 1,
+      }),
+      queueItem({
+        issue_id: "q1",
+        issue_identifier: "AGEN-22",
+        issue_title: "Waiting item",
+        stage: "queued_dependency",
+        position: 2,
+      }),
+    ];
+
+    const { unmount } = render(
+      wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />),
+    );
+    fireEvent.click(screen.getByTestId("relay-overview-view-queue"));
+    fireEvent.click(screen.getByTestId("relay-queue-skip-b2"));
+
+    await waitFor(() => {
+      expect(apiMocks.skipWorkspaceRelayQueueItem).toHaveBeenCalledWith("ws-1", "b2");
+    });
+    unmount();
+
+    await act(async () => {
+      resolveSkip({
+        skipped_issue_id: "b2",
+        skipped_stage: "paused",
+        reconnected_issue_ids: ["q1"],
+        released_issue_ids: ["q1"],
+        items: [],
+      });
+    });
+
+    await waitFor(() => {
+      expect(toast.success).toHaveBeenCalledWith(
+        "Skipped AGEN-21; started 1 waiting relay(s).",
+      );
+    });
   });
 });

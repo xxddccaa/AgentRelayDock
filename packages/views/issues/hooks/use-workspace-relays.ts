@@ -5,11 +5,13 @@ import { useQuery } from "@tanstack/react-query";
 import {
   workspaceRelayHealthOptions,
   workspaceRelayMetricsOptions,
+  workspaceRelayQueueOptions,
   workspaceRelaysOptions,
 } from "@multica/core/issues/queries";
-import type { WorkspaceRelaySummary } from "@multica/core/types";
+import type { RelayQueueItem, WorkspaceRelaySummary } from "@multica/core/types";
 
 const EMPTY_RELAYS: readonly WorkspaceRelaySummary[] = [];
+const EMPTY_QUEUE_ITEMS: readonly RelayQueueItem[] = [];
 
 function isWaitingOnHuman(relay: WorkspaceRelaySummary): boolean {
   return relay.stage === "b2_blocked" || relay.pending_b2_count > 0;
@@ -93,6 +95,28 @@ export function useWorkspaceRelayHealth(wsId: string, options?: { enabled?: bool
   return {
     health: query.data,
     isLoading: query.isLoading,
+    isError: query.isError,
+    refetch: query.refetch,
+  };
+}
+
+/**
+ * Workspace-wide ordered 8+2 relay queue (active head runs followed by
+ * queued, paused, failed, or B2-blocked runs in dependency order).
+ */
+export function useWorkspaceRelayQueue(
+  wsId: string,
+  options?: { enabled?: boolean; projectId?: string },
+) {
+  const query = useQuery({
+    ...workspaceRelayQueueOptions(wsId, options?.projectId),
+    enabled: !!wsId && (options?.enabled ?? true),
+  });
+  return {
+    items: query.data?.items ?? EMPTY_QUEUE_ITEMS,
+    data: query.data,
+    isLoading: query.isLoading,
+    isPending: query.isPending,
     isError: query.isError,
     refetch: query.refetch,
   };

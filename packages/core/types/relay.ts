@@ -263,3 +263,34 @@ export interface WorkspaceRelayHealth {
   directory_locks: RelayHealthDirectoryLock[];
   summary: RelayHealthSummary;
 }
+
+/** One entry in the workspace ordered 8+2 relay queue. */
+export interface RelayQueueItem {
+  issue_id: string;
+  issue_identifier: string;
+  issue_title: string;
+  issue_status: string;
+  relay_run_id: string;
+  stage: RelayStage;
+  paused_from_stage: string | null;
+  round: number;
+  max_total_rounds: number;
+  position: number;
+  blocked_by_issue_ids: string[];
+  can_reorder: boolean;
+  can_skip: boolean;
+  pending_b2_count: number;
+  blocked_reason: string | null;
+}
+
+export interface WorkspaceRelayQueueResponse {
+  items: RelayQueueItem[];
+}
+
+export interface SkipWorkspaceRelayQueueResponse {
+  skipped_issue_id: string;
+  skipped_stage: string;
+  reconnected_issue_ids: string[];
+  released_issue_ids: string[];
+  items: RelayQueueItem[];
+}
