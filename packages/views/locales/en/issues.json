@@ -2205,7 +2205,44 @@
         "label": "Overview layout",
         "list": "List",
         "pipeline": "Pipeline",
-        "queue": "Queue"
+        "queue": "Queue",
+        "digest": "Digest"
+      },
+      "digest": {
+        "window_label": "Time window",
+        "windows": {
+          "12h": "12h",
+          "24h": "24h",
+          "7d": "7d",
+          "all": "All"
+        },
+        "copy_markdown": "Copy Markdown",
+        "copied": "Digest copied as Markdown",
+        "copy_failed": "Could not copy digest",
+        "no_commit": "No commit",
+        "summary": {
+          "approved": "Approved",
+          "reworked": "Reworked (R>1)",
+          "pending_b2": "Pending B2",
+          "pending_delivery": "Pending sign-off",
+          "failed_hint": "{{count}} failed",
+          "cost_tokens": "Cost / Tokens",
+          "workspace_total_hint": "Workspace total"
+        },
+        "sections": {
+          "b2_title": "Pending B2 Redlines",
+          "b2_empty": "No pending B2 decision in this window.",
+          "approved_title": "Approved Deliveries",
+          "approved_empty": "No approved relay in this window.",
+          "alerts_title": "Failed / Paused Alerts",
+          "alerts_empty": "No failed or paused relay in this window."
+        },
+        "delivery_status": {
+          "delivered": "Signed off",
+          "pending_review": "Awaiting sign-off",
+          "dismissed": "Dismissed",
+          "none": "No delivery card"
+        }
       },
       "queue": {
         "title": "Ordered Queue",

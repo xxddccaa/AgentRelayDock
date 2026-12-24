@@ -2111,7 +2111,44 @@
         "label": "总览视图",
         "list": "列表",
         "pipeline": "流水线",
-        "queue": "有序队列"
+        "queue": "有序队列",
+        "digest": "晨报"
+      },
+      "digest": {
+        "window_label": "时间窗口",
+        "windows": {
+          "12h": "近 12 小时",
+          "24h": "近 24 小时",
+          "7d": "近 7 天",
+          "all": "全部"
+        },
+        "copy_markdown": "复制 Markdown 晨报",
+        "copied": "已复制 Markdown 晨报",
+        "copy_failed": "复制晨报失败",
+        "no_commit": "无提交",
+        "summary": {
+          "approved": "已通过",
+          "reworked": "返工拦截 (R>1)",
+          "pending_b2": "待决 B2 红线",
+          "pending_delivery": "待签收交付",
+          "failed_hint": "{{count}} 单失败",
+          "cost_tokens": "总费用 / Token",
+          "workspace_total_hint": "工作区累计"
+        },
+        "sections": {
+          "b2_title": "待拍板 B2 红线",
+          "b2_empty": "该时间窗口内无待拍板 B2。",
+          "approved_title": "本窗口已通过交付",
+          "approved_empty": "该时间窗口内无已通过交付。",
+          "alerts_title": "失败 / 暂停告警",
+          "alerts_empty": "该时间窗口内无失败或暂停告警。"
+        },
+        "delivery_status": {
+          "delivered": "已签收",
+          "pending_review": "待签收",
+          "dismissed": "已忽略",
+          "none": "无交付卡"
+        }
       },
       "queue": {
         "title": "有序研发队列",

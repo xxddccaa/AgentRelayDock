@@ -1163,3 +1163,40 @@ describe("RelayQueuePanel in overview dialog", () => {
     });
   });
 });
+
+describe("RelayDigestPanel in overview dialog", () => {
+  it("switches to the morning digest view and displays workspace relays", () => {
+    relayState.relays = [
+      relay({
+        id: "r-digest-1",
+        issue_id: "i-digest-1",
+        issue_identifier: "AGEN-27",
+        issue_title: "Morning digest feature",
+        stage: "approved",
+        round: 2,
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        updated_at: new Date().toISOString(),
+        delivery: delivery({ status: "pending_review", commit_sha: "555a2345f4693" }),
+      }),
+    ];
+    relayState.metrics = relayMetrics({
+      total_input_tokens: 1200,
+      total_output_tokens: 800,
+      total_cost_usd_ticks: 5_000_000_000,
+    });
+
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+    fireEvent.click(screen.getByTestId("relay-overview-view-digest"));
+
+    expect(screen.getByTestId("relay-overview-view-digest")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByTestId("relay-digest-panel")).toBeInTheDocument();
+    expect(screen.getByTestId("relay-digest-approved-section")).toHaveTextContent("AGEN-27");
+    expect(document.querySelector('[data-digest-stat="cost-tokens"]')).toHaveTextContent(
+      "$0.50 / 2.0K",
+    );
+  });
+});
