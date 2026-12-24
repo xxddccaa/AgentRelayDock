@@ -8,6 +8,7 @@ import {
   filterTranscriptItems,
   isErrorTranscriptItem,
   isFileToolTranscriptItem,
+  redactDiagnosticText,
 } from "./transcript-filter";
 
 const sampleTask: AgentTask = {
@@ -157,6 +158,105 @@ describe("buildRedactedDiagnosticBundle", () => {
     expect(bundle.markdown).toContain("`Read`: 1");
     expect(bundle.markdown).toContain("### Failure Excerpts");
     expect(bundle.markdown).toContain("[REDACTED");
+  });
+
+  it("redacts escaped JSON secrets in truncated outputs, tool_use inputs, and values containing escaped quotes", () => {
+    const truncatedOutput = '"Error: env dump\\n{\\"API_KEY\\": \\"leaked-in-truncated\\"}';
+    const nestedInput = JSON.stringify({
+      command: 'echo {"API_KEY": "leaked-in-input", "PASSWORD": "part1\\"part2"}',
+    });
+    const unescapedWithEscapedQuote = '{"API_KEY": "first\\"second", "DB_PASSWORD": "tail\\\\"}';
+
+    const redactedTruncated = redactDiagnosticText(truncatedOutput);
+    const redactedInput = redactDiagnosticText(nestedInput);
+    const redactedUnescaped = redactDiagnosticText(unescapedWithEscapedQuote);
+
+    expect(redactedTruncated).not.toContain("leaked-in-truncated");
+    expect(redactedTruncated).toContain("[REDACTED_CREDENTIAL]");
+
+    expect(redactedInput).not.toContain("leaked-in-input");
+    expect(redactedInput).not.toContain("part1");
+    expect(redactedInput).not.toContain("part2");
+    expect(JSON.parse(redactedInput)).toEqual({
+      command: 'echo {"API_KEY": "[REDACTED_CREDENTIAL]", "PASSWORD": "[REDACTED_CREDENTIAL]"}',
+    });
+
+    expect(redactedUnescaped).not.toContain("first");
+    expect(redactedUnescaped).not.toContain("second");
+    expect(redactedUnescaped).not.toContain("tail");
+    expect(JSON.parse(redactedUnescaped)).toEqual({
+      API_KEY: "[REDACTED_CREDENTIAL]",
+      DB_PASSWORD: "[REDACTED_CREDENTIAL]",
+    });
+
+    const bundle = buildRedactedDiagnosticBundle(
+      sampleTask,
+      [
+        {
+          seq: 1,
+          type: "tool_result",
+          tool: "Bash",
+          output: truncatedOutput,
+        },
+        {
+          seq: 2,
+          type: "tool_use",
+          tool: "Bash",
+          input: {
+            command: 'FAIL echo {"API_KEY": "leaked-in-bundle-input", "TOKEN": "head\\"tail"}',
+          },
+        },
+      ],
+      new Date("2026-12-25T02:00:00Z"),
+    );
+
+    for (const surface of [bundle.jsonText, bundle.markdown]) {
+      expect(surface).not.toContain("leaked-in-truncated");
+      expect(surface).not.toContain("leaked-in-bundle-input");
+      expect(surface).not.toContain("head");
+      expect(surface).not.toContain("tail");
+    }
+  });
+
+  it("fully redacts DSN variants and prevents placeholder splitting or hostname leaks", () => {
+    const cases = [
+      "DATABASE_URL=postgres://admin:TopSecretPass@db.internal:5432/prod",
+      "postgres://admin:TopSecretPass@db.internal:5432/prod?sslmode=require",
+      "mongodb+srv://user:pass@cluster.mongodb.net/db",
+      "rediss://:secret@redis.internal:6380/0",
+      "amqps://user:pass@mq.internal:5671/vhost",
+      "mariadb://root:secret@maria.internal:3306/app",
+    ];
+
+    const redacted = cases.map((line) => redactDiagnosticText(line));
+    expect(redacted[0]).toBe("[REDACTED CREDENTIAL]");
+    for (let i = 1; i < redacted.length; i += 1) {
+      expect(redacted[i]).toBe("[REDACTED_CONNECTION_STRING]");
+    }
+
+    const joined = redacted.join("\n");
+    for (const forbidden of [
+      "TopSecretPass",
+      "db.internal",
+      "cluster.mongodb.net",
+      "redis.internal",
+      "mq.internal",
+      "maria.internal",
+      "mongodb+srv://",
+      "rediss://",
+      "amqps://",
+      "mariadb://",
+      "postgres://",
+      "CONNECTION STRING]",
+    ]) {
+      expect(joined).not.toContain(forbidden);
+    }
+
+    // Truncated JSON-escaped output should not consume trailing escaped newline text.
+    const escapedLine = redactDiagnosticText(
+      '"Error: postgres://u:p@db.internal:5432/prod\\nstill-visible"',
+    );
+    expect(escapedLine).toBe('"Error: [REDACTED_CONNECTION_STRING]\\nstill-visible"');
   });
 
   it("redacts secrets before clipping long failure excerpts", () => {

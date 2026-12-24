@@ -91,18 +91,30 @@ const ERROR_KEYWORD_RE =
   /\b(?:error|failed|failure|exception|traceback|panic|fatal|stderr|errno|enoent|eacces|eaddrinuse|segfault|command not found|permission denied|syntaxerror|typeerror|referenceerror|assertionerror)\b/i;
 const ERROR_MARKER_RE = /(?:^|\s)(?:FAIL|ERR!)(?:\s|:|$)/m;
 
-// Secondary pass after redactSecrets to catch JSON-quoted sensitive keys and
-// passwordless/unusual database DSNs that the generic display regex misses.
-const JSON_SECRET_KV_RE =
-  /("(?:[A-Z0-9_]*?(?:API_KEY|API_SECRET|SECRET_KEY|SECRET|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|DATABASE_URL|DB_PASSWORD|DB_URL|REDIS_URL|PASSWORD|TOKEN|AUTHORIZATION))"\s*:\s*")([^"]*)(")/gi;
-const DSN_URL_RE = /(?:postgres|mysql|mongodb|redis|amqp)(?:ql)?:\/\/[^\s"'`),;]+/gi;
+// Pre-pass runs before redactSecrets so full DSNs (including host/port/db and
+// +srv / TLS variants) collapse to a space-free placeholder that \S+ rules
+// cannot split. Post-passes catch unescaped and escaped JSON-quoted secrets
+// (including truncated tool_result strings and nested JSON.stringify inputs)
+// as well as escaped quotes inside secret values.
+const DSN_URL_RE =
+  /(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?):\/\/[^\s"'`),;\\]+/gi;
+const SECRET_KEY_NAMES =
+  "[A-Z0-9_]*?(?:API_KEY|API_SECRET|SECRET_KEY|SECRET|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|DATABASE_URL|DB_PASSWORD|DB_URL|REDIS_URL|PASSWORD|TOKEN|AUTHORIZATION)";
+const ESCAPED_JSON_SECRET_KV_RE = new RegExp(
+  `(\\\\"${SECRET_KEY_NAMES}\\\\"\\s*:\\s*\\\\")(?:\\\\\\\\\\\\\\\\|\\\\\\\\\\\\"|\\\\\\\\.|\\\\(?!")|[^"\\\\])*(\\\\")`,
+  "gi",
+);
+const JSON_SECRET_KV_RE = new RegExp(
+  `("${SECRET_KEY_NAMES}"\\s*:\\s*")(?:\\\\.|[^"\\\\])*(")`,
+  "gi",
+);
 
 /** Redact secrets, Bearer tokens, connection strings, and sensitive env values. */
 export function redactDiagnosticText(text: string): string {
-  const firstPass = redactSecrets(text);
-  return firstPass
-    .replace(DSN_URL_RE, "[REDACTED CONNECTION STRING]")
-    .replace(JSON_SECRET_KV_RE, "$1[REDACTED CREDENTIAL]$3");
+  const withoutDsns = text.replace(DSN_URL_RE, "[REDACTED_CONNECTION_STRING]");
+  return redactSecrets(withoutDsns)
+    .replace(ESCAPED_JSON_SECRET_KV_RE, "$1[REDACTED_CREDENTIAL]$2")
+    .replace(JSON_SECRET_KV_RE, "$1[REDACTED_CREDENTIAL]$2");
 }
 
 function normalizedOutput(item: TimelineItem): string {
