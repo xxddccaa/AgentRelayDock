@@ -490,12 +490,15 @@ describe("IssueRelayWorkbench", () => {
     vi.restoreAllMocks();
   });
 
-  it("shows a soft warning when a running task has no output past the threshold and clears timer on completion", async () => {
+  it("shows a soft warning when a running task has loaded empty messages past the threshold and clears timer on completion", async () => {
     const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
     const now = Date.parse("2026-09-07T00:05:00Z");
     vi.spyOn(Date, "now").mockReturnValue(now);
     const running = task({ id: "task-silent", status: "running", started_at: "2026-09-07T00:01:00Z" });
     const { client } = setup([running]);
+    act(() => {
+      client.setQueryData(chatKeys.taskMessages("task-silent"), []);
+    });
 
     const bench = await workbench();
     const hb = bench.querySelector("[data-workbench-heartbeat]");
@@ -513,6 +516,57 @@ describe("IssueRelayWorkbench", () => {
     expect(clearIntervalSpy).toHaveBeenCalled();
     vi.restoreAllMocks();
   });
+
+  it("suppresses idle duration and stale warning while messages are still loading", async () => {
+    const now = Date.parse("2026-09-07T00:05:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const uuid = "4a2e8d1c-7f9b-4e2a-9c1d-123456789abc";
+    vi.mocked(api.listTaskMessages).mockReturnValue(new Promise(() => {}));
+    setup([task({ id: uuid, status: "running", started_at: "2026-09-07T00:01:00Z" })]);
+
+    const bench = await workbench();
+    const hb = bench.querySelector("[data-workbench-heartbeat]");
+    expect(hb).not.toBeNull();
+    expect(hb).toHaveTextContent("Elapsed 4m");
+    expect(hb?.querySelector("[data-heartbeat-idle]")).toBeNull();
+    expect(hb?.querySelector("[data-heartbeat-warning]")).toBeNull();
+    expect(hb).not.toHaveAttribute("data-heartbeat-stale");
+    vi.restoreAllMocks();
+  });
+
+  it("suppresses idle duration and stale warning when loading task messages fails", async () => {
+    const now = Date.parse("2026-09-07T00:05:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const uuid = "4a2e8d1c-7f9b-4e2a-9c1d-123456789abd";
+    vi.mocked(api.listTaskMessages).mockRejectedValue(new Error("network"));
+    setup([task({ id: uuid, status: "running", started_at: "2026-09-07T00:01:00Z" })]);
+
+    const bench = await workbench();
+    await waitFor(() => expect(api.listTaskMessages).toHaveBeenCalledWith(uuid));
+    const hb = bench.querySelector("[data-workbench-heartbeat]");
+    expect(hb).not.toBeNull();
+    expect(hb).toHaveTextContent("Elapsed 4m");
+    expect(hb?.querySelector("[data-heartbeat-idle]")).toBeNull();
+    expect(hb?.querySelector("[data-heartbeat-warning]")).toBeNull();
+    expect(hb).not.toHaveAttribute("data-heartbeat-stale");
+    vi.restoreAllMocks();
+  });
+
+  it.each(["queued", "dispatched", "waiting_local_directory"] as const)(
+    "does not mount the heartbeat bar or start a timer for %s tasks",
+    async (status) => {
+      const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+      try {
+        setup([task({ id: `task-${status}`, status, created_at: "2026-09-07T00:00:00Z" })]);
+        const bench = await workbench();
+        expect(bench.querySelector("[data-workbench-heartbeat]")).toBeNull();
+        // Filter out Testing Library's own 50ms waitFor polling interval.
+        expect(setIntervalSpy.mock.calls.filter(([, delay]) => delay === 1000)).toHaveLength(0);
+      } finally {
+        vi.restoreAllMocks();
+      }
+    },
+  );
 });
 
 describe("8+2 relay", () => {
@@ -1249,6 +1303,54 @@ describe("relay whitebox", () => {
     expect(swimlane?.querySelector("[data-relay-swimlane-total-tokens]")).toBeNull();
     expect(swimlane?.querySelector("[data-relay-swimlane-total-cost]")).toBeNull();
   });
+
+  it("classifies workflow_step=in_review tasks by active stage and agent role", async () => {
+    const run = relayRun({ lead_agent_id: "agent-3", active_task_id: "task-full", stage: "full_testing" });
+    setup([
+      task({
+        id: "task-code", agent_id: "agent-1", status: "completed",
+        created_at: "2026-09-07T00:00:00Z", started_at: "2026-09-07T00:00:00Z", completed_at: "2026-09-07T00:01:00Z",
+        workflow_step: "in_review",
+      }),
+      task({
+        id: "task-lead", agent_id: "agent-3", status: "completed",
+        created_at: "2026-09-07T00:02:00Z", started_at: "2026-09-07T00:02:00Z", completed_at: "2026-09-07T00:02:30Z",
+        workflow_step: "in_review",
+      }),
+      task({
+        id: "task-full", agent_id: "agent-1", status: "running",
+        created_at: "2026-09-07T00:04:00Z", started_at: "2026-09-07T00:04:00Z",
+        workflow_step: "in_review",
+      }),
+    ], { relay: { run, decisions: [] } });
+
+    const details = await openDetails();
+    const swimlane = details.querySelector("[data-relay-swimlane]");
+    expect(swimlane?.querySelector('[data-relay-swimlane-row="task-code"]')).toHaveAttribute("data-relay-swimlane-role", "coding");
+    expect(swimlane?.querySelector('[data-relay-swimlane-row="task-lead"]')).toHaveAttribute("data-relay-swimlane-role", "lead");
+    expect(swimlane?.querySelector('[data-relay-swimlane-row="task-full"]')).toHaveAttribute("data-relay-swimlane-role", "full_test");
+  });
+
+  it("shows provider credits without fake 0 tokens or $0.00 for credits-only usage", async () => {
+    const run = relayRun({ active_task_id: null, stage: "approved" });
+    setup([
+      task({
+        id: "task-credits", agent_id: "agent-1", status: "completed",
+        created_at: "2026-09-07T00:00:00Z", started_at: "2026-09-07T00:00:00Z", completed_at: "2026-09-07T00:00:45Z",
+        usage: [{
+          provider: "qoder", model: "q", input_tokens: 0, output_tokens: 0,
+          cache_read_tokens: 0, cache_write_tokens: 0, credits_micros: 2_500_000,
+        }],
+      }),
+    ], { relay: { run, decisions: [] } });
+
+    const details = await openDetails();
+    const swimlane = details.querySelector("[data-relay-swimlane]");
+    expect(swimlane?.querySelector("[data-relay-swimlane-total-tokens]")).toBeNull();
+    expect(swimlane).toHaveTextContent("2.5 Qoder credits");
+    expect(swimlane).not.toHaveTextContent("$0.00");
+    expect(swimlane).not.toHaveTextContent("0 tokens");
+  });
 });
 
 describe("relay delivery card", () => {
@@ -1368,15 +1470,15 @@ describe("relay delivery card", () => {
     expect(screen.queryByTestId("relay-delivery-card")).not.toBeInTheDocument();
   });
 
-  it("falls back to raw pre for freeform diff stat and scrubs home paths from dirty files", async () => {
+  it("falls back to raw pre for freeform diff stat and scrubs home and non-home absolute paths", async () => {
     setup([], {
       relay: {
         run: relayRun({
           stage: "approved",
           delivery: {
             ...baseDelivery,
-            diff_stat: "manual summary without stat table",
-            dirty_files: ["M /Users/alice/secret/repo/a.ts"],
+            diff_stat: "manual summary for /opt/private/secret/file.ts and /Users/alice/repo/a.ts => /Users/alice/repo/b.ts",
+            dirty_files: ["M /Users/alice/secret/repo/a.ts", "R  old.ts -> /Users/alice/new.ts"],
           },
         }),
         decisions: [],
@@ -1387,12 +1489,14 @@ describe("relay delivery card", () => {
     expect(card.querySelector("[data-relay-diff-structured]")).toBeNull();
     const diff = within(card).getByTestId("relay-delivery-diff");
     expect(diff.tagName).toBe("PRE");
-    expect(diff).toHaveTextContent("manual summary without stat table");
+    expect(diff).toHaveTextContent("manual summary for file.ts and repo/a.ts => repo/b.ts");
     expect(card.innerHTML).not.toContain("/Users/alice");
+    expect(card.innerHTML).not.toContain("/opt/private/secret");
     expect(within(card).getByText("M secret/repo/a.ts")).toBeInTheDocument();
+    expect(within(card).getByText("R old.ts -> new.ts")).toBeInTheDocument();
   });
 
-  it("copies sanitized diff stat text from the structured view", async () => {
+  it("scrubs non-home absolute paths and rename targets in raw view and copy", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
     setup([], {
@@ -1401,7 +1505,11 @@ describe("relay delivery card", () => {
           stage: "approved",
           delivery: {
             ...baseDelivery,
-            diff_stat: " /Users/alice/repo/a.go | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)",
+            diff_stat: [
+              " /opt/private/secret/file.ts | 1 +",
+              " /Users/alice/repo/a.go => /Users/alice/repo/b.go | 2 +-",
+              " 2 files changed, 2 insertions(+), 1 deletion(-)",
+            ].join("\n"),
             dirty_files: [],
           },
         }),
@@ -1411,8 +1519,23 @@ describe("relay delivery card", () => {
 
     const card = await screen.findByTestId("relay-delivery-card");
     expect(card.innerHTML).not.toContain("/Users/alice");
+    expect(card.innerHTML).not.toContain("/opt/private/secret");
+    expect(within(card).getByText("file.ts")).toBeInTheDocument();
+    expect(within(card).getByText("repo/a.go => repo/b.go")).toBeInTheDocument();
+
+    await userEvent.click(within(card).getByRole("button", { name: "Raw" }));
+    const raw = within(card).getByTestId("relay-delivery-diff");
+    expect(raw.textContent).not.toContain("/Users/alice");
+    expect(raw.textContent).not.toContain("/opt/private/secret");
+    expect(raw).toHaveTextContent("file.ts | 1 +");
+    expect(raw).toHaveTextContent("repo/a.go => repo/b.go | 2 +-");
+
     await userEvent.click(within(card).getByRole("button", { name: "Copy" }));
-    expect(writeText).toHaveBeenCalledWith(" repo/a.go | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)");
+    expect(writeText).toHaveBeenCalledWith([
+      " file.ts | 1 +",
+      " repo/a.go => repo/b.go | 2 +-",
+      " 2 files changed, 2 insertions(+), 1 deletion(-)",
+    ].join("\n"));
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Diff stat copied"));
   });
 });

@@ -10,7 +10,7 @@ import { Button } from "@multica/ui/components/ui/button";
 import { Input } from "@multica/ui/components/ui/input";
 import { cn } from "@multica/ui/lib/utils";
 import { useT } from "../../i18n";
-import { formatTokens, formatUsd } from "../../runtimes/utils";
+import { formatTokens } from "../../runtimes/utils";
 import {
   buildRelayRoundBreakdown,
   formatRelayDuration,
@@ -28,7 +28,7 @@ import {
   type RelayRoundBreakdownItem,
   type RelayRoundRole,
 } from "./issue-relay-meta";
-import { useStatusLabel } from "./task-run-labels";
+import { useFormatSpend, useStatusLabel } from "./task-run-labels";
 
 /**
  * The exact output contracts the backend injects and parses. Kept as literal
@@ -493,6 +493,7 @@ function formatSharePercent(share: number): string {
 function RelaySwimlane({ breakdown }: { breakdown: RelayRoundBreakdown }) {
   const { t } = useT("issues");
   const roundRoleLabel = useRoundRoleLabel();
+  const formatSpend = useFormatSpend();
   const maxDuration = useMemo(
     () => breakdown.items.reduce((max, item) => Math.max(max, item.durationSeconds ?? 0), 0),
     [breakdown.items],
@@ -504,6 +505,10 @@ function RelaySwimlane({ breakdown }: { breakdown: RelayRoundBreakdown }) {
 
   const totalDurationLabel = breakdown.totalDurationSeconds > 0
     ? formatRelayElapsedSeconds(breakdown.totalDurationSeconds)
+    : null;
+  const hasTotalSpend = breakdown.totalCostUsd !== null || breakdown.totalCredits.size > 0;
+  const totalSpendLabel = hasTotalSpend
+    ? formatSpend({ cost: breakdown.totalCostUsd ?? 0, credits: breakdown.totalCredits })
     : null;
 
   return (
@@ -518,14 +523,14 @@ function RelaySwimlane({ breakdown }: { breakdown: RelayRoundBreakdown }) {
             {t(($) => $.relay.details.swimlane_total_duration, { duration: totalDurationLabel })}
           </span>
         )}
-        {breakdown.hasUsage && breakdown.totalTokens !== null && (
+        {breakdown.totalTokens !== null && (
           <span data-relay-swimlane-total-tokens className="font-mono tabular-nums text-muted-foreground">
             {t(($) => $.relay.details.swimlane_tokens, { tokens: formatTokens(breakdown.totalTokens) })}
           </span>
         )}
-        {breakdown.hasUsage && breakdown.totalCostUsd !== null && (
+        {totalSpendLabel && (
           <span data-relay-swimlane-total-cost className="font-mono tabular-nums text-muted-foreground">
-            {t(($) => $.relay.details.swimlane_cost, { cost: formatUsd(breakdown.totalCostUsd) })}
+            {t(($) => $.relay.details.swimlane_cost, { cost: totalSpendLabel })}
           </span>
         )}
         <div className="ml-auto flex flex-wrap items-center gap-x-2.5 gap-y-1 text-micro text-muted-foreground">
@@ -584,6 +589,7 @@ function RelaySwimlaneRow({ item, maxDuration }: {
 }) {
   const { t } = useT("issues");
   const roundRoleLabel = useRoundRoleLabel();
+  const formatSpend = useFormatSpend();
   const statusLabel = useStatusLabel(item.status);
   const widthPct = maxDuration > 0 && item.durationSeconds !== null
     ? Math.max(4, (item.durationSeconds / maxDuration) * 100)
@@ -591,6 +597,10 @@ function RelaySwimlaneRow({ item, maxDuration }: {
   const durationText = item.durationSeconds !== null
     ? (formatRelayElapsedSeconds(item.durationSeconds) ?? "0s")
     : t(($) => $.relay.details.swimlane_no_duration);
+  const hasRowSpend = item.costUsd !== null || item.credits.size > 0;
+  const spendText = hasRowSpend
+    ? formatSpend({ cost: item.costUsd ?? 0, credits: item.credits })
+    : null;
 
   return (
     <li
@@ -626,9 +636,9 @@ function RelaySwimlaneRow({ item, maxDuration }: {
             {formatTokens(item.tokens)}
           </span>
         )}
-        {item.costUsd !== null && (
-          <span title={`${formatSharePercent(item.costShare)}`}>
-            {formatUsd(item.costUsd)}
+        {spendText && (
+          <span title={item.costUsd !== null ? `${formatSharePercent(item.costShare)}` : undefined}>
+            {spendText}
           </span>
         )}
       </div>

@@ -221,7 +221,7 @@ function WorkbenchBody({ issueId, task, steerable, draft, onDraftChange, onSteer
         <SessionContinuity task={task} />
       </div>
 
-      {live && <RelayHeartbeatBar task={task} />}
+      {task.status === "running" && !task.restricted && <RelayHeartbeatBar task={task} />}
 
       {steerable && (
         <SteerInput
@@ -249,8 +249,7 @@ function WorkbenchBody({ issueId, task, steerable, draft, onDraftChange, onSteer
 
 function RelayHeartbeatBar({ task }: { task: AgentTask }) {
   const { t } = useT("issues");
-  const isRunning = task.status === "running" && !task.restricted;
-  const { data: messages } = useTaskMessages(task.id, isRunning, isRunning);
+  const { data: messages, isError } = useTaskMessages(task.id, true, true);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
@@ -259,9 +258,12 @@ function RelayHeartbeatBar({ task }: { task: AgentTask }) {
     return () => clearInterval(timer);
   }, [task.id]);
 
+  // Suppress idle wait and stale warnings while messages are still loading or
+  // failed to load so we never falsely report an active run as silent.
+  const loadedMessages = isError ? undefined : messages;
   const heartbeat = useMemo(
-    () => computeRelayHeartbeat(task, messages, nowMs),
-    [task, messages, nowMs],
+    () => computeRelayHeartbeat(task, loadedMessages, nowMs),
+    [task, loadedMessages, nowMs],
   );
 
   if (heartbeat.elapsedSeconds === null) return null;
@@ -288,7 +290,7 @@ function RelayHeartbeatBar({ task }: { task: AgentTask }) {
       <span data-heartbeat-elapsed>
         {t(($) => $.relay_workbench.heartbeat_elapsed, { duration: elapsedLabel })}
       </span>
-      {isRunning && idleLabel !== null && (
+      {idleLabel !== null && (
         <>
           <span aria-hidden>·</span>
           <span data-heartbeat-idle>

@@ -11,6 +11,7 @@ import {
   relayPipelinePhase,
   sanitizeDirtyFileEntry,
   sanitizeDisplayPath,
+  sanitizeDisplayText,
 } from "./issue-relay-meta";
 
 function task(overrides: Partial<AgentTask> = {}): AgentTask {
@@ -148,6 +149,37 @@ describe("sanitizeDisplayPath and sanitizeDirtyFileEntry", () => {
     expect(sanitizeDirtyFileEntry("M AGENTS.md")).toBe("M AGENTS.md");
     expect(sanitizeDirtyFileEntry("?? /Users/alice/secret/tmp.txt")).toBe("?? secret/tmp.txt");
     expect(sanitizeDirtyFileEntry("A /home/bob/app/index.ts")).toBe("A app/index.ts");
+    expect(sanitizeDirtyFileEntry("R  /Users/alice/repo/old.ts -> /Users/alice/repo/new.ts"))
+      .toBe("R  repo/old.ts -> repo/new.ts");
+    expect(sanitizeDirtyFileEntry("R  old.ts -> /Users/alice/new.ts")).toBe("R  old.ts -> new.ts");
+  });
+
+  it("sanitizes both sides of rename and arrow paths", () => {
+    expect(sanitizeDisplayPath("/Users/alice/repo/a.ts => /Users/alice/repo/b.ts"))
+      .toBe("repo/a.ts => repo/b.ts");
+    expect(sanitizeDisplayPath("{/Users/alice/repo/old.ts => /opt/private/new.ts}"))
+      .toBe("{repo/old.ts => new.ts}");
+    expect(sanitizeDisplayPath("/opt/private/secret/{old.ts => new.ts}"))
+      .toBe("{old.ts => new.ts}");
+    expect(sanitizeDisplayPath("src/{old => new}.ts")).toBe("src/{old => new}.ts");
+  });
+
+  it("sanitizes home prefixes and non-home absolute paths across multi-line raw text while preserving URLs", () => {
+    const raw = [
+      " /opt/private/secret/file.ts | 1 +",
+      " /Users/alice/repo/a.ts => /Users/alice/repo/b.ts | 2 +-",
+      " D:\\private\\secret\\win.go | 3 +++",
+      " See https://example.com/a/b for context",
+      " 3 files changed, 5 insertions(+), 1 deletion(-)",
+    ].join("\n");
+    const scrubbed = sanitizeDisplayText(raw);
+    expect(scrubbed).not.toContain("/opt/private/secret");
+    expect(scrubbed).not.toContain("/Users/alice");
+    expect(scrubbed).not.toContain("D:\\private\\secret");
+    expect(scrubbed).toContain(" file.ts | 1 +");
+    expect(scrubbed).toContain(" repo/a.ts => repo/b.ts | 2 +-");
+    expect(scrubbed).toContain(" win.go | 3 +++");
+    expect(scrubbed).toContain("https://example.com/a/b");
   });
 });
 
@@ -291,7 +323,61 @@ describe("buildRelayRoundBreakdown", () => {
     expect(breakdown.hasUsage).toBe(false);
     expect(breakdown.totalTokens).toBeNull();
     expect(breakdown.totalCostUsd).toBeNull();
+    expect(breakdown.totalCredits.size).toBe(0);
     expect(breakdown.totalDurationSeconds).toBe(40);
+  });
+
+  it("does not misclassify workflow_step=in_review as a review round", () => {
+    const breakdown = buildRelayRoundBreakdown([
+      task({
+        id: "task-coding", agent_id: "agent-1", status: "completed",
+        created_at: "2026-09-07T00:00:00Z", started_at: "2026-09-07T00:00:00Z", completed_at: "2026-09-07T00:01:00Z",
+        workflow_step: "in_review",
+      }),
+      task({
+        id: "task-lead", agent_id: "agent-3", status: "completed",
+        created_at: "2026-09-07T00:02:00Z", started_at: "2026-09-07T00:02:00Z", completed_at: "2026-09-07T00:02:30Z",
+        workflow_step: "in_review",
+      }),
+      task({
+        id: "task-rev", agent_id: "agent-2", status: "completed",
+        created_at: "2026-09-07T00:03:00Z", started_at: "2026-09-07T00:03:00Z", completed_at: "2026-09-07T00:03:30Z",
+        workflow_step: "in_review",
+      }),
+      task({
+        id: "task-full", agent_id: "agent-1", status: "running",
+        created_at: "2026-09-07T00:04:00Z", started_at: "2026-09-07T00:04:00Z",
+        workflow_step: "in_review",
+      }),
+    ], run);
+
+    expect(breakdown.items.map((item) => [item.task.id, item.role])).toEqual([
+      ["task-coding", "coding"],
+      ["task-lead", "lead"],
+      ["task-rev", "review"],
+      ["task-full", "full_test"],
+    ]);
+  });
+
+  it("keeps tokens and USD cost null for credits-only usage", () => {
+    const breakdown = buildRelayRoundBreakdown([
+      task({
+        id: "task-credits", agent_id: "agent-1", status: "completed",
+        created_at: "2026-09-07T00:00:00Z", started_at: "2026-09-07T00:00:00Z", completed_at: "2026-09-07T00:01:00Z",
+        usage: [{
+          provider: "qoder", model: "q", input_tokens: 0, output_tokens: 0,
+          cache_read_tokens: 0, cache_write_tokens: 0, credits_micros: 2_500_000,
+        }],
+      }),
+    ], { ...run, active_task_id: null, stage: "approved" });
+
+    expect(breakdown.hasUsage).toBe(true);
+    expect(breakdown.totalTokens).toBeNull();
+    expect(breakdown.totalCostUsd).toBeNull();
+    expect(breakdown.totalCredits.get("qoder")).toBeCloseTo(2.5);
+    expect(breakdown.items[0]?.tokens).toBeNull();
+    expect(breakdown.items[0]?.costUsd).toBeNull();
+    expect(breakdown.items[0]?.credits.get("qoder")).toBeCloseTo(2.5);
   });
 });
 
@@ -315,7 +401,7 @@ describe("computeRelayHeartbeat", () => {
     });
   });
 
-  it("flags stale when a running task has no new output for at least 180s", () => {
+  it("flags stale when a running task has loaded messages with no new output for at least 180s", () => {
     const fromEvent = computeRelayHeartbeat(
       task({ status: "running", started_at: "2026-09-07T00:00:00Z" }),
       [{ created_at: "2026-09-07T00:02:00Z" }],
@@ -330,7 +416,7 @@ describe("computeRelayHeartbeat", () => {
 
     const noEvents = computeRelayHeartbeat(
       task({ status: "running", started_at: "2026-09-07T00:01:00Z" }),
-      undefined,
+      [],
       base,
     );
     expect(noEvents).toEqual({
@@ -338,6 +424,20 @@ describe("computeRelayHeartbeat", () => {
       idleSeconds: 240,
       hasEvent: false,
       stale: true,
+    });
+  });
+
+  it("suppresses idle time and stale warning while messages are undefined (loading or errored)", () => {
+    const loading = computeRelayHeartbeat(
+      task({ status: "running", started_at: "2026-09-07T00:00:00Z" }),
+      undefined,
+      base,
+    );
+    expect(loading).toEqual({
+      elapsedSeconds: 300,
+      idleSeconds: null,
+      hasEvent: false,
+      stale: false,
     });
   });
 

@@ -1,6 +1,6 @@
 import type { Agent, AgentRuntime, AgentTask, RelayRun, TaskMessagePayload } from "@multica/core/types";
 import { runtimeDisplayName } from "@multica/core/runtimes";
-import { summarizeTaskUsage } from "../../runtimes/utils";
+import { summarizeTaskUsage, hasTokenFigure } from "../../runtimes/utils";
 import { useT } from "../../i18n";
 
 export type RelayRole = "coder" | "reviewer" | "lead";
@@ -137,39 +137,80 @@ export function formatRelayDuration(startedAt: string, completedAt: string): str
 
 const HOME_PREFIX_RE = /^(?:\/(?:Users|home)\/[^/\s]+\/|[A-Za-z]:[\\/]Users[\\/][^\\/\s]+[\\/])/;
 const INLINE_HOME_PREFIX_RE = /(?:\/(?:Users|home)\/[^/\s]+\/|[A-Za-z]:[\\/]Users[\\/][^\\/\s]+[\\/])/g;
+const INLINE_POSIX_ABS_PATH_RE = /(^|[\s([{"',=>])(\/(?:[^/\s)\]}"',=>|:]+\/)+[^/\s)\]}"',=>|:]+)/g;
+const INLINE_WIN_ABS_PATH_RE = /(^|[\s([{"',=>])([A-Za-z]:[\\/](?:[^\\/\s)\]}"',=>|]+[\\/])+[^\\/\s)\]}"',=>|]+)/g;
 const GIT_STATUS_PREFIX_RE = /^([MADRCU?!]{1,2}\s+)(.+)$/;
+const RENAME_ARROW_SPLIT_RE = /(\s*(?:=>|->)\s*)/;
 
-/**
- * Strip host home prefixes or fall back to basename for other absolute paths,
- * matching the server's `relative_work_dir` privacy convention.
- */
-export function sanitizeDisplayPath(rawPath: string): string {
-  const trimmed = rawPath.trim();
+function basenameOfAbsolutePath(rawPath: string): string {
+  const parts = rawPath.split(/[\\/]/).filter(Boolean);
+  return parts.at(-1) ?? rawPath;
+}
+
+function sanitizeSinglePathSegment(segment: string): string {
+  const trimmed = segment.trim();
   if (!trimmed) return "";
-  if (HOME_PREFIX_RE.test(trimmed)) {
-    return trimmed.replace(HOME_PREFIX_RE, "");
+  const leadingBrace = trimmed.startsWith("{") ? "{" : "";
+  const trailingBrace = trimmed.endsWith("}") && leadingBrace === "" ? "}" : "";
+  const core = trimmed.slice(leadingBrace.length, trailingBrace ? -1 : undefined);
+  if (HOME_PREFIX_RE.test(core)) {
+    return `${leadingBrace}${core.replace(HOME_PREFIX_RE, "")}${trailingBrace}`;
   }
-  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
-    const parts = trimmed.split("/").filter(Boolean);
-    return parts.at(-1) ?? trimmed;
-  }
-  if (/^[A-Za-z]:[\\/]/.test(trimmed)) {
-    const parts = trimmed.split(/[\\/]/).filter(Boolean);
-    return parts.at(-1) ?? trimmed;
+  if ((core.startsWith("/") && !core.startsWith("//")) || /^[A-Za-z]:[\\/]/.test(core)) {
+    return `${leadingBrace}${basenameOfAbsolutePath(core)}${trailingBrace}`;
   }
   return trimmed;
 }
 
-/** Preserve a leading git status code (e.g. `M `, `?? `) while sanitizing the path. */
+/**
+ * Strip host home prefixes or fall back to basename for other absolute paths,
+ * including rename/arrow forms (`a => b`, `a -> b`), matching the server's
+ * `relative_work_dir` privacy convention.
+ */
+export function sanitizeDisplayPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return "";
+  const parts = trimmed.split(RENAME_ARROW_SPLIT_RE);
+  if (parts.length === 1) {
+    if (HOME_PREFIX_RE.test(trimmed)) return trimmed.replace(HOME_PREFIX_RE, "");
+    if ((trimmed.startsWith("/") && !trimmed.startsWith("//")) || /^[A-Za-z]:[\\/]/.test(trimmed)) {
+      return basenameOfAbsolutePath(trimmed);
+    }
+    return trimmed;
+  }
+  return parts
+    .map((part, index) => (index % 2 === 1 ? part : sanitizeSinglePathSegment(part)))
+    .join("");
+}
+
+/** Preserve a leading git status code (e.g. `M `, `?? `, `R  `) while sanitizing the path. */
 export function sanitizeDirtyFileEntry(entry: string): string {
   const match = GIT_STATUS_PREFIX_RE.exec(entry.trim());
   if (!match) return sanitizeDisplayPath(entry);
   return `${match[1]}${sanitizeDisplayPath(match[2]!)}`;
 }
 
-/** Scrub home directory prefixes inside multi-line raw text such as diff stats. */
+/**
+ * Scrub home directory prefixes and collapse other absolute paths to their
+ * basename across multi-line raw text (raw diff stats, fallback `<pre>`, copy).
+ */
 export function sanitizeDisplayText(text: string): string {
-  return text.replace(INLINE_HOME_PREFIX_RE, "");
+  const withoutHome = text.replace(INLINE_HOME_PREFIX_RE, "");
+  const withoutPosixAbs = withoutHome.replace(
+    INLINE_POSIX_ABS_PATH_RE,
+    (full, prefix: string, absPath: string, offset: number, source: string) => {
+      // Leave URLs like `https://host/a/b` intact.
+      if (prefix === "" && offset > 0 && source.slice(Math.max(0, offset - 2), offset) === ":/") {
+        return full;
+      }
+      if (absPath.startsWith("//")) return full;
+      return `${prefix}${basenameOfAbsolutePath(absPath)}`;
+    },
+  );
+  return withoutPosixAbs.replace(
+    INLINE_WIN_ABS_PATH_RE,
+    (_full, prefix: string, absPath: string) => `${prefix}${basenameOfAbsolutePath(absPath)}`,
+  );
 }
 
 export interface DiffStatFile {
@@ -292,6 +333,7 @@ export interface RelayRoundBreakdownItem {
   cacheReadTokens: number | null;
   cacheWriteTokens: number | null;
   costUsd: number | null;
+  credits: Map<string, number>;
   durationShare: number;
   tokenShare: number;
   costShare: number;
@@ -302,26 +344,41 @@ export interface RelayRoundBreakdown {
   totalDurationSeconds: number;
   totalTokens: number | null;
   totalCostUsd: number | null;
+  totalCredits: Map<string, number>;
   hasUsage: boolean;
 }
+
+const EXPLICIT_STEP_ROLE: Readonly<Record<string, RelayRoundRole>> = {
+  full_test: "full_test",
+  "full-test": "full_test",
+  fulltest: "full_test",
+  full_testing: "full_test",
+  review: "review",
+  reviewing: "review",
+  lead: "lead",
+  b1: "lead",
+  b1_pending: "lead",
+  coding: "coding",
+  coder: "coding",
+};
 
 function classifyRelayRoundRole(
   task: Pick<AgentTask, "id" | "agent_id" | "workflow_step">,
   run: Pick<RelayRun, "coder_agent_id" | "reviewer_agent_id" | "lead_agent_id" | "active_task_id" | "stage">,
 ): RelayRoundRole {
-  const step = task.workflow_step?.trim().toLowerCase() ?? "";
-  if (step.includes("full_test") || step.includes("full-test") || step.includes("fulltest") || step.includes("full test")) {
-    return "full_test";
-  }
-  if (step.includes("review")) return "review";
-  if (step.includes("lead") || step.includes("b1")) return "lead";
-  if (step.includes("coding") || step.includes("coder")) return "coding";
-
+  // The active task's relay stage is authoritative when present.
   if (run.active_task_id && task.id === run.active_task_id) {
     if (run.stage === "full_testing") return "full_test";
     if (run.stage === "reviewing") return "review";
     if (run.stage === "b1_pending") return "lead";
     if (run.stage === "coding") return "coding";
+  }
+
+  // Only match exact relay stage tokens so issue statuses like `in_review`
+  // (which the server writes into `workflow_step` by default) never match.
+  const step = task.workflow_step?.trim().toLowerCase() ?? "";
+  if (step && step in EXPLICIT_STEP_ROLE) {
+    return EXPLICIT_STEP_ROLE[step]!;
   }
 
   const role = relayRoleForAgent(task.agent_id, run);
@@ -332,7 +389,7 @@ function classifyRelayRoundRole(
 
 /**
  * Chronological per-task breakdown for the relay swimlane: role, duration,
- * tokens, cost, and each slice's share of the run totals.
+ * tokens, cost/credits, and each slice's share of the run totals.
  */
 export function buildRelayRoundBreakdown(
   tasks: readonly AgentTask[],
@@ -346,6 +403,9 @@ export function buildRelayRoundBreakdown(
   let totalTokens = 0;
   let totalCostUsd = 0;
   let hasUsage = false;
+  let hasTokenTotals = false;
+  let hasCostTotals = false;
+  const totalCredits = new Map<string, number>();
 
   const raw = history.map((task, idx) => {
     let durationSeconds: number | null = null;
@@ -357,10 +417,24 @@ export function buildRelayRoundBreakdown(
       }
     }
     const usage = summarizeTaskUsage(task.usage);
+    const credits = usage ? new Map(usage.credits) : new Map<string, number>();
+    let tokens: number | null = null;
+    let costUsd: number | null = null;
     if (usage) {
       hasUsage = true;
-      totalTokens += usage.tokens;
-      totalCostUsd += usage.cost;
+      if (hasTokenFigure(usage)) {
+        hasTokenTotals = true;
+        tokens = usage.tokens;
+        totalTokens += usage.tokens;
+      }
+      if (usage.cost > 0 || usage.credits.size === 0) {
+        hasCostTotals = true;
+        costUsd = usage.cost;
+        totalCostUsd += usage.cost;
+      }
+      for (const [provider, amount] of usage.credits) {
+        totalCredits.set(provider, (totalCredits.get(provider) ?? 0) + amount);
+      }
     }
     return {
       task,
@@ -368,12 +442,13 @@ export function buildRelayRoundBreakdown(
       role: classifyRelayRoundRole(task, run),
       status: task.status,
       durationSeconds,
-      tokens: usage ? usage.tokens : null,
-      inputTokens: usage ? usage.input : null,
-      outputTokens: usage ? usage.output : null,
-      cacheReadTokens: usage ? usage.cacheRead : null,
-      cacheWriteTokens: usage ? usage.cacheWrite : null,
-      costUsd: usage ? usage.cost : null,
+      tokens,
+      inputTokens: usage && tokens !== null ? usage.input : null,
+      outputTokens: usage && tokens !== null ? usage.output : null,
+      cacheReadTokens: usage && tokens !== null ? usage.cacheRead : null,
+      cacheWriteTokens: usage && tokens !== null ? usage.cacheWrite : null,
+      costUsd,
+      credits,
     };
   });
 
@@ -384,11 +459,11 @@ export function buildRelayRoundBreakdown(
         ? entry.durationSeconds / totalDurationSeconds
         : 0,
     tokenShare:
-      hasUsage && totalTokens > 0 && entry.tokens !== null
+      hasTokenTotals && totalTokens > 0 && entry.tokens !== null
         ? entry.tokens / totalTokens
         : 0,
     costShare:
-      hasUsage && totalCostUsd > 0 && entry.costUsd !== null
+      hasCostTotals && totalCostUsd > 0 && entry.costUsd !== null
         ? entry.costUsd / totalCostUsd
         : 0,
   }));
@@ -396,8 +471,9 @@ export function buildRelayRoundBreakdown(
   return {
     items,
     totalDurationSeconds,
-    totalTokens: hasUsage ? totalTokens : null,
-    totalCostUsd: hasUsage ? totalCostUsd : null,
+    totalTokens: hasTokenTotals ? totalTokens : null,
+    totalCostUsd: hasCostTotals ? totalCostUsd : null,
+    totalCredits,
     hasUsage,
   };
 }
@@ -411,8 +487,8 @@ export interface RelayHeartbeatSnapshot {
 
 /**
  * Compute elapsed runtime and silence since the newest output/tool event.
- * The stale flag only fires while the task is actively `running`, so queued
- * or starting runs do not emit false silence warnings.
+ * While `messages` is `undefined` (still loading or failed to load), idle
+ * time and `stale` remain suppressed so active runs never emit false warnings.
  */
 export function computeRelayHeartbeat(
   task: Pick<AgentTask, "status" | "started_at" | "dispatched_at" | "created_at">,
@@ -426,14 +502,16 @@ export function computeRelayHeartbeat(
     ? Math.max(0, Math.floor((nowMs - startMs) / 1000))
     : null;
 
+  if (messages === undefined) {
+    return { elapsedSeconds, idleSeconds: null, hasEvent: false, stale: false };
+  }
+
   let lastEventMs: number | null = null;
-  if (messages) {
-    for (const msg of messages) {
-      if (!msg.created_at) continue;
-      const ms = Date.parse(msg.created_at);
-      if (Number.isFinite(ms) && (lastEventMs === null || ms > lastEventMs)) {
-        lastEventMs = ms;
-      }
+  for (const msg of messages) {
+    if (!msg.created_at) continue;
+    const ms = Date.parse(msg.created_at);
+    if (Number.isFinite(ms) && (lastEventMs === null || ms > lastEventMs)) {
+      lastEventMs = ms;
     }
   }
 
