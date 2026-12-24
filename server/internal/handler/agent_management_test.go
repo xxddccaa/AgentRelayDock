@@ -1323,6 +1323,120 @@ func TestManagementRuntimeModelPricing(t *testing.T) {
 	}
 }
 
+func TestManagementRuntimeModelPricingBackfillsZeroAndNullCosts(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	manager := createHandlerTestAgent(t, "Pricing backfill manager", nil)
+	worker := createHandlerTestAgent(t, "Pricing backfill worker", nil)
+	issue := dbfx.Issue(t, "Pricing backfill issue")
+	runtime := dbfx.Runtime(t, "Pricing backfill runtime")
+	otherRuntime := dbfx.Runtime(t, "Pricing backfill other runtime")
+	managerToken := managementTaskToken(t, manager, issue, testUserID)
+	grant := testutil.WithURLParams(newRequest(http.MethodPut, "/api/agents/"+manager+"/management", map[string]bool{"enabled": true}), "id", manager)
+	testutil.Call(t, testHandler.SetAgentManagement, grant).Want(http.StatusOK)
+
+	router := chi.NewRouter()
+	router.Use(middleware.Auth(testHandler.Queries, nil, nil))
+	router.Use(middleware.RequireWorkspaceRole(testHandler.Queries, "owner", "admin"))
+	router.Post("/api/management/mcp", testHandler.AgentManagementMCP)
+
+	const (
+		targetModel = "gemini-helium-high"
+		otherModel  = "gpt-5.4"
+		provider    = "antigravity"
+	)
+
+	// 1) NULL cost on target runtime + model -> must be backfilled
+	taskNull := dbfx.Task(t, worker, testutil.Cols{"runtime_id": runtime, "status": "completed", "issue_id": issue})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": taskNull, "provider": provider, "model": targetModel,
+		"input_tokens": 100000, "output_tokens": 20000, "cache_read_tokens": 400000, "cache_write_tokens": 50000,
+	})
+	// 2) Zero cost on target runtime + model -> must be backfilled
+	taskZero := dbfx.Task(t, worker, testutil.Cols{"runtime_id": runtime, "status": "completed", "issue_id": issue})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": taskZero, "provider": provider, "model": targetModel,
+		"input_tokens": 200000, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd_ticks": 0,
+	})
+	// 3) Non-zero provider-reported cost -> must NOT be overwritten
+	const providerTicks int64 = 99999999
+	taskNonZero := dbfx.Task(t, worker, testutil.Cols{"runtime_id": runtime, "status": "completed", "issue_id": issue})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": taskNonZero, "provider": provider, "model": targetModel,
+		"input_tokens": 100000, "output_tokens": 20000, "cost_usd_ticks": providerTicks,
+	})
+	// 4) Other model on same runtime -> must NOT be touched
+	taskOtherModel := dbfx.Task(t, worker, testutil.Cols{"runtime_id": runtime, "status": "completed", "issue_id": issue})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": taskOtherModel, "provider": provider, "model": otherModel,
+		"input_tokens": 100000,
+	})
+	// 5) Same model on other runtime -> must NOT be touched
+	taskOtherRuntime := dbfx.Task(t, worker, testutil.Cols{"runtime_id": otherRuntime, "status": "completed", "issue_id": issue})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": taskOtherRuntime, "provider": provider, "model": targetModel,
+		"input_tokens": 100000,
+	})
+
+	req := newRequest(http.MethodPost, "/api/management/mcp", map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{
+			"name": "runtime_model_pricing_set",
+			"arguments": map[string]any{
+				"runtime_id":  runtime,
+				"model":       targetModel,
+				"input":       1.5,
+				"output":      7.5,
+				"cache_read":  0.075,
+				"cache_write": 1.5,
+				"source_url":  "https://example.com/gemini-helium",
+			},
+		},
+	})
+	req.Header.Set("Authorization", "Bearer "+managerToken)
+	var mcpResp managementTestResponse
+	testutil.Call(t, router.ServeHTTP, req).Want(http.StatusOK).JSON(&mcpResp)
+	if mcpResp.Error != nil || mcpResp.Result.IsError || len(mcpResp.Result.Content) != 1 {
+		t.Fatalf("runtime_model_pricing_set failed: %+v", mcpResp)
+	}
+	var setOut struct {
+		BackfilledRows int64 `json:"backfilled_rows"`
+	}
+	if err := json.Unmarshal([]byte(mcpResp.Result.Content[0].Text), &setOut); err != nil {
+		t.Fatalf("decode set output: %v (%s)", err, mcpResp.Result.Content[0].Text)
+	}
+	if setOut.BackfilledRows != 2 {
+		t.Fatalf("backfilled_rows = %d, want 2", setOut.BackfilledRows)
+	}
+
+	readTicks := func(taskID string) *int64 {
+		t.Helper()
+		var ticks *int64
+		if err := testPool.QueryRow(context.Background(), `SELECT cost_usd_ticks FROM task_usage WHERE task_id = $1`, taskID).Scan(&ticks); err != nil {
+			t.Fatalf("read cost_usd_ticks for %s: %v", taskID, err)
+		}
+		return ticks
+	}
+	// (100000*1.5 + 20000*7.5 + 400000*0.075 + 50000*1.5) * 1e4 = 405000 * 1e4 = 4_050_000_000
+	if got := readTicks(taskNull); got == nil || *got != 4_050_000_000 {
+		t.Fatalf("taskNull cost_usd_ticks = %v, want 4050000000", got)
+	}
+	// (200000*1.5) * 1e4 = 3_000_000_000
+	if got := readTicks(taskZero); got == nil || *got != 3_000_000_000 {
+		t.Fatalf("taskZero cost_usd_ticks = %v, want 3000000000", got)
+	}
+	if got := readTicks(taskNonZero); got == nil || *got != providerTicks {
+		t.Fatalf("taskNonZero cost_usd_ticks = %v, want %d (must preserve provider cost)", got, providerTicks)
+	}
+	if got := readTicks(taskOtherModel); got != nil {
+		t.Fatalf("taskOtherModel cost_usd_ticks = %v, want nil", got)
+	}
+	if got := readTicks(taskOtherRuntime); got != nil {
+		t.Fatalf("taskOtherRuntime cost_usd_ticks = %v, want nil", got)
+	}
+}
+
 // managementToolClient calls the management tools the way the server's router
 // does: through the MCP endpoint, with a management run token.
 type managementToolClient struct {

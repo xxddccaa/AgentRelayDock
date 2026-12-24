@@ -103,6 +103,7 @@ var modelPrices = map[string]ModelPrice{
 	// storage cannot be inferred from these token totals.
 	"google:gemini-4-neon":                          {Provider: "google", Model: "gemini-4-neon", InputPerM: 3, CacheReadPerM: 0.15, CacheWritePerM: 3, OutputPerM: 15},
 	"google:gemini-4-hydrogen":                      {Provider: "google", Model: "gemini-4-hydrogen", InputPerM: 1.5, CacheReadPerM: 0.075, CacheWritePerM: 1.5, OutputPerM: 7.5},
+	"google:gemini-helium":                          {Provider: "google", Model: "gemini-helium", InputPerM: 1.5, CacheReadPerM: 0.075, CacheWritePerM: 1.5, OutputPerM: 7.5},
 	"google:gemini-4-argon":                         {Provider: "google", Model: "gemini-4-argon", InputPerM: 4, CacheReadPerM: 0.2, CacheWritePerM: 4, OutputPerM: 20},
 	"google:gemini-4-carbon":                        {Provider: "google", Model: "gemini-4-carbon", InputPerM: 4, CacheReadPerM: 0.2, CacheWritePerM: 4, OutputPerM: 20},
 	"google:gemini-3.8-flash":                       {Provider: "google", Model: "gemini-3.8-flash", InputPerM: 0.75, CacheReadPerM: 0.075, CacheWritePerM: 0.75, OutputPerM: 3.75},
@@ -270,6 +271,7 @@ var modelAliasRules = []struct {
 	// inherit the nearest text model rate. Known efforts normalize below.
 	{regexp.MustCompile(`(^|/|:)gemini-4-neon$`), "google:gemini-4-neon"},
 	{regexp.MustCompile(`(^|/|:)gemini-4-hydrogen$`), "google:gemini-4-hydrogen"},
+	{regexp.MustCompile(`(^|/|:)gemini-helium$`), "google:gemini-helium"},
 	{regexp.MustCompile(`(^|/|:)gemini-4-argon$`), "google:gemini-4-argon"},
 	{regexp.MustCompile(`(^|/|:)gemini-4-carbon$`), "google:gemini-4-carbon"},
 	{regexp.MustCompile(`(^|/|:)gemini-3\.8-flash$`), "google:gemini-3.8-flash"},
@@ -350,6 +352,8 @@ var contextTagRe = regexp.MustCompile(`\[[^\]]+\]$`)
 // `xhigh` in catalog ids (`gemini-4-neon-xhigh`).
 var geminiDisplayNameRe = regexp.MustCompile(`(^|/|:)gemini ([0-9]+(?:\.[0-9]+)?) (flash(?:-lite)?|pro|argon|carbon|hydrogen|neon)(?: \((?:minimal|low|medium|high|extra)\))?$`)
 var geminiEffortSuffixRe = regexp.MustCompile(`((?:^|/|:)gemini-[0-9]+(?:\.[0-9]+)?-(?:flash(?:-lite)?|pro|argon|carbon|hydrogen|neon))-(?:minimal|low|medium|high|xhigh)$`)
+var geminiHeliumDisplayRe = regexp.MustCompile(`(^|/|:)gemini helium(?: \((?:minimal|low|medium|high|extra)\))?$`)
+var geminiHeliumEffortRe = regexp.MustCompile(`((?:^|/|:)gemini-helium)-(?:minimal|low|medium|high|xhigh)$`)
 
 // Antigravity also labels Claude models with the reasoning effort or its
 // Thinking mode, as a slug suffix (`claude-opus-5-5-high`,
@@ -377,6 +381,8 @@ var antigravityGPTOSS120BPrice = ModelPrice{Provider: "google", Model: "gpt-oss-
 func matchModelAlias(model string) (ModelPrice, bool) {
 	model = geminiDisplayNameRe.ReplaceAllString(model, "${1}gemini-${2}-${3}")
 	model = geminiEffortSuffixRe.ReplaceAllString(model, "${1}")
+	model = geminiHeliumDisplayRe.ReplaceAllString(model, "${1}gemini-helium")
+	model = geminiHeliumEffortRe.ReplaceAllString(model, "${1}")
 	for _, rule := range modelAliasRules {
 		if rule.re.MatchString(model) {
 			price, ok := modelPrices[rule.priceKey]

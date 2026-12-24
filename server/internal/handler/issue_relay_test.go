@@ -1967,3 +1967,157 @@ func TestIssueRelayEnvBlockedFullTestLeadWithoutACommandBlocks(t *testing.T) {
 		t.Fatalf("inbox = %d live tasks = %d", f.relayInboxCount(t), f.liveTasks(t))
 	}
 }
+
+func TestIssueRelayBudgetCostThresholdBlocksAndResumesOrPauses(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	t.Setenv("MULTICA_RELAY_MAX_COST_USD", "0.50")
+	t.Setenv("MULTICA_RELAY_MAX_DURATION_MINUTES", "0")
+
+	t.Run("continue option A lets relay proceed", func(t *testing.T) {
+		f := newRelayFixture(t)
+		f.start(t, false, "")
+		coderTask := f.latestTaskFor(t, f.coderID)
+		// 0.75 USD = 7_500_000_000 ticks > 0.50 USD limit
+		dbfx.Insert(t, "task_usage", testutil.Cols{
+			"task_id": uuidToString(coderTask.ID), "provider": "antigravity", "model": "gemini-helium-high",
+			"input_tokens": 500000, "cost_usd_ticks": 7_500_000_000,
+		})
+		completeRelayTask(t, uuidToString(coderTask.ID), "Implemented changes.")
+
+		run := f.run(t)
+		if run.Stage != issuerelay.StageB2Blocked || run.ActiveTaskID.Valid {
+			t.Fatalf("expected b2_blocked after exceeding cost budget, got %+v", run)
+		}
+		if !strings.Contains(run.BlockedReason.String, "Relay budget threshold exceeded") {
+			t.Fatalf("blocked_reason = %q", run.BlockedReason.String)
+		}
+		decisions := f.decisions(t, uuidToString(run.ID))
+		if len(decisions) != 1 || decisions[0].Category != issuerelay.DecisionB2 || decisions[0].Title != "Relay budget threshold exceeded" {
+			t.Fatalf("decisions = %+v", decisions)
+		}
+		var opts []issuerelay.Option
+		if err := json.Unmarshal(decisions[0].OptionsJson, &opts); err != nil || len(opts) != 2 || opts[0].ID != "A" || opts[1].ID != "B" {
+			t.Fatalf("options = %s (%v)", string(decisions[0].OptionsJson), err)
+		}
+		if f.relayInboxCount(t) != 1 || f.liveTasks(t) != 0 {
+			t.Fatalf("inbox = %d live = %d", f.relayInboxCount(t), f.liveTasks(t))
+		}
+
+		// Resolve with Option A (Continue) -> advances to coding and dispatches
+		w := httptest.NewRecorder()
+		testHandler.ResolveIssueRelayDecision(w, relayURLParam("POST", map[string]any{
+			"chosen_option": "A", "resolution_note": "approved extra spend",
+		}, map[string]string{"id": f.issueID, "decisionId": uuidToString(decisions[0].ID)}))
+		if w.Code != http.StatusOK {
+			t.Fatalf("resolve option A: %d %s", w.Code, w.Body.String())
+		}
+		run = f.run(t)
+		if run.Stage != issuerelay.StageCoding || !run.ActiveTaskID.Valid {
+			t.Fatalf("expected coding with active task after Option A, got %+v", run)
+		}
+		// Next task completes still over budget -> override lets it advance to reviewing
+		completeRelayTask(t, uuidToString(run.ActiveTaskID), "Follow-up done.")
+		run = f.run(t)
+		if run.Stage != issuerelay.StageReviewing {
+			t.Fatalf("expected reviewing after Option A budget override, got %+v", run)
+		}
+	})
+
+	t.Run("pause option B pauses relay without dispatching", func(t *testing.T) {
+		f := newRelayFixture(t)
+		f.start(t, false, "")
+		coderTask := f.latestTaskFor(t, f.coderID)
+		dbfx.Insert(t, "task_usage", testutil.Cols{
+			"task_id": uuidToString(coderTask.ID), "provider": "antigravity", "model": "gemini-helium-high",
+			"input_tokens": 500000, "cost_usd_ticks": 6_000_000_000,
+		})
+		completeRelayTask(t, uuidToString(coderTask.ID), "Implemented changes.")
+
+		run := f.run(t)
+		if run.Stage != issuerelay.StageB2Blocked {
+			t.Fatalf("expected b2_blocked, got %+v", run)
+		}
+		decisions := f.decisions(t, uuidToString(run.ID))
+		coderCount := f.taskCountFor(t, f.coderID)
+
+		w := httptest.NewRecorder()
+		testHandler.ResolveIssueRelayDecision(w, relayURLParam("POST", map[string]any{
+			"chosen_option": "B", "resolution_note": "pause for review",
+		}, map[string]string{"id": f.issueID, "decisionId": uuidToString(decisions[0].ID)}))
+		if w.Code != http.StatusOK {
+			t.Fatalf("resolve option B: %d %s", w.Code, w.Body.String())
+		}
+		run = f.run(t)
+		if run.Stage != issuerelay.StagePaused || run.ActiveTaskID.Valid {
+			t.Fatalf("expected paused after Option B, got %+v", run)
+		}
+		if f.taskCountFor(t, f.coderID) != coderCount {
+			t.Fatalf("Option B should not dispatch another coding task")
+		}
+	})
+}
+
+func TestIssueRelayBudgetDurationThresholdAndZeroDisabled(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	t.Run("zero disables guardrail", func(t *testing.T) {
+		t.Setenv("MULTICA_RELAY_MAX_COST_USD", "0")
+		t.Setenv("MULTICA_RELAY_MAX_DURATION_MINUTES", "0")
+		f := newRelayFixture(t)
+		f.start(t, false, "")
+		coderTask := f.latestTaskFor(t, f.coderID)
+		dbfx.Insert(t, "task_usage", testutil.Cols{
+			"task_id": uuidToString(coderTask.ID), "provider": "antigravity", "model": "gemini-helium-high",
+			"input_tokens": 500000, "cost_usd_ticks": 50_000_000_000,
+		})
+		completeRelayTask(t, uuidToString(coderTask.ID), "Implemented changes.")
+		if run := f.run(t); run.Stage != issuerelay.StageReviewing {
+			t.Fatalf("expected reviewing with budget disabled, got %+v", run)
+		}
+	})
+
+	t.Run("duration threshold blocks relay", func(t *testing.T) {
+		t.Setenv("MULTICA_RELAY_MAX_COST_USD", "0")
+		t.Setenv("MULTICA_RELAY_MAX_DURATION_MINUTES", "10")
+		f := newRelayFixture(t)
+		f.start(t, false, "")
+		coderTask := f.latestTaskFor(t, f.coderID)
+		started := time.Now().Add(-15 * time.Minute)
+		completed := time.Now()
+		dbfx.Exec(t, `UPDATE agent_task_queue SET started_at = $2, completed_at = $3 WHERE id = $1`, uuidToString(coderTask.ID), started, completed)
+		completeRelayTask(t, uuidToString(coderTask.ID), "Implemented changes.")
+
+		run := f.run(t)
+		if run.Stage != issuerelay.StageB2Blocked || run.ActiveTaskID.Valid {
+			t.Fatalf("expected b2_blocked after exceeding duration budget, got %+v", run)
+		}
+		if !strings.Contains(run.BlockedReason.String, "duration") {
+			t.Fatalf("blocked_reason = %q", run.BlockedReason.String)
+		}
+		decisions := f.decisions(t, uuidToString(run.ID))
+		if len(decisions) != 1 || decisions[0].Category != issuerelay.DecisionB2 || decisions[0].Title != "Relay budget threshold exceeded" {
+			t.Fatalf("decisions = %+v", decisions)
+		}
+	})
+
+	t.Run("approved relay is not blocked by budget", func(t *testing.T) {
+		t.Setenv("MULTICA_RELAY_MAX_COST_USD", "0.10")
+		t.Setenv("MULTICA_RELAY_MAX_DURATION_MINUTES", "0")
+		f := newRelayFixture(t)
+		f.start(t, false, "")
+		coderTask := f.latestTaskFor(t, f.coderID)
+		completeRelayTask(t, uuidToString(coderTask.ID), "Implemented changes.")
+		reviewerTask := f.latestTaskFor(t, f.reviewerID)
+		dbfx.Insert(t, "task_usage", testutil.Cols{
+			"task_id": uuidToString(reviewerTask.ID), "provider": "antigravity", "model": "gemini-helium-high",
+			"input_tokens": 500000, "cost_usd_ticks": 5_000_000_000,
+		})
+		completeRelayTask(t, uuidToString(reviewerTask.ID), "VERDICT: APPROVE")
+		if run := f.run(t); run.Stage != issuerelay.StageApproved {
+			t.Fatalf("expected approved relay not to be blocked by budget, got %+v", run)
+		}
+	})
+}

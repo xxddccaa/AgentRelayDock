@@ -1,6 +1,9 @@
 package metrics
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 func TestPriceForModelAliasGemini(t *testing.T) {
 	cases := []struct {
@@ -9,6 +12,7 @@ func TestPriceForModelAliasGemini(t *testing.T) {
 	}{
 		{"gemini-4-neon", ModelPrice{Provider: "google", Model: "gemini-4-neon", InputPerM: 3, CacheReadPerM: 0.15, CacheWritePerM: 3, OutputPerM: 15}},
 		{"gemini-4-hydrogen", ModelPrice{Provider: "google", Model: "gemini-4-hydrogen", InputPerM: 1.5, CacheReadPerM: 0.075, CacheWritePerM: 1.5, OutputPerM: 7.5}},
+		{"gemini-helium", ModelPrice{Provider: "google", Model: "gemini-helium", InputPerM: 1.5, CacheReadPerM: 0.075, CacheWritePerM: 1.5, OutputPerM: 7.5}},
 		{"gemini-4-argon", ModelPrice{Provider: "google", Model: "gemini-4-argon", InputPerM: 4, CacheReadPerM: 0.2, CacheWritePerM: 4, OutputPerM: 20}},
 		{"gemini-4-carbon", ModelPrice{Provider: "google", Model: "gemini-4-carbon", InputPerM: 4, CacheReadPerM: 0.2, CacheWritePerM: 4, OutputPerM: 20}},
 		{"gemini-3.8-flash", ModelPrice{Provider: "google", Model: "gemini-3.8-flash", InputPerM: 0.75, CacheReadPerM: 0.075, CacheWritePerM: 0.75, OutputPerM: 3.75}},
@@ -54,6 +58,7 @@ func TestPriceForModelAliasGemini(t *testing.T) {
 		{"Gemini 4 Carbon", "gemini-4-carbon"},
 		{"Gemini 4 Neon", "gemini-4-neon"},
 		{"Gemini 4 Hydrogen", "gemini-4-hydrogen"},
+		{"Gemini Helium", "gemini-helium"},
 	} {
 		want, ok := PriceForModelAlias(tc.id)
 		if !ok {
@@ -102,9 +107,57 @@ func TestPriceForModelAliasGemini(t *testing.T) {
 		"Gemini 4 Neon (Ultra)",
 		"Gemini 4 Hydrogen (Xhigh)",
 		"Gemini 4 Neon Medium",
+		"gemini-helium-fast",
+		"gemini-helium-ultra",
+		"gemini-helium[1m][2m]",
+		"gemini-4-helium",
+		"Gemini Helium (Ultra)",
+		"Gemini Helium (Xhigh)",
+		"Gemini Helium Medium",
 	} {
 		if got, ok := PriceForModelAlias(alias); ok {
 			t.Errorf("unknown or multimodal alias %q borrowed a rate: %+v", alias, got)
+		}
+	}
+}
+
+func TestGeminiHeliumPricingTicks(t *testing.T) {
+	wantPrice := ModelPrice{
+		Provider:       "google",
+		Model:          "gemini-helium",
+		InputPerM:      1.5,
+		CacheReadPerM:  0.075,
+		CacheWritePerM: 1.5,
+		OutputPerM:     7.5,
+	}
+	const (
+		inputTokens      int64 = 100_000
+		outputTokens     int64 = 20_000
+		cacheReadTokens  int64 = 400_000
+		cacheWriteTokens int64 = 50_000
+		wantTicks        int64 = 4_050_000_000
+	)
+	for _, alias := range []string{
+		"gemini-helium",
+		"gemini-helium-minimal",
+		"gemini-helium-low",
+		"gemini-helium-medium",
+		"gemini-helium-high",
+		"gemini-helium-xhigh",
+		"antigravity:gemini-helium-high",
+		"Gemini Helium (High)",
+	} {
+		price, ok := priceForAntigravityModel(alias)
+		if !ok || price != wantPrice {
+			t.Fatalf("priceForAntigravityModel(%q) = %+v, %v; want %+v", alias, price, ok, wantPrice)
+		}
+		usd := tokenCostUSD(inputTokens, price.InputPerM) +
+			tokenCostUSD(outputTokens, price.OutputPerM) +
+			tokenCostUSD(cacheReadTokens, price.CacheReadPerM) +
+			tokenCostUSD(cacheWriteTokens, price.CacheWritePerM)
+		gotTicks := int64(math.Round(usd * CostUSDTicksPerUSD))
+		if gotTicks != wantTicks {
+			t.Fatalf("%q ticks = %d, want %d (usd=%.6f)", alias, gotTicks, wantTicks, usd)
 		}
 	}
 }

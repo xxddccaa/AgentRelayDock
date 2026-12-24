@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +20,7 @@ import (
 
 	"github.com/multica-ai/multica/server/internal/inbox"
 	"github.com/multica-ai/multica/server/internal/issuerelay"
+	obsmetrics "github.com/multica-ai/multica/server/internal/metrics"
 	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
@@ -25,7 +29,12 @@ import (
 
 // relayInboxType is the notification a blocked relay sends the people who can
 // unblock it.
-const relayInboxType = "relay_b2_blocked"
+const (
+	relayInboxType           = "relay_b2_blocked"
+	relayBudgetExceededTitle = "Relay budget threshold exceeded"
+	relayEnvMaxCostUSD       = "MULTICA_RELAY_MAX_COST_USD"
+	relayEnvMaxDurationMin   = "MULTICA_RELAY_MAX_DURATION_MINUTES"
+)
 
 // errRelayRunMoved reports that the run changed between computing a transition
 // and acting on it.
@@ -1354,6 +1363,9 @@ func (h *Handler) ResolveIssueRelayDecision(w http.ResponseWriter, r *http.Reque
 // it so both apply the same CAS checks, source attribution, sibling settlement
 // and dispatch.
 func (h *Handler) applyIssueRelayDecisionChoice(ctx context.Context, issue db.Issue, run db.IssueRelayRun, decision db.IssueRelayDecision, fromStatus, newStatus, chosenOption, resolutionNote string, actorUserID pgtype.UUID) (db.IssueRelayRun, error) {
+	if decision.Category == issuerelay.DecisionB2 && decision.Title == relayBudgetExceededTitle && chosenOption == "B" {
+		return h.pauseIssueRelayByBudgetDecision(ctx, issue, run, decision, fromStatus, newStatus, chosenOption, resolutionNote, actorUserID)
+	}
 	tx, err := h.TxStarter.Begin(ctx)
 	if err != nil {
 		return run, err
@@ -2019,8 +2031,164 @@ func (h *Handler) planAndApplyRelay(ctx context.Context, task db.AgentTaskQueue,
 	if run.Stage == issuerelay.StageB1Pending && plan.ResolveB1 != nil {
 		resolveDecisionID = pending.ID
 	}
+	plan = h.applyRelayBudgetGuardrail(ctx, run, plan)
 	advanced, err := h.applyRelayPlan(ctx, task, run, plan, resolveDecisionID)
 	return advanced, plan, err
+}
+
+type relayBudgetLimits struct {
+	maxCostUSD         float64
+	maxDurationMinutes float64
+}
+
+func loadRelayBudgetLimits() relayBudgetLimits {
+	parse := func(key string) float64 {
+		raw := strings.TrimSpace(os.Getenv(key))
+		if raw == "" {
+			return 0
+		}
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+			return 0
+		}
+		return v
+	}
+	return relayBudgetLimits{
+		maxCostUSD:         parse(relayEnvMaxCostUSD),
+		maxDurationMinutes: parse(relayEnvMaxDurationMin),
+	}
+}
+
+func hasBudgetOverrideDecision(decisions []db.IssueRelayDecision) bool {
+	for _, d := range decisions {
+		if strings.EqualFold(d.Category, issuerelay.DecisionB2) &&
+			d.Title == relayBudgetExceededTitle &&
+			d.Status == issuerelay.StatusResolved &&
+			d.ChosenOption.Valid && d.ChosenOption.String == "A" {
+			return true
+		}
+	}
+	return false
+}
+
+// applyRelayBudgetGuardrail pauses the relay behind a B2 human decision before
+// dispatching another task when cumulative cost or duration exceeds an optional
+// environment limit. A resolved Option A override on the run lets it proceed.
+func (h *Handler) applyRelayBudgetGuardrail(ctx context.Context, run db.IssueRelayRun, plan issuerelay.Plan) issuerelay.Plan {
+	if plan.Dispatch == issuerelay.RoleNone {
+		return plan
+	}
+	limits := loadRelayBudgetLimits()
+	if limits.maxCostUSD <= 0 && limits.maxDurationMinutes <= 0 {
+		return plan
+	}
+	totals, err := h.Queries.GetIssueRelayBudgetTotals(ctx, run.IssueID)
+	if err != nil {
+		slog.Warn("relay budget guardrail: load totals failed", "relay_run_id", uuidToString(run.ID), "error", err)
+		return plan
+	}
+	costUSD := float64(totals.TotalCostUsdTicks) / float64(obsmetrics.CostUSDTicksPerUSD)
+	durationMinutes := float64(totals.TotalDurationSeconds) / 60.0
+	var reasons []string
+	if limits.maxCostUSD > 0 && float64(totals.TotalCostUsdTicks) > limits.maxCostUSD*float64(obsmetrics.CostUSDTicksPerUSD) {
+		reasons = append(reasons, fmt.Sprintf("cost $%.4f exceeded limit $%.4f", costUSD, limits.maxCostUSD))
+	}
+	if limits.maxDurationMinutes > 0 && float64(totals.TotalDurationSeconds) > limits.maxDurationMinutes*60 {
+		reasons = append(reasons, fmt.Sprintf("duration %.1f min exceeded limit %.1f min", durationMinutes, limits.maxDurationMinutes))
+	}
+	if len(reasons) == 0 {
+		return plan
+	}
+	if decisions, err := h.Queries.ListIssueRelayDecisionsByRun(ctx, run.ID); err != nil {
+		slog.Warn("relay budget guardrail: load decisions failed", "relay_run_id", uuidToString(run.ID), "error", err)
+	} else if hasBudgetOverrideDecision(decisions) {
+		return plan
+	}
+	reason := relayBudgetExceededTitle + ": " + strings.Join(reasons, "; ")
+	contextSummary := fmt.Sprintf(
+		"Cumulative usage for this relay exceeded the configured guardrail (%s).\n\nCurrent totals: cost $%.4f, duration %.1f min.",
+		strings.Join(reasons, "; "), costUSD, durationMinutes,
+	)
+	return issuerelay.Plan{
+		Stage:         issuerelay.StageB2Blocked,
+		Round:         int(run.Round),
+		BlockedReason: clipText(reason, 500),
+		Summary:       clipText(reason, 600),
+		ResolveB1:     plan.ResolveB1,
+		NewDecision: &issuerelay.DecisionPlan{
+			Category: issuerelay.DecisionB2,
+			Title:    relayBudgetExceededTitle,
+			Context:  contextSummary,
+			Options: []issuerelay.Option{
+				{ID: "A", Label: "Continue relay execution", Recommended: true},
+				{ID: "B", Label: "Pause relay"},
+			},
+		},
+		Notify: true,
+	}
+}
+
+func (h *Handler) pauseIssueRelayByBudgetDecision(ctx context.Context, issue db.Issue, run db.IssueRelayRun, decision db.IssueRelayDecision, fromStatus, newStatus, chosenOption, resolutionNote string, actorUserID pgtype.UUID) (db.IssueRelayRun, error) {
+	tx, err := h.TxStarter.Begin(ctx)
+	if err != nil {
+		return run, err
+	}
+	defer tx.Rollback(ctx)
+	qtx := h.Queries.WithTx(tx)
+
+	if _, err := qtx.ResolveIssueRelayDecision(ctx, db.ResolveIssueRelayDecisionParams{
+		ID:                  decision.ID,
+		Status:              newStatus,
+		DecisionSource:      textOrNull(issuerelay.SourceHuman),
+		ChosenOption:        textOrNull(chosenOption),
+		ResolutionNote:      textOrNull(resolutionNote),
+		ResolvedByActorType: textOrNull("member"),
+		ResolvedByActorID:   actorUserID,
+		FromStatuses:        []string{fromStatus},
+	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return run, errRelayDecisionChanged
+		}
+		return run, err
+	}
+	if err := qtx.ResolvePendingIssueRelayDecisionsByRun(ctx, db.ResolvePendingIssueRelayDecisionsByRunParams{
+		RelayRunID:          run.ID,
+		ResolutionNote:      "Settled with another decision on this run",
+		ResolvedByActorType: textOrNull("member"),
+		ResolvedByActorID:   actorUserID,
+	}); err != nil {
+		return run, err
+	}
+	summary := "Human decision: paused after budget threshold exceeded"
+	if strings.TrimSpace(resolutionNote) != "" {
+		summary += " " + strings.TrimSpace(resolutionNote)
+	}
+	paused, err := qtx.AdvanceIssueRelayRunWithRevision(ctx, db.AdvanceIssueRelayRunWithRevisionParams{
+		ID:                 run.ID,
+		Revision:           run.Revision,
+		Stage:              issuerelay.StagePaused,
+		Round:              run.Round,
+		PendingHandoffNote: run.PendingHandoffNote,
+		LastSummary:        textOrNull(clipText(summary, 600)),
+		BlockedReason:      pgtype.Text{},
+		SetDelivery:        true,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return run, errRelayRunChanged
+	}
+	if err != nil {
+		return run, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return run, err
+	}
+	if run.ActiveTaskID.Valid && h.relayTaskLive(ctx, run.ActiveTaskID) {
+		if _, err := h.TaskService.CancelTask(ctx, run.ActiveTaskID); err != nil {
+			slog.Warn("cancel superseded relay task failed", "task_id", uuidToString(run.ActiveTaskID), "error", err)
+		}
+	}
+	h.publishRelayUpdated(ctx, issue, paused)
+	return paused, nil
 }
 
 // applyStructuredRelaySubmission loads the validated submission the run's

@@ -11,6 +11,51 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const backfillTaskUsageCostByRuntimeModel = `-- name: BackfillTaskUsageCostByRuntimeModel :execrows
+UPDATE task_usage tu
+SET cost_usd_ticks = ROUND((
+        GREATEST(tu.input_tokens, 0)::numeric * $1::double precision::numeric +
+        GREATEST(tu.output_tokens, 0)::numeric * $2::double precision::numeric +
+        GREATEST(tu.cache_read_tokens, 0)::numeric * $3::double precision::numeric +
+        GREATEST(tu.cache_write_tokens, 0)::numeric * $4::double precision::numeric
+    ) * 10000)::bigint,
+    updated_at = now()
+FROM agent_task_queue atq
+WHERE tu.task_id = atq.id
+  AND atq.runtime_id = $5
+  AND tu.model = $6
+  AND (tu.cost_usd_ticks IS NULL OR tu.cost_usd_ticks = 0)
+`
+
+type BackfillTaskUsageCostByRuntimeModelParams struct {
+	InputPerM      float64     `json:"input_per_m"`
+	OutputPerM     float64     `json:"output_per_m"`
+	CacheReadPerM  float64     `json:"cache_read_per_m"`
+	CacheWritePerM float64     `json:"cache_write_per_m"`
+	RuntimeID      pgtype.UUID `json:"runtime_id"`
+	Model          string      `json:"model"`
+}
+
+// Recomputes missing or zero cost_usd_ticks for one runtime/model after an
+// operator saves explicit per-million-token pricing. Non-zero provider-reported
+// costs are preserved. Scale: 1e10 ticks/USD / 1e6 tokens/M = 1e4 ticks per
+// (token * USD/M). Bumps updated_at so the hourly rollup worker picks up the
+// updated rows.
+func (q *Queries) BackfillTaskUsageCostByRuntimeModel(ctx context.Context, arg BackfillTaskUsageCostByRuntimeModelParams) (int64, error) {
+	result, err := q.db.Exec(ctx, backfillTaskUsageCostByRuntimeModel,
+		arg.InputPerM,
+		arg.OutputPerM,
+		arg.CacheReadPerM,
+		arg.CacheWritePerM,
+		arg.RuntimeID,
+		arg.Model,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getIssueUsageSummary = `-- name: GetIssueUsageSummary :one
 WITH usage AS (
     SELECT

@@ -24,6 +24,26 @@ SELECT * FROM task_usage
 WHERE task_id = $1
 ORDER BY model;
 
+-- name: BackfillTaskUsageCostByRuntimeModel :execrows
+-- Recomputes missing or zero cost_usd_ticks for one runtime/model after an
+-- operator saves explicit per-million-token pricing. Non-zero provider-reported
+-- costs are preserved. Scale: 1e10 ticks/USD / 1e6 tokens/M = 1e4 ticks per
+-- (token * USD/M). Bumps updated_at so the hourly rollup worker picks up the
+-- updated rows.
+UPDATE task_usage tu
+SET cost_usd_ticks = ROUND((
+        GREATEST(tu.input_tokens, 0)::numeric * sqlc.arg('input_per_m')::double precision::numeric +
+        GREATEST(tu.output_tokens, 0)::numeric * sqlc.arg('output_per_m')::double precision::numeric +
+        GREATEST(tu.cache_read_tokens, 0)::numeric * sqlc.arg('cache_read_per_m')::double precision::numeric +
+        GREATEST(tu.cache_write_tokens, 0)::numeric * sqlc.arg('cache_write_per_m')::double precision::numeric
+    ) * 10000)::bigint,
+    updated_at = now()
+FROM agent_task_queue atq
+WHERE tu.task_id = atq.id
+  AND atq.runtime_id = sqlc.arg('runtime_id')
+  AND tu.model = sqlc.arg('model')
+  AND (tu.cost_usd_ticks IS NULL OR tu.cost_usd_ticks = 0);
+
 -- name: ListIssueTaskUsage :many
 -- Per-(task, provider, model) usage rows for every task on one issue — the
 -- per-run half of GetIssueUsageSummary's issue-wide total.

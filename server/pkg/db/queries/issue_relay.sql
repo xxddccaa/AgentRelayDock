@@ -441,6 +441,32 @@ usage_stats AS (
 )
 SELECT * FROM run_stats, decision_stats, submission_stats, task_stats, usage_stats;
 
+-- name: GetIssueRelayBudgetTotals :one
+-- Cumulative cost and task duration for one relay's issue, used by the
+-- optional single-relay budget circuit breaker. Tasks and usage stay in
+-- separate CTEs so multiple provider/model rows per task do not multiply
+-- duration.
+WITH issue_tasks AS (
+    SELECT t.id, t.status, t.started_at, t.completed_at
+    FROM agent_task_queue t
+    WHERE t.issue_id = sqlc.arg('issue_id')
+),
+task_totals AS (
+    SELECT
+        COALESCE(SUM(EXTRACT(EPOCH FROM (completed_at - started_at)))
+            FILTER (WHERE status IN ('completed', 'failed', 'cancelled')
+                AND started_at IS NOT NULL AND completed_at IS NOT NULL), 0)::bigint AS total_duration_seconds
+    FROM issue_tasks
+),
+usage_totals AS (
+    SELECT
+        COALESCE(SUM(tu.cost_usd_ticks), 0)::bigint AS total_cost_usd_ticks
+    FROM task_usage tu
+    JOIN issue_tasks t ON t.id = tu.task_id
+)
+SELECT task_totals.total_duration_seconds, usage_totals.total_cost_usd_ticks
+FROM task_totals, usage_totals;
+
 -- name: ListRelayActiveTasksByIDs :many
 -- The board and issue relay load every run's active task in one round trip so
 -- the troubleshooting anchor does not fan out into one query per run.

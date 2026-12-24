@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -33,12 +34,19 @@ func (h *Handler) manageRuntimeModelPricing(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	var updated int64
+	var backfilledRows int64
 	var err error
 	var pricing *runtimeModelPricing
 	if tool == "runtime_model_pricing_set" {
 		pricing = new(runtimeModelPricing)
 		if json.NewDecoder(r.Body).Decode(pricing) != nil {
 			writeError(w, http.StatusBadRequest, "invalid model pricing")
+			return
+		}
+		if pricing.Input < 0 || pricing.Output < 0 || pricing.CacheRead < 0 || pricing.CacheWrite < 0 ||
+			math.IsNaN(pricing.Input) || math.IsNaN(pricing.Output) || math.IsNaN(pricing.CacheRead) || math.IsNaN(pricing.CacheWrite) ||
+			math.IsInf(pricing.Input, 0) || math.IsInf(pricing.Output, 0) || math.IsInf(pricing.CacheRead, 0) || math.IsInf(pricing.CacheWrite, 0) {
+			writeError(w, http.StatusBadRequest, "model pricing rates must be non-negative finite numbers")
 			return
 		}
 		source, parseErr := url.ParseRequestURI(pricing.SourceURL)
@@ -51,9 +59,29 @@ func (h *Handler) manageRuntimeModelPricing(w http.ResponseWriter, r *http.Reque
 			writeError(w, http.StatusBadRequest, "invalid model pricing")
 			return
 		}
-		updated, err = h.Queries.SetRuntimeModelPricing(r.Context(), db.SetRuntimeModelPricingParams{
+		tx, txErr := h.TxStarter.Begin(r.Context())
+		if txErr != nil {
+			writeError(w, http.StatusInternalServerError, "failed to update runtime model pricing")
+			return
+		}
+		defer tx.Rollback(r.Context())
+		qtx := h.Queries.WithTx(tx)
+		updated, err = qtx.SetRuntimeModelPricing(r.Context(), db.SetRuntimeModelPricingParams{
 			RuntimeID: runtime.ID, WorkspaceID: runtime.WorkspaceID, Model: model, Pricing: payload,
 		})
+		if err == nil && updated > 0 {
+			backfilledRows, err = qtx.BackfillTaskUsageCostByRuntimeModel(r.Context(), db.BackfillTaskUsageCostByRuntimeModelParams{
+				RuntimeID:      runtime.ID,
+				Model:          model,
+				InputPerM:      pricing.Input,
+				OutputPerM:     pricing.Output,
+				CacheReadPerM:  pricing.CacheRead,
+				CacheWritePerM: pricing.CacheWrite,
+			})
+		}
+		if err == nil && updated > 0 {
+			err = tx.Commit(r.Context())
+		}
 	} else {
 		updated, err = h.Queries.RemoveRuntimeModelPricing(r.Context(), db.RemoveRuntimeModelPricingParams{
 			RuntimeID: runtime.ID, WorkspaceID: runtime.WorkspaceID, Model: model,
@@ -67,7 +95,11 @@ func (h *Handler) manageRuntimeModelPricing(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusNotFound, "runtime not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"runtime_id": uuidToString(runtime.ID), "model": model, "pricing": pricing})
+	resp := map[string]any{"runtime_id": uuidToString(runtime.ID), "model": model, "pricing": pricing}
+	if tool == "runtime_model_pricing_set" {
+		resp["backfilled_rows"] = backfilledRows
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func readRuntimeModelPricing(runtime db.AgentRuntime) map[string]*runtimeModelPricing {

@@ -360,6 +360,45 @@ func (q *Queries) FailIssueRelayRunOnDispatch(ctx context.Context, arg FailIssue
 	return i, err
 }
 
+const getIssueRelayBudgetTotals = `-- name: GetIssueRelayBudgetTotals :one
+WITH issue_tasks AS (
+    SELECT t.id, t.status, t.started_at, t.completed_at
+    FROM agent_task_queue t
+    WHERE t.issue_id = $1
+),
+task_totals AS (
+    SELECT
+        COALESCE(SUM(EXTRACT(EPOCH FROM (completed_at - started_at)))
+            FILTER (WHERE status IN ('completed', 'failed', 'cancelled')
+                AND started_at IS NOT NULL AND completed_at IS NOT NULL), 0)::bigint AS total_duration_seconds
+    FROM issue_tasks
+),
+usage_totals AS (
+    SELECT
+        COALESCE(SUM(tu.cost_usd_ticks), 0)::bigint AS total_cost_usd_ticks
+    FROM task_usage tu
+    JOIN issue_tasks t ON t.id = tu.task_id
+)
+SELECT task_totals.total_duration_seconds, usage_totals.total_cost_usd_ticks
+FROM task_totals, usage_totals
+`
+
+type GetIssueRelayBudgetTotalsRow struct {
+	TotalDurationSeconds int64 `json:"total_duration_seconds"`
+	TotalCostUsdTicks    int64 `json:"total_cost_usd_ticks"`
+}
+
+// Cumulative cost and task duration for one relay's issue, used by the
+// optional single-relay budget circuit breaker. Tasks and usage stay in
+// separate CTEs so multiple provider/model rows per task do not multiply
+// duration.
+func (q *Queries) GetIssueRelayBudgetTotals(ctx context.Context, issueID pgtype.UUID) (GetIssueRelayBudgetTotalsRow, error) {
+	row := q.db.QueryRow(ctx, getIssueRelayBudgetTotals, issueID)
+	var i GetIssueRelayBudgetTotalsRow
+	err := row.Scan(&i.TotalDurationSeconds, &i.TotalCostUsdTicks)
+	return i, err
+}
+
 const getIssueRelayDecisionByID = `-- name: GetIssueRelayDecisionByID :one
 SELECT id, relay_run_id, workspace_id, issue_id, round, category, title, context_summary, options_json, status, decision_source, chosen_option, resolution_note, resolved_by_actor_type, resolved_by_actor_id, created_at, resolved_at FROM issue_relay_decision WHERE id = $1
 `
