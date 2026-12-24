@@ -87,6 +87,39 @@ func TestExtractChangedPathsFromDeliveryUnquotedSpaces(t *testing.T) {
 	}
 }
 
+func TestProtectedPathDiffGitMixedQuotedHeader(t *testing.T) {
+	delivery := Delivery{
+		DiffPreview: strings.Join([]string{
+			`diff --git a/old.go "b/server/migrations/\344\270\255\346\226\207.sql"`,
+			`diff --git a/legacy.go "b/server/auth/my file.go"`,
+			`diff --git a/unquoted space.go "b/server/auth/dir \"with\" quote.go"`,
+		}, "\n"),
+	}
+	got := ExtractChangedPathsFromDelivery(delivery)
+	want := []string{
+		"legacy.go",
+		"old.go",
+		`server/auth/dir "with" quote.go`,
+		"server/auth/my file.go",
+		"server/migrations/中文.sql",
+		"unquoted space.go",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ExtractChangedPathsFromDelivery() =\n  got:  %#v\n  want: %#v", got, want)
+	}
+
+	patterns := ParseProtectedPathPatterns("server/migrations/**, **/auth/**")
+	matched := MatchProtectedPaths(got, patterns)
+	wantMatched := []string{
+		`server/auth/dir "with" quote.go`,
+		"server/auth/my file.go",
+		"server/migrations/中文.sql",
+	}
+	if !slices.Equal(matched, wantMatched) {
+		t.Fatalf("MatchProtectedPaths() =\n  got:  %#v\n  want: %#v", matched, wantMatched)
+	}
+}
+
 func TestMatchProtectedPaths(t *testing.T) {
 	patterns := ParseProtectedPathPatterns("server/migrations/**, .github, **/auth/**, server/config/*.env, Dockerfile")
 	paths := []string{

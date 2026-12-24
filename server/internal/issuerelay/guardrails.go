@@ -317,6 +317,8 @@ func parseDiffGitHeader(line string) []string {
 		if !ok {
 			return nil
 		}
+	} else if a, b, ok := splitMixedQuotedDiffGit(rest); ok {
+		rawA, rawB = a, b
 	} else if fields := strings.Fields(rest); len(fields) == 2 && strings.HasPrefix(fields[1], "b/") {
 		rawA, rawB = fields[0], fields[1]
 	} else if strings.HasPrefix(rest, "a/") {
@@ -361,6 +363,25 @@ func consumeGitToken(s string) (tok, rest string, ok bool) {
 		return s, "", true
 	}
 	return s[:idx], s[idx:], true
+}
+
+func splitMixedQuotedDiffGit(rest string) (string, string, bool) {
+	if !strings.HasPrefix(rest, "a/") {
+		return "", "", false
+	}
+	offset := 0
+	for {
+		idx := strings.Index(rest[offset:], ` "b/`)
+		if idx < 0 {
+			return "", "", false
+		}
+		pos := offset + idx
+		tok, trailing, ok := consumeGitToken(rest[pos+1:])
+		if ok && strings.TrimSpace(trailing) == "" {
+			return rest[:pos], tok, true
+		}
+		offset = pos + len(` "b/`)
+	}
 }
 
 func splitUnquotedDiffGit(rest string) (string, string) {
