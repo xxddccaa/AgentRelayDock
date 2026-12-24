@@ -411,5 +411,31 @@
       "role_fullstack": "全栈",
       "copy_to_workspace": "复制到工作区"
     }
+  },
+  "pitfall_learn": {
+    "trigger": "从评审沉淀避坑 Skill",
+    "title": "从评审沉淀避坑 Skill",
+    "description": "粘贴评审返工记录，自动提取可复用避坑规则并保存为工作区 Skill。",
+    "name_label": "Skill 名称",
+    "name_placeholder": "例如：review-pitfalls",
+    "description_label": "描述",
+    "description_placeholder": "用一句话说明智能体何时应加载这些避坑规则。",
+    "raw_label": "评审返工记录",
+    "raw_placeholder": "粘贴 REVISE 意见或问题清单，例如：\n- [A] 等待服务端返回成功后再关闭弹窗。\n- [B2] 禁止提交凭据或本地 Token。",
+    "rules_heading": "已提取规则（{{selected}}/{{total}}）",
+    "select_all": "全选",
+    "clear_selection": "清空",
+    "empty_rules": "粘贴包含 [A]、[B1]、[B2] 或列表条目的评审记录以提取规则。",
+    "category_a": "A",
+    "category_b1": "B1",
+    "category_b2": "B2",
+    "category_list": "条目",
+    "preview_heading": "SKILL.md 预览",
+    "name_conflict_hint": " 请换一个名称再提交。",
+    "fallback_error": "保存 Skill 失败",
+    "cancel": "取消",
+    "submit": "沉淀为 Skill",
+    "submitting": "保存中...",
+    "toast_created": "已沉淀避坑 Skill"
   }
 }

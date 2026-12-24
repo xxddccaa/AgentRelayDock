@@ -429,5 +429,31 @@
       "role_fullstack": "Full stack",
       "copy_to_workspace": "Copy to workspace"
     }
+  },
+  "pitfall_learn": {
+    "trigger": "Learn from Reviews",
+    "title": "Learn from Reviews",
+    "description": "Paste review feedback to extract reusable rules and save them as a workspace skill.",
+    "name_label": "Skill name",
+    "name_placeholder": "e.g. review-pitfalls",
+    "description_label": "Description",
+    "description_placeholder": "One sentence on when agents should apply these rules.",
+    "raw_label": "Review feedback",
+    "raw_placeholder": "Paste REVISE comments or checklist items, e.g.\n- [A] Wait for server confirmation before closing dialogs.\n- [B2] Never commit credentials or local tokens.",
+    "rules_heading": "Extracted rules ({{selected}}/{{total}})",
+    "select_all": "Select all",
+    "clear_selection": "Clear",
+    "empty_rules": "Paste review notes containing [A], [B1], [B2], or list items to extract rules.",
+    "category_a": "A",
+    "category_b1": "B1",
+    "category_b2": "B2",
+    "category_list": "Rule",
+    "preview_heading": "SKILL.md preview",
+    "name_conflict_hint": " Try a different name and submit again.",
+    "fallback_error": "Failed to save skill",
+    "cancel": "Cancel",
+    "submit": "Save as skill",
+    "submitting": "Saving...",
+    "toast_created": "Pitfall skill saved"
   }
 }

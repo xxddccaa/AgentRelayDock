@@ -8,6 +8,7 @@ import {
   HardDrive,
   Lock,
   Pencil,
+  Sparkles,
 } from "@multica/ui/icons";
 import { SkillIcon } from "../lib/skill-icon";
 import type {
@@ -64,6 +65,7 @@ import {
   CreateSkillDialog,
   type CreateSkillMethod,
 } from "./create-skill-dialog";
+import { PitfallLearnDialog } from "./pitfall-learn-dialog";
 import {
   useSkillsViewStore,
   type SkillColumnKey,
@@ -270,6 +272,7 @@ export default function SkillsPage() {
   const [createMethod, setCreateMethod] = useState<CreateSkillMethod | null>(
     null,
   );
+  const [learnOpen, setLearnOpen] = useState(false);
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(
     new Set(),
   );
@@ -497,6 +500,16 @@ export default function SkillsPage() {
       }
       actions={
         <>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setLearnOpen(true)}
+            className="h-7 shrink-0"
+          >
+            <Sparkles className="size-3.5" />
+            {t(($) => $.pitfall_learn.trigger)}
+          </Button>
           <CollectionDisplayMenu
             columns={columns}
             hiddenColumns={hiddenColumns}
@@ -513,6 +526,14 @@ export default function SkillsPage() {
     <CreateSkillDialog
       method={createMethod}
       onClose={() => setCreateMethod(null)}
+      onCreated={handleCreated}
+    />
+  );
+
+  const learnDialog = learnOpen && (
+    <PitfallLearnDialog
+      open={learnOpen}
+      onOpenChange={setLearnOpen}
       onCreated={handleCreated}
     />
   );
@@ -544,6 +565,7 @@ export default function SkillsPage() {
           }
         />
         {createDialog}
+        {learnDialog}
       </div>
     );
   }
@@ -602,6 +624,7 @@ export default function SkillsPage() {
       />
 
       {createDialog}
+      {learnDialog}
     </div>
   );
 }
