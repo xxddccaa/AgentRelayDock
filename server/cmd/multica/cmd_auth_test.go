@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/multica-ai/multica/server/internal/cli"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/pkg/agent"
 	"github.com/spf13/cobra"
@@ -34,6 +35,7 @@ func TestMain(m *testing.M) {
 		agent.TaskEnvFileEnv,
 		devEnvHomeEnv,
 		devEnvNameEnv,
+		cli.DevProfilesHomeEnv,
 	}, agent.TaskEnvVolatileKeys...) {
 		os.Unsetenv(key)
 	}

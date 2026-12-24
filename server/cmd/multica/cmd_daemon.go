@@ -2518,11 +2518,7 @@ func countDiskUsageTaskDirs(root string) int {
 }
 
 func profilesRootDir() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, ".multica", "profiles"), nil
+	return cli.ProfilesRootDir()
 }
 
 func samePath(a, b string) bool {

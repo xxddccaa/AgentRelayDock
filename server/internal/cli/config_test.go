@@ -435,6 +435,181 @@ func TestCLIConfig_TaskRootMustBeAbsolute(t *testing.T) {
 	}
 }
 
+func TestCLIConfig_DevProfilesHome_OverridesNamedProfileOnly(t *testing.T) {
+	home := t.TempDir()
+	profilesHome := filepath.Join(t.TempDir(), "ext-profiles")
+	redirectTestHome(t, home)
+	t.Setenv(TaskConfigRootEnv, "")
+	t.Setenv(DevProfilesHomeEnv, " "+filepath.Join(profilesHome, "sub", "..")+" ")
+
+	gotRoot, err := ProfilesRootDir()
+	if err != nil {
+		t.Fatalf("ProfilesRootDir: %v", err)
+	}
+	if gotRoot != profilesHome {
+		t.Fatalf("ProfilesRootDir() = %q, want %q", gotRoot, profilesHome)
+	}
+
+	gotDir, err := ProfileDir("dev")
+	if err != nil {
+		t.Fatalf("ProfileDir(dev): %v", err)
+	}
+	if want := filepath.Join(profilesHome, "dev"); gotDir != want {
+		t.Fatalf("ProfileDir(dev) = %q, want %q", gotDir, want)
+	}
+
+	gotCfgPath, err := CLIConfigPathForProfile("dev")
+	if err != nil {
+		t.Fatalf("CLIConfigPathForProfile(dev): %v", err)
+	}
+	if want := filepath.Join(profilesHome, "dev", "config.json"); gotCfgPath != want {
+		t.Fatalf("CLIConfigPathForProfile(dev) = %q, want %q", gotCfgPath, want)
+	}
+
+	gotNestedDir, err := ProfileDir("team/dev")
+	if err != nil {
+		t.Fatalf("ProfileDir(team/dev): %v", err)
+	}
+	if want := filepath.Join(profilesHome, "team", "dev"); gotNestedDir != want {
+		t.Fatalf("ProfileDir(team/dev) = %q, want %q", gotNestedDir, want)
+	}
+
+	gotNestedCfg, err := CLIConfigPathForProfile("team/dev")
+	if err != nil {
+		t.Fatalf("CLIConfigPathForProfile(team/dev): %v", err)
+	}
+	if want := filepath.Join(profilesHome, "team", "dev", "config.json"); gotNestedCfg != want {
+		t.Fatalf("CLIConfigPathForProfile(team/dev) = %q, want %q", gotNestedCfg, want)
+	}
+
+	defaultDir, err := ProfileDir("")
+	if err != nil {
+		t.Fatalf("ProfileDir(\"\"): %v", err)
+	}
+	if want := filepath.Join(home, ".multica"); defaultDir != want {
+		t.Fatalf("ProfileDir(\"\") = %q, want %q", defaultDir, want)
+	}
+
+	defaultCfg, err := CLIConfigPathForProfile("")
+	if err != nil {
+		t.Fatalf("CLIConfigPathForProfile(\"\"): %v", err)
+	}
+	if want := filepath.Join(home, ".multica", "config.json"); defaultCfg != want {
+		t.Fatalf("CLIConfigPathForProfile(\"\") = %q, want %q", defaultCfg, want)
+	}
+
+	if err := SaveCLIConfigForProfile(CLIConfig{ServerURL: "https://ext.invalid"}, "dev"); err != nil {
+		t.Fatalf("SaveCLIConfigForProfile: %v", err)
+	}
+	loaded, err := LoadCLIConfigForProfile("dev")
+	if err != nil {
+		t.Fatalf("LoadCLIConfigForProfile: %v", err)
+	}
+	if loaded.ServerURL != "https://ext.invalid" {
+		t.Fatalf("loaded.ServerURL = %q, want https://ext.invalid", loaded.ServerURL)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".multica", "profiles")); !os.IsNotExist(err) {
+		t.Fatalf("expected ~/.multica/profiles not to be created, stat err = %v", err)
+	}
+}
+
+func TestCLIConfig_DevProfilesHome_MustBeAbsolute(t *testing.T) {
+	home := t.TempDir()
+	redirectTestHome(t, home)
+	t.Setenv(TaskConfigRootEnv, "")
+	t.Setenv(DevProfilesHomeEnv, "relative/profiles")
+
+	if _, err := ProfilesRootDir(); err == nil || !strings.Contains(err.Error(), DevProfilesHomeEnv) || !strings.Contains(err.Error(), "must be an absolute path") {
+		t.Fatalf("ProfilesRootDir error = %v, want %s absolute path validation", err, DevProfilesHomeEnv)
+	}
+	if _, err := ProfileDir("dev"); err == nil || !strings.Contains(err.Error(), DevProfilesHomeEnv) || !strings.Contains(err.Error(), "must be an absolute path") {
+		t.Fatalf("ProfileDir(dev) error = %v, want %s absolute path validation", err, DevProfilesHomeEnv)
+	}
+	if _, err := CLIConfigPathForProfile("dev"); err == nil || !strings.Contains(err.Error(), DevProfilesHomeEnv) || !strings.Contains(err.Error(), "must be an absolute path") {
+		t.Fatalf("CLIConfigPathForProfile(dev) error = %v, want %s absolute path validation", err, DevProfilesHomeEnv)
+	}
+
+	// Default empty profile must remain unaffected by DevProfilesHomeEnv.
+	gotDefault, err := CLIConfigPathForProfile("")
+	if err != nil {
+		t.Fatalf("CLIConfigPathForProfile(\"\"): %v", err)
+	}
+	if want := filepath.Join(home, ".multica", "config.json"); gotDefault != want {
+		t.Fatalf("CLIConfigPathForProfile(\"\") = %q, want %q", gotDefault, want)
+	}
+	gotDefaultDir, err := ProfileDir("")
+	if err != nil {
+		t.Fatalf("ProfileDir(\"\"): %v", err)
+	}
+	if want := filepath.Join(home, ".multica"); gotDefaultDir != want {
+		t.Fatalf("ProfileDir(\"\") = %q, want %q", gotDefaultDir, want)
+	}
+}
+
+func TestCLIConfig_DevProfilesHome_RejectsProfilePathTraversal(t *testing.T) {
+	t.Setenv(TaskConfigRootEnv, "")
+	t.Setenv(DevProfilesHomeEnv, filepath.Join(t.TempDir(), "ext-profiles"))
+
+	for _, profile := range []string{
+		".",
+		"..",
+		"../owner",
+		"team/../../owner",
+		"team/../owner",
+		"./dev",
+		`..\owner`,
+		"/owner",
+		filepath.Join(string(filepath.Separator), "owner"),
+	} {
+		if path, err := CLIConfigPathForProfile(profile); err == nil {
+			t.Errorf("CLIConfigPathForProfile(%q) = %q, want invalid profile error", profile, path)
+		}
+		if dir, err := ProfileDir(profile); err == nil {
+			t.Errorf("ProfileDir(%q) = %q, want invalid profile error", profile, dir)
+		}
+	}
+}
+
+func TestCLIConfig_TaskRootTakesPrecedenceOverDevProfilesHome(t *testing.T) {
+	taskRoot := filepath.Join(t.TempDir(), "task-multica")
+	extProfiles := filepath.Join(t.TempDir(), "ext-profiles")
+	t.Setenv(TaskConfigRootEnv, taskRoot)
+
+	for _, tc := range []struct {
+		name string
+		val  string
+	}{
+		{"absolute external root", extProfiles},
+		{"relative external root is ignored", "relative/ignored"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(DevProfilesHomeEnv, tc.val)
+
+			gotRoot, err := ProfilesRootDir()
+			if err != nil {
+				t.Fatalf("ProfilesRootDir: %v", err)
+			}
+			if want := filepath.Join(taskRoot, "profiles"); gotRoot != want {
+				t.Fatalf("ProfilesRootDir() = %q, want %q", gotRoot, want)
+			}
+			gotDir, err := ProfileDir("dev")
+			if err != nil {
+				t.Fatalf("ProfileDir(dev): %v", err)
+			}
+			if want := filepath.Join(taskRoot, "profiles", "dev"); gotDir != want {
+				t.Fatalf("ProfileDir(dev) = %q, want %q", gotDir, want)
+			}
+			gotCfg, err := CLIConfigPathForProfile("dev")
+			if err != nil {
+				t.Fatalf("CLIConfigPathForProfile(dev): %v", err)
+			}
+			if want := filepath.Join(taskRoot, "profiles", "dev", "config.json"); gotCfg != want {
+				t.Fatalf("CLIConfigPathForProfile(dev) = %q, want %q", gotCfg, want)
+			}
+		})
+	}
+}
+
 // TestCLIConfig_OpenClawCLITimeout_RoundTrip covers the knob added for #7112:
 // a host whose openclaw CLI is slower than the built-in default needs to
 // record that in the config file, not just in a shell export the GUI-launched

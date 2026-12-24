@@ -27,6 +27,7 @@ func TestMain(m *testing.M) {
 		"MULTICA_WORKSPACE_ID",
 		"MULTICA_SERVER_URL",
 		"MULTICA_TASK_CONFIG_ROOT",
+		DevProfilesHomeEnv,
 	} {
 		os.Unsetenv(key)
 	}

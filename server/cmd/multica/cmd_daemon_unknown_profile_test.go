@@ -345,3 +345,76 @@ func TestDaemonStatusTaskContextRejectsProfileBeforeListing(t *testing.T) {
 		t.Fatalf("stdout = %q, must never disclose Owner profile names inside a task", out)
 	}
 }
+
+func TestDaemonProfilesRespectDevProfilesHome(t *testing.T) {
+	clearDaemonTaskEnv(t)
+	home := mkProfiles(t)
+	extProfiles := filepath.Join(t.TempDir(), "ext-profiles")
+	t.Setenv(cli.DevProfilesHomeEnv, extProfiles)
+
+	for _, name := range []string{"ext-dev", "team/ext"} {
+		dir := filepath.Join(extProfiles, filepath.FromSlash(name))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("create external profile %q: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte("{}"), 0o600); err != nil {
+			t.Fatalf("write external config for %q: %v", name, err)
+		}
+	}
+
+	if err := requireKnownProfile("ext-dev"); err != nil {
+		t.Fatalf("requireKnownProfile(ext-dev) = %v, want nil", err)
+	}
+	if err := requireKnownProfile("team/ext"); err != nil {
+		t.Fatalf("requireKnownProfile(team/ext) = %v, want nil", err)
+	}
+
+	out, err := captureStdout(t, func() error {
+		return runDaemonStatus(daemonStatusCmdFor(t, "ext-dev", ""), nil)
+	})
+	if err != nil {
+		t.Fatalf("runDaemonStatus(ext-dev) = %v, want nil", err)
+	}
+	if !strings.Contains(out, "stopped") {
+		t.Fatalf("stdout = %q, want stopped report for external profile", out)
+	}
+
+	logPath, err := daemonLogSourcePath("ext-dev")
+	if err != nil {
+		t.Fatalf("daemonLogSourcePath(ext-dev) = %v", err)
+	}
+	if want := filepath.Join(extProfiles, "ext-dev", "daemon.log"); logPath != want {
+		t.Fatalf("daemonLogSourcePath(ext-dev) = %q, want %q", logPath, want)
+	}
+
+	missingOut, missingErr := captureStdout(t, func() error {
+		return runDaemonStatus(daemonStatusCmdFor(t, "missing", "json"), nil)
+	})
+	if !errors.Is(missingErr, errSilent) {
+		t.Fatalf("runDaemonStatus(missing) = %v, want errSilent", missingErr)
+	}
+	var payload struct {
+		Status        string   `json:"status"`
+		KnownProfiles []string `json:"known_profiles"`
+	}
+	if err := json.Unmarshal([]byte(missingOut), &payload); err != nil {
+		t.Fatalf("unmarshal status JSON: %v\n%s", err, missingOut)
+	}
+	if payload.Status != "unknown_profile" {
+		t.Fatalf("status = %q, want unknown_profile", payload.Status)
+	}
+	if got, want := strings.Join(payload.KnownProfiles, ","), "ext-dev,team/ext"; got != want {
+		t.Fatalf("known_profiles = %q, want %q", got, want)
+	}
+
+	if _, err := os.Stat(filepath.Join(home, ".multica", "profiles")); !os.IsNotExist(err) {
+		t.Fatalf("expected ~/.multica/profiles not to be created, stat err = %v", err)
+	}
+
+	t.Setenv(cli.DevProfilesHomeEnv, "relative/profiles")
+	err = requireKnownProfile("ext-dev")
+	var unknown *unknownProfileError
+	if err == nil || errors.As(err, &unknown) || !strings.Contains(err.Error(), "must be an absolute path") {
+		t.Fatalf("requireKnownProfile with relative %s = %v, want absolute path error", cli.DevProfilesHomeEnv, err)
+	}
+}

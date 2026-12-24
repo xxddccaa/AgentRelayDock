@@ -10,13 +10,16 @@ import (
 )
 
 const (
-	defaultCLIConfigPath = ".multica/config.json"
-
 	// TaskConfigRootEnv points daemon-managed CLI invocations at a private,
 	// per-task Multica config directory. It is deliberately Multica-specific:
 	// phase-one hardening keeps the real HOME/XDG environment available to
 	// provider tooling while preventing implicit Owner-profile discovery.
 	TaskConfigRootEnv = "MULTICA_TASK_CONFIG_ROOT"
+
+	// DevProfilesHomeEnv overrides the root directory for named Multica
+	// profiles (~/.multica/profiles by default). TaskConfigRootEnv always
+	// takes precedence when set.
+	DevProfilesHomeEnv = "MULTICA_DEV_PROFILES_HOME"
 )
 
 // CLIConfig holds persistent CLI settings.
@@ -242,54 +245,86 @@ func CLIConfigPath() (string, error) {
 
 // CLIConfigPathForProfile returns the config file path for the given profile.
 // An empty profile returns the default path (~/.multica/config.json).
-// A named profile returns ~/.multica/profiles/<name>/config.json.
+// A named profile returns <profiles-root>/<name>/config.json, where
+// <profiles-root> comes from DevProfilesHomeEnv when set or ~/.multica/profiles.
 // When TaskConfigRootEnv is set by the daemon, the same profile layout is
-// rooted directly below that private task directory instead of the user's home.
+// rooted directly below that private task directory instead of the user's home
+// or DevProfilesHomeEnv.
 func CLIConfigPathForProfile(profile string) (string, error) {
-	root, taskLocal, err := multicaConfigRoot()
+	dir, err := resolveProfileDir(profile)
 	if err != nil {
 		return "", fmt.Errorf("resolve CLI config path: %w", err)
 	}
-	if taskLocal {
-		if err := validateTaskLocalProfile(profile); err != nil {
-			return "", fmt.Errorf("resolve CLI config path: %w", err)
-		}
-	}
-	if profile == "" {
-		if taskLocal {
-			return filepath.Join(root, "config.json"), nil
-		}
-		return filepath.Join(root, defaultCLIConfigPath), nil
-	}
-	if taskLocal {
-		return filepath.Join(root, "profiles", profile, "config.json"), nil
-	}
-	return filepath.Join(root, ".multica", "profiles", profile, "config.json"), nil
+	return filepath.Join(dir, "config.json"), nil
 }
 
 // ProfileDir returns the base directory for a profile's state files (pid, log).
-// An empty profile returns ~/.multica/. A named profile returns ~/.multica/profiles/<name>/.
+// An empty profile returns ~/.multica/. A named profile returns
+// <profiles-root>/<name>/, where <profiles-root> comes from DevProfilesHomeEnv
+// when set or ~/.multica/profiles.
 // Task invocations resolve the equivalent paths below TaskConfigRootEnv.
 func ProfileDir(profile string) (string, error) {
-	root, taskLocal, err := multicaConfigRoot()
+	dir, err := resolveProfileDir(profile)
 	if err != nil {
 		return "", fmt.Errorf("resolve profile dir: %w", err)
 	}
+	return dir, nil
+}
+
+// ProfilesRootDir returns the root directory that holds named Multica profiles.
+// TaskConfigRootEnv takes precedence over DevProfilesHomeEnv, which otherwise
+// overrides ~/.multica/profiles.
+func ProfilesRootDir() (string, error) {
+	root, taskLocal, err := multicaConfigRoot()
+	if err != nil {
+		return "", fmt.Errorf("resolve profiles root dir: %w", err)
+	}
+	if taskLocal {
+		return filepath.Join(root, "profiles"), nil
+	}
+	profilesRoot, err := devProfilesRootDir(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve profiles root dir: %w", err)
+	}
+	return profilesRoot, nil
+}
+
+func resolveProfileDir(profile string) (string, error) {
+	root, taskLocal, err := multicaConfigRoot()
+	if err != nil {
+		return "", err
+	}
 	if taskLocal {
 		if err := validateTaskLocalProfile(profile); err != nil {
-			return "", fmt.Errorf("resolve profile dir: %w", err)
+			return "", err
 		}
-	}
-	if profile == "" {
-		if taskLocal {
+		if profile == "" {
 			return root, nil
 		}
-		return filepath.Join(root, ".multica"), nil
-	}
-	if taskLocal {
 		return filepath.Join(root, "profiles", profile), nil
 	}
-	return filepath.Join(root, ".multica", "profiles", profile), nil
+	if profile == "" {
+		return filepath.Join(root, ".multica"), nil
+	}
+	if err := validateNamedProfile(profile); err != nil {
+		return "", err
+	}
+	profilesRoot, err := devProfilesRootDir(root)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(profilesRoot, filepath.FromSlash(profile)), nil
+}
+
+func devProfilesRootDir(home string) (string, error) {
+	if rawProfilesHome := strings.TrimSpace(os.Getenv(DevProfilesHomeEnv)); rawProfilesHome != "" {
+		profilesHome := filepath.Clean(rawProfilesHome)
+		if !filepath.IsAbs(profilesHome) {
+			return "", fmt.Errorf("%s must be an absolute path", DevProfilesHomeEnv)
+		}
+		return profilesHome, nil
+	}
+	return filepath.Join(home, ".multica", "profiles"), nil
 }
 
 func multicaConfigRoot() (root string, taskLocal bool, err error) {
@@ -313,6 +348,27 @@ func validateTaskLocalProfile(profile string) error {
 	}
 	if profile == "." || profile == ".." || filepath.IsAbs(profile) || strings.ContainsAny(profile, `/\\`) || filepath.Clean(profile) != profile {
 		return fmt.Errorf("invalid task-local Multica profile name %q", profile)
+	}
+	return nil
+}
+
+// validateNamedProfile rejects absolute paths and traversal segments while
+// preserving nested slash-separated profiles (for example "team/dev").
+func validateNamedProfile(profile string) error {
+	if profile == "" {
+		return nil
+	}
+	normalized := strings.ReplaceAll(profile, "\\", "/")
+	if filepath.IsAbs(profile) || strings.HasPrefix(normalized, "/") {
+		return fmt.Errorf("invalid Multica profile name %q", profile)
+	}
+	for _, part := range strings.Split(normalized, "/") {
+		if part == "." || part == ".." {
+			return fmt.Errorf("invalid Multica profile name %q", profile)
+		}
+	}
+	if filepath.Clean(filepath.FromSlash(normalized)) == "." {
+		return fmt.Errorf("invalid Multica profile name %q", profile)
 	}
 	return nil
 }
