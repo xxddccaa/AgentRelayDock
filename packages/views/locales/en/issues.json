@@ -2207,7 +2207,51 @@
         "pipeline": "Pipeline",
         "queue": "Queue",
         "digest": "Digest",
-        "analytics": "Analytics"
+        "analytics": "Analytics",
+        "mission": "Mission Control"
+      },
+      "mission": {
+        "b2_banner_title": "{{count}} B2 redline decision(s) awaiting human approval",
+        "b2_banner_empty_reason": "Needs decision",
+        "kpi": {
+          "online_runtimes": "Runtimes Online",
+          "active_relays": "Active Stations",
+          "tasks_hint": "{{count}} tasks",
+          "queued": "Queued",
+          "b2_alerts": "B2 Alerts",
+          "b2_action_required": "Action required",
+          "b2_clear": "All clear",
+          "completed_cost": "Completed / Spend",
+          "completed_value": "{{count}} done"
+        },
+        "active_stations": {
+          "title": "Active Stations",
+          "live_badge": "LIVE",
+          "empty": "No relay is actively executing right now.",
+          "no_branch": "No branch reported",
+          "open_issue": "Open {{identifier}}"
+        },
+        "locks": {
+          "title": "Directory Locks",
+          "empty": "No active local directory locks.",
+          "holder_label": "Holder",
+          "idle": "Idle",
+          "restricted": "Restricted",
+          "restricted_holder": "Restricted task",
+          "waiting_count": "{{count}} waiting"
+        },
+        "queue": {
+          "title": "Next Up in Queue",
+          "empty": "No upcoming relays queued."
+        },
+        "completed": {
+          "title": "Recent Completions",
+          "empty": "No approved relays yet.",
+          "delivered": "Signed off",
+          "pending_review": "Awaiting sign-off",
+          "dismissed": "Dismissed",
+          "approved": "Approved"
+        }
       },
       "analytics": {
         "loading": "Loading analytics...",

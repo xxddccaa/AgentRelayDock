@@ -2113,7 +2113,51 @@
         "pipeline": "流水线",
         "queue": "有序队列",
         "digest": "晨报",
-        "analytics": "质量复盘"
+        "analytics": "质量复盘",
+        "mission": "作战墙"
+      },
+      "mission": {
+        "b2_banner_title": "{{count}} 项 B2 红线待人工拍板",
+        "b2_banner_empty_reason": "待决策",
+        "kpi": {
+          "online_runtimes": "在线 Runtime",
+          "active_relays": "活跃工位",
+          "tasks_hint": "{{count}} 个任务",
+          "queued": "排队中",
+          "b2_alerts": "待决 B2 告警",
+          "b2_action_required": "需要立即处理",
+          "b2_clear": "无告警",
+          "completed_cost": "已完成 / 总花费",
+          "completed_value": "{{count}} 单"
+        },
+        "active_stations": {
+          "title": "活跃工位监控",
+          "live_badge": "实时",
+          "empty": "当前无正在执行的接力工位。",
+          "no_branch": "未上报分支",
+          "open_issue": "跳转至 {{identifier}}"
+        },
+        "locks": {
+          "title": "目录锁态势",
+          "empty": "当前无活跃本地目录锁。",
+          "holder_label": "持有者",
+          "idle": "空闲",
+          "restricted": "受限",
+          "restricted_holder": "受限任务占用",
+          "waiting_count": "{{count}} 排队"
+        },
+        "queue": {
+          "title": "待启动队列",
+          "empty": "当前无待启动接力。"
+        },
+        "completed": {
+          "title": "近期完成事件流",
+          "empty": "暂无已通过接力记录。",
+          "delivered": "已签收",
+          "pending_review": "待签收",
+          "dismissed": "已忽略",
+          "approved": "已通过"
+        }
       },
       "analytics": {
         "loading": "正在加载质量复盘...",

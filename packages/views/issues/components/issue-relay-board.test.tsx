@@ -1252,3 +1252,53 @@ describe("RelayAnalyticsPanel in overview dialog", () => {
     expect(screen.getByTestId("relay-analytics-hotspots")).toHaveTextContent("AGEN-32");
   });
 });
+
+describe("RelayMissionControlWall in overview dialog", () => {
+  it("switches to the Mission Control view and widens the dialog", () => {
+    relayState.relays = [
+      relay({
+        id: "r-mission-1",
+        issue_id: "i-mission-1",
+        issue_identifier: "AGEN-52",
+        issue_title: "Live Mission Control Wall",
+        stage: "coding",
+        round: 1,
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        active_task: {
+          id: "t-mission-1",
+          status: "running",
+          agent_id: "agent-1",
+          runtime_id: "rt-1",
+          branch_name: "selfdev/wave7-mission",
+          work_dir: null,
+          started_at: new Date().toISOString(),
+          created_at: new Date().toISOString(),
+        },
+      }),
+    ];
+    relayState.health = {
+      runtimes: [],
+      directory_locks: [],
+      summary: {
+        online_runtimes: 1,
+        total_runtimes: 1,
+        active_tasks: 1,
+        waiting_directory_tasks: 0,
+        orphaned_relays: 0,
+        pending_b2_decisions: 0,
+      },
+    };
+
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+    fireEvent.click(screen.getByTestId("relay-overview-view-mission"));
+
+    expect(screen.getByTestId("relay-overview-view-mission")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByTestId("relay-mission-control-wall")).toBeInTheDocument();
+    expect(screen.getByTestId("mission-station-i-mission-1")).toHaveTextContent("AGEN-52");
+    expect(screen.getByRole("dialog").className).toContain("sm:max-w-5xl");
+  });
+});

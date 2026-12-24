@@ -43,6 +43,7 @@ import {
   ListChecks,
   ListOrdered,
   Loader2,
+  Monitor,
   Newspaper,
   Play,
   Shield,
@@ -53,6 +54,7 @@ import { IssueRelayBadge } from "./issue-relay-badge";
 import { RelayAnalyticsPanel } from "./relay-analytics-panel";
 import { RelayDigestPanel } from "./relay-digest-panel";
 import { RelayHealthPanel } from "./relay-health-panel";
+import { RelayMissionControlWall } from "./relay-mission-control-wall";
 import { RelayPipelineGraph } from "./relay-pipeline-graph";
 import { RelayQueuePanel } from "./relay-queue-panel";
 import { useT } from "../../i18n";
@@ -734,7 +736,7 @@ export function RelayOverviewDialog({
   const { health } = useWorkspaceRelayHealth(wsId, { enabled: open });
 
   const [viewMode, setViewMode] = useState<
-    "list" | "pipeline" | "queue" | "digest" | "analytics"
+    "list" | "pipeline" | "queue" | "digest" | "analytics" | "mission"
   >("list");
 
   const b2Relays = useMemo(
@@ -755,12 +757,14 @@ export function RelayOverviewDialog({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
-        className={`flex max-h-[85%] flex-col ${
-          viewMode === "pipeline"
-            ? "sm:max-w-4xl"
-            : viewMode === "digest" || viewMode === "analytics"
-              ? "sm:max-w-3xl"
-              : "sm:max-w-2xl"
+        className={`flex flex-col ${
+          viewMode === "mission"
+            ? "max-h-[90%] sm:max-w-5xl"
+            : viewMode === "pipeline"
+              ? "max-h-[85%] sm:max-w-4xl"
+              : viewMode === "digest" || viewMode === "analytics"
+                ? "max-h-[85%] sm:max-w-3xl"
+                : "max-h-[85%] sm:max-w-2xl"
         }`}
       >
         <DialogHeader className="shrink-0 gap-2">
@@ -770,7 +774,7 @@ export function RelayOverviewDialog({
               <DialogDescription>{t(($) => $.relay.overview.description)}</DialogDescription>
             </div>
             <div
-              className="inline-flex shrink-0 items-center gap-0.5 rounded-md border bg-muted/40 p-0.5"
+              className="inline-flex min-w-0 flex-wrap items-center gap-0.5 rounded-md border bg-muted/40 p-0.5"
               role="group"
               aria-label={t(($) => $.relay.overview.view.label)}
               data-testid="relay-overview-view-toggle"
@@ -830,6 +834,17 @@ export function RelayOverviewDialog({
                 <BarChart3 className="size-3.5" />
                 {t(($) => $.relay.overview.view.analytics)}
               </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant={viewMode === "mission" ? "default" : "ghost"}
+                aria-pressed={viewMode === "mission"}
+                data-testid="relay-overview-view-mission"
+                onClick={() => setViewMode("mission")}
+              >
+                <Monitor className="size-3.5" />
+                {t(($) => $.relay.overview.view.mission)}
+              </Button>
             </div>
           </div>
           <RelayBatchDeliverControl relays={relays} />
@@ -843,6 +858,8 @@ export function RelayOverviewDialog({
             <RelayDigestPanel relays={relays} metrics={metrics ?? null} />
           ) : viewMode === "analytics" ? (
             <RelayAnalyticsPanel wsId={wsId} />
+          ) : viewMode === "mission" ? (
+            <RelayMissionControlWall wsId={wsId} />
           ) : (
             <>
               {health && <RelayHealthPanel health={health} />}
