@@ -2201,6 +2201,24 @@
       "no_blocked_reason": "No reason recorded",
       "round_badge": "R{{round}}/{{total}}",
       "active_task": "Active task",
+      "view": {
+        "label": "Overview layout",
+        "list": "List",
+        "pipeline": "Pipeline"
+      },
+      "pipeline": {
+        "dag_section": "Dependency Pipeline",
+        "standalone_section": "Independent Relays",
+        "stage_column": "Stage {{index}}",
+        "edge_count_one": "{{count}} link",
+        "edge_count_other": "{{count}} links",
+        "upstream_label": "After",
+        "active_indicator": "Relay actively running",
+        "b2_pending_badge": "B2 pending ({{count}})",
+        "b2_blocked_badge": "B2 blocked",
+        "cycle_badge": "Cycle",
+        "cycle_banner": "Dependency cycle detected; affected relays are grouped together."
+      },
       "metrics": {
         "runs": "Runs",
         "approved_ratio": "{{approved}} approved · {{failed}} failed",

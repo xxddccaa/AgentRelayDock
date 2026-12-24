@@ -2107,6 +2107,23 @@
       "no_blocked_reason": "未记录原因",
       "round_badge": "R{{round}}/{{total}}",
       "active_task": "活跃任务",
+      "view": {
+        "label": "总览视图",
+        "list": "列表",
+        "pipeline": "流水线"
+      },
+      "pipeline": {
+        "dag_section": "依赖编排流水线",
+        "standalone_section": "独立接力",
+        "stage_column": "阶段 {{index}}",
+        "edge_count_other": "{{count}} 条依赖",
+        "upstream_label": "前置",
+        "active_indicator": "接力运行中",
+        "b2_pending_badge": "待决 B2 ({{count}})",
+        "b2_blocked_badge": "B2 阻塞",
+        "cycle_badge": "循环依赖",
+        "cycle_banner": "检测到循环依赖，相关接力已分组展示。"
+      },
       "metrics": {
         "runs": "接力运行",
         "approved_ratio": "{{approved}} 已通过 · {{failed}} 失败",

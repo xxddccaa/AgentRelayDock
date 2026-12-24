@@ -213,6 +213,8 @@ export interface WorkspaceRelaySummary extends RelayRun {
   pending_b2_decision: RelayDecision | null;
   /** Every B1 decision recorded for this run, newest first. */
   b1_decisions: RelayDecision[];
+  /** Direct prerequisite issue IDs (kept even after completion for DAG edges). */
+  blocked_by_issue_ids?: string[];
 }
 
 export interface WorkspaceRelaysResponse {

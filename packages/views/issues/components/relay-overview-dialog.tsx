@@ -24,13 +24,16 @@ import {
 import {
   AlertTriangle,
   Check,
+  List,
   ListChecks,
   Loader2,
   Play,
   Shield,
+  Workflow,
 } from "@multica/ui/icons";
 import { AppLink } from "../../navigation";
 import { IssueRelayBadge } from "./issue-relay-badge";
+import { RelayPipelineGraph } from "./relay-pipeline-graph";
 import { useT } from "../../i18n";
 import { useWorkspaceRelayMap, useWorkspaceRelayMetrics } from "../hooks/use-workspace-relays";
 
@@ -562,6 +565,8 @@ export function RelayOverviewDialog({
   const { relays } = useWorkspaceRelayMap(wsId);
   const { metrics } = useWorkspaceRelayMetrics(wsId);
 
+  const [viewMode, setViewMode] = useState<"list" | "pipeline">("list");
+
   const b2Relays = useMemo(
     () =>
       relays.filter(
@@ -579,80 +584,123 @@ export function RelayOverviewDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[85%] flex-col sm:max-w-2xl">
-        <DialogHeader className="shrink-0 gap-1">
-          <DialogTitle>{t(($) => $.relay.overview.title)}</DialogTitle>
-          <DialogDescription>{t(($) => $.relay.overview.description)}</DialogDescription>
+      <DialogContent
+        className={`flex max-h-[85%] flex-col ${
+          viewMode === "pipeline" ? "sm:max-w-4xl" : "sm:max-w-2xl"
+        }`}
+      >
+        <DialogHeader className="shrink-0 gap-2">
+          <div className="flex flex-wrap items-start justify-between gap-2 pr-6">
+            <div className="min-w-0 space-y-1">
+              <DialogTitle>{t(($) => $.relay.overview.title)}</DialogTitle>
+              <DialogDescription>{t(($) => $.relay.overview.description)}</DialogDescription>
+            </div>
+            <div
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-md border bg-muted/40 p-0.5"
+              role="group"
+              aria-label={t(($) => $.relay.overview.view.label)}
+              data-testid="relay-overview-view-toggle"
+            >
+              <Button
+                type="button"
+                size="xs"
+                variant={viewMode === "list" ? "default" : "ghost"}
+                aria-pressed={viewMode === "list"}
+                data-testid="relay-overview-view-list"
+                onClick={() => setViewMode("list")}
+              >
+                <List className="size-3.5" />
+                {t(($) => $.relay.overview.view.list)}
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant={viewMode === "pipeline" ? "default" : "ghost"}
+                aria-pressed={viewMode === "pipeline"}
+                data-testid="relay-overview-view-pipeline"
+                onClick={() => setViewMode("pipeline")}
+              >
+                <Workflow className="size-3.5" />
+                {t(($) => $.relay.overview.view.pipeline)}
+              </Button>
+            </div>
+          </div>
         </DialogHeader>
         <div className="min-h-0 flex-1 space-y-5 overflow-y-auto pr-1">
-          {metrics && <RelayMetricsPanel metrics={metrics} />}
+          {viewMode === "pipeline" ? (
+            <RelayPipelineGraph relays={relays} />
+          ) : (
+            <>
+              {metrics && <RelayMetricsPanel metrics={metrics} />}
 
-          <OverviewSection
-            title={t(($) => $.relay.overview.b2_section)}
-            empty={t(($) => $.relay.overview.empty_b2)}
-            testId="relay-overview-b2-section"
-          >
-            {b2Relays.map((relay) => (
-              <RelayB2Item key={relay.id} relay={relay} />
-            ))}
-          </OverviewSection>
-
-          <OverviewSection
-            title={t(($) => $.relay.overview.b1_section)}
-            empty={t(($) => $.relay.overview.empty_b1)}
-            testId="relay-overview-b1-section"
-          >
-            {b1Rows.map(({ relay, decision }) => (
-              <RelayB1Row key={decision.id} relay={relay} decision={decision} />
-            ))}
-          </OverviewSection>
-
-          <OverviewSection
-            title={t(($) => $.relay.overview.all_section)}
-            empty={t(($) => $.relay.overview.empty_all)}
-            testId="relay-overview-all-section"
-          >
-            {relays.map((relay) => (
-              <div
-                key={relay.id}
-                className="flex min-w-0 items-center gap-2 rounded-md border px-2.5 py-2 text-caption"
-                data-relay-overview-run={relay.id}
+              <OverviewSection
+                title={t(($) => $.relay.overview.b2_section)}
+                empty={t(($) => $.relay.overview.empty_b2)}
+                testId="relay-overview-b2-section"
               >
-                <AppLink
-                  href={paths.issueDetail(
-                    issueRouteRef({ id: relay.issue_id, identifier: relay.issue_identifier }),
-                  )}
-                  className="min-w-0 truncate hover:underline"
-                >
-                  <span className="font-mono text-muted-foreground">
-                    {relay.issue_identifier}
-                  </span>{" "}
-                  {relay.issue_title}
-                </AppLink>
-                {relay.active_task && (
-                  <span
-                    className="flex max-w-48 shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 font-mono text-caption text-muted-foreground"
-                    title={relay.active_task.work_dir ?? undefined}
-                    aria-label={t(($) => $.relay.overview.active_task)}
-                    data-testid={`relay-overview-active-task-${relay.id}`}
+                {b2Relays.map((relay) => (
+                  <RelayB2Item key={relay.id} relay={relay} />
+                ))}
+              </OverviewSection>
+
+              <OverviewSection
+                title={t(($) => $.relay.overview.b1_section)}
+                empty={t(($) => $.relay.overview.empty_b1)}
+                testId="relay-overview-b1-section"
+              >
+                {b1Rows.map(({ relay, decision }) => (
+                  <RelayB1Row key={decision.id} relay={relay} decision={decision} />
+                ))}
+              </OverviewSection>
+
+              <OverviewSection
+                title={t(($) => $.relay.overview.all_section)}
+                empty={t(($) => $.relay.overview.empty_all)}
+                testId="relay-overview-all-section"
+              >
+                {relays.map((relay) => (
+                  <div
+                    key={relay.id}
+                    className="flex min-w-0 items-center gap-2 rounded-md border px-2.5 py-2 text-caption"
+                    data-relay-overview-run={relay.id}
                   >
-                    <span>{relay.active_task.status}</span>
-                    {relay.active_task.branch_name && (
-                      <span className="truncate">{relay.active_task.branch_name}</span>
+                    <AppLink
+                      href={paths.issueDetail(
+                        issueRouteRef({ id: relay.issue_id, identifier: relay.issue_identifier }),
+                      )}
+                      className="min-w-0 truncate hover:underline"
+                    >
+                      <span className="font-mono text-muted-foreground">
+                        {relay.issue_identifier}
+                      </span>{" "}
+                      {relay.issue_title}
+                    </AppLink>
+                    {relay.active_task && (
+                      <span
+                        className="flex max-w-48 shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 font-mono text-caption text-muted-foreground"
+                        title={relay.active_task.work_dir ?? undefined}
+                        aria-label={t(($) => $.relay.overview.active_task)}
+                        data-testid={`relay-overview-active-task-${relay.id}`}
+                      >
+                        <span>{relay.active_task.status}</span>
+                        {relay.active_task.branch_name && (
+                          <span className="truncate">{relay.active_task.branch_name}</span>
+                        )}
+                      </span>
                     )}
-                  </span>
-                )}
-                <span className="ml-auto shrink-0">
-                  <IssueRelayBadge relay={relay} />
-                </span>
-                {relay.last_summary && (
-                  <span className="hidden min-w-0 truncate text-muted-foreground md:block">
-                    {relay.last_summary}
-                  </span>
-                )}
-              </div>
-            ))}
-          </OverviewSection>
+                    <span className="ml-auto shrink-0">
+                      <IssueRelayBadge relay={relay} />
+                    </span>
+                    {relay.last_summary && (
+                      <span className="hidden min-w-0 truncate text-muted-foreground md:block">
+                        {relay.last_summary}
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </OverviewSection>
+            </>
+          )}
         </div>
       </DialogContent>
     </Dialog>

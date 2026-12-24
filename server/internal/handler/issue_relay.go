@@ -263,6 +263,7 @@ type WorkspaceRelaySummary struct {
 	PendingB2Count    int                     `json:"pending_b2_count"`
 	PendingB2Decision *RelayDecisionResponse  `json:"pending_b2_decision"`
 	B1Decisions       []RelayDecisionResponse `json:"b1_decisions"`
+	BlockedByIssueIDs []string                `json:"blocked_by_issue_ids"`
 }
 
 // ListWorkspaceRelays returns every relay run the caller may see in a
@@ -316,29 +317,36 @@ func (h *Handler) ListWorkspaceRelays(w http.ResponseWriter, r *http.Request) {
 
 	summaries := make([]WorkspaceRelaySummary, len(runs))
 	byRun := make(map[string]*WorkspaceRelaySummary, len(runs))
+	allIssueIDs := make([]pgtype.UUID, len(runs))
 	queuedIssueIDs := make([]pgtype.UUID, 0, len(runs))
 	for i, row := range runs {
 		summaries[i] = WorkspaceRelaySummary{
-			RelayRunResponse: relayRunResponse(row.IssueRelayRun, nil),
-			IssueIdentifier:  service.IssueIdentifier(row.IssuePrefix, row.IssueNumber),
-			IssueTitle:       row.IssueTitle,
-			IssueStatus:      row.IssueStatus,
-			B1Decisions:      []RelayDecisionResponse{},
+			RelayRunResponse:  relayRunResponse(row.IssueRelayRun, nil),
+			IssueIdentifier:   service.IssueIdentifier(row.IssuePrefix, row.IssueNumber),
+			IssueTitle:        row.IssueTitle,
+			IssueStatus:       row.IssueStatus,
+			B1Decisions:       []RelayDecisionResponse{},
+			BlockedByIssueIDs: []string{},
 		}
+		allIssueIDs[i] = row.IssueRelayRun.IssueID
 		if relayShowsWaiting(row.IssueRelayRun) {
 			queuedIssueIDs = append(queuedIssueIDs, row.IssueRelayRun.IssueID)
 		}
 		byRun[uuidToString(row.IssueRelayRun.ID)] = &summaries[i]
 	}
-	if len(queuedIssueIDs) > 0 {
-		waiting := h.waitingBlockerResponsesByIssue(r.Context(), wsUUID, queuedIssueIDs, hidden)
+	if len(allIssueIDs) > 0 {
+		blockedBy, waiting := h.boardBlockersByIssue(r.Context(), wsUUID, allIssueIDs, queuedIssueIDs, hidden)
 		for i, row := range runs {
+			issueKey := uuidToString(row.IssueRelayRun.IssueID)
+			if ids := blockedBy[issueKey]; len(ids) > 0 {
+				summaries[i].BlockedByIssueIDs = ids
+			}
 			if !relayShowsWaiting(row.IssueRelayRun) {
 				continue
 			}
 			// A batch with nothing to show for this issue keeps the empty
 			// slice: a null list would fail the client schema for the board.
-			if items := waiting[uuidToString(row.IssueRelayRun.IssueID)]; len(items) > 0 {
+			if items := waiting[issueKey]; len(items) > 0 {
 				summaries[i].WaitingOnBlockers = items
 			}
 		}

@@ -493,4 +493,52 @@ describe("relay overview dialog", () => {
     expect(b1).toHaveTextContent("A");
     expect(b1).toHaveTextContent("The Lead kept the old contract.");
   });
+
+  it("switches between list and pipeline views", () => {
+    relayState.relays = [
+      relay({
+        id: "run-1",
+        issue_id: "issue-1",
+        issue_identifier: "AGEN-11",
+        issue_title: "Upstream relay",
+        stage: "approved",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        blocked_by_issue_ids: [],
+      }),
+      relay({
+        id: "run-2",
+        issue_id: "issue-2",
+        issue_identifier: "AGEN-12",
+        issue_title: "Downstream relay",
+        stage: "coding",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        blocked_by_issue_ids: ["issue-1"],
+      }),
+    ];
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+
+    const listBtn = screen.getByTestId("relay-overview-view-list");
+    const pipelineBtn = screen.getByTestId("relay-overview-view-pipeline");
+    expect(listBtn).toHaveAttribute("aria-pressed", "true");
+    expect(pipelineBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByTestId("relay-overview-all-section")).toBeTruthy();
+
+    fireEvent.click(pipelineBtn);
+    expect(listBtn).toHaveAttribute("aria-pressed", "false");
+    expect(pipelineBtn).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByTestId("relay-overview-all-section")).toBeNull();
+    expect(screen.getByTestId("relay-pipeline-graph")).toBeTruthy();
+    expect(screen.getByTestId("relay-pipeline-column-0")).toContainElement(
+      screen.getByTestId("relay-pipeline-node-issue-1"),
+    );
+    expect(screen.getByTestId("relay-pipeline-column-1")).toContainElement(
+      screen.getByTestId("relay-pipeline-node-issue-2"),
+    );
+
+    fireEvent.click(listBtn);
+    expect(screen.getByTestId("relay-overview-all-section")).toBeTruthy();
+    expect(screen.queryByTestId("relay-pipeline-graph")).toBeNull();
+  });
 });

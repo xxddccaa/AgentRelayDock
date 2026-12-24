@@ -219,37 +219,77 @@ func relayWaitingBlockerResponses(blockers []relayBlocker, prefix string, hidden
 	return out
 }
 
-// waitingBlockerResponsesByIssue batches the waiting-blocker rendering for a
-// board read, so queued relays do not cost one blocker query each. Every
-// requested issue gets an entry, empty when it has nothing visible to wait for,
-// so no row serializes the list as null.
-func (h *Handler) waitingBlockerResponsesByIssue(ctx context.Context, workspaceID pgtype.UUID, issueIDs []pgtype.UUID, hidden projectaccess.Hidden) map[string][]RelayWaitingBlocker {
-	out := make(map[string][]RelayWaitingBlocker, len(issueIDs))
-	if len(issueIDs) == 0 {
-		return out
-	}
+// boardBlockersByIssue batches both the direct prerequisite IDs (retained even
+// after completion so the overview pipeline DAG can render full upstream edges)
+// and the unmet waiting-blocker cards for queued relays in a single
+// ListIssueBlockers query. Every requested issue gets a non-nil slice so no row
+// serializes the list as null, and private projects the caller cannot see are
+// excluded from both outputs.
+func (h *Handler) boardBlockersByIssue(
+	ctx context.Context,
+	workspaceID pgtype.UUID,
+	issueIDs []pgtype.UUID,
+	queuedIssueIDs []pgtype.UUID,
+	hidden projectaccess.Hidden,
+) (map[string][]string, map[string][]RelayWaitingBlocker) {
+	blockedBy := make(map[string][]string, len(issueIDs))
+	waiting := make(map[string][]RelayWaitingBlocker, len(queuedIssueIDs))
 	for _, issueID := range issueIDs {
-		out[uuidToString(issueID)] = []RelayWaitingBlocker{}
+		blockedBy[uuidToString(issueID)] = []string{}
+	}
+	queuedSet := make(map[string]struct{}, len(queuedIssueIDs))
+	for _, issueID := range queuedIssueIDs {
+		key := uuidToString(issueID)
+		waiting[key] = []RelayWaitingBlocker{}
+		queuedSet[key] = struct{}{}
+	}
+	if len(issueIDs) == 0 {
+		return blockedBy, waiting
 	}
 	rows, err := h.Queries.ListIssueBlockers(ctx, db.ListIssueBlockersParams{
 		WorkspaceID: workspaceID,
 		IssueIds:    issueIDs,
 	})
 	if err != nil {
-		slog.Warn("relay waiting blockers failed", "workspace_id", uuidToString(workspaceID), "error", err)
-		return out
+		slog.Warn("relay board blockers failed", "workspace_id", uuidToString(workspaceID), "error", err)
+		return blockedBy, waiting
 	}
-	blockerIDs := make([]pgtype.UUID, len(rows))
-	for i, row := range rows {
-		blockerIDs[i] = row.ID
+
+	seenBlocked := make(map[string]map[string]struct{}, len(issueIDs))
+	openQueuedBlockerIDs := make([]pgtype.UUID, 0)
+	seenQueuedBlocker := make(map[[16]byte]struct{})
+	for _, row := range rows {
+		if !hidden.CanSeeProject(row.ProjectID) {
+			continue
+		}
+		issueKey := uuidToString(row.IssueID)
+		blockerKey := uuidToString(row.ID)
+		seen := seenBlocked[issueKey]
+		if seen == nil {
+			seen = make(map[string]struct{})
+			seenBlocked[issueKey] = seen
+		}
+		if _, dup := seen[blockerKey]; !dup {
+			seen[blockerKey] = struct{}{}
+			blockedBy[issueKey] = append(blockedBy[issueKey], blockerKey)
+		}
+		if _, isQueued := queuedSet[issueKey]; isQueued && !row.Closed.Bool {
+			if _, added := seenQueuedBlocker[row.ID.Bytes]; !added {
+				seenQueuedBlocker[row.ID.Bytes] = struct{}{}
+				openQueuedBlockerIDs = append(openQueuedBlockerIDs, row.ID)
+			}
+		}
+	}
+	if len(openQueuedBlockerIDs) == 0 {
+		return blockedBy, waiting
 	}
 	runs, err := h.Queries.ListIssueRelayRunsByIssueIDs(ctx, db.ListIssueRelayRunsByIssueIDsParams{
 		WorkspaceID: workspaceID,
-		IssueIds:    blockerIDs,
+		IssueIds:    openQueuedBlockerIDs,
 	})
 	if err != nil {
 		slog.Warn("relay waiting blocker runs failed", "workspace_id", uuidToString(workspaceID), "error", err)
-		return out
+		return blockedBy, waiting
 	}
 	stageByIssue := make(map[[16]byte]string, len(runs))
 	for _, run := range runs {
@@ -257,6 +297,10 @@ func (h *Handler) waitingBlockerResponsesByIssue(ctx context.Context, workspaceI
 	}
 	prefix := h.getIssuePrefix(ctx, workspaceID)
 	for _, row := range rows {
+		issueKey := uuidToString(row.IssueID)
+		if _, isQueued := queuedSet[issueKey]; !isQueued {
+			continue
+		}
 		relayStage := stageByIssue[row.ID.Bytes]
 		closed := row.Closed.Bool
 		if closed || relayStage == issuerelay.StageApproved || !hidden.CanSeeProject(row.ProjectID) {
@@ -272,10 +316,9 @@ func (h *Handler) waitingBlockerResponsesByIssue(ctx context.Context, workspaceI
 			stage := relayStage
 			item.RelayStage = &stage
 		}
-		key := uuidToString(row.IssueID)
-		out[key] = append(out[key], item)
+		waiting[issueKey] = append(waiting[issueKey], item)
 	}
-	return out
+	return blockedBy, waiting
 }
 
 // releaseDependentRelays releases the queued relays that wait on issueID once

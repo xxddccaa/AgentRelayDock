@@ -564,12 +564,70 @@ func TestListWorkspaceRelaysHidesPrivatePrerequisitesAndKeepsArrays(t *testing.T
 	if strings.Contains(w.Body.String(), `"waiting_on_blockers":null`) {
 		t.Fatalf("board serialized a null waiting list: %s", w.Body.String())
 	}
+	if strings.Contains(w.Body.String(), `"blocked_by_issue_ids":null`) {
+		t.Fatalf("board serialized a null blocked_by_issue_ids list: %s", w.Body.String())
+	}
 	relays := decodeWorkspaceRelays(t, w)
 	if queued := relaySummaryByRunID(t, relays, queuedRun); len(queued.WaitingOnBlockers) != 0 {
 		t.Fatalf("board exposed a private prerequisite: %+v", queued.WaitingOnBlockers)
+	} else if len(queued.BlockedByIssueIDs) != 0 {
+		t.Fatalf("board exposed a private prerequisite in blocked_by_issue_ids: %+v", queued.BlockedByIssueIDs)
 	}
 	if paused := relaySummaryByRunID(t, relays, pausedRun); paused.WaitingOnBlockers == nil {
 		t.Fatalf("paused-from-queue row has a nil waiting list")
+	} else if paused.BlockedByIssueIDs == nil {
+		t.Fatalf("paused-from-queue row has a nil blocked_by_issue_ids list")
+	}
+}
+
+// The board includes direct prerequisite issue IDs for every relay, keeping
+// done and relay-approved prerequisites so the pipeline graph can draw full
+// upstream-to-downstream edges, while excluding hidden private projects and
+// serializing empty arrays for standalone relays.
+func TestListWorkspaceRelaysIncludesBlockedByIssueIDs(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	donePrereq := dbfx.Issue(t, "board dag done prereq", testutil.Cols{"workspace_id": f.workspaceID, "status": "done"})
+	approvedPrereq := dbfx.Issue(t, "board dag approved prereq", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	insertWorkspaceRelayRun(t, f, approvedPrereq, issuerelay.StageApproved, time.Now().UTC())
+	openPrereq := dbfx.Issue(t, "board dag open prereq", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	privateProject := dbfx.Insert(t, "project", testutil.Cols{
+		"workspace_id": f.workspaceID,
+		"title":        "board dag private project",
+		"status":       "planned",
+		"priority":     "none",
+		"visibility":   "private",
+	})
+	privatePrereq := dbfx.Issue(t, "board dag private prereq", testutil.Cols{"workspace_id": f.workspaceID, "project_id": privateProject})
+	downstream := dbfx.Issue(t, "board dag downstream", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	standalone := dbfx.Issue(t, "board dag standalone", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+
+	for _, blocker := range []string{donePrereq, approvedPrereq, openPrereq, privatePrereq} {
+		dbfx.Exec(t, `INSERT INTO issue_blocker (workspace_id, issue_id, blocker_issue_id, created_by_type, created_by_id)
+			VALUES ($1, $2, $3, 'member', $4) ON CONFLICT DO NOTHING`, f.workspaceID, downstream, blocker, testUserID)
+		dbfx.Cleanup(t, `DELETE FROM issue_blocker WHERE issue_id = $1 AND blocker_issue_id = $2`, downstream, blocker)
+	}
+	downstreamRun := insertWorkspaceRelayRun(t, f, downstream, issuerelay.StageCoding, time.Now().UTC())
+	standaloneRun := insertWorkspaceRelayRun(t, f, standalone, issuerelay.StageCoding, time.Now().UTC())
+
+	relays := decodeWorkspaceRelays(t, listWorkspaceRelays(t, testUserID, f.workspaceID, ""))
+	gotDownstream := relaySummaryByRunID(t, relays, downstreamRun)
+	gotSet := make(map[string]bool, len(gotDownstream.BlockedByIssueIDs))
+	for _, id := range gotDownstream.BlockedByIssueIDs {
+		gotSet[id] = true
+	}
+	for _, want := range []string{donePrereq, approvedPrereq, openPrereq} {
+		if !gotSet[want] {
+			t.Fatalf("blocked_by_issue_ids missing %s: got %v", want, gotDownstream.BlockedByIssueIDs)
+		}
+	}
+	if gotSet[privatePrereq] {
+		t.Fatalf("blocked_by_issue_ids leaked private prerequisite %s: got %v", privatePrereq, gotDownstream.BlockedByIssueIDs)
+	}
+	if gotStandalone := relaySummaryByRunID(t, relays, standaloneRun); gotStandalone.BlockedByIssueIDs == nil || len(gotStandalone.BlockedByIssueIDs) != 0 {
+		t.Fatalf("standalone blocked_by_issue_ids = %#v, want empty non-nil slice", gotStandalone.BlockedByIssueIDs)
 	}
 }
 

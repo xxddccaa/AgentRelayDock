@@ -3919,6 +3919,29 @@ describe("ApiClient 8+2 relay", () => {
       pending_b2_decision: { id: "decision-1" },
     });
     expect(response.relays[0]?.b1_decisions).toEqual([]);
+    expect(response.relays[0]?.blocked_by_issue_ids).toEqual([]);
+  });
+
+  it("preserves blocked_by_issue_ids on workspace relays", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({
+        relays: [{
+          ...relayRun,
+          issue_identifier: "MUL-2",
+          issue_title: "Downstream relay",
+          issue_status: "in_progress",
+          pending_b2_count: 0,
+          pending_b2_decision: null,
+          b1_decisions: [],
+          blocked_by_issue_ids: ["issue-1"],
+        }],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    )));
+    const client = new ApiClient("https://api.example.test");
+    const response = await client.listWorkspaceRelays("ws-1");
+
+    expect(response.relays[0]?.blocked_by_issue_ids).toEqual(["issue-1"]);
   });
 
   it("falls back to no workspace relays on a malformed response", async () => {

@@ -5523,6 +5523,7 @@ export const WorkspaceRelaySummarySchema = RelayRunSchema.extend({
   pending_b2_count: z.number().int().nonnegative().default(0),
   pending_b2_decision: RelayDecisionSchema.nullable().default(null),
   b1_decisions: z.array(RelayDecisionSchema).default([]),
+  blocked_by_issue_ids: z.array(z.string()).default([]),
 }).loose();
 
 export const WorkspaceRelaysResponseSchema = z.object({
