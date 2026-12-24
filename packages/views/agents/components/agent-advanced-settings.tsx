@@ -47,6 +47,7 @@ import { RuntimeConfigTab } from "./tabs/runtime-config-tab";
 import { AgentLifecycleSection } from "./agent-lifecycle-section";
 import { AgentDetailInspector } from "./agent-detail-inspector";
 import { AgentAccessSettings } from "./agent-access-settings";
+import { clearManualDraftForOwner } from "../create/use-manual-draft-sync";
 import { useT } from "../../i18n";
 
 export type AdvancedSection =
@@ -487,6 +488,7 @@ function AgentParallelSlotsSection({
   };
 
   const handleCloneSlot = () => {
+    clearManualDraftForOwner(agent.id);
     onCloneNavigate();
     navigation.push(
       `${paths.newAgentManual()}?duplicate=${encodeURIComponent(agent.id)}&name=${encodeURIComponent(nextName)}`,

@@ -5,6 +5,13 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Agent, AgentRuntime } from "@multica/core/types";
+import {
+  EMPTY_AGENT_DRAFT,
+  manualDraftOwner,
+  setManualDraftEntry,
+  toStoredAgentDraft,
+  useManualAgentDraftStore,
+} from "@multica/core/agents";
 import { WorkspaceSlugProvider } from "@multica/core/paths";
 import { I18nProvider } from "@multica/core/i18n/react";
 import enCommon from "../../locales/en/common.json";
@@ -417,9 +424,19 @@ describe("AgentAdvancedSettings parallel slots", () => {
     }
   });
 
-  it("clones a parallel slot to manual agent creation with an incremented name", async () => {
+  it("clones a parallel slot to manual agent creation with an incremented name and clears stale drafts", async () => {
     const coder: Agent = { ...baseAgent, name: "开发工程师" };
     agentsListRef.current = [coder, { ...baseAgent, id: "agent-2", name: "开发工程师-2" }];
+    const owner = manualDraftOwner(coder.id);
+    const store = useManualAgentDraftStore.getState();
+    store.setDraft(
+      setManualDraftEntry(store.draft, owner, {
+        runtimeId: "stale-runtime",
+        draft: toStoredAgentDraft({ ...EMPTY_AGENT_DRAFT, name: "开发工程师-2" }, null),
+      }),
+    );
+    expect(useManualAgentDraftStore.getState().draft.byOwner[owner]).toBeDefined();
+
     const { navigation, onSectionChange } = renderDialog([makeRuntime("claude")], {
       agent: coder,
     });
@@ -429,6 +446,7 @@ describe("AgentAdvancedSettings parallel slots", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Clone parallel slot" }));
 
+    expect(useManualAgentDraftStore.getState().draft.byOwner[owner]).toBeUndefined();
     expect(onSectionChange).toHaveBeenCalledWith(null);
     expect(navigation.push).toHaveBeenCalledWith(
       `/acme/agents/new/manual?duplicate=agent-1&name=${encodeURIComponent("开发工程师-3")}`,

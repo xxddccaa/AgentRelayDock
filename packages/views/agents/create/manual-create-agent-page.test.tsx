@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 
 import type { ReactNode } from "react";
-import { cleanup } from "@testing-library/react";
+import { act, cleanup } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { EMPTY_AGENT_DRAFT } from "@multica/core/agents";
+import { EMPTY_AGENT_DRAFT, type AgentDraft } from "@multica/core/agents";
 import { renderWithI18n } from "../../test/i18n";
 import { ManualCreateAgentPage } from "./manual-create-agent-page";
 
@@ -13,6 +13,12 @@ const nav = vi.hoisted(() => ({
   searchParams: new URLSearchParams(),
   push: vi.fn(),
   replace: vi.fn(),
+}));
+const formState = vi.hoisted(() => ({
+  setDraft: vi.fn(),
+}));
+const seedState = vi.hoisted(() => ({
+  onSeed: null as ((draft: AgentDraft, runtimeReset: boolean) => void) | null,
 }));
 
 vi.mock("@multica/core/api", () => ({ api: {} }));
@@ -33,7 +39,7 @@ vi.mock("../../navigation", () => ({
 vi.mock("./use-create-agent-form", () => ({
   useCreateAgentForm: () => ({
     draft: { ...EMPTY_AGENT_DRAFT, runtimeId: "rt-1" },
-    setDraft: vi.fn(),
+    setDraft: formState.setDraft,
     runtimes: [],
     runtimesLoading: false,
     runtimesSettled: true,
@@ -53,7 +59,13 @@ vi.mock("./use-create-agent-submit", () => ({
     create: vi.fn(),
   }),
 }));
-vi.mock("./use-duplicate-draft-seed", () => ({ useDuplicateDraftSeed: () => {} }));
+vi.mock("./use-duplicate-draft-seed", () => ({
+  useDuplicateDraftSeed: (options: {
+    onSeed: (draft: AgentDraft, runtimeReset: boolean) => void;
+  }) => {
+    seedState.onSeed = options.onSeed;
+  },
+}));
 vi.mock("./use-manual-draft-sync", () => ({
   useManualDraftSync: () => {},
   clearManualDraftForOwner: vi.fn(),
@@ -104,5 +116,59 @@ describe("ManualCreateAgentPage runtime guard", () => {
     nav.searchParams = new URLSearchParams();
     view.refresh();
     expect(nav.replace).not.toHaveBeenCalled();
+  });
+});
+
+describe("ManualCreateAgentPage duplicate name override", () => {
+  const seededDraft: AgentDraft = {
+    ...EMPTY_AGENT_DRAFT,
+    name: "Coder (Copy)",
+    runtimeId: "rt-1",
+    model: "claude-sonnet-4",
+    instructions: "Ship focused PRs",
+  };
+
+  beforeEach(() => {
+    nav.pathname = "/acme/agents/new/manual";
+    nav.searchParams = new URLSearchParams();
+    nav.replace.mockClear();
+    formState.setDraft.mockClear();
+    seedState.onSeed = null;
+  });
+  afterEach(cleanup);
+
+  it("overrides duplicated.name when ?name= is provided with ?duplicate=", () => {
+    nav.searchParams = new URLSearchParams(
+      `duplicate=agent-1&name=${encodeURIComponent("  开发工程师-3  ")}`,
+    );
+    mount();
+    expect(seedState.onSeed).not.toBeNull();
+    act(() => {
+      seedState.onSeed!(seededDraft, false);
+    });
+    expect(formState.setDraft).toHaveBeenCalledWith({
+      ...seededDraft,
+      name: "开发工程师-3",
+    });
+  });
+
+  it("falls back to duplicated.name when ?name= is blank", () => {
+    nav.searchParams = new URLSearchParams("duplicate=agent-1&name=%20%20%20");
+    mount();
+    expect(seedState.onSeed).not.toBeNull();
+    act(() => {
+      seedState.onSeed!(seededDraft, false);
+    });
+    expect(formState.setDraft).toHaveBeenCalledWith(seededDraft);
+  });
+
+  it("keeps duplicated.name when ?name= is omitted", () => {
+    nav.searchParams = new URLSearchParams("duplicate=agent-1");
+    mount();
+    expect(seedState.onSeed).not.toBeNull();
+    act(() => {
+      seedState.onSeed!(seededDraft, false);
+    });
+    expect(formState.setDraft).toHaveBeenCalledWith(seededDraft);
   });
 });
