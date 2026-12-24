@@ -76,6 +76,7 @@ import type {
   AgentEnvResponse,
   UpdateAgentEnvRequest,
   AgentRelayPresetResponse,
+  AgentScorecardResponse,
   ApplyRelayTeamTierRequest,
   ApplyRelayTeamTierResponse,
   AgentTask,
@@ -367,9 +368,11 @@ import {
   AgentBuilderSessionSchema,
   AgentBuilderSessionListSchema,
   AgentRelayPresetResponseSchema,
+  AgentScorecardResponseSchema,
   ApplyRelayTeamTierResponseSchema,
   EMPTY_AGENT_BUILDER_SESSION_LIST,
   EMPTY_AGENT_RELAY_PRESET_RESPONSE,
+  EMPTY_AGENT_SCORECARD_RESPONSE,
   EMPTY_APPLY_RELAY_TEAM_TIER_RESPONSE,
   agentBuilderRuntimeSwitchFallback,
   DashboardAgentRunTimeListSchema,
@@ -2664,6 +2667,20 @@ export class ApiClient {
       method: "PUT",
       body: JSON.stringify(data),
     });
+  }
+
+  /**
+   * Returns aggregated execution outcomes, usage, and 8+2 relay metrics for
+   * one agent. Hidden private projects are excluded server-side.
+   */
+  async getAgentScorecard(id: string): Promise<AgentScorecardResponse> {
+    const raw = await this.fetch<unknown>(`/api/agents/${id}/scorecard`);
+    return parseWithFallback(
+      raw,
+      AgentScorecardResponseSchema,
+      EMPTY_AGENT_SCORECARD_RESPONSE,
+      { endpoint: "GET /api/agents/{id}/scorecard" },
+    );
   }
 
   /**

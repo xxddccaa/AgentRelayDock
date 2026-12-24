@@ -17,6 +17,7 @@ import type {
   AgentBuilderSession,
   AgentBuilderSessionSummary,
   AgentRelayPresetResponse,
+  AgentScorecardResponse,
   ApplyRelayTeamTierResponse,
   Attachment,
   AutopilotRun,
@@ -2981,6 +2982,46 @@ export const EMPTY_AGENT_RELAY_PRESET_RESPONSE: AgentRelayPresetResponse = {
   preset_instructions: "",
   current_instructions: "",
   matches_preset: false,
+};
+
+export const AgentScorecardResponseSchema = z.object({
+  total_tasks: z.number().int().nonnegative().catch(0),
+  completed_tasks: z.number().int().nonnegative().catch(0),
+  failed_tasks: z.number().int().nonnegative().catch(0),
+  success_rate: z.number().finite().min(0).max(1).catch(0),
+  relay_coder_runs: z.number().int().nonnegative().catch(0),
+  relay_first_pass_runs: z.number().int().nonnegative().catch(0),
+  relay_first_pass_rate: z.number().finite().min(0).max(1).catch(0),
+  avg_approved_rounds: z.number().finite().nonnegative().catch(0),
+  relay_reviewer_runs: z.number().int().nonnegative().catch(0),
+  reviewer_revisions_caught: z.number().int().nonnegative().catch(0),
+  lead_b1_decisions: z.number().int().nonnegative().catch(0),
+  lead_b1_overridden: z.number().int().nonnegative().catch(0),
+  avg_duration_seconds: z.number().finite().nonnegative().catch(0),
+  total_input_tokens: z.number().int().nonnegative().catch(0),
+  total_output_tokens: z.number().int().nonnegative().catch(0),
+  total_cache_read_tokens: z.number().int().nonnegative().catch(0),
+  total_cost_usd_ticks: z.number().int().nonnegative().catch(0),
+}).loose();
+
+export const EMPTY_AGENT_SCORECARD_RESPONSE: AgentScorecardResponse = {
+  total_tasks: 0,
+  completed_tasks: 0,
+  failed_tasks: 0,
+  success_rate: 0,
+  relay_coder_runs: 0,
+  relay_first_pass_runs: 0,
+  relay_first_pass_rate: 0,
+  avg_approved_rounds: 0,
+  relay_reviewer_runs: 0,
+  reviewer_revisions_caught: 0,
+  lead_b1_decisions: 0,
+  lead_b1_overridden: 0,
+  avg_duration_seconds: 0,
+  total_input_tokens: 0,
+  total_output_tokens: 0,
+  total_cache_read_tokens: 0,
+  total_cost_usd_ticks: 0,
 };
 
 const RelayTeamTierAgentSchema = z.custom<Agent>(

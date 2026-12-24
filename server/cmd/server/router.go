@@ -2774,6 +2774,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 				r.Route("/{id}", func(r chi.Router) {
 					r.Get("/", h.GetAgent)
 					r.Put("/", h.UpdateAgent)
+					r.Get("/scorecard", h.GetAgentScorecard)
 					r.Get("/relay-preset", h.GetAgentRelayPreset)
 					r.With(handler.RequireHumanActor).Post("/relay-preset/reset", h.ResetAgentRelayPreset)
 					r.With(handler.RequireHumanActor).Put("/management", h.SetAgentManagement)

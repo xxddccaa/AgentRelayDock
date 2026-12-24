@@ -1199,5 +1199,37 @@
     "confirm_submit": "Confirm switch",
     "success_toast": "Switched 8+2 team to {{tier}} ({{count}} updated).",
     "error_toast": "Failed to switch team tier."
+  },
+  "scorecard": {
+    "title": "Engineering scorecard",
+    "empty": "No completed tasks or 8+2 relay runs yet.",
+    "load_failed": "Couldn't load engineering scorecard.",
+    "retry": "Retry",
+    "metrics": {
+      "success_rate": "Task success",
+      "first_pass_rate": "8+2 first-pass",
+      "avg_rounds": "Avg rounds",
+      "revisions_caught": "Revisions caught",
+      "b1_override_rate": "B1 override rate",
+      "avg_duration": "Avg duration"
+    },
+    "sub": {
+      "tasks_decided": "{{completed}} ok · {{failed}} failed",
+      "tasks_total_one": "{{count}} task",
+      "tasks_total_other": "{{count}} tasks",
+      "first_pass_count": "{{firstPass}} / {{runs}} runs",
+      "coder_runs_one": "{{count}} coder run",
+      "coder_runs_other": "{{count}} coder runs",
+      "reviewer_runs_one": "{{count}} review",
+      "reviewer_runs_other": "{{count}} reviews",
+      "b1_count": "{{overridden}} / {{decisions}} overridden",
+      "no_decisions": "No B1 decisions"
+    },
+    "footer": {
+      "total_cost": "Total cost",
+      "tokens_in": "In",
+      "tokens_out": "Out",
+      "tokens_cache": "Cache"
+    }
   }
 }

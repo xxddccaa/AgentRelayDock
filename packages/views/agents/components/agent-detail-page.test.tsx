@@ -64,6 +64,9 @@ vi.mock("./tabs/activity-tab", () => ({
     </button>
   ),
 }));
+vi.mock("./agent-scorecard-card", () => ({
+  AgentScorecardCard: () => <div data-testid="agent-scorecard-card">scorecard</div>,
+}));
 vi.mock("./agent-instructions-section", () => ({
   AgentInstructionsSection: () => <div>instructions-section</div>,
 }));

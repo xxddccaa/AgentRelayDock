@@ -985,6 +985,31 @@ export interface AgentRelayPresetResponse {
   matches_preset: boolean;
 }
 
+/**
+ * Wire shape for `GET /api/agents/{id}/scorecard`.
+ * Aggregated task execution, usage, and 8+2 relay outcomes for one agent.
+ * Rate fields are ratios in [0, 1].
+ */
+export interface AgentScorecardResponse {
+  total_tasks: number;
+  completed_tasks: number;
+  failed_tasks: number;
+  success_rate: number;
+  relay_coder_runs: number;
+  relay_first_pass_runs: number;
+  relay_first_pass_rate: number;
+  avg_approved_rounds: number;
+  relay_reviewer_runs: number;
+  reviewer_revisions_caught: number;
+  lead_b1_decisions: number;
+  lead_b1_overridden: number;
+  avg_duration_seconds: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cache_read_tokens: number;
+  total_cost_usd_ticks: number;
+}
+
 export type RelayTeamTierName = "economy" | "balanced" | "flagship" | "custom";
 
 export type RelayTeamTierRole = "manager" | "lead" | "coder" | "reviewer";

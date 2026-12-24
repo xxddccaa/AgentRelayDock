@@ -93,6 +93,7 @@ import {
 import { AgentAppsSection } from "./agent-apps-section";
 import { AgentInstructionsSection } from "./agent-instructions-section";
 import { AgentPropertiesPanel } from "./agent-properties-panel";
+import { AgentScorecardCard } from "./agent-scorecard-card";
 import { describeCancelImpact } from "./agent-row-actions";
 import { AgentChannelLinks, AgentChannelsSection } from "./agent-channels-section";
 import { AgentSkillsSection } from "./agent-skills-section";
@@ -697,6 +698,8 @@ export function AgentDetailPage({ agentId }: AgentDetailPageProps) {
             <AgentChannelLinks agent={agent} />
             {notices.length > 0 && <div className="space-y-2">{notices}</div>}
           </div>
+
+          <AgentScorecardCard agent={agent} wsId={wsId} />
 
           <AgentWorkSections
             key={`${wsId}:${agent.id}`}

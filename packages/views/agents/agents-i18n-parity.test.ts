@@ -347,3 +347,73 @@ describe("relay team tier i18n parity across both locales", () => {
     }
   });
 });
+
+describe("agent scorecard i18n parity across both locales", () => {
+  const REQUIRED_KEYS = [
+    "scorecard.title",
+    "scorecard.empty",
+    "scorecard.load_failed",
+    "scorecard.retry",
+    "scorecard.metrics.success_rate",
+    "scorecard.metrics.first_pass_rate",
+    "scorecard.metrics.avg_rounds",
+    "scorecard.metrics.revisions_caught",
+    "scorecard.metrics.b1_override_rate",
+    "scorecard.metrics.avg_duration",
+    "scorecard.sub.tasks_decided",
+    "scorecard.sub.tasks_total_one",
+    "scorecard.sub.tasks_total_other",
+    "scorecard.sub.first_pass_count",
+    "scorecard.sub.coder_runs_one",
+    "scorecard.sub.coder_runs_other",
+    "scorecard.sub.reviewer_runs_one",
+    "scorecard.sub.reviewer_runs_other",
+    "scorecard.sub.b1_count",
+    "scorecard.sub.no_decisions",
+    "scorecard.footer.total_cost",
+    "scorecard.footer.tokens_in",
+    "scorecard.footer.tokens_out",
+    "scorecard.footer.tokens_cache",
+  ];
+
+  const read = (loc: object, key: string): unknown =>
+    key.split(".").reduce<unknown>(
+      (node, part) =>
+        node !== null && typeof node === "object"
+          ? (node as Record<string, unknown>)[part]
+          : undefined,
+      loc,
+    );
+
+  it("ships every scorecard key non-empty in both locales", () => {
+    for (const [name, loc] of Object.entries(LOCALES)) {
+      for (const key of REQUIRED_KEYS) {
+        const value = read(loc, key);
+        expect(typeof value, `${name}: ${key} missing`).toBe("string");
+        expect(String(value).length, `${name}: ${key} is empty`).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it("preserves interpolation tokens in both locales", () => {
+    const tokenExpectations: Array<[string, string[]]> = [
+      ["scorecard.sub.tasks_decided", ["{{completed}}", "{{failed}}"]],
+      ["scorecard.sub.tasks_total_one", ["{{count}}"]],
+      ["scorecard.sub.tasks_total_other", ["{{count}}"]],
+      ["scorecard.sub.first_pass_count", ["{{firstPass}}", "{{runs}}"]],
+      ["scorecard.sub.coder_runs_one", ["{{count}}"]],
+      ["scorecard.sub.coder_runs_other", ["{{count}}"]],
+      ["scorecard.sub.reviewer_runs_one", ["{{count}}"]],
+      ["scorecard.sub.reviewer_runs_other", ["{{count}}"]],
+      ["scorecard.sub.b1_count", ["{{overridden}}", "{{decisions}}"]],
+    ];
+    for (const [name, loc] of Object.entries(LOCALES)) {
+      for (const [key, tokens] of tokenExpectations) {
+        const phrase = String(read(loc, key));
+        for (const token of tokens) {
+          expect(phrase.includes(token), `${name}: ${key} lost ${token}`).toBe(true);
+        }
+      }
+    }
+  });
+});

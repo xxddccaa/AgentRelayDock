@@ -1168,5 +1168,37 @@
     "confirm_submit": "确认切换",
     "success_toast": "已将 8+2 团队切换为「{{tier}}」（更新 {{count}} 个角色）。",
     "error_toast": "切换团队档位失败。"
+  },
+  "scorecard": {
+    "title": "工程战绩画像",
+    "empty": "暂无任务或 8+2 接力执行记录。",
+    "load_failed": "无法加载工程战绩画像。",
+    "retry": "重试",
+    "metrics": {
+      "success_rate": "任务成功率",
+      "first_pass_rate": "一轮直过率",
+      "avg_rounds": "平均轮次",
+      "revisions_caught": "评审拦截数",
+      "b1_override_rate": "B1 被推翻率",
+      "avg_duration": "平均耗时"
+    },
+    "sub": {
+      "tasks_decided": "{{completed}} 成功 · {{failed}} 失败",
+      "tasks_total_one": "{{count}} 次任务",
+      "tasks_total_other": "{{count}} 次任务",
+      "first_pass_count": "{{firstPass}} / {{runs}} 次",
+      "coder_runs_one": "{{count}} 次开发接力",
+      "coder_runs_other": "{{count}} 次开发接力",
+      "reviewer_runs_one": "{{count}} 次评审",
+      "reviewer_runs_other": "{{count}} 次评审",
+      "b1_count": "{{overridden}} / {{decisions}} 次推翻",
+      "no_decisions": "暂无 B1 决策"
+    },
+    "footer": {
+      "total_cost": "总花费",
+      "tokens_in": "输入",
+      "tokens_out": "输出",
+      "tokens_cache": "缓存"
+    }
   }
 }

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   AgentTaskSchema,
+  AgentScorecardResponseSchema,
+  EMPTY_AGENT_SCORECARD_RESPONSE,
   IssueSchema,
   AppConfigSchema,
   WecomInstallationSchema,
@@ -2743,5 +2745,44 @@ describe("Issue requester compatibility", () => {
     expect(IssueSchema.parse({ ...baseIssue, requester_id: null }).requester_id).toBeNull();
     expect(IssueSchema.parse({ ...baseIssue, requester_id: "member" }).requester_id).toBe("member");
     expect(IssueSchema.parse({ ...baseIssue, requester_id: 42 }).requester_id).toBeUndefined();
+  });
+});
+
+describe("AgentScorecardResponseSchema", () => {
+  const endpoint = "GET /api/agents/{id}/scorecard";
+
+  it("defaults missing or malformed fields without rejecting valid siblings", () => {
+    const parsed = parseWithFallback(
+      {
+        total_tasks: 12,
+        completed_tasks: "bad",
+        success_rate: 2.5,
+        relay_first_pass_rate: 0.75,
+        avg_approved_rounds: -1,
+        total_cost_usd_ticks: 5_000_000_000,
+        unknown_future_field: true,
+      },
+      AgentScorecardResponseSchema,
+      EMPTY_AGENT_SCORECARD_RESPONSE,
+      { endpoint },
+    );
+
+    expect(parsed.total_tasks).toBe(12);
+    expect(parsed.completed_tasks).toBe(0);
+    expect(parsed.success_rate).toBe(0);
+    expect(parsed.relay_first_pass_rate).toBe(0.75);
+    expect(parsed.avg_approved_rounds).toBe(0);
+    expect(parsed.total_cost_usd_ticks).toBe(5_000_000_000);
+    expect(parsed.lead_b1_decisions).toBe(0);
+  });
+
+  it("falls back to zeroed scorecard on non-object payloads", () => {
+    const parsed = parseWithFallback(
+      "not-an-object",
+      AgentScorecardResponseSchema,
+      EMPTY_AGENT_SCORECARD_RESPONSE,
+      { endpoint },
+    );
+    expect(parsed).toEqual(EMPTY_AGENT_SCORECARD_RESPONSE);
   });
 });

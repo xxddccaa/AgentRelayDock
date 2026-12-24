@@ -74,6 +74,7 @@ export type {
   AgentEnvResponse,
   UpdateAgentEnvRequest,
   AgentRelayPresetResponse,
+  AgentScorecardResponse,
   RelayTeamTierName,
   RelayTeamTierRole,
   RelayTeamTierRoleUpdate,
