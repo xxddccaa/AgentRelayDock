@@ -222,9 +222,11 @@ func (h *Handler) GetWorkspaceRelayHealth(w http.ResponseWriter, r *http.Request
 	groupOrder := make([]string, 0)
 
 	for _, t := range tasks {
-		visible := hidden.CanSeeProject(t.ProjectID)
+		projectVisible := hidden.CanSeeProject(t.ProjectID)
 		rtID := uuidToString(t.RuntimeID)
-		if idx, rtVisible := runtimeIndexByID[rtID]; visible && rtVisible {
+		idx, rtVisible := runtimeIndexByID[rtID]
+		visible := projectVisible && rtVisible
+		if visible {
 			runtimeResp[idx].ActiveTaskCount++
 			activeTasks++
 			if t.Status == "waiting_local_directory" {
@@ -246,7 +248,7 @@ func (h *Handler) GetWorkspaceRelayHealth(w http.ResponseWriter, r *http.Request
 		if t.ProjectID.Valid {
 			if byDaemon := projectLocalDirs[uuidToString(t.ProjectID)]; byDaemon != nil {
 				if dir, ok := byDaemon[machineScope]; ok {
-					groupKey = machineScope + "|dir|" + dir.normalizedPath
+					groupKey = machineScope + "|path|" + dir.normalizedPath
 					fromResource = true
 					executionMode = dir.executionMode
 					rawLabel = dir.label
@@ -259,7 +261,7 @@ func (h *Handler) GetWorkspaceRelayHealth(w http.ResponseWriter, r *http.Request
 		if !fromResource {
 			normWD := cleanNormalizedPath(t.WorkDir.String)
 			if t.WorkDir.Valid && normWD != "" {
-				groupKey = machineScope + "|wd|" + normWD
+				groupKey = machineScope + "|path|" + normWD
 				rawLabel = t.WorkDir.String
 			} else if t.Status == "waiting_local_directory" {
 				scopeID := rtID
@@ -314,6 +316,9 @@ func (h *Handler) GetWorkspaceRelayHealth(w http.ResponseWriter, r *http.Request
 			}
 		}
 		if !hasVisible {
+			continue
+		}
+		if grp.executionMode == "worktree" && !hasWaiter {
 			continue
 		}
 		if !grp.fromResource && len(grp.tasks) < 2 && !hasWaiter {
@@ -391,13 +396,11 @@ func (h *Handler) GetWorkspaceRelayHealth(w http.ResponseWriter, r *http.Request
 		if holder != nil && holder.visible {
 			status := holder.row.Status
 			lock.HolderTaskStatus = &status
-			if holder.row.IssueID.Valid {
+			if holder.row.IssueID.Valid && holder.row.IssueNumber.Valid {
 				issueID := uuidToString(holder.row.IssueID)
+				ident := service.IssueIdentifier(holder.row.IssuePrefix, holder.row.IssueNumber.Int32)
 				lock.HolderIssueID = &issueID
-				if holder.row.IssueNumber.Valid {
-					ident := service.IssueIdentifier(holder.row.IssuePrefix, holder.row.IssueNumber.Int32)
-					lock.HolderIssueIdentifier = &ident
-				}
+				lock.HolderIssueIdentifier = &ident
 			}
 		}
 
@@ -409,14 +412,12 @@ func (h *Handler) GetWorkspaceRelayHealth(w http.ResponseWriter, r *http.Request
 			if grp.executionMode == "worktree" && task.row.Status != "waiting_local_directory" {
 				continue
 			}
-			if task.row.IssueID.Valid {
+			if task.row.IssueID.Valid && task.row.IssueNumber.Valid {
 				lock.WaitingIssueIDs = append(lock.WaitingIssueIDs, uuidToString(task.row.IssueID))
-				if task.row.IssueNumber.Valid {
-					lock.WaitingIssueIdentifiers = append(
-						lock.WaitingIssueIdentifiers,
-						service.IssueIdentifier(task.row.IssuePrefix, task.row.IssueNumber.Int32),
-					)
-				}
+				lock.WaitingIssueIdentifiers = append(
+					lock.WaitingIssueIdentifiers,
+					service.IssueIdentifier(task.row.IssuePrefix, task.row.IssueNumber.Int32),
+				)
 			}
 		}
 
