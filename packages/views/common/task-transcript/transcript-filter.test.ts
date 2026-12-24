@@ -218,6 +218,42 @@ describe("buildRedactedDiagnosticBundle", () => {
     }
   });
 
+  it("redacts truncated JSON secret values without closing quotes", () => {
+    const unescapedTruncated = '{"API_KEY": "truncated-without-closing';
+    const escapedTruncated = '"Error: env dump\\n{\\"API_KEY\\": \\"truncated-escaped-no-close';
+    const nestedOuterClosed = '{"command":"echo {\\"API_KEY\\": \\"cut-before-outer"}';
+
+    const r1 = redactDiagnosticText(unescapedTruncated);
+    const r2 = redactDiagnosticText(escapedTruncated);
+    const r3 = redactDiagnosticText(nestedOuterClosed);
+
+    expect(r1).toBe('{"API_KEY": "[REDACTED_CREDENTIAL]');
+    expect(r2).toBe('"Error: env dump\\n{\\"API_KEY\\": \\"[REDACTED_CREDENTIAL]');
+    expect(JSON.parse(r3)).toEqual({
+      command: 'echo {"API_KEY": "[REDACTED_CREDENTIAL]',
+    });
+
+    for (const output of [r1, r2, r3]) {
+      expect(output).not.toContain("truncated-without-closing");
+      expect(output).not.toContain("truncated-escaped-no-close");
+      expect(output).not.toContain("cut-before-outer");
+    }
+  });
+
+  it("handles long unclosed backslash runs in linear time without backtracking", () => {
+    const pathological1 = `\\"API_KEY\\": \\"${"\\\\".repeat(1000)}UNCLOSED`;
+    const pathological2 = `\\"API_KEY\\": \\"${"\\\\x".repeat(1000)}UNCLOSED`;
+
+    const start = performance.now();
+    const out1 = redactDiagnosticText(pathological1);
+    const out2 = redactDiagnosticText(pathological2);
+    const elapsedMs = performance.now() - start;
+
+    expect(elapsedMs).toBeLessThan(200);
+    expect(out1).toBe('\\"API_KEY\\": \\"[REDACTED_CREDENTIAL]');
+    expect(out2).toBe('\\"API_KEY\\": \\"[REDACTED_CREDENTIAL]');
+  });
+
   it("fully redacts DSN variants and prevents placeholder splitting or hostname leaks", () => {
     const cases = [
       "DATABASE_URL=postgres://admin:TopSecretPass@db.internal:5432/prod",

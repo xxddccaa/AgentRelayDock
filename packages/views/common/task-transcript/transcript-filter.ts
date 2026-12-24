@@ -93,28 +93,111 @@ const ERROR_MARKER_RE = /(?:^|\s)(?:FAIL|ERR!)(?:\s|:|$)/m;
 
 // Pre-pass runs before redactSecrets so full DSNs (including host/port/db and
 // +srv / TLS variants) collapse to a space-free placeholder that \S+ rules
-// cannot split. Post-passes catch unescaped and escaped JSON-quoted secrets
-// (including truncated tool_result strings and nested JSON.stringify inputs)
-// as well as escaped quotes inside secret values.
+// cannot split. Post-pass scans JSON-quoted secrets (both unescaped `"` and
+// escaped `\"`) in O(n) linear time to avoid regex backtracking on truncated
+// values containing long backslash runs, and also redacts values truncated
+// before their closing quote.
 const DSN_URL_RE =
   /(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?):\/\/[^\s"'`),;\\]+/gi;
 const SECRET_KEY_NAMES =
   "[A-Z0-9_]*?(?:API_KEY|API_SECRET|SECRET_KEY|SECRET|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|DATABASE_URL|DB_PASSWORD|DB_URL|REDIS_URL|PASSWORD|TOKEN|AUTHORIZATION)";
-const ESCAPED_JSON_SECRET_KV_RE = new RegExp(
-  `(\\\\"${SECRET_KEY_NAMES}\\\\"\\s*:\\s*\\\\")(?:\\\\\\\\\\\\\\\\|\\\\\\\\\\\\"|\\\\\\\\.|\\\\(?!")|[^"\\\\])*(\\\\")`,
+const JSON_SECRET_KEY_OPEN_RE = new RegExp(
+  `(\\\\"|")${SECRET_KEY_NAMES}\\1\\s*:\\s*\\1`,
   "gi",
 );
-const JSON_SECRET_KV_RE = new RegExp(
-  `("${SECRET_KEY_NAMES}"\\s*:\\s*")(?:\\\\.|[^"\\\\])*(")`,
-  "gi",
-);
+
+function redactJsonSecretValues(text: string): string {
+  JSON_SECRET_KEY_OPEN_RE.lastIndex = 0;
+  let result = "";
+  let cursor = 0;
+
+  while (cursor < text.length) {
+    JSON_SECRET_KEY_OPEN_RE.lastIndex = cursor;
+    const match = JSON_SECRET_KEY_OPEN_RE.exec(text);
+    if (!match) {
+      result += text.slice(cursor);
+      break;
+    }
+
+    const quote = match[1]!;
+    const valueStart = match.index + match[0].length;
+    result += text.slice(cursor, valueStart);
+
+    let i = valueStart;
+    let closed = false;
+
+    if (quote === '"') {
+      while (i < text.length) {
+        const ch = text[i]!;
+        if (ch === "\\") {
+          i += i + 1 < text.length ? 2 : 1;
+          continue;
+        }
+        if (ch === '"') {
+          result += '[REDACTED_CREDENTIAL]"';
+          i += 1;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) {
+        result += "[REDACTED_CREDENTIAL]";
+      }
+    } else {
+      while (i < text.length) {
+        const ch = text[i]!;
+        if (ch === '"') {
+          // Unescaped outer quote: inner escaped value was truncated before closing `\"`.
+          result += "[REDACTED_CREDENTIAL]";
+          closed = true;
+          break;
+        }
+        if (ch === "\\") {
+          let bsEnd = i;
+          while (bsEnd < text.length && text[bsEnd] === "\\") bsEnd += 1;
+          const bsCount = bsEnd - i;
+
+          if (bsEnd < text.length && text[bsEnd] === '"') {
+            if (bsCount % 2 === 0) {
+              // Even backslashes before `"` means the quote is unescaped (outer JSON boundary).
+              result += "[REDACTED_CREDENTIAL]";
+              i = bsEnd;
+              closed = true;
+              break;
+            }
+            if (bsCount % 4 === 1) {
+              // 1, 5, 9, ... backslashes before `"` closes the 1-layer escaped JSON value.
+              result += '[REDACTED_CREDENTIAL]\\"';
+              i = bsEnd + 1;
+              closed = true;
+              break;
+            }
+            // 3, 7, 11, ... backslashes before `"` is an escaped quote inside the inner value.
+            i = bsEnd + 1;
+            continue;
+          }
+
+          i = bsEnd;
+          continue;
+        }
+        i += 1;
+      }
+      if (!closed) {
+        result += "[REDACTED_CREDENTIAL]";
+      }
+    }
+
+    cursor = i;
+  }
+
+  return result;
+}
 
 /** Redact secrets, Bearer tokens, connection strings, and sensitive env values. */
 export function redactDiagnosticText(text: string): string {
   const withoutDsns = text.replace(DSN_URL_RE, "[REDACTED_CONNECTION_STRING]");
-  return redactSecrets(withoutDsns)
-    .replace(ESCAPED_JSON_SECRET_KV_RE, "$1[REDACTED_CREDENTIAL]$2")
-    .replace(JSON_SECRET_KV_RE, "$1[REDACTED_CREDENTIAL]$2");
+  return redactJsonSecretValues(redactSecrets(withoutDsns));
 }
 
 function normalizedOutput(item: TimelineItem): string {
