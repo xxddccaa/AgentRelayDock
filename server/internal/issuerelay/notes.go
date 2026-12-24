@@ -69,7 +69,9 @@ func ReviewNote(round, maxTotalRounds, maxContextRounds int, coderOutput string)
 		fmt.Fprintf(&b, "\nCoder summary:\n%s\n", coderOutput)
 	}
 	b.WriteString(`
-Submit this review by calling the multica-relay MCP tool relay_submit_review with the verdict, a short summary, and the items. If that tool is unavailable, reply in exactly this format:
+Submit this review by calling the multica-relay MCP tool relay_submit_review with the verdict, a short summary, and the items. If that MCP tool is not mounted (for example, on providers without per-run --mcp-config such as antigravity/agy), run:
+` + "`multica relay submit-review --verdict <APPROVE|REVISE|BLOCKED> --summary \"<summary>\" --items-json '<json-array>'`" + ` (use "$MULTICA_CLI_PATH" in place of multica when set).
+If neither is available, reply in exactly this format:
 VERDICT: APPROVE | REVISE | BLOCKED
 [A] a change the coder can just make
 [B1] an engineering trade-off inside one module
@@ -102,7 +104,9 @@ func LeadNote(round, maxTotalRounds int, title, context string) string {
 		fmt.Fprintf(&b, "\n%s\n", clip(context, 3000))
 	}
 	b.WriteString(`
-Submit this decision by calling the multica-relay MCP tool relay_submit_lead_decision with the decision and rationale. If that tool is unavailable, reply in exactly this format:
+Submit this decision by calling the multica-relay MCP tool relay_submit_lead_decision with the decision and rationale. If that MCP tool is not mounted (for example, on providers without per-run --mcp-config such as antigravity/agy), run:
+` + "`multica relay submit-lead --decision <A|B|ESCALATE_B2> --rationale \"<rationale>\"`" + ` (use "$MULTICA_CLI_PATH" in place of multica when set).
+If neither is available, reply in exactly this format:
 LEAD_DECISION: A | B | ESCALATE_B2
 RATIONALE: why, citing the spec you relied on
 Reserve ESCALATE_B2 strictly for irreversible external or destructive actions, or unresolved business redlines.
@@ -120,7 +124,9 @@ func envBlockedLeadNote(round, maxTotalRounds int, context string) string {
 		fmt.Fprintf(&b, "\n%s\n", clip(context, 3000))
 	}
 	b.WriteString(`
-Submit this decision by calling the multica-relay MCP tool relay_submit_lead_decision with the decision, rationale and, for UPDATE_FULL_TEST, full_test_cmd. If that tool is unavailable, reply in exactly this format:
+Submit this decision by calling the multica-relay MCP tool relay_submit_lead_decision with the decision, rationale and, for UPDATE_FULL_TEST, full_test_cmd. If that MCP tool is not mounted (for example, on providers without per-run --mcp-config such as antigravity/agy), run:
+` + "`multica relay submit-lead --decision <UPDATE_FULL_TEST|APPROVE_AS_IS|ESCALATE_B2> --rationale \"<rationale>\" [--full-test-cmd \"<command>\"]`" + ` (use "$MULTICA_CLI_PATH" in place of multica when set).
+If neither is available, reply in exactly this format:
 LEAD_DECISION: UPDATE_FULL_TEST | APPROVE_AS_IS | ESCALATE_B2
 RATIONALE: why, citing the spec you relied on
 With UPDATE_FULL_TEST, add a line FULL_TEST_CMD: <command> naming the replacement full test command.
@@ -137,7 +143,9 @@ The reviewer approved. Run the full acceptance command: %s
 %s
 
 Before reporting FULL_TEST: PASS, commit this round's changes locally on the current branch — never git push. Keep dirty_files as the files still uncommitted after that commit.
-Submit the result by calling the multica-relay MCP tool relay_submit_full_test with the status, a short summary, and for PASS the real commit_sha, branch, diff_stat, dirty_files and test_summary. If that tool is unavailable, reply in exactly this format:
+Submit the result by calling the multica-relay MCP tool relay_submit_full_test with the status, a short summary, and for PASS the real commit_sha, branch, diff_stat, dirty_files and test_summary. If that MCP tool is not mounted (for example, on providers without per-run --mcp-config such as antigravity/agy), run:
+`+"`multica relay submit-full-test --status <PASS|FAIL|ENV_BLOCKED|FIXED_FOR_REVIEW> --summary \"<summary>\" [--commit-sha \"<sha>\" --branch \"<branch>\" --diff-stat \"<stat>\" --dirty-files \"<f1,f2>\" --test-summary \"<tests>\"]`"+` (use "$MULTICA_CLI_PATH" in place of multica when set).
+If neither is available, reply in exactly this format:
 FULL_TEST: PASS | FAIL | ENV_BLOCKED | FIXED_FOR_REVIEW
 Then a short summary. Use FIXED_FOR_REVIEW only if you changed code to fix a failure and the change needs another review; use FAIL if the failure still needs a coding round. Use ENV_BLOCKED when missing OS dependencies, toolchains, or unrelated baseline build failures prevent the full suite from running (not code regressions).
 `+commentReminder, round, maxTotalRounds, fullTestCmd, foregroundTestReminder)

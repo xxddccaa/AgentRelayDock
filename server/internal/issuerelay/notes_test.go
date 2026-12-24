@@ -118,6 +118,44 @@ func TestRelayNotesAskForALocalCommitAndDeliveryMetadata(t *testing.T) {
 	}
 }
 
+func TestRelayNotesIncludeCLIFallback(t *testing.T) {
+	cases := []struct {
+		name string
+		note string
+		want []string
+	}{
+		{
+			name: "review",
+			note: ReviewNote(1, 10, 8, "coder summary"),
+			want: []string{"multica relay submit-review", "--verdict", "--summary", "--items-json", "antigravity/agy"},
+		},
+		{
+			name: "lead",
+			note: LeadNote(1, 10, "cache the lookup?", "Option A / Option B"),
+			want: []string{"multica relay submit-lead", "--decision <A|B|ESCALATE_B2>", "--rationale", "antigravity/agy"},
+		},
+		{
+			name: "lead env blocked",
+			note: LeadNote(1, 10, "Full test blocked by environment", "Current full_test_cmd: make check"),
+			want: []string{"multica relay submit-lead", "--decision <UPDATE_FULL_TEST|APPROVE_AS_IS|ESCALATE_B2>", "--full-test-cmd", "antigravity/agy"},
+		},
+		{
+			name: "full test",
+			note: FullTestNote(1, 10, "make check"),
+			want: []string{"multica relay submit-full-test", "--status", "--commit-sha", "--branch", "--diff-stat", "--dirty-files", "--test-summary", "antigravity/agy"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, w := range tc.want {
+				if !strings.Contains(tc.note, w) {
+					t.Fatalf("note missing %q:\n%s", w, tc.note)
+				}
+			}
+		})
+	}
+}
+
 // A headless run ends the moment the agent answers, so any note that asks for a
 // test command must forbid backgrounding it: an agent that replies "still
 // running" kills the command and the platform parses a truncated result.
