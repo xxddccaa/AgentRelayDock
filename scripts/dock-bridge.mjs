@@ -7,7 +7,8 @@
 //   node scripts/dock-bridge.mjs rebind --project TITLE --repo DIR [--daemon-id ID] [--execution-mode in_place|worktree]
 //   node scripts/dock-bridge.mjs ask --to AGENT --body TEXT [--issue REF] [--wait]
 //   node scripts/dock-bridge.mjs relays [--stage STAGE]
-//   node scripts/dock-bridge.mjs watch --issue REF [--issue REF2 ...] [--interval SEC] [--timeout SEC] [--orphan-grace SEC]
+//   node scripts/dock-bridge.mjs watch --issue REF [--issue REF2 ...] [--interval SEC] [--timeout SEC] [--orphan-grace SEC] [--notify-macos] [--webhook-url URL]
+//   node scripts/dock-bridge.mjs digest [--since 12h] [--json]
 //   node scripts/dock-bridge.mjs metrics [--json]
 //   node scripts/dock-bridge.mjs resolve-b2 --issue REF --decision ID --choice OPTION \
 //        --confirm-human-approval
@@ -19,6 +20,7 @@
 // passes through redact() so neither it nor a database URL reaches a terminal
 // or a log.
 
+import { execFile } from "node:child_process";
 import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
@@ -37,6 +39,9 @@ const REQUEST_TIMEOUT_MS = 15_000;
 const DEFAULT_WAIT_SECONDS = 300;
 const DEFAULT_WATCH_INTERVAL_SECONDS = 15;
 const DEFAULT_ORPHAN_GRACE_SECONDS = 45;
+const WEBHOOK_TIMEOUT_MS = 5_000;
+const MACOS_NOTIFY_TIMEOUT_MS = 5_000;
+const DEFAULT_DIGEST_SINCE = "12h";
 const NO_RUN_GRACE_MS = 20_000;
 // "approve_as_is" is the value the server records for an accepted B2; both names are taken so a
 // copied relay record can be replayed as-is.
@@ -69,6 +74,15 @@ function redact(text) {
     .replace(/("(?:token|password|secret|jwt_secret|api_key|database_url)"\s*:\s*")[^"]*(")/gi, "$1[redacted]$2");
 }
 
+function redactValue(value) {
+  if (typeof value === "string") return redact(value);
+  if (Array.isArray(value)) return value.map(redactValue);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redactValue(v)]));
+  }
+  return value;
+}
+
 const print = (line = "") => process.stdout.write(`${redact(line)}\n`);
 const warn = (line) => process.stderr.write(`${redact(line)}\n`);
 const printJson = (value) => print(JSON.stringify(value, null, 2));
@@ -93,6 +107,7 @@ Commands:
   ask         Send a question or task to an agent, optionally waiting for its run
   relays      List 8+2 relay runs, with pending red-line (B2) decisions
   watch       Poll one or more relay issues until approved, blocked, failed, or orphaned
+  digest      Summarize recent relay activity, alerts, pending B2/deliveries and totals
   metrics     Show workspace-wide 8+2 observability totals
   resolve-b2  Record a human decision on a pending B2 red line
 
@@ -112,13 +127,15 @@ ask         --to AGENT (--body TEXT | --body-file PATH)
             [--wait] [--timeout SEC] [--poll-interval SEC]
 relays      [--stage ${RELAY_STAGES.join("|")}]
 watch       --issue REF [--issue REF2 ...] [--interval SEC] [--timeout SEC]
-            [--orphan-grace SEC] [--json]
+            [--orphan-grace SEC] [--notify-macos] [--webhook-url URL] [--json]
+digest      [--since 12h] [--json]
 metrics     [--json]
 resolve-b2  --issue REF --decision ID --choice OPTION_ID|${ACCEPT_AS_IS_CHOICES[0]} [--instruction TEXT]
             --confirm-human-approval
 
 Environment: DOCK_RUNTIME_HOME, DOCK_PROFILES_HOME, DOCK_DEV_HOME, DOCK_STABLE_ENV,
-DOCK_STABLE_DIR, DOCK_PROFILE, DOCK_API_URL, DOCK_TOKEN_FILE, DOCK_TOKEN, DOCK_WORKSPACE_ID.
+DOCK_STABLE_DIR, DOCK_PROFILE, DOCK_API_URL, DOCK_TOKEN_FILE, DOCK_TOKEN, DOCK_WORKSPACE_ID,
+DOCK_WEBHOOK_URL.
 
 Exit status: 0 done, 1 failed, 2 bad usage or refused, 3 no finished run was observed.
 `;
@@ -156,7 +173,10 @@ const COMMAND_OPTIONS = {
     interval: STRING,
     timeout: STRING,
     "orphan-grace": STRING,
+    "notify-macos": FLAG,
+    "webhook-url": STRING,
   },
+  digest: { since: STRING },
   metrics: {},
   "resolve-b2": {
     issue: STRING,
@@ -851,11 +871,96 @@ function serializeB2Decision(d) {
   };
 }
 
-async function cmdWatch({ client, opts }) {
+function validateWebhookUrl(raw) {
+  if (raw === undefined || raw === null) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new BridgeError("webhook URL must be a valid http:// or https:// URL", EXIT_USAGE);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new BridgeError("webhook URL must start with http:// or https://", EXIT_USAGE);
+  }
+  return trimmed;
+}
+
+// Pass title and message through argv into AppleScript's `on run argv` so
+// untrusted issue reasons or titles are never interpolated into script source
+// or parsed by a shell.
+function sendMacosNotification(title, text) {
+  if (process.platform !== "darwin") {
+    warn("dock-bridge: --notify-macos is only supported on macOS; skipping notification");
+    return Promise.resolve();
+  }
+  const script = "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run";
+  const safeMessage = redact(text);
+  const safeTitle = redact(title);
+  return new Promise((resolve) => {
+    execFile("osascript", ["-e", script, safeMessage, safeTitle], { timeout: MACOS_NOTIFY_TIMEOUT_MS }, (error) => {
+      if (error) {
+        const detail = error.code === "ENOENT" ? "osascript not found" : error.message || error.code;
+        warn(`dock-bridge: macOS notification failed: ${detail}`);
+      }
+      resolve();
+    });
+  });
+}
+
+async function sendWebhookNotification(webhookUrl, payload) {
+  const safePayload = redactValue({
+    ...payload,
+    msg_type: "text",
+    content: { text: payload.text },
+  });
+  let response;
+  try {
+    response = await fetch(webhookUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(safePayload),
+      signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+    });
+  } catch (error) {
+    warn(`dock-bridge: webhook notification failed (${error.cause?.code || error.name})`);
+    return;
+  }
+  if (!response.ok) {
+    warn(`dock-bridge: webhook notification failed (HTTP ${response.status})`);
+  }
+}
+
+async function sendWatchNotifications({ notifyMacos, webhookUrl, event, title, summary, text, issues }) {
+  const tasks = [];
+  if (notifyMacos) {
+    tasks.push(sendMacosNotification(title, summary));
+  }
+  if (webhookUrl) {
+    tasks.push(
+      sendWebhookNotification(webhookUrl, {
+        event,
+        title,
+        text,
+        summary,
+        issues,
+      }),
+    );
+  }
+  if (tasks.length > 0) await Promise.all(tasks);
+}
+
+async function cmdWatch({ client, opts, env }) {
   const refs = parseIssueRefs(opts.issue);
   const intervalMs = positiveSeconds(opts.interval, "interval", DEFAULT_WATCH_INTERVAL_SECONDS) * 1000;
   const orphanGraceMs = positiveSeconds(opts["orphan-grace"], "orphan-grace", DEFAULT_ORPHAN_GRACE_SECONDS) * 1000;
   const timeoutMs = opts.timeout === undefined ? null : positiveSeconds(opts.timeout, "timeout", 0) * 1000;
+  const notifyMacos = Boolean(opts["notify-macos"]);
+  const webhookUrl = validateWebhookUrl(opts["webhook-url"] ?? env?.DOCK_WEBHOOK_URL);
 
   await ensureWorkspace(client);
   const states = new Map(
@@ -919,6 +1024,7 @@ async function cmdWatch({ client, opts }) {
 
       if (BLOCKED_OR_FAILED_STAGES.has(stage)) {
         const reasonText = blockedReason || "(no reason recorded)";
+        const issuesSummary = summarizeWatchState(refs, states);
         if (opts.json) {
           printJson({
             ok: false,
@@ -926,7 +1032,7 @@ async function cmdWatch({ client, opts }) {
             issue: ref,
             blocked_reason: blockedReason,
             pending_b2: pendingB2.map(serializeB2Decision),
-            issues: summarizeWatchState(refs, states),
+            issues: issuesSummary,
             events,
           });
         } else {
@@ -938,6 +1044,20 @@ async function cmdWatch({ client, opts }) {
             if (options) print(`     options: ${options}`);
           }
         }
+        const summary = `${ref} entered ${stage}: ${reasonText}`;
+        const textLines = [summary];
+        for (const d of pendingB2) {
+          textLines.push(`B2 ${d.id}: ${d.title}`);
+        }
+        await sendWatchNotifications({
+          notifyMacos,
+          webhookUrl,
+          event: stage,
+          title: `AgentRelayDock: ${ref} ${stage}`,
+          summary,
+          text: textLines.join("\n"),
+          issues: issuesSummary,
+        });
         throw new BridgeError(`${ref} stopped in ${stage}: ${reasonText}`, EXIT_FAILURE);
       }
 
@@ -947,6 +1067,7 @@ async function cmdWatch({ client, opts }) {
           s.orphanSince = now;
         } else if (now - s.orphanSince >= orphanGraceMs) {
           const orphanSeconds = Math.round(((now - s.orphanSince) / 1000) * 10) / 10;
+          const issuesSummary = summarizeWatchState(refs, states);
           if (opts.json) {
             printJson({
               ok: false,
@@ -955,12 +1076,22 @@ async function cmdWatch({ client, opts }) {
               stage,
               round,
               orphan_seconds: orphanSeconds,
-              issues: summarizeWatchState(refs, states),
+              issues: issuesSummary,
               events,
             });
           } else {
             print(`${ref} is orphaned in ${stage} (round ${round}/${maxTotalRounds}): no active task or pending decision for ${orphanSeconds}s`);
           }
+          const summary = `${ref} orphaned in ${stage} round ${round}: no active task or pending decision for ${orphanSeconds}s`;
+          await sendWatchNotifications({
+            notifyMacos,
+            webhookUrl,
+            event: "orphaned",
+            title: `AgentRelayDock: ${ref} orphaned`,
+            summary,
+            text: summary,
+            issues: issuesSummary,
+          });
           throw new BridgeError(
             `${ref} is orphaned in ${stage} round ${round}: no active task or pending decision for ${orphanSeconds}s`,
             EXIT_FAILURE,
@@ -972,16 +1103,27 @@ async function cmdWatch({ client, opts }) {
     }
 
     if (refs.every((ref) => states.get(ref).stage === "approved")) {
+      const issuesSummary = summarizeWatchState(refs, states);
       if (opts.json) {
         printJson({
           ok: true,
           status: "approved",
-          issues: summarizeWatchState(refs, states),
+          issues: issuesSummary,
           events,
         });
       } else {
         print(`all watched issues approved: ${refs.join(", ")}`);
       }
+      const summary = `all watched issues approved: ${refs.join(", ")}`;
+      await sendWatchNotifications({
+        notifyMacos,
+        webhookUrl,
+        event: "approved",
+        title: "AgentRelayDock: relays approved",
+        summary,
+        text: summary,
+        issues: issuesSummary,
+      });
       return;
     }
 
@@ -1001,6 +1143,204 @@ async function cmdWatch({ client, opts }) {
     const sleepMs = timeoutMs === null ? intervalMs : Math.min(intervalMs, Math.max(timeoutMs - elapsed, 1));
     await sleep(sleepMs);
   }
+}
+
+// ----------------------------------------------------------------- digest ---
+
+const DURATION_UNITS_MS = {
+  m: 60_000,
+  h: 3_600_000,
+  d: 86_400_000,
+};
+
+function parseSinceDuration(raw) {
+  const spec = (raw === undefined ? DEFAULT_DIGEST_SINCE : String(raw)).trim();
+  const match = /^(\d+(?:\.\d+)?)([mhd])$/i.exec(spec);
+  if (!match) {
+    throw new BridgeError("--since must be a positive duration like 30m, 12h, or 2d", EXIT_USAGE);
+  }
+  const amount = Number(match[1]);
+  const unit = match[2].toLowerCase();
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new BridgeError("--since must be a positive duration like 30m, 12h, or 2d", EXIT_USAGE);
+  }
+  return { spec: `${match[1]}${unit}`, ms: amount * DURATION_UNITS_MS[unit] };
+}
+
+function relayTimestamp(relay) {
+  return relay.updated_at || relay.delivery?.delivered_at || relay.created_at || null;
+}
+
+function formatCost(ticks) {
+  return `$${((ticks ?? 0) / 1e10).toFixed(2)}`;
+}
+
+async function cmdDigest({ client, opts }) {
+  const { spec: sinceSpec, ms: sinceMs } = parseSinceDuration(opts.since);
+  const workspace = await ensureWorkspace(client);
+  const [relaysPayload, metricsPayload] = await Promise.all([
+    client.get(`/api/workspaces/${enc(workspace.id)}/relays`),
+    client.get(`/api/workspaces/${enc(workspace.id)}/relays/metrics`),
+  ]);
+  const allRelays = list(relaysPayload?.relays);
+  const metrics = metricsPayload?.metrics ?? {};
+
+  const nowMs = Date.now();
+  const cutoffMs = nowMs - sinceMs;
+  const inWindow = allRelays.filter((r) => {
+    const rawTs = relayTimestamp(r);
+    if (!rawTs) return false;
+    const ms = Date.parse(rawTs);
+    return Number.isFinite(ms) && ms >= cutoffMs;
+  });
+
+  const approved = inWindow
+    .filter((r) => r.stage === "approved")
+    .map((r) => ({
+      issue_identifier: r.issue_identifier,
+      issue_title: r.issue_title,
+      round: r.round ?? 0,
+      max_total_rounds: r.max_total_rounds ?? 0,
+      updated_at: relayTimestamp(r),
+      delivery_status: r.delivery?.status ?? null,
+      commit_sha: r.delivery?.commit_sha ?? null,
+      branch: r.delivery?.branch ?? null,
+    }));
+
+  const pendingB2 = inWindow
+    .filter((r) => (r.pending_b2_count ?? 0) > 0 || r.stage === "b2_blocked" || Boolean(r.pending_b2_decision))
+    .map((r) => ({
+      issue_identifier: r.issue_identifier,
+      issue_title: r.issue_title,
+      stage: r.stage,
+      round: r.round ?? 0,
+      max_total_rounds: r.max_total_rounds ?? 0,
+      updated_at: relayTimestamp(r),
+      blocked_reason: r.blocked_reason ?? null,
+      decision_id: r.pending_b2_decision?.id ?? null,
+      decision_title: r.pending_b2_decision?.title ?? null,
+      options: list(r.pending_b2_decision?.options).map((o) => ({
+        id: o.id,
+        label: o.label,
+        recommended: Boolean(o.recommended),
+      })),
+    }));
+
+  const pendingDeliveries = inWindow
+    .filter((r) => r.delivery?.status === "pending_review")
+    .map((r) => ({
+      issue_identifier: r.issue_identifier,
+      issue_title: r.issue_title,
+      round: r.round ?? 0,
+      updated_at: relayTimestamp(r),
+      commit_sha: r.delivery?.commit_sha ?? null,
+      branch: r.delivery?.branch ?? null,
+      test_summary: r.delivery?.test_summary ?? null,
+    }));
+
+  const alerts = inWindow
+    .filter((r) => r.stage === "failed" || r.stage === "paused")
+    .map((r) => ({
+      issue_identifier: r.issue_identifier,
+      issue_title: r.issue_title,
+      stage: r.stage,
+      round: r.round ?? 0,
+      max_total_rounds: r.max_total_rounds ?? 0,
+      updated_at: relayTimestamp(r),
+      blocked_reason: r.blocked_reason || r.last_summary || null,
+    }));
+
+  const summary = {
+    total_in_window: inWindow.length,
+    approved_count: approved.length,
+    pending_b2_count: pendingB2.length,
+    pending_delivery_count: pendingDeliveries.length,
+    alert_count: alerts.length,
+    failed_count: alerts.filter((a) => a.stage === "failed").length,
+    paused_count: alerts.filter((a) => a.stage === "paused").length,
+  };
+
+  const windowStart = new Date(cutoffMs).toISOString();
+  const windowEnd = new Date(nowMs).toISOString();
+
+  if (opts.json) {
+    printJson({
+      since: sinceSpec,
+      since_ms: sinceMs,
+      window_start: windowStart,
+      window_end: windowEnd,
+      summary,
+      approved,
+      pending_b2: pendingB2,
+      pending_deliveries: pendingDeliveries,
+      alerts,
+      metrics,
+    });
+    return;
+  }
+
+  print(`# Relay Digest (last ${sinceSpec})`);
+  print(`Window: ${windowStart} -> ${windowEnd}`);
+  print(
+    `Summary: ${summary.approved_count} approved · ${summary.pending_b2_count} pending B2 · ${summary.pending_delivery_count} pending delivery · ${summary.alert_count} alert (${summary.failed_count} failed, ${summary.paused_count} paused)`,
+  );
+
+  print("");
+  print(`## Pending B2 (${pendingB2.length})`);
+  if (pendingB2.length === 0) {
+    print("- none");
+  } else {
+    for (const item of pendingB2) {
+      const b2Tag = item.decision_id ? `  B2 ${item.decision_id} ${item.decision_title || ""}`.trimEnd() : "";
+      print(`- ${item.issue_identifier}  round ${item.round}/${item.max_total_rounds}  ${item.issue_title}${b2Tag}`);
+      const optsText = describeOptions(item);
+      if (optsText) print(`  options: ${optsText}`);
+    }
+  }
+
+  print("");
+  print(`## Alerts: Failed / Paused (${alerts.length})`);
+  if (alerts.length === 0) {
+    print("- none");
+  } else {
+    for (const item of alerts) {
+      const reason = item.blocked_reason ? `  ${item.blocked_reason}` : "";
+      print(`- ${item.issue_identifier}  ${item.stage}  round ${item.round}/${item.max_total_rounds}${reason}`);
+    }
+  }
+
+  print("");
+  print(`## Pending Delivery (${pendingDeliveries.length})`);
+  if (pendingDeliveries.length === 0) {
+    print("- none");
+  } else {
+    for (const item of pendingDeliveries) {
+      const branch = item.branch ? `  branch ${item.branch}` : "";
+      const commit = item.commit_sha ? `  commit ${shortId(item.commit_sha)}` : "";
+      print(`- ${item.issue_identifier}  round ${item.round}${branch}${commit}  ${item.issue_title}`);
+    }
+  }
+
+  print("");
+  print(`## Approved (${approved.length})`);
+  if (approved.length === 0) {
+    print("- none");
+  } else {
+    for (const item of approved) {
+      const delivery = item.delivery_status ? `  [${item.delivery_status}]` : "";
+      print(`- ${item.issue_identifier}  round ${item.round}/${item.max_total_rounds}${delivery}  ${item.issue_title}`);
+    }
+  }
+
+  print("");
+  print("## Workspace Totals (cost & tokens)");
+  print(`- Cost: ${formatCost(metrics.total_cost_usd_ticks)} · Duration: ${describeDuration(metrics.total_duration_seconds ?? 0)}`);
+  print(
+    `- Tokens: in ${metrics.total_input_tokens ?? 0} / out ${metrics.total_output_tokens ?? 0} · cache read ${metrics.total_cache_read_tokens ?? 0} / write ${metrics.total_cache_write_tokens ?? 0}`,
+  );
+  print(
+    `- Runs: ${metrics.total_runs ?? 0} total (${metrics.active_runs ?? 0} active, ${metrics.approved_runs ?? 0} approved, ${metrics.failed_runs ?? 0} failed)`,
+  );
 }
 
 // ---------------------------------------------------------------- metrics ---
@@ -1079,6 +1419,7 @@ const HANDLERS = {
   ask: cmdAsk,
   relays: cmdRelays,
   watch: cmdWatch,
+  digest: cmdDigest,
   metrics: cmdMetrics,
   "resolve-b2": cmdResolveB2,
 };
@@ -1098,7 +1439,7 @@ async function main(argv, env) {
     );
   }
   const client = createClient(resolveConnection(opts, env));
-  await HANDLERS[command]({ client, opts });
+  await HANDLERS[command]({ client, opts, env });
 }
 
 main(process.argv.slice(2), process.env).catch((error) => {

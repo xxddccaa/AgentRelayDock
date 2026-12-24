@@ -5,7 +5,7 @@
 // point at a temporary directory and every address is a loopback mock.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -1088,5 +1088,407 @@ describe("watch", () => {
     const badGrace = await runBridge(["watch", "--issue", "AGEN-6", "--orphan-grace", "0"]);
     assert.equal(badGrace.code, 2);
     assert.match(badGrace.stderr, /orphan-grace/);
+  });
+
+  it("posts redacted webhook payloads without auth headers on terminal events and ignores timeout", async () => {
+    const webhookHits = [];
+    const hookRoutes = {
+      "POST /hook": (req) => {
+        webhookHits.push({ headers: req.headers, body: req.body });
+        return [200, { ok: true }];
+      },
+    };
+    await withMock(hookRoutes, async (hook) => {
+      const b2 = {
+        id: B2_ID,
+        category: "b2",
+        status: "pending",
+        title: `Secret ${TOKEN}`,
+        context_summary: `DB ${DB_URL}`,
+        options: [{ id: "keep", label: "Keep", recommended: true }],
+      };
+      const cases = [
+        ["approved", { run: { stage: "approved", round: 2, max_total_rounds: 10, active_task_id: null }, decisions: [] }, 0],
+        [
+          "b2_blocked",
+          {
+            run: { stage: "b2_blocked", round: 3, max_total_rounds: 10, blocked_reason: `leak Bearer ${TOKEN} and ${DB_URL}` },
+            decisions: [b2],
+          },
+          1,
+        ],
+        ["failed", { run: { stage: "failed", round: 2, max_total_rounds: 10, blocked_reason: "task failed" }, decisions: [] }, 1],
+        ["paused", { run: { stage: "paused", round: 1, max_total_rounds: 10, blocked_reason: "operator pause" }, decisions: [] }, 1],
+      ];
+
+      for (const [expectedEvent, payload, expectedCode] of cases) {
+        webhookHits.length = 0;
+        await withMock(healthyRoutes({ "GET /api/issues/AGEN-20/relay": payload }), async (mock) => {
+          const result = await bridge(mock, "watch", [
+            "--issue",
+            "AGEN-20",
+            "--interval",
+            "0.05",
+            "--webhook-url",
+            `${hook.url}/hook`,
+          ]);
+          assert.equal(result.code, expectedCode, expectedEvent);
+          assert.equal(webhookHits.length, 1, expectedEvent);
+          const hit = webhookHits[0];
+          assert.equal(hit.headers.authorization, undefined);
+          assert.equal(hit.headers["x-workspace-id"], undefined);
+          assert.equal(hit.body.event, expectedEvent);
+          assert.equal(typeof hit.body.title, "string");
+          assert.equal(typeof hit.body.text, "string");
+          assert.equal(typeof hit.body.summary, "string");
+          assert.ok(Array.isArray(hit.body.issues));
+          assert.equal(hit.body.msg_type, "text");
+          assert.equal(hit.body.content.text, hit.body.text);
+          const rawBody = JSON.stringify(hit.body);
+          assert.doesNotMatch(rawBody, new RegExp(TOKEN));
+          assert.doesNotMatch(rawBody, /fixture_pw|fixture_user/);
+          if (expectedEvent === "b2_blocked") {
+            assert.match(rawBody, /\[redacted\]/);
+          }
+        });
+      }
+
+      // Orphaned triggers webhook.
+      webhookHits.length = 0;
+      await withMock(
+        healthyRoutes({
+          "GET /api/issues/AGEN-21/relay": { run: { stage: "coding", round: 1, max_total_rounds: 10, active_task_id: null }, decisions: [] },
+        }),
+        async (mock) => {
+          const env = cleanEnv({ DOCK_WEBHOOK_URL: `${hook.url}/hook` });
+          const result = await runBridge([
+            "watch",
+            ...connect(mock),
+            "--issue",
+            "AGEN-21",
+            "--interval",
+            "0.05",
+            "--orphan-grace",
+            "0.1",
+            "--timeout",
+            "3",
+          ], { env });
+          assert.equal(result.code, 1, result.all);
+          assert.equal(webhookHits.length, 1);
+          assert.equal(webhookHits[0].body.event, "orphaned");
+        },
+      );
+
+      // Normal timeout does not trigger webhook.
+      webhookHits.length = 0;
+      await withMock(
+        healthyRoutes({
+          "GET /api/issues/AGEN-22/relay": { run: { stage: "coding", round: 1, max_total_rounds: 10, active_task_id: "t-live" }, decisions: [] },
+        }),
+        async (mock) => {
+          const result = await bridge(mock, "watch", [
+            "--issue",
+            "AGEN-22",
+            "--interval",
+            "0.05",
+            "--timeout",
+            "0.15",
+            "--webhook-url",
+            `${hook.url}/hook`,
+          ]);
+          assert.equal(result.code, 3, result.all);
+          assert.equal(webhookHits.length, 0);
+        },
+      );
+    });
+  });
+
+  it("rejects non-http webhook URLs before polling and degrades gracefully when webhook fails", async () => {
+    await withMock(healthyRoutes(), async (mock) => {
+      for (const badUrl of ["ftp://example.com/hook", "file:///tmp/hook", "not-a-url"]) {
+        const result = await bridge(mock, "watch", ["--issue", "AGEN-23", "--webhook-url", badUrl]);
+        assert.equal(result.code, 2, badUrl);
+        assert.match(result.stderr, /webhook URL/);
+      }
+      assert.equal(mock.requests.length, 0);
+    });
+
+    await withMock({ "POST /fail": [500, { error: "down" }] }, async (hook) => {
+      await withMock(
+        healthyRoutes({
+          "GET /api/issues/AGEN-24/relay": { run: { stage: "approved", round: 1, max_total_rounds: 10, active_task_id: null }, decisions: [] },
+        }),
+        async (mock) => {
+          const result = await bridge(mock, "watch", [
+            "--issue",
+            "AGEN-24",
+            "--interval",
+            "0.05",
+            "--webhook-url",
+            `${hook.url}/fail?secret=hidden_hook_secret`,
+          ]);
+          assert.equal(result.code, 0, result.all);
+          assert.match(result.stderr, /webhook notification failed \(HTTP 500\)/);
+          assert.doesNotMatch(result.stderr, /hidden_hook_secret/);
+        },
+      );
+    });
+
+    await withMock(
+      healthyRoutes({
+        "GET /api/issues/AGEN-25/relay": { run: { stage: "failed", round: 1, max_total_rounds: 10, blocked_reason: "boom" }, decisions: [] },
+      }),
+      async (mock) => {
+        const result = await bridge(mock, "watch", [
+          "--issue",
+          "AGEN-25",
+          "--interval",
+          "0.05",
+          "--webhook-url",
+          "http://127.0.0.1:9/unreachable",
+        ]);
+        assert.equal(result.code, 1, result.all);
+        assert.match(result.stderr, /webhook notification failed/);
+      },
+    );
+  });
+
+  it("passes macOS notifications via osascript argv without injection and degrades cleanly on failure", async () => {
+    const fakeBin = join(sandbox, "fake-osascript-bin");
+    mkdirSync(fakeBin, { recursive: true });
+    const captureFile = join(sandbox, "osascript-argv.json");
+    const pwnedFile = join(sandbox, "pwned");
+    const fakeOsascript = join(fakeBin, "osascript");
+    writeFileSync(
+      fakeOsascript,
+      `#!${process.execPath}
+const { writeFileSync } = require("node:fs");
+if (process.env.FAKE_OSASCRIPT_FAIL === "1") {
+  process.stderr.write("notification center unavailable\\n");
+  process.exit(1);
+}
+writeFileSync(process.env.FAKE_OSASCRIPT_CAPTURE, JSON.stringify(process.argv.slice(2)));
+`,
+    );
+    chmodSync(fakeOsascript, 0o755);
+
+    const hostileReason = `"; do shell script "touch ${pwnedFile}"; -- $(touch ${pwnedFile}) \`touch ${pwnedFile}\` ${TOKEN} ${DB_URL}`;
+    await withMock(
+      healthyRoutes({
+        "GET /api/issues/AGEN-26/relay": {
+          run: { stage: "b2_blocked", round: 2, max_total_rounds: 10, blocked_reason: hostileReason },
+          decisions: [],
+        },
+      }),
+      async (mock) => {
+        const env = cleanEnv({
+          PATH: `${fakeBin}:${process.env.PATH}`,
+          FAKE_OSASCRIPT_CAPTURE: captureFile,
+        });
+        const result = await runBridge(
+          ["watch", ...connect(mock), "--issue", "AGEN-26", "--interval", "0.05", "--notify-macos"],
+          { env },
+        );
+        assert.equal(result.code, 1, result.all);
+        assert.equal(existsSync(pwnedFile), false, "shell/AppleScript injection must not execute");
+        if (process.platform !== "darwin") {
+          assert.match(result.stderr, /only supported on macOS/);
+          return;
+        }
+        const argv = JSON.parse(readFileSync(captureFile, "utf8"));
+        assert.equal(argv[0], "-e");
+        assert.match(argv[1], /on run argv/);
+        assert.doesNotMatch(argv[1], /touch|fixture_pw|tok_test/);
+        assert.match(argv[2], /AGEN-26/);
+        assert.doesNotMatch(argv[2], new RegExp(TOKEN));
+        assert.doesNotMatch(argv[2], /fixture_pw|fixture_user/);
+        assert.match(argv[2], /\[redacted\]/);
+        assert.equal(argv[3], "AgentRelayDock: AGEN-26 b2_blocked");
+      },
+    );
+
+    if (process.platform === "darwin") {
+      await withMock(
+        healthyRoutes({
+          "GET /api/issues/AGEN-27/relay": { run: { stage: "approved", round: 1, max_total_rounds: 10, active_task_id: null }, decisions: [] },
+        }),
+        async (mock) => {
+          const env = cleanEnv({
+            PATH: `${fakeBin}:${process.env.PATH}`,
+            FAKE_OSASCRIPT_FAIL: "1",
+          });
+          const result = await runBridge(
+            ["watch", ...connect(mock), "--issue", "AGEN-27", "--interval", "0.05", "--notify-macos"],
+            { env },
+          );
+          assert.equal(result.code, 0, result.all);
+          assert.match(result.stderr, /macOS notification failed/);
+        },
+      );
+    }
+  });
+});
+
+describe("digest", () => {
+  const isoAgo = (ms) => new Date(Date.now() - ms).toISOString();
+  const hour = 3_600_000;
+  const minute = 60_000;
+  const metricsPath = `/api/workspaces/${WS.id}/relays/metrics`;
+  const relaysPath = `/api/workspaces/${WS.id}/relays`;
+  const sampleMetrics = {
+    total_runs: 10,
+    active_runs: 2,
+    approved_runs: 5,
+    failed_runs: 1,
+    total_duration_seconds: 5400,
+    total_input_tokens: 4200,
+    total_output_tokens: 1300,
+    total_cache_read_tokens: 600,
+    total_cache_write_tokens: 100,
+    total_cost_usd_ticks: 2_500_000_000,
+  };
+
+  function sampleRelays() {
+    return [
+      {
+        id: "r-approved-pending",
+        issue_identifier: "AGEN-31",
+        issue_title: "Recent approved awaiting sign-off",
+        stage: "approved",
+        round: 2,
+        max_total_rounds: 10,
+        updated_at: isoAgo(2 * hour),
+        pending_b2_count: 0,
+        delivery: {
+          status: "pending_review",
+          commit_sha: "abc1234567890",
+          branch: "selfdev/wave4",
+          test_summary: "all passed",
+        },
+      },
+      {
+        id: "r-approved-old",
+        issue_identifier: "AGEN-32",
+        issue_title: "Old approved outside 12h",
+        stage: "approved",
+        round: 1,
+        max_total_rounds: 10,
+        updated_at: isoAgo(18 * hour),
+        pending_b2_count: 0,
+        delivery: { status: "delivered", commit_sha: "old123456", branch: "main" },
+      },
+      {
+        id: "r-b2-recent",
+        issue_identifier: "AGEN-33",
+        issue_title: "Needs B2 decision",
+        stage: "b2_blocked",
+        round: 4,
+        max_total_rounds: 10,
+        updated_at: isoAgo(20 * minute),
+        blocked_reason: "Schema contract change",
+        pending_b2_count: 1,
+        pending_b2_decision: {
+          id: B2_ID,
+          title: "Allow new field",
+          options: [
+            { id: "allow", label: "Allow", recommended: true },
+            { id: "reject", label: "Reject", recommended: false },
+          ],
+        },
+      },
+      {
+        id: "r-failed-recent",
+        issue_identifier: "AGEN-34",
+        issue_title: "Broken build",
+        stage: "failed",
+        round: 3,
+        max_total_rounds: 10,
+        updated_at: isoAgo(1 * hour),
+        blocked_reason: "unit tests failed",
+        pending_b2_count: 0,
+      },
+      {
+        id: "r-paused-old",
+        issue_identifier: "AGEN-35",
+        issue_title: "Old paused run",
+        stage: "paused",
+        round: 2,
+        max_total_rounds: 10,
+        updated_at: isoAgo(30 * hour),
+        blocked_reason: "operator pause",
+        pending_b2_count: 0,
+      },
+    ];
+  }
+
+  it("filters relays by default 12h window and emits structured JSON", async () => {
+    const routes = healthyRoutes({
+      [`GET ${relaysPath}`]: { relays: sampleRelays() },
+      [`GET ${metricsPath}`]: { metrics: sampleMetrics },
+    });
+    await withMock(routes, async (mock) => {
+      const result = await bridge(mock, "digest", ["--json"]);
+      assert.equal(result.code, 0, result.all);
+      const parsed = JSON.parse(result.stdout);
+      assert.equal(parsed.since, "12h");
+      assert.equal(parsed.since_ms, 12 * hour);
+      assert.deepEqual(parsed.summary, {
+        total_in_window: 3,
+        approved_count: 1,
+        pending_b2_count: 1,
+        pending_delivery_count: 1,
+        alert_count: 1,
+        failed_count: 1,
+        paused_count: 0,
+      });
+      assert.deepEqual(parsed.approved.map((x) => x.issue_identifier), ["AGEN-31"]);
+      assert.deepEqual(parsed.pending_deliveries.map((x) => x.issue_identifier), ["AGEN-31"]);
+      assert.deepEqual(parsed.pending_b2.map((x) => x.issue_identifier), ["AGEN-33"]);
+      assert.deepEqual(parsed.alerts.map((x) => x.issue_identifier), ["AGEN-34"]);
+      assert.equal(parsed.metrics.total_cost_usd_ticks, 2_500_000_000);
+    });
+  });
+
+  it("supports Nm, Nh, Nd windows and prints a concise Markdown digest", async () => {
+    const routes = healthyRoutes({
+      [`GET ${relaysPath}`]: { relays: sampleRelays() },
+      [`GET ${metricsPath}`]: { metrics: sampleMetrics },
+    });
+    await withMock(routes, async (mock) => {
+      const short = await bridge(mock, "digest", ["--since", "30m", "--json"]);
+      assert.equal(short.code, 0, short.all);
+      assert.deepEqual(JSON.parse(short.stdout).pending_b2.map((x) => x.issue_identifier), ["AGEN-33"]);
+      assert.equal(JSON.parse(short.stdout).summary.total_in_window, 1);
+
+      const twoDays = await bridge(mock, "digest", ["--since", "2d", "--json"]);
+      assert.equal(twoDays.code, 0, twoDays.all);
+      assert.equal(JSON.parse(twoDays.stdout).summary.total_in_window, 5);
+      assert.equal(JSON.parse(twoDays.stdout).summary.paused_count, 1);
+
+      const text = await bridge(mock, "digest", ["--since", "12h"]);
+      assert.equal(text.code, 0, text.all);
+      assert.match(text.stdout, /# Relay Digest \(last 12h\)/);
+      assert.match(text.stdout, /## Pending B2 \(1\)/);
+      assert.match(text.stdout, /AGEN-33/);
+      assert.match(text.stdout, /## Alerts: Failed \/ Paused \(1\)/);
+      assert.match(text.stdout, /AGEN-34/);
+      assert.match(text.stdout, /## Pending Delivery \(1\)/);
+      assert.match(text.stdout, /AGEN-31.*commit abc12345/);
+      assert.match(text.stdout, /## Approved \(1\)/);
+      assert.match(text.stdout, /Cost: \$0\.25/);
+      assert.match(text.stdout, /Tokens: in 4200 \/ out 1300/);
+      assert.doesNotMatch(text.stdout, /AGEN-32|AGEN-35/);
+    });
+  });
+
+  it("rejects invalid --since values before making any API request", async () => {
+    await withMock(healthyRoutes(), async (mock) => {
+      for (const bad of ["0h", "-1h", "abc", "12x", ""]) {
+        const result = await bridge(mock, "digest", ["--since", bad]);
+        assert.equal(result.code, 2, bad);
+        assert.match(result.stderr, /--since/);
+      }
+      assert.equal(mock.requests.length, 0);
+    });
   });
 });
