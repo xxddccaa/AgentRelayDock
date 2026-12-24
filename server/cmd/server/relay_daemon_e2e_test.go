@@ -524,6 +524,11 @@ func newRelayDaemonE2EEnv(t *testing.T) *relayDaemonE2EEnv {
 	`, "Relay E2E User "+suffix, email).Scan(&env.userID); err != nil {
 		t.Fatalf("insert user: %v", err)
 	}
+	t.Cleanup(func() {
+		cleanupCtx := context.Background()
+		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM personal_access_token WHERE user_id = $1`, env.userID)
+		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM "user" WHERE id = $1`, env.userID)
+	})
 	if err := testPool.QueryRow(ctx, `
 		INSERT INTO workspace (name, slug, description)
 		VALUES ($1, $2, $3)
@@ -531,6 +536,27 @@ func newRelayDaemonE2EEnv(t *testing.T) *relayDaemonE2EEnv {
 	`, "Relay E2E "+suffix, "relay-e2e-"+suffix, "Isolated workspace for daemon relay E2E tests").Scan(&env.workspaceID); err != nil {
 		t.Fatalf("insert workspace: %v", err)
 	}
+	// Register workspace cleanup before any later setup step can call t.Fatalf.
+	// LIFO ordering ensures the daemon cleanup registered after cmd.Start()
+	// stops the daemon before these rows are deleted.
+	t.Cleanup(func() {
+		cleanupCtx := context.Background()
+		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM inbox_item WHERE workspace_id = $1`, env.workspaceID)
+		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM task_context_receipt WHERE workspace_id = $1`, env.workspaceID)
+		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM issue_relay_submission WHERE workspace_id = $1`, env.workspaceID)
+		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM issue_relay_decision WHERE workspace_id = $1`, env.workspaceID)
+		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM issue_relay_run WHERE workspace_id = $1`, env.workspaceID)
+		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM issue_blocker WHERE workspace_id = $1`, env.workspaceID)
+		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM agent_task_queue WHERE issue_id IN (SELECT id FROM issue WHERE workspace_id = $1)`, env.workspaceID)
+		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM comment WHERE workspace_id = $1`, env.workspaceID)
+		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM issue WHERE workspace_id = $1`, env.workspaceID)
+		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM project_resource WHERE workspace_id = $1`, env.workspaceID)
+		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM project WHERE workspace_id = $1`, env.workspaceID)
+		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM agent WHERE workspace_id = $1`, env.workspaceID)
+		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM agent_runtime WHERE workspace_id = $1`, env.workspaceID)
+		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM member WHERE workspace_id = $1`, env.workspaceID)
+		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM workspace WHERE id = $1`, env.workspaceID)
+	})
 	if _, err := testPool.Exec(ctx, `
 		INSERT INTO member (workspace_id, user_id, role)
 		VALUES ($1, $2, 'owner')
@@ -605,6 +631,7 @@ func newRelayDaemonE2EEnv(t *testing.T) *relayDaemonE2EEnv {
 	var logBuf syncBuffer
 	daemonCtx, cancelDaemon := context.WithCancel(context.Background())
 	env.cancelDaemon = cancelDaemon
+	t.Cleanup(cancelDaemon)
 	cmd := exec.CommandContext(daemonCtx, multicaBin,
 		"daemon", "start", "--foreground",
 		"--profile", profileName,
@@ -653,23 +680,6 @@ func newRelayDaemonE2EEnv(t *testing.T) *relayDaemonE2EEnv {
 		if t.Failed() && logBuf.Len() > 0 {
 			t.Logf("daemon logs:\n%s", logBuf.String())
 		}
-		cleanupCtx := context.Background()
-		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM inbox_item WHERE workspace_id = $1`, env.workspaceID)
-		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM issue_relay_submission WHERE workspace_id = $1`, env.workspaceID)
-		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM issue_relay_decision WHERE workspace_id = $1`, env.workspaceID)
-		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM issue_relay_run WHERE workspace_id = $1`, env.workspaceID)
-		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM issue_blocker WHERE workspace_id = $1`, env.workspaceID)
-		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM agent_task_queue WHERE issue_id IN (SELECT id FROM issue WHERE workspace_id = $1)`, env.workspaceID)
-		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM comment WHERE workspace_id = $1`, env.workspaceID)
-		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM issue WHERE workspace_id = $1`, env.workspaceID)
-		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM project_resource WHERE workspace_id = $1`, env.workspaceID)
-		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM project WHERE workspace_id = $1`, env.workspaceID)
-		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM agent WHERE workspace_id = $1`, env.workspaceID)
-		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM agent_runtime WHERE workspace_id = $1`, env.workspaceID)
-		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM personal_access_token WHERE user_id = $1`, env.userID)
-		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM member WHERE workspace_id = $1`, env.workspaceID)
-		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM workspace WHERE id = $1`, env.workspaceID)
-		_, _ = testPool.Exec(cleanupCtx, `DELETE FROM "user" WHERE id = $1`, env.userID)
 	})
 
 	// Wait until the real daemon finishes auth preflight, registers its claude
