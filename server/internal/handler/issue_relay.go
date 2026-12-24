@@ -34,8 +34,10 @@ import (
 const (
 	relayInboxType           = "relay_b2_blocked"
 	relayBudgetExceededTitle = "Relay budget threshold exceeded"
+	relayProtectedPathTitle  = "Protected path guardrail triggered"
 	relayEnvMaxCostUSD       = "MULTICA_RELAY_MAX_COST_USD"
 	relayEnvMaxDurationMin   = "MULTICA_RELAY_MAX_DURATION_MINUTES"
+	relayEnvProtectedPaths   = "MULTICA_RELAY_PROTECTED_PATHS"
 	relayDeferredPlanPrefix  = "[[RELAY_DEFERRED_PLAN]]\n"
 )
 
@@ -1448,6 +1450,9 @@ func (h *Handler) applyIssueRelayDecisionChoice(ctx context.Context, issue db.Is
 			}
 		}
 	}
+	if strings.EqualFold(decision.Category, issuerelay.DecisionB2) && decision.Title == relayProtectedPathTitle && chosenOption == "A" {
+		return h.approveIssueRelayDecisionAsIs(ctx, issue, run, decision, chosenOption, resolutionNote, actorUserID)
+	}
 	tx, err := h.TxStarter.Begin(ctx)
 	if err != nil {
 		return run, err
@@ -1596,6 +1601,14 @@ func (h *Handler) approveIssueRelayDecisionAsIs(ctx context.Context, issue db.Is
 	if resolutionNote != "" {
 		summary += " " + resolutionNote
 	}
+	deliveryJSON := []byte("{}")
+	if decision.Title == relayProtectedPathTitle {
+		if delivery := h.relaySubmittedDelivery(ctx, qtx, run.ID); delivery != nil && !delivery.IsZero() {
+			if encoded, err := json.Marshal(delivery); err == nil {
+				deliveryJSON = encoded
+			}
+		}
+	}
 	approved, err := qtx.AdvanceIssueRelayRunWithRevision(ctx, db.AdvanceIssueRelayRunWithRevisionParams{
 		ID:                 run.ID,
 		Revision:           run.Revision,
@@ -1604,11 +1617,12 @@ func (h *Handler) approveIssueRelayDecisionAsIs(ctx context.Context, issue db.Is
 		PendingHandoffNote: textOrNull(""),
 		LastSummary:        textOrNull(clipText(summary, 600)),
 		BlockedReason:      textOrNull(""),
-		// Accepting as-is skips the full test, so the card carries no metadata.
+		// Accepting as-is skips the full test, so the card carries no metadata
+		// except when releasing a protected-path guardrail after full test.
 		// It still records pending review: accepting the red line is not the
 		// same person confirming the delivery.
 		SetDelivery:    true,
-		DeliveryJson:   []byte("{}"),
+		DeliveryJson:   deliveryJSON,
 		DeliveryStatus: pgtype.Text{String: issuerelay.DeliveryPendingReview, Valid: true},
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -2119,6 +2133,7 @@ func (h *Handler) planAndApplyRelay(ctx context.Context, task db.AgentTaskQueue,
 	if run.Stage == issuerelay.StageB1Pending && plan.ResolveB1 != nil {
 		resolveDecisionID = pending.ID
 	}
+	plan = h.applyRelayProtectedPathGuardrail(ctx, run, plan)
 	plan = h.applyRelayBudgetGuardrail(ctx, run, plan)
 	advanced, err := h.applyRelayPlan(ctx, task, run, plan, resolveDecisionID)
 	return advanced, plan, err
@@ -2157,6 +2172,75 @@ func hasBudgetOverrideDecision(decisions []db.IssueRelayDecision) bool {
 		}
 	}
 	return false
+}
+
+func hasProtectedPathOverrideDecision(decisions []db.IssueRelayDecision) bool {
+	for _, d := range decisions {
+		if !strings.EqualFold(d.Category, issuerelay.DecisionB2) || d.Title != relayProtectedPathTitle {
+			continue
+		}
+		if d.Status != issuerelay.StatusResolved {
+			continue
+		}
+		if !d.DecisionSource.Valid || d.DecisionSource.String != issuerelay.SourceHuman {
+			continue
+		}
+		if d.ChosenOption.Valid && (d.ChosenOption.String == "A" || d.ChosenOption.String == acceptAsIsOption) {
+			return true
+		}
+	}
+	return false
+}
+
+// applyRelayProtectedPathGuardrail blocks a full_testing -> approved transition
+// behind a B2 human red-line decision whenever MULTICA_RELAY_PROTECTED_PATHS is
+// configured, the delivery touches a protected path, and no human has already
+// approved releasing protected paths for this run.
+func (h *Handler) applyRelayProtectedPathGuardrail(ctx context.Context, run db.IssueRelayRun, plan issuerelay.Plan) issuerelay.Plan {
+	if run.Stage != issuerelay.StageFullTesting || plan.Stage != issuerelay.StageApproved {
+		return plan
+	}
+	patterns := issuerelay.ParseProtectedPathPatterns(os.Getenv(relayEnvProtectedPaths))
+	if len(patterns) == 0 {
+		return plan
+	}
+	delivery := plan.Delivery
+	if delivery == nil || delivery.IsZero() {
+		delivery = h.relaySubmittedDelivery(ctx, h.Queries, run.ID)
+	}
+	if delivery == nil || delivery.IsZero() {
+		return plan
+	}
+	matched := issuerelay.MatchProtectedPaths(issuerelay.ExtractChangedPathsFromDelivery(*delivery), patterns)
+	if len(matched) == 0 {
+		return plan
+	}
+	if decisions, err := h.Queries.ListIssueRelayDecisionsByRun(ctx, run.ID); err != nil {
+		// Fail closed on read errors when a protected path already matched.
+		slog.Warn("relay protected path guardrail: load decisions failed", "relay_run_id", uuidToString(run.ID), "error", err)
+	} else if hasProtectedPathOverrideDecision(decisions) {
+		return plan
+	}
+
+	reason := relayProtectedPathTitle + ": " + strings.Join(matched, ", ")
+	contextSummary := "This full-test delivery modifies protected paths requiring explicit human approval:\n- " +
+		strings.Join(matched, "\n- ")
+	return issuerelay.Plan{
+		Stage:         issuerelay.StageB2Blocked,
+		Round:         int(run.Round),
+		BlockedReason: clipText(reason, 500),
+		Summary:       clipText(reason, 600),
+		NewDecision: &issuerelay.DecisionPlan{
+			Category: issuerelay.DecisionB2,
+			Title:    relayProtectedPathTitle,
+			Context:  clipText(contextSummary, 4000),
+			Options: []issuerelay.Option{
+				{ID: "A", Label: "Approve and release delivery"},
+				{ID: "B", Label: "Return to coding to remove protected changes", Recommended: true},
+			},
+		},
+		Notify: true,
+	}
 }
 
 type deferredRelayPlan struct {
