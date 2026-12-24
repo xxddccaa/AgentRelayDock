@@ -2505,6 +2505,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					// a person's call; management agents read the card through
 					// relay_get/relay_list but cannot settle it.
 					r.With(handler.RequireHumanActor).Post("/relay/delivery", h.UpdateIssueRelayDelivery)
+					r.With(handler.RequireHumanActor).Post("/relay/dual-review", h.DispatchIssueRelayDualReview)
 				})
 			})
 
