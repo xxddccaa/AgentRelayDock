@@ -46,6 +46,57 @@ describe("sanitizePitfallText", () => {
   it("preserves normal prose mentioning security concepts without assignment", () => {
     const prose = "Ensure token expiration is validated before refreshing access.";
     expect(sanitizePitfallText(prose)).toBe(prose);
+    const bearerProse = "Use Bearer auth for private API endpoints.";
+    expect(sanitizePitfallText(bearerProse)).toBe(bearerProse);
+  });
+
+  it("redacts quoted values with spaces, prefixed env vars, and short Bearer/Basic assignments", () => {
+    const raw = [
+      'password: "my secret pass"',
+      'api_key="key with spaces"',
+      "token='another secret value'",
+      "DB_PASSWORD=hunter2",
+      "MY_API_KEY=supersecret123",
+      "WEBHOOK_SECRET=abcdef123456",
+      "GITHUB_TOKEN=abc123456",
+      "X-API-Key: shortkey",
+      "Authorization: Bearer secret",
+      "Authorization: Basic aW52",
+      "token: Bearer abcdef",
+      'auth_token="Bearer tiny"',
+    ].join(" | ");
+
+    const cleaned = sanitizePitfallText(raw);
+
+    for (const leaked of [
+      "my secret pass",
+      "key with spaces",
+      "another secret value",
+      "hunter2",
+      "supersecret123",
+      "abcdef123456",
+      "abc123456",
+      "shortkey",
+      "Bearer secret",
+      "Basic aW52",
+      "Bearer abcdef",
+      "Bearer tiny",
+    ]) {
+      expect(cleaned).not.toContain(leaked);
+    }
+
+    expect(cleaned).toContain('password: "[REDACTED]"');
+    expect(cleaned).toContain('api_key="[REDACTED]"');
+    expect(cleaned).toContain("token='[REDACTED]'");
+    expect(cleaned).toContain("DB_PASSWORD=[REDACTED]");
+    expect(cleaned).toContain("MY_API_KEY=[REDACTED]");
+    expect(cleaned).toContain("WEBHOOK_SECRET=[REDACTED]");
+    expect(cleaned).toContain("GITHUB_TOKEN=[REDACTED]");
+    expect(cleaned).toContain("X-API-Key: [REDACTED]");
+    expect(cleaned).toContain("Authorization: Bearer [REDACTED]");
+    expect(cleaned).toContain("Authorization: Basic [REDACTED]");
+    expect(cleaned).toContain("token: Bearer [REDACTED]");
+    expect(cleaned).toContain('auth_token="Bearer [REDACTED]"');
   });
 });
 
@@ -134,6 +185,12 @@ VERDICT: REVISE
     expect(rules[0]?.text).not.toContain("/Users/alice");
     expect(rules[1]?.text).toContain("[REDACTED_PRIVATE_KEY]");
     expect(rules[1]?.text).not.toContain("SECRET_KEY_MATERIAL_LINE");
+  });
+
+  it("drops rules whose entire body is a redacted PEM placeholder", () => {
+    const raw =
+      "- [A] -----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----";
+    expect(extractPitfallRulesFromText(raw)).toEqual([]);
   });
 
   it("truncates overly long rules and caps total extracted count at 50", () => {

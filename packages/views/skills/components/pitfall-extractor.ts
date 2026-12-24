@@ -50,8 +50,15 @@ const KNOWN_TOKEN_PATTERNS: readonly RegExp[] = [
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
 ];
 
-const SECRET_ASSIGNMENT_RE =
-  /\b(password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|private[_-]?key|client[_-]?secret|auth[_-]?token|token|authorization|cookie)\b(\s*[:=]\s*)(["']?)([^\s"',;]+)\3/gi;
+const REDACTED_PLACEHOLDER_RE = /^\[REDACTED(?:_[A-Z_]+)?\]$/;
+
+const SECRET_KEY_NAME =
+  "(?:[_-]+)?(?:[A-Za-z0-9]+[_-]+)*(?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|private[_-]?key|client[_-]?secret|auth[_-]?token|token|authorization|cookie)";
+
+const SECRET_ASSIGNMENT_RE = new RegExp(
+  `\\b(${SECRET_KEY_NAME})\\b(\\s*[:=]\\s*)(?:"((?:Bearer|Basic)\\s+)?([^"\\r\\n]+)"|'((?:Bearer|Basic)\\s+)?([^'\\r\\n]+)'|(Bearer|Basic)\\s+([^\\s"',;]+)|([^\\s"',;]+))`,
+  "gi",
+);
 
 const LOCAL_HOME_PATH_PATTERNS: readonly RegExp[] = [
   /\/Users\/[^/\s"'`)]+/g,
@@ -72,14 +79,46 @@ export function sanitizePitfallText(input: string): string {
 
   out = out.replace(
     SECRET_ASSIGNMENT_RE,
-    (_match, key: string, sep: string, quote: string, value: string) => {
+    (
+      _match,
+      key: string,
+      sep: string,
+      dqScheme: string | undefined,
+      dqValue: string | undefined,
+      sqScheme: string | undefined,
+      sqValue: string | undefined,
+      bareScheme: string | undefined,
+      bareSchemeValue: string | undefined,
+      bareValue: string | undefined,
+    ) => {
+      if (dqValue !== undefined) {
+        const prefix = dqScheme ?? "";
+        const redacted = REDACTED_PLACEHOLDER_RE.test(dqValue)
+          ? dqValue
+          : "[REDACTED]";
+        return `${key}${sep}"${prefix}${redacted}"`;
+      }
+      if (sqValue !== undefined) {
+        const prefix = sqScheme ?? "";
+        const redacted = REDACTED_PLACEHOLDER_RE.test(sqValue)
+          ? sqValue
+          : "[REDACTED]";
+        return `${key}${sep}'${prefix}${redacted}'`;
+      }
+      if (bareScheme !== undefined && bareSchemeValue !== undefined) {
+        const redacted = REDACTED_PLACEHOLDER_RE.test(bareSchemeValue)
+          ? bareSchemeValue
+          : "[REDACTED]";
+        return `${key}${sep}${bareScheme} ${redacted}`;
+      }
+      const value = bareValue ?? "";
       if (
-        /^\[REDACTED(?:_[A-Z]+)?\]$/.test(value) ||
+        REDACTED_PLACEHOLDER_RE.test(value) ||
         /^(?:Bearer|Basic)$/i.test(value)
       ) {
-        return `${key}${sep}${quote}${value}${quote}`;
+        return `${key}${sep}${value}`;
       }
-      return `${key}${sep}${quote}[REDACTED]${quote}`;
+      return `${key}${sep}[REDACTED]`;
     },
   );
 
@@ -127,10 +166,11 @@ function categoryPriority(category: PitfallCategory): number {
 }
 
 function stripOuterEmptyMetadata(text: string): boolean {
+  const withoutMd = text.replace(/[*`]/g, "").trim();
+  if (REDACTED_PLACEHOLDER_RE.test(withoutMd)) return true;
   const cleaned = text.replace(/[*_`]/g, "").trim();
   if (cleaned.length < MIN_RULE_LENGTH) return true;
   if (IGNORED_VERDICT_RE.test(cleaned)) return true;
-  if (/^\[REDACTED(?:_[A-Z]+)?\]$/.test(cleaned)) return true;
   return false;
 }
 
