@@ -1108,5 +1108,15 @@
   "lifecycle": {
     "danger_zone": "Danger zone",
     "restore_label": "Restore agent"
+  },
+  "parallel_slots": {
+    "title": "Parallel slots",
+    "concurrency_label": "Parallel tasks",
+    "concurrency_hint": "Use with multiple sandboxes or worktree mode for parallel multi-issue development.",
+    "tier_aria": "Set parallel tasks to {{value}}",
+    "current_value": "Current: {{value}}",
+    "clone_label": "Clone parallel slot",
+    "clone_hint": "Opens agent creation prefilled with this runtime, model, and prompt as {{name}}.",
+    "clone_action": "Clone parallel slot"
   }
 }

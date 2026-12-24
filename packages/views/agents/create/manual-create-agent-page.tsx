@@ -49,6 +49,9 @@ export function ManualCreateAgentPage() {
   const navigation = useNavigation();
   const backOrReplace = useBackOrReplace();
   const duplicateId = navigation.searchParams.get("duplicate");
+  const duplicateName = duplicateId
+    ? navigation.searchParams.get("name")?.trim() || null
+    : null;
   const squadId = navigation.searchParams.get("squad");
   const runtimeParam = duplicateId ? null : navigation.searchParams.get("runtime");
   // On desktop the location is the tab's URL, and it moves to the done page
@@ -100,7 +103,9 @@ export function ManualCreateAgentPage() {
       // Only the forced fallback gets the notice; a later manual runtime switch
       // is the user's own doing and needs no explanation.
       setDuplicateRuntimeReset(runtimeReset);
-      form.setDraft(duplicated);
+      form.setDraft(
+        duplicateName ? { ...duplicated, name: duplicateName } : duplicated,
+      );
       setDuplicateSeeded(true);
     },
   });

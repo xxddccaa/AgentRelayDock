@@ -532,6 +532,103 @@ func TestRelayTeamBootstrap_RejectsUnusableRequests(t *testing.T) {
 	}
 }
 
+func TestRelayTeamBootstrap_SupportsRoleConcurrencyOverrides(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	host := dbfx.Runtime(t, "Relay Team Host")
+	cleanupRelayTeam(t)
+
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{
+			name: "coder below minimum",
+			body: map[string]any{"coder_runtime_id": host, "coder_concurrency": -1},
+		},
+		{
+			name: "coder above maximum",
+			body: map[string]any{"coder_runtime_id": host, "coder_concurrency": 5},
+		},
+		{
+			name: "reviewer below minimum",
+			body: map[string]any{"coder_runtime_id": host, "reviewer_concurrency": -2},
+		},
+		{
+			name: "reviewer above maximum",
+			body: map[string]any{"coder_runtime_id": host, "reviewer_concurrency": 5},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := callBootstrapRelayTeam(t, tc.body)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+			}
+			if n := countRelayTeamAgents(t); n != 0 {
+				t.Fatalf("refused request created %d relay team rows", n)
+			}
+		})
+	}
+
+	resp := bootstrapRelayTeam(t, map[string]any{
+		"coder_runtime_id":     host,
+		"coder_concurrency":    3,
+		"reviewer_concurrency": 2,
+		"language":             "en",
+	})
+	for _, tc := range []struct {
+		systemKey string
+		want      int32
+	}{
+		{service.RelayCoderSystemKey, 3},
+		{service.RelayReviewerSystemKey, 2},
+		{service.RelayLeadSystemKey, 1},
+		{service.RelayManagerSystemKey, 1},
+	} {
+		a := relayTeamAgent(resp.CreatedAgents, tc.systemKey)
+		if a.MaxConcurrentTasks != tc.want {
+			t.Fatalf("%s: max_concurrent_tasks = %d, want %d", tc.systemKey, a.MaxConcurrentTasks, tc.want)
+		}
+		var stored int32
+		dbfx.QueryRow(t, `SELECT max_concurrent_tasks FROM agent WHERE id = $1`, a.ID).Scan(&stored)
+		if stored != tc.want {
+			t.Fatalf("%s: stored max_concurrent_tasks = %d, want %d", tc.systemKey, stored, tc.want)
+		}
+	}
+
+	// Idempotent call keeps existing live members untouched even with new overrides.
+	second := bootstrapRelayTeam(t, map[string]any{
+		"coder_runtime_id":     host,
+		"coder_concurrency":    4,
+		"reviewer_concurrency": 4,
+		"language":             "en",
+	})
+	if len(second.CreatedAgents) != 0 || len(second.ExistingAgents) != 4 {
+		t.Fatalf("second call: created=%d existing=%d, want 0 and 4", len(second.CreatedAgents), len(second.ExistingAgents))
+	}
+	if got := relayTeamAgent(second.ExistingAgents, service.RelayCoderSystemKey).MaxConcurrentTasks; got != 3 {
+		t.Fatalf("live coder concurrency changed to %d, want 3", got)
+	}
+
+	// Reviving an archived member applies the requested concurrency override.
+	coderID := relayTeamAgent(resp.CreatedAgents, service.RelayCoderSystemKey).ID
+	if w := archiveAgentByID(t, coderID); w.Code != http.StatusOK {
+		t.Fatalf("archive coder: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	third := bootstrapRelayTeam(t, map[string]any{
+		"coder_runtime_id":  host,
+		"coder_concurrency": 4,
+		"language":          "en",
+	})
+	if len(third.CreatedAgents) != 1 || third.CreatedAgents[0].SystemKey != service.RelayCoderSystemKey {
+		t.Fatalf("expected revived coder only, got %+v", third.CreatedAgents)
+	}
+	if got := third.CreatedAgents[0].MaxConcurrentTasks; got != 4 {
+		t.Fatalf("revived coder max_concurrent_tasks = %d, want 4", got)
+	}
+}
+
 func TestRelayTeamBootstrap_RequiresWorkspaceAdmin(t *testing.T) {
 	if testHandler == nil {
 		t.Skip("database not available")

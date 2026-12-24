@@ -224,3 +224,47 @@ describe("transcript patch summary i18n", () => {
     }
   });
 });
+
+describe("parallel slots i18n parity across both locales", () => {
+  const REQUIRED_KEYS = [
+    "parallel_slots.title",
+    "parallel_slots.concurrency_label",
+    "parallel_slots.concurrency_hint",
+    "parallel_slots.tier_aria",
+    "parallel_slots.current_value",
+    "parallel_slots.clone_label",
+    "parallel_slots.clone_hint",
+    "parallel_slots.clone_action",
+  ];
+
+  const read = (loc: object, key: string): unknown =>
+    key.split(".").reduce<unknown>(
+      (node, part) =>
+        node !== null && typeof node === "object"
+          ? (node as Record<string, unknown>)[part]
+          : undefined,
+      loc,
+    );
+
+  it("ships every parallel_slots key non-empty in both locales", () => {
+    for (const [name, loc] of Object.entries(LOCALES)) {
+      for (const key of REQUIRED_KEYS) {
+        const value = read(loc, key);
+        expect(typeof value, `${name}: ${key} missing`).toBe("string");
+        expect(String(value).length, `${name}: ${key} is empty`).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it("preserves interpolation tokens in both locales", () => {
+    for (const [name, loc] of Object.entries(LOCALES)) {
+      for (const key of ["parallel_slots.tier_aria", "parallel_slots.current_value"]) {
+        const phrase = String(read(loc, key));
+        expect(phrase.includes("{{value}}"), `${name}: ${key} lost {{value}}`).toBe(true);
+        expect(phrase.includes("{{count}}"), `${name}: ${key} must use {{value}}`).toBe(false);
+      }
+      const cloneHint = String(read(loc, "parallel_slots.clone_hint"));
+      expect(cloneHint.includes("{{name}}"), `${name}: parallel_slots.clone_hint lost {{name}}`).toBe(true);
+    }
+  });
+});

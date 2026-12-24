@@ -1077,5 +1077,15 @@
   "lifecycle": {
     "danger_zone": "危险操作",
     "restore_label": "恢复智能体"
+  },
+  "parallel_slots": {
+    "title": "并行工位",
+    "concurrency_label": "并行任务数",
+    "concurrency_hint": "配合多沙箱或 worktree 模式实现多 Issue 并行开发",
+    "tier_aria": "将并行任务数设为 {{value}}",
+    "current_value": "当前：{{value}}",
+    "clone_label": "克隆并行工位",
+    "clone_hint": "跳转到新建智能体并预填同运行时、模型与提示词，名称为 {{name}}。",
+    "clone_action": "克隆并行工位"
   }
 }

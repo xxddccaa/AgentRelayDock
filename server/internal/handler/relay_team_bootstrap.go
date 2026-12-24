@@ -28,18 +28,22 @@ const (
 	relayTeamAgentPermissionMode = "private"
 	relayTeamAgentRuntimeMode    = "local"
 	relayTeamAgentMaxConcurrency = 1
+	relayTeamMinConcurrency      = 1
+	relayTeamMaxConcurrency      = 4
 )
 
 type relayTeamBootstrapRequest struct {
-	CoderRuntimeID    string `json:"coder_runtime_id"`
-	ReviewerRuntimeID string `json:"reviewer_runtime_id"`
-	LeadRuntimeID     string `json:"lead_runtime_id"`
-	ManagerRuntimeID  string `json:"manager_runtime_id"`
-	CoderModel        string `json:"coder_model"`
-	ReviewerModel     string `json:"reviewer_model"`
-	LeadModel         string `json:"lead_model"`
-	ManagerModel      string `json:"manager_model"`
-	Language          string `json:"language"`
+	CoderRuntimeID      string `json:"coder_runtime_id"`
+	ReviewerRuntimeID   string `json:"reviewer_runtime_id"`
+	LeadRuntimeID       string `json:"lead_runtime_id"`
+	ManagerRuntimeID    string `json:"manager_runtime_id"`
+	CoderModel          string `json:"coder_model"`
+	ReviewerModel       string `json:"reviewer_model"`
+	LeadModel           string `json:"lead_model"`
+	ManagerModel        string `json:"manager_model"`
+	CoderConcurrency    int    `json:"coder_concurrency"`
+	ReviewerConcurrency int    `json:"reviewer_concurrency"`
+	Language            string `json:"language"`
 }
 
 type relayTeamBootstrapResponse struct {
@@ -51,8 +55,9 @@ type relayTeamBootstrapResponse struct {
 
 // relayTeamRoleBinding is the runtime and model one preset role is bound to.
 type relayTeamRoleBinding struct {
-	Runtime db.AgentRuntime
-	Model   string
+	Runtime            db.AgentRuntime
+	Model              string
+	MaxConcurrentTasks int32
 	// Field names the request field the runtime came from, so a refusal points
 	// at the one the caller sent.
 	Field string
@@ -211,6 +216,18 @@ func (h *Handler) BootstrapRelayTeam(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// resolveRelayTeamConcurrency validates an optional role concurrency override.
+// Zero (omitted) keeps the default concurrency of 1; values outside 1..4 are rejected.
+func resolveRelayTeamConcurrency(field string, value int) (int32, error) {
+	if value == 0 {
+		return relayTeamAgentMaxConcurrency, nil
+	}
+	if value < relayTeamMinConcurrency || value > relayTeamMaxConcurrency {
+		return 0, fmt.Errorf("%s must be between %d and %d", field, relayTeamMinConcurrency, relayTeamMaxConcurrency)
+	}
+	return int32(value), nil
+}
+
 // resolveRelayTeamBindings turns the request into one validated runtime and
 // model per preset role. The coder runtime is the only required one; the other
 // roles run on it unless the caller names another.
@@ -221,16 +238,27 @@ func (h *Handler) resolveRelayTeamBindings(
 	if !ok {
 		return nil, false
 	}
+	coderConcurrency, err := resolveRelayTeamConcurrency("coder_concurrency", req.CoderConcurrency)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return nil, false
+	}
+	reviewerConcurrency, err := resolveRelayTeamConcurrency("reviewer_concurrency", req.ReviewerConcurrency)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return nil, false
+	}
 	inputs := []struct {
-		role      string
-		field     string
-		runtimeID string
-		model     string
+		role               string
+		field              string
+		runtimeID          string
+		model              string
+		maxConcurrentTasks int32
 	}{
-		{"manager", "manager_runtime_id", req.ManagerRuntimeID, req.ManagerModel},
-		{"coder", "coder_runtime_id", req.CoderRuntimeID, req.CoderModel},
-		{"reviewer", "reviewer_runtime_id", req.ReviewerRuntimeID, req.ReviewerModel},
-		{"lead", "lead_runtime_id", req.LeadRuntimeID, req.LeadModel},
+		{"manager", "manager_runtime_id", req.ManagerRuntimeID, req.ManagerModel, relayTeamAgentMaxConcurrency},
+		{"coder", "coder_runtime_id", req.CoderRuntimeID, req.CoderModel, coderConcurrency},
+		{"reviewer", "reviewer_runtime_id", req.ReviewerRuntimeID, req.ReviewerModel, reviewerConcurrency},
+		{"lead", "lead_runtime_id", req.LeadRuntimeID, req.LeadModel, relayTeamAgentMaxConcurrency},
 	}
 
 	bindings := make(map[string]relayTeamRoleBinding, len(inputs))
@@ -256,7 +284,12 @@ func (h *Handler) resolveRelayTeamBindings(
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("%s_model: %v", in.role, err))
 			return nil, false
 		}
-		bindings[in.role] = relayTeamRoleBinding{Runtime: runtime, Model: model, Field: field}
+		bindings[in.role] = relayTeamRoleBinding{
+			Runtime:            runtime,
+			Model:              model,
+			MaxConcurrentTasks: in.maxConcurrentTasks,
+			Field:              field,
+		}
 	}
 	return bindings, true
 }
@@ -416,7 +449,7 @@ func (h *Handler) resolveRelayTeamRole(
 			Model:              model,
 			Visibility:         relayTeamAgentVisibility,
 			PermissionMode:     relayTeamAgentPermissionMode,
-			MaxConcurrentTasks: relayTeamAgentMaxConcurrency,
+			MaxConcurrentTasks: binding.MaxConcurrentTasks,
 			OwnerID:            ownerID,
 			ManagementEnabled:  spec.ManagementEnabled,
 			ID:                 existing.ID,
@@ -454,7 +487,7 @@ func (h *Handler) resolveRelayTeamRole(
 			Model:              model,
 			Visibility:         relayTeamAgentVisibility,
 			PermissionMode:     relayTeamAgentPermissionMode,
-			MaxConcurrentTasks: relayTeamAgentMaxConcurrency,
+			MaxConcurrentTasks: binding.MaxConcurrentTasks,
 			OwnerID:            ownerID,
 			Instructions:       spec.Instructions,
 			SystemKey:          pgtype.Text{String: spec.SystemKey, Valid: true},

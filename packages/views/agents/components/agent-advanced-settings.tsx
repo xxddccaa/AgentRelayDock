@@ -1,10 +1,15 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import type { Agent, AgentRuntime, MemberWithUser } from "@multica/core/types";
 import { providerSupportsMcpConfig } from "@multica/core/agents";
 import { useFeatureEnabled } from "@multica/core/config";
 import { COMPOSIO_MCP_APPS_FLAG } from "@multica/core/feature-flags";
+import { useWorkspaceId } from "@multica/core/hooks";
+import { useWorkspacePaths } from "@multica/core/paths";
+import { agentListOptions } from "@multica/core/workspace/queries";
+import { Copy } from "@multica/ui/icons";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -15,6 +20,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@multica/ui/components/ui/alert-dialog";
+import { Button } from "@multica/ui/components/ui/button";
 import {
   Dialog,
   DialogContent,
@@ -23,6 +29,14 @@ import {
   DialogTitle,
 } from "@multica/ui/components/ui/dialog";
 import { cn } from "@multica/ui/lib/utils";
+import { useNavigation } from "../../navigation";
+import {
+  SettingsCard,
+  SettingsRow,
+  SettingsSaveState,
+  SettingsSection,
+  type SettingsSaveStatus,
+} from "../../settings/components/settings-layout";
 import { SkillsTab } from "./tabs/skills-tab";
 import { EnvTab } from "./tabs/env-tab";
 import { CustomArgsTab } from "./tabs/custom-args-tab";
@@ -75,6 +89,41 @@ const CAPABILITY_SECTIONS: SectionDef[] = [
 const ADVANCED_SECTIONS = new Set<string>(
   [...SETTINGS_SECTIONS, ...CAPABILITY_SECTIONS].map((section) => section.id),
 );
+
+export const PARALLEL_CONCURRENCY_TIERS = [1, 2, 3, 4] as const;
+
+const TRAILING_SLOT_SUFFIX_RE = /^(.*)-(\d+)$/;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Computes the next numbered parallel slot name (e.g. `开发工程师` -> `开发工程师-2`).
+ * Strips an existing trailing `-<digits>` suffix so cloning `-2` yields `-3`.
+ */
+export function nextParallelSlotName(
+  baseName: string,
+  existingNames: readonly string[],
+): string {
+  const trimmed = baseName.trim();
+  if (!trimmed) return "agent-2";
+  const match = TRAILING_SLOT_SUFFIX_RE.exec(trimmed);
+  const root = match && match[1]?.trim() ? match[1].trim() : trimmed;
+  const suffixRe = new RegExp(`^${escapeRegExp(root)}-(\\d+)$`);
+  let maxIndex = 1;
+  if (match) {
+    const parsed = Number.parseInt(match[2] ?? "", 10);
+    if (Number.isSafeInteger(parsed) && parsed > maxIndex) maxIndex = parsed;
+  }
+  for (const existing of existingNames) {
+    const existingMatch = suffixRe.exec(existing.trim());
+    if (!existingMatch) continue;
+    const parsed = Number.parseInt(existingMatch[1] ?? "", 10);
+    if (Number.isSafeInteger(parsed) && parsed > maxIndex) maxIndex = parsed;
+  }
+  return `${root}-${maxIndex + 1}`;
+}
 
 export function isAdvancedSection(value: string | null): value is AdvancedSection {
   return value !== null && ADVANCED_SECTIONS.has(value);
@@ -261,24 +310,32 @@ export function AgentAdvancedSettings({
                 </h2>
                 <div className="mt-6">
                   {active.id === "general" && (
-                    <AgentDetailInspector
-                      agent={agent}
-                      runtime={runtime}
-                      runtimes={runtimes}
-                      members={members}
-                      currentUserId={currentUserId}
-                      canEdit={canEdit}
-                      onUpdate={onUpdate}
-                      footer={
-                        lifecycle ? (
-                          <AgentLifecycleSection
-                            archived={!!agent.archived_at}
-                            onArchive={lifecycle.onArchive}
-                            onRestore={lifecycle.onRestore}
-                          />
-                        ) : null
-                      }
-                    />
+                    <div className="space-y-8">
+                      <AgentParallelSlotsSection
+                        agent={agent}
+                        canEdit={canEdit}
+                        onUpdate={onUpdate}
+                        onCloneNavigate={() => onSectionChange(null)}
+                      />
+                      <AgentDetailInspector
+                        agent={agent}
+                        runtime={runtime}
+                        runtimes={runtimes}
+                        members={members}
+                        currentUserId={currentUserId}
+                        canEdit={canEdit}
+                        onUpdate={onUpdate}
+                        footer={
+                          lifecycle ? (
+                            <AgentLifecycleSection
+                              archived={!!agent.archived_at}
+                              onArchive={lifecycle.onArchive}
+                              onRestore={lifecycle.onRestore}
+                            />
+                          ) : null
+                        }
+                      />
+                    </div>
                   )}
                   {active.id === "access" && (
                     <AgentAccessSettings
@@ -369,5 +426,146 @@ export function AgentAdvancedSettings({
         </AlertDialog>
       )}
     </>
+  );
+}
+
+function AgentParallelSlotsSection({
+  agent,
+  canEdit,
+  onUpdate,
+  onCloneNavigate,
+}: {
+  agent: Agent;
+  canEdit: boolean;
+  onUpdate: (id: string, data: Record<string, unknown>) => Promise<void>;
+  onCloneNavigate: () => void;
+}) {
+  const { t } = useT("agents");
+  const { t: ts } = useT("settings");
+  const wsId = useWorkspaceId();
+  const paths = useWorkspacePaths();
+  const navigation = useNavigation();
+  const [saveStatus, setSaveStatus] = useState<SettingsSaveStatus>("idle");
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setSaveStatus("idle");
+  }, [agent.id]);
+
+  const { data: agents = [] } = useQuery({
+    ...agentListOptions(wsId),
+    enabled: !!wsId && !agent.archived_at,
+  });
+
+  const nextName = useMemo(
+    () =>
+      nextParallelSlotName(
+        agent.name,
+        agents.map((item) => item.name),
+      ),
+    [agent.name, agents],
+  );
+
+  const handleSelectTier = async (tier: number) => {
+    if (!canEdit || saveStatus === "saving" || tier === agent.max_concurrent_tasks) {
+      return;
+    }
+    setSaveStatus("saving");
+    try {
+      await onUpdate(agent.id, { max_concurrent_tasks: tier });
+      if (mountedRef.current) setSaveStatus("saved");
+    } catch {
+      if (mountedRef.current) setSaveStatus("error");
+    }
+  };
+
+  const handleCloneSlot = () => {
+    onCloneNavigate();
+    navigation.push(
+      `${paths.newAgentManual()}?duplicate=${encodeURIComponent(agent.id)}&name=${encodeURIComponent(nextName)}`,
+    );
+  };
+
+  const hasCustomConcurrency = !PARALLEL_CONCURRENCY_TIERS.includes(
+    agent.max_concurrent_tasks as (typeof PARALLEL_CONCURRENCY_TIERS)[number],
+  );
+
+  return (
+    <SettingsSection
+      title={t(($) => $.parallel_slots.title)}
+      action={
+        <SettingsSaveState
+          status={saveStatus}
+          savingLabel={ts(($) => $.auto_save.saving)}
+          savedLabel={ts(($) => $.auto_save.saved)}
+          errorLabel={ts(($) => $.auto_save.failed)}
+        />
+      }
+    >
+      <SettingsCard>
+        <SettingsRow
+          label={t(($) => $.parallel_slots.concurrency_label)}
+          description={t(($) => $.parallel_slots.concurrency_hint)}
+          size="select-wide"
+        >
+          <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+            <div
+              role="group"
+              aria-label={t(($) => $.parallel_slots.concurrency_label)}
+              className="inline-flex items-center gap-1"
+            >
+              {PARALLEL_CONCURRENCY_TIERS.map((tier) => {
+                const selected = agent.max_concurrent_tasks === tier;
+                return (
+                  <Button
+                    key={tier}
+                    type="button"
+                    size="sm"
+                    variant={selected ? "default" : "outline"}
+                    aria-pressed={selected}
+                    aria-label={t(($) => $.parallel_slots.tier_aria, { value: tier })}
+                    disabled={!canEdit || saveStatus === "saving"}
+                    onClick={() => void handleSelectTier(tier)}
+                    className="min-w-9 font-mono tabular-nums"
+                  >
+                    {tier}
+                  </Button>
+                );
+              })}
+            </div>
+            {hasCustomConcurrency ? (
+              <span className="text-caption tabular-nums text-muted-foreground">
+                {t(($) => $.parallel_slots.current_value, {
+                  value: agent.max_concurrent_tasks,
+                })}
+              </span>
+            ) : null}
+          </div>
+        </SettingsRow>
+        {!agent.archived_at ? (
+          <SettingsRow
+            label={t(($) => $.parallel_slots.clone_label)}
+            description={t(($) => $.parallel_slots.clone_hint, { name: nextName })}
+          >
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleCloneSlot}
+            >
+              <Copy aria-hidden="true" className="size-3.5" />
+              {t(($) => $.parallel_slots.clone_action)}
+            </Button>
+          </SettingsRow>
+        ) : null}
+      </SettingsCard>
+    </SettingsSection>
   );
 }

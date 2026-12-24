@@ -2,18 +2,20 @@
 
 import { useEffect } from "react";
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Agent, AgentRuntime } from "@multica/core/types";
+import { WorkspaceSlugProvider } from "@multica/core/paths";
 import { I18nProvider } from "@multica/core/i18n/react";
 import enCommon from "../../locales/en/common.json";
 import enAgents from "../../locales/en/agents.json";
+import enSettings from "../../locales/en/settings.json";
 import {
   NavigationProvider,
   type NavigationAdapter,
 } from "../../navigation";
 
-const TEST_RESOURCES = { en: { common: enCommon, agents: enAgents } };
+const TEST_RESOURCES = { en: { common: enCommon, agents: enAgents, settings: enSettings } };
 
 // The dialog decides which sections exist; what each section does is
 // covered by its own tests, so the editors are stubs.
@@ -60,6 +62,14 @@ const slackListingRef = vi.hoisted(() => ({
 const telegramListingRef = vi.hoisted(() => ({
   current: { installations: [] as unknown[], configured: false },
 }));
+const agentsListRef = vi.hoisted(() => ({
+  current: [] as Agent[],
+}));
+vi.mock("@multica/core/api", () => ({
+  api: {
+    listAgents: () => Promise.resolve(agentsListRef.current),
+  },
+}));
 vi.mock("@multica/core/hooks", () => ({
   useWorkspaceId: () => "ws-1",
 }));
@@ -82,7 +92,11 @@ vi.mock("@multica/core/telegram", () => ({
   }),
 }));
 
-import { AgentAdvancedSettings, type AdvancedSection } from "./agent-advanced-settings";
+import {
+  AgentAdvancedSettings,
+  nextParallelSlotName,
+  type AdvancedSection,
+} from "./agent-advanced-settings";
 
 const baseAgent: Agent = {
   id: "agent-1",
@@ -132,13 +146,19 @@ function makeRuntime(provider: string): AgentRuntime {
 function renderDialog(
   runtimes: AgentRuntime[],
   {
+    agent = baseAgent,
     canEdit = true,
     section = "general",
     onSectionChange = vi.fn(),
+    onUpdate = vi.fn().mockResolvedValue(undefined),
+    navigation: navOverrides = {},
   }: {
+    agent?: Agent;
     canEdit?: boolean;
     section?: AdvancedSection | null;
     onSectionChange?: (section: AdvancedSection | null) => void;
+    onUpdate?: (id: string, data: Record<string, unknown>) => Promise<void>;
+    navigation?: Partial<NavigationAdapter>;
   } = {},
 ) {
   const queryClient = new QueryClient({
@@ -152,32 +172,41 @@ function renderDialog(
     searchParams: new URLSearchParams(),
     hash: "",
     getShareableUrl: (path) => path,
+    ...navOverrides,
   };
-  return render(
-    <I18nProvider locale="en" resources={TEST_RESOURCES}>
-      <NavigationProvider value={navigation}>
-        <QueryClientProvider client={queryClient}>
-          <AgentAdvancedSettings
-            agent={baseAgent}
-            runtime={runtimes[0] ?? null}
-            runtimes={runtimes}
-            members={[]}
-            onUpdate={vi.fn().mockResolvedValue(undefined)}
-            currentUserId="user-1"
-            canEdit={canEdit}
-            section={section}
-            onSectionChange={onSectionChange}
-          />
-        </QueryClientProvider>
-      </NavigationProvider>
-    </I18nProvider>,
-  );
+  return {
+    navigation,
+    onUpdate,
+    onSectionChange,
+    ...render(
+      <I18nProvider locale="en" resources={TEST_RESOURCES}>
+        <WorkspaceSlugProvider slug="acme">
+          <NavigationProvider value={navigation}>
+            <QueryClientProvider client={queryClient}>
+              <AgentAdvancedSettings
+                agent={agent}
+                runtime={runtimes[0] ?? null}
+                runtimes={runtimes}
+                members={[]}
+                onUpdate={onUpdate}
+                currentUserId="user-1"
+                canEdit={canEdit}
+                section={section}
+                onSectionChange={onSectionChange}
+              />
+            </QueryClientProvider>
+          </NavigationProvider>
+        </WorkspaceSlugProvider>
+      </I18nProvider>,
+    ),
+  };
 }
 
 const sectionNames = () =>
   screen.getAllByRole("tab").map((tab) => tab.textContent);
 
 beforeEach(() => {
+  agentsListRef.current = [baseAgent];
   larkListingRef.current = { installations: [], configured: false };
   slackListingRef.current = { installations: [], configured: false };
   telegramListingRef.current = { installations: [], configured: false };
@@ -328,5 +357,90 @@ describe("AgentAdvancedSettings unsaved edits", () => {
     renderDialog([makeRuntime("claude")], { onSectionChange });
     fireEvent.click(screen.getByRole("tab", { name: "Skills" }));
     expect(onSectionChange).toHaveBeenCalledWith("skills");
+  });
+});
+
+describe("nextParallelSlotName", () => {
+  it("increments names from the base role and skips taken numbers", () => {
+    expect(nextParallelSlotName("开发工程师", ["开发工程师"])).toBe("开发工程师-2");
+    expect(nextParallelSlotName("开发工程师", ["开发工程师", "开发工程师-2"])).toBe("开发工程师-3");
+    expect(nextParallelSlotName("开发工程师-2", ["开发工程师", "开发工程师-2"])).toBe("开发工程师-3");
+    expect(nextParallelSlotName("开发工程师-3", ["开发工程师-3"])).toBe("开发工程师-4");
+    expect(nextParallelSlotName("Coder", [])).toBe("Coder-2");
+    expect(nextParallelSlotName("   ", [])).toBe("agent-2");
+  });
+});
+
+describe("AgentAdvancedSettings parallel slots", () => {
+  it("switches concurrency tiers 1–4 and shows saved feedback", async () => {
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    renderDialog([makeRuntime("claude")], { onUpdate });
+
+    expect(
+      screen.getByRole("button", { name: "Set parallel tasks to 1" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(
+      screen.getByRole("button", { name: "Set parallel tasks to 3" }),
+    ).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.click(screen.getByRole("button", { name: "Set parallel tasks to 3" }));
+
+    await waitFor(() => {
+      expect(onUpdate).toHaveBeenCalledWith("agent-1", { max_concurrent_tasks: 3 });
+    });
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
+  });
+
+  it("shows error feedback when updating concurrency fails", async () => {
+    const onUpdate = vi.fn().mockRejectedValue(new Error("network"));
+    renderDialog([makeRuntime("claude")], { onUpdate });
+
+    fireEvent.click(screen.getByRole("button", { name: "Set parallel tasks to 4" }));
+
+    await waitFor(() => {
+      expect(onUpdate).toHaveBeenCalledWith("agent-1", { max_concurrent_tasks: 4 });
+    });
+    expect(await screen.findByText("Couldn't save")).toBeInTheDocument();
+  });
+
+  it("displays custom concurrency values outside 1–4 and disables editing when read-only", () => {
+    renderDialog([makeRuntime("claude")], {
+      agent: { ...baseAgent, max_concurrent_tasks: 6 },
+      canEdit: false,
+    });
+
+    expect(screen.getByText("Current: 6")).toBeInTheDocument();
+    for (const tier of [1, 2, 3, 4]) {
+      const btn = screen.getByRole("button", { name: `Set parallel tasks to ${tier}` });
+      expect(btn).toHaveAttribute("aria-pressed", "false");
+      expect(btn).toBeDisabled();
+    }
+  });
+
+  it("clones a parallel slot to manual agent creation with an incremented name", async () => {
+    const coder: Agent = { ...baseAgent, name: "开发工程师" };
+    agentsListRef.current = [coder, { ...baseAgent, id: "agent-2", name: "开发工程师-2" }];
+    const { navigation, onSectionChange } = renderDialog([makeRuntime("claude")], {
+      agent: coder,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/开发工程师-3/)).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Clone parallel slot" }));
+
+    expect(onSectionChange).toHaveBeenCalledWith(null);
+    expect(navigation.push).toHaveBeenCalledWith(
+      `/acme/agents/new/manual?duplicate=agent-1&name=${encodeURIComponent("开发工程师-3")}`,
+    );
+  });
+
+  it("hides clone parallel slot for archived agents", () => {
+    renderDialog([makeRuntime("claude")], {
+      agent: { ...baseAgent, archived_at: "2026-05-29T00:00:00Z" },
+    });
+    expect(
+      screen.queryByRole("button", { name: "Clone parallel slot" }),
+    ).not.toBeInTheDocument();
   });
 });
