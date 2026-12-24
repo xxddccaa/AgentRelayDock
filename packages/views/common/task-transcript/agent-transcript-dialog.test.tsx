@@ -1430,3 +1430,114 @@ describe("clearing a run's log", () => {
     expect(screen.queryByRole("button", { name: "Clear run log" })).not.toBeInTheDocument();
   });
 });
+
+describe("quick filters and redacted diagnostic bundle export", () => {
+  const diagnosticItems: TimelineItem[] = [
+    { seq: 1, type: "text", content: "Starting checks" },
+    { seq: 2, type: "tool_use", tool: "Edit", input: { file_path: "src/app.ts", old_string: "a", new_string: "b" } },
+    { seq: 3, type: "tool_result", tool: "Edit", output: '"Updated src/app.ts"' },
+    { seq: 4, type: "tool_use", tool: "Bash", input: { command: "pnpm test" } },
+    {
+      seq: 5,
+      type: "tool_result",
+      tool: "Bash",
+      output:
+        '"FAIL src/app.test.ts\\nAuthorization: Bearer secret-bearer-999\\npostgres://u:pass999@db.local:5432/app\\nAPI_KEY=plain-api-key-999"',
+    },
+    { seq: 6, type: "error", content: "Run aborted unexpectedly" },
+  ];
+
+  it("filters steps by All, Errors, and File changes and updates match counts", () => {
+    renderDialog(diagnosticItems);
+
+    const group = screen.getByRole("group", { name: "Quick filter" });
+    expect(within(group).getByRole("button", { name: "All" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("4 steps")).toBeInTheDocument();
+
+    fireEvent.click(within(group).getByRole("button", { name: "Errors" }));
+    expect(within(group).getByRole("button", { name: "Errors" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("2 of 4 steps")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /pnpm test/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Run aborted unexpectedly/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Edit/ })).not.toBeInTheDocument();
+
+    fireEvent.click(within(group).getByRole("button", { name: "File changes" }));
+    expect(within(group).getByRole("button", { name: "File changes" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("1 of 4 steps")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Edit/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /pnpm test/ })).not.toBeInTheDocument();
+
+    fireEvent.click(within(group).getByRole("button", { name: "All" }));
+    expect(screen.getByText("4 steps")).toBeInTheDocument();
+  });
+
+  it("copies a redacted Markdown diagnostic bundle", async () => {
+    renderDialog(diagnosticItems, {
+      task: {
+        ...baseTask,
+        status: "failed",
+        error: "Auth failed: Bearer task-secret-888",
+      },
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy Markdown" }));
+    });
+
+    expect(copyTextMock).toHaveBeenCalledTimes(1);
+    const copiedMarkdown = copyTextMock.mock.calls[0]?.[0] as string;
+    expect(copiedMarkdown).toContain("## Run Diagnostic Bundle");
+    expect(copiedMarkdown).toContain("`Bash`: 1");
+    expect(copiedMarkdown).toContain("`Edit`: 1");
+    expect(copiedMarkdown).not.toContain("secret-bearer-999");
+    expect(copiedMarkdown).not.toContain("task-secret-888");
+    expect(copiedMarkdown).not.toContain("postgres://");
+    expect(copiedMarkdown).not.toContain("pass999");
+    expect(copiedMarkdown).not.toContain("plain-api-key-999");
+  });
+
+  it("downloads a redacted JSON diagnostic bundle", async () => {
+    const originalCreateObjectURL = URL.createObjectURL;
+    const originalRevokeObjectURL = URL.revokeObjectURL;
+    const createObjectURL = vi.fn((_blob: Blob) => "blob:diagnostics");
+    const revokeObjectURL = vi.fn();
+    Object.defineProperty(URL, "createObjectURL", { configurable: true, value: createObjectURL });
+    Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: revokeObjectURL });
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+
+    try {
+      renderDialog(diagnosticItems, {
+        task: { ...baseTask, status: "failed", error: "postgres://svc:pw123@host/db" },
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Download JSON" }));
+
+      expect(createObjectURL).toHaveBeenCalledTimes(1);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      const blob = createObjectURL.mock.calls[0]![0];
+      const text = await blob.text();
+      expect(text).not.toContain("postgres://");
+      expect(text).not.toContain("pw123");
+      expect(text).not.toContain("secret-bearer-999");
+      expect(text).not.toContain("plain-api-key-999");
+      const parsed = JSON.parse(text) as { summary: { tool_call_count: number; error_count: number } };
+      expect(parsed.summary.tool_call_count).toBe(2);
+      expect(parsed.summary.error_count).toBe(2);
+    } finally {
+      clickSpy.mockRestore();
+      Object.defineProperty(URL, "createObjectURL", { configurable: true, value: originalCreateObjectURL });
+      Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: originalRevokeObjectURL });
+    }
+  });
+
+  it("renders Chinese labels for quick filters and diagnostic export", () => {
+    renderDialog(diagnosticItems, { locale: "zh-Hans" });
+
+    expect(screen.getByRole("button", { name: "全部" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "仅看报错" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "仅看文件改动" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "导出脱敏诊断包" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "复制 Markdown 诊断包" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "下载 JSON 诊断包" })).toBeInTheDocument();
+  });
+});

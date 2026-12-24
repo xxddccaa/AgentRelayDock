@@ -16,6 +16,7 @@ import {
   X,
   Loader2,
   ChevronRight,
+  Download,
   Filter,
   FilePen,
   FileText,
@@ -80,6 +81,12 @@ import { resolveWorkdirCopyTarget } from "@multica/core/issues";
 import { runtimeDisplayName, providerDisplayName } from "@multica/core/runtimes";
 import { useCustomPricingStore } from "@multica/core/runtimes/custom-pricing-store";
 import { redactSecrets } from "./redact";
+import {
+  buildRedactedDiagnosticBundle,
+  matchesTranscriptStepFilter,
+  type TranscriptFilterMode,
+} from "./transcript-filter";
+import { downloadBlob } from "../../editor/utils/mermaid-export";
 import {
   createLiveEndFollow,
   FOLLOW_EDGE_THRESHOLD,
@@ -229,14 +236,6 @@ function stepFilterKey(step: TraceStep): TranscriptFilterKey {
   return step.kind === "call" ? `tool:${step.tool}` : step.kind;
 }
 
-/** Lowercased haystack for the in-run search. Outputs are clipped: a match
- *  past 4KB of command output is not one anybody is scanning for. */
-function stepHaystack(step: TraceStep): string {
-  if (step.kind !== "call") return (step.item.content ?? "").toLowerCase();
-  const input = step.call?.input ? JSON.stringify(step.call.input) : "";
-  return `${step.tool} ${input} ${(step.result?.output ?? "").slice(0, 4000)}`.toLowerCase();
-}
-
 function StepIcon({ step, className }: { step: TraceStep; className?: string }) {
   if (!isCallStep(step)) {
     if (step.kind === "thinking") return <Brain className={className} />;
@@ -381,9 +380,11 @@ export function AgentTranscriptDialog({
   const formatText = useTraceIssueLabels(wsId, task.issue_id, items, open);
   const [selectedSeq, setSelectedSeq] = useState<number | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Set<number>>(() => new Set());
+  const [filterMode, setFilterMode] = useState<TranscriptFilterMode>("all");
   const [query, setQuery] = useState("");
   const [elapsed, setElapsed] = useState("");
   const [copied, showCopied] = useCopyFeedback();
+  const [copiedBundle, showCopiedBundle] = useCopyFeedback();
   const [copiedWorkdir, showCopiedWorkdir] = useCopyFeedback();
   const [copiedBranch, showCopiedBranch] = useCopyFeedback();
   const [agentInfo, setAgentInfo] = useState<Agent | null>(null);
@@ -519,6 +520,7 @@ export function AgentTranscriptDialog({
   useEffect(() => {
     setSelectedSeq(null);
     setExpandedGroups(new Set());
+    setFilterMode("all");
   }, [task.id]);
 
   // ── Derived model ────────────────────────────────────────────────────────
@@ -562,16 +564,13 @@ export function AgentTranscriptDialog({
   const trimmedQuery = query.trim().toLowerCase();
 
   const filteredSteps = useMemo(() => {
-    if (activeFilterSet.size === 0 && trimmedQuery.length === 0) return steps;
+    if (activeFilterSet.size === 0 && filterMode === "all" && trimmedQuery.length === 0) return steps;
     return steps.filter((step) => {
       if (activeFilterSet.size > 0 && !activeFilterSet.has(stepFilterKey(step))) return false;
-      if (trimmedQuery.length > 0) {
-        const raw = stepHaystack(step);
-        if (!raw.includes(trimmedQuery) && !formatText(raw).toLowerCase().includes(trimmedQuery)) return false;
-      }
+      if (!matchesTranscriptStepFilter(step, { mode: filterMode, query }, formatText)) return false;
       return true;
     });
-  }, [steps, activeFilterSet, trimmedQuery, formatText]);
+  }, [steps, activeFilterSet, filterMode, query, trimmedQuery, formatText]);
 
   // Grouping runs on what the reader is looking at: filtering breaks adjacency,
   // and a group that spans a hidden step would be a lie about what ran.
@@ -633,7 +632,7 @@ export function AgentTranscriptDialog({
   // instance (fresh at top) instead of letting firstItemIndex climb.
   const firstItemIndex =
     sortDirection === "newest_first" ? 1_000_000 - displayRows.length : 0;
-  const listEpoch = `${task.id}:${sortDirection}:${activeFilterKeys.join(",")}:${trimmedQuery}`;
+  const listEpoch = `${task.id}:${sortDirection}:${filterMode}:${activeFilterKeys.join(",")}:${trimmedQuery}`;
 
   const handleSortDirectionChange = useCallback(
     (dir: TranscriptSortDirection) => {
@@ -798,6 +797,24 @@ export function AgentTranscriptDialog({
     });
   }, [displayRows, showCopied]);
 
+  const handleCopyDiagnosticMarkdown = useCallback(() => {
+    const bundle = buildRedactedDiagnosticBundle(task, items);
+    void copyText(bundle.markdown).then((ok) => {
+      if (!ok) return;
+      showCopiedBundle();
+      toast.success(t(($) => $.transcript.export_bundle_copied));
+    });
+  }, [task, items, showCopiedBundle, t]);
+
+  const handleDownloadDiagnosticJson = useCallback(() => {
+    const bundle = buildRedactedDiagnosticBundle(task, items);
+    downloadBlob(
+      new Blob([bundle.jsonText], { type: "application/json;charset=utf-8" }),
+      bundle.filename,
+    );
+    toast.success(t(($) => $.transcript.export_bundle_downloaded));
+  }, [task, items, t]);
+
   const handlePurge = useCallback(() => {
     setPurging(true);
     api
@@ -837,9 +854,12 @@ export function AgentTranscriptDialog({
         ? elapsed
         : null;
 
+  const hasActiveFilter =
+    filterMode !== "all" || activeFilterKeys.length > 0 || trimmedQuery.length > 0;
+
   const copyTranscriptLabel = copied
     ? t(($) => $.transcript.copied)
-    : activeFilterKeys.length > 0 || trimmedQuery.length > 0
+    : hasActiveFilter
       ? t(($) => $.transcript.copy_filtered)
       : t(($) => $.transcript.copy_all);
 
@@ -1234,9 +1254,9 @@ export function AgentTranscriptDialog({
           </div>
         )}
 
-        {/* ── List toolbar: search left, the two menus right ── */}
-        <div className="flex items-center gap-2 border-b px-4 py-1.5 shrink-0">
-          <label className="flex h-7 min-w-0 max-w-xs flex-1 items-center gap-1.5 rounded-md bg-muted px-2 text-caption">
+        {/* ── List toolbar: search, quick filter modes, and actions ── */}
+        <div className="flex flex-wrap items-center gap-2 border-b px-4 py-1.5 shrink-0">
+          <label className="flex h-7 min-w-[10rem] max-w-xs flex-1 items-center gap-1.5 rounded-md bg-muted px-2 text-caption">
             <Search aria-hidden className="h-3 w-3 shrink-0 text-faint-foreground" />
             <input
               value={query}
@@ -1246,6 +1266,34 @@ export function AgentTranscriptDialog({
               className="min-w-0 flex-1 bg-transparent text-caption outline-none placeholder:text-faint-foreground"
             />
           </label>
+          <div
+            role="group"
+            aria-label={t(($) => $.transcript.quick_filter_label)}
+            className="flex shrink-0 items-center gap-0.5 rounded-md bg-muted/60 p-0.5"
+          >
+            {(
+              [
+                { value: "all", label: t(($) => $.transcript.filter_mode_all) },
+                { value: "errors", label: t(($) => $.transcript.filter_mode_errors) },
+                { value: "files", label: t(($) => $.transcript.filter_mode_files) },
+              ] as const
+            ).map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                aria-pressed={filterMode === option.value}
+                onClick={() => setFilterMode(option.value)}
+                className={cn(
+                  "rounded-sm px-2 py-0.5 text-caption font-medium transition-colors",
+                  filterMode === option.value
+                    ? "bg-surface text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
           {(toolDetailsHidden || toolDetailsRestricted) && (
             <span className="ml-auto flex shrink-0 items-center gap-1 whitespace-nowrap text-caption text-muted-foreground">
               <Lock aria-hidden className="h-3 w-3" />
@@ -1261,7 +1309,7 @@ export function AgentTranscriptDialog({
               !(toolDetailsHidden || toolDetailsRestricted) && "ml-auto",
             )}
           >
-            {activeFilterKeys.length > 0 || trimmedQuery.length > 0
+            {hasActiveFilter
               ? t(($) => $.transcript.steps_filtered, {
                   shown: filteredSteps.length,
                   total: steps.length,
@@ -1315,6 +1363,31 @@ export function AgentTranscriptDialog({
               </DropdownMenuContent>
             </DropdownMenu>
           )}
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-label={t(($) => $.transcript.export_bundle_aria)}
+                  className="text-muted-foreground"
+                />
+              }
+            >
+              <Download className="h-3 w-3" />
+              <span className="hidden sm:inline">{t(($) => $.transcript.export_bundle)}</span>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-56">
+              <DropdownMenuItem onClick={handleCopyDiagnosticMarkdown}>
+                <CopyCheckIcon copied={copiedBundle} />
+                {t(($) => $.transcript.export_bundle_copy_md)}
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={handleDownloadDiagnosticJson}>
+                <Download className="h-3.5 w-3.5" />
+                {t(($) => $.transcript.export_bundle_download_json)}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
           {/* Sort and copy are the run-level actions nobody needs on the way
               in, so they live behind one overflow control instead of two
               permanent buttons. */}
