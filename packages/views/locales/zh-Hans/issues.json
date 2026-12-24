@@ -2184,6 +2184,20 @@
           "pending_review": "待签收",
           "dismissed": "已忽略",
           "none": "无交付卡"
+        },
+        "release_notes": {
+          "toggle": "生成发版日志 / PR 描述",
+          "format_label": "输出格式",
+          "formats": {
+            "changelog": "Changelog",
+            "pr": "PR 描述"
+          },
+          "approved_count": "{{count}} 项已通过",
+          "copy": "复制",
+          "copied_changelog": "已复制 Changelog（Markdown）",
+          "copied_pr": "已复制 PR 描述（Markdown）",
+          "copy_failed": "复制发版日志失败",
+          "close": "关闭预览"
         }
       },
       "queue": {

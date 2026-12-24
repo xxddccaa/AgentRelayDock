@@ -2278,6 +2278,20 @@
           "pending_review": "Awaiting sign-off",
           "dismissed": "Dismissed",
           "none": "No delivery card"
+        },
+        "release_notes": {
+          "toggle": "Release Notes / PR",
+          "format_label": "Output format",
+          "formats": {
+            "changelog": "Changelog",
+            "pr": "PR Description"
+          },
+          "approved_count": "{{count}} approved",
+          "copy": "Copy",
+          "copied_changelog": "Changelog copied as Markdown",
+          "copied_pr": "PR description copied as Markdown",
+          "copy_failed": "Could not copy release notes",
+          "close": "Close preview"
         }
       },
       "queue": {

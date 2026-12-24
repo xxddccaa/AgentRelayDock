@@ -13,11 +13,18 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  FileText,
   GitBranch,
+  GitPullRequest,
   Shield,
+  X,
 } from "@multica/ui/icons";
 import { AppLink } from "../../navigation";
 import { useLocale, useT } from "../../i18n";
+import {
+  buildRelayReleaseNotes,
+  type ReleaseNotesFormat,
+} from "./relay-release-notes";
 
 export type DigestWindow = "12h" | "24h" | "7d" | "all";
 
@@ -354,12 +361,20 @@ export function RelayDigestPanel({
   const paths = useWorkspacePaths();
   const [window, setWindow] = useState<DigestWindow>(defaultWindow);
   const [copied, setCopied] = useState(false);
+  const [showReleaseNotes, setShowReleaseNotes] = useState(false);
+  const [releaseNotesFormat, setReleaseNotesFormat] =
+    useState<ReleaseNotesFormat>("changelog");
+  const [releaseNotesCopied, setReleaseNotesCopied] = useState(false);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const releaseNotesResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     return () => {
       if (resetTimerRef.current !== null) {
         clearTimeout(resetTimerRef.current);
+      }
+      if (releaseNotesResetTimerRef.current !== null) {
+        clearTimeout(releaseNotesResetTimerRef.current);
       }
     };
   }, []);
@@ -395,6 +410,17 @@ export function RelayDigestPanel({
     }
   };
 
+  const currentWindowLabel = windowLabel(window);
+  const releaseNotesMarkdown = useMemo(
+    () =>
+      buildRelayReleaseNotes(digest.approvedRelays, {
+        format: releaseNotesFormat,
+        locale: locale.toLowerCase().startsWith("zh") ? "zh" : "en",
+        windowLabel: currentWindowLabel,
+      }),
+    [digest.approvedRelays, releaseNotesFormat, locale, currentWindowLabel],
+  );
+
   const handleCopyMarkdown = async () => {
     const markdown = buildRelayDigestMarkdown({
       digest,
@@ -412,6 +438,28 @@ export function RelayDigestPanel({
     } catch (error) {
       console.error("copy relay digest failed", error);
       toast.error(t(($) => $.relay.overview.digest.copy_failed));
+    }
+  };
+
+  const handleCopyReleaseNotes = async () => {
+    try {
+      await navigator.clipboard.writeText(releaseNotesMarkdown);
+      setReleaseNotesCopied(true);
+      if (releaseNotesResetTimerRef.current !== null) {
+        clearTimeout(releaseNotesResetTimerRef.current);
+      }
+      releaseNotesResetTimerRef.current = setTimeout(
+        () => setReleaseNotesCopied(false),
+        1800,
+      );
+      toast.success(
+        releaseNotesFormat === "pr"
+          ? t(($) => $.relay.overview.digest.release_notes.copied_pr)
+          : t(($) => $.relay.overview.digest.release_notes.copied_changelog),
+      );
+    } catch (error) {
+      console.error("copy relay release notes failed", error);
+      toast.error(t(($) => $.relay.overview.digest.release_notes.copy_failed));
     }
   };
 
@@ -446,21 +494,121 @@ export function RelayDigestPanel({
           ))}
         </div>
 
-        <Button
-          type="button"
-          size="xs"
-          variant="outline"
-          data-testid="relay-digest-copy-btn"
-          onClick={handleCopyMarkdown}
-        >
-          {copied ? (
-            <Check className="size-3.5 text-success" />
-          ) : (
-            <Copy className="size-3.5" />
-          )}
-          {t(($) => $.relay.overview.digest.copy_markdown)}
-        </Button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button
+            type="button"
+            size="xs"
+            variant={showReleaseNotes ? "secondary" : "outline"}
+            aria-expanded={showReleaseNotes}
+            data-testid="relay-release-notes-toggle"
+            onClick={() => setShowReleaseNotes((prev) => !prev)}
+          >
+            <FileText className="size-3.5" aria-hidden />
+            {t(($) => $.relay.overview.digest.release_notes.toggle)}
+          </Button>
+
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            data-testid="relay-digest-copy-btn"
+            onClick={handleCopyMarkdown}
+          >
+            {copied ? (
+              <Check className="size-3.5 text-success" />
+            ) : (
+              <Copy className="size-3.5" />
+            )}
+            {t(($) => $.relay.overview.digest.copy_markdown)}
+          </Button>
+        </div>
       </div>
+
+      {showReleaseNotes && (
+        <section
+          className="min-w-0 space-y-2 rounded-md border bg-background/60 p-3"
+          data-testid="relay-release-notes-panel"
+        >
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <div
+                className="inline-flex shrink-0 items-center gap-0.5 rounded-md border bg-muted/40 p-0.5"
+                role="group"
+                aria-label={t(($) => $.relay.overview.digest.release_notes.format_label)}
+                data-testid="relay-release-notes-format-toggle"
+              >
+                <Button
+                  type="button"
+                  size="xs"
+                  variant={releaseNotesFormat === "changelog" ? "default" : "ghost"}
+                  aria-pressed={releaseNotesFormat === "changelog"}
+                  data-testid="relay-release-notes-format-changelog"
+                  onClick={() => {
+                    setReleaseNotesFormat("changelog");
+                    setReleaseNotesCopied(false);
+                  }}
+                >
+                  <FileText className="size-3.5" aria-hidden />
+                  {t(($) => $.relay.overview.digest.release_notes.formats.changelog)}
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant={releaseNotesFormat === "pr" ? "default" : "ghost"}
+                  aria-pressed={releaseNotesFormat === "pr"}
+                  data-testid="relay-release-notes-format-pr"
+                  onClick={() => {
+                    setReleaseNotesFormat("pr");
+                    setReleaseNotesCopied(false);
+                  }}
+                >
+                  <GitPullRequest className="size-3.5" aria-hidden />
+                  {t(($) => $.relay.overview.digest.release_notes.formats.pr)}
+                </Button>
+              </div>
+              <span className="text-caption text-muted-foreground tabular-nums">
+                {t(($) => $.relay.overview.digest.release_notes.approved_count, {
+                  count: digest.approvedRelays.length,
+                })}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1">
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                data-testid="relay-release-notes-copy-btn"
+                onClick={handleCopyReleaseNotes}
+              >
+                {releaseNotesCopied ? (
+                  <Check className="size-3.5 text-success" />
+                ) : (
+                  <Copy className="size-3.5" />
+                )}
+                {t(($) => $.relay.overview.digest.release_notes.copy)}
+              </Button>
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                aria-label={t(($) => $.relay.overview.digest.release_notes.close)}
+                data-testid="relay-release-notes-close-btn"
+                onClick={() => setShowReleaseNotes(false)}
+              >
+                <X className="size-3.5" />
+              </Button>
+            </div>
+          </div>
+
+          <pre
+            className="max-h-72 overflow-auto rounded-md border bg-muted/30 p-3 font-mono text-caption leading-relaxed whitespace-pre-wrap break-words text-foreground"
+            data-testid="relay-release-notes-preview"
+          >
+            {releaseNotesMarkdown}
+          </pre>
+        </section>
+      )}
 
       <section
         className="grid min-w-0 grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5"

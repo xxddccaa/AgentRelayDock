@@ -506,4 +506,123 @@ describe("RelayDigestPanel interactions", () => {
     });
     consoleErrorSpy.mockRestore();
   });
+
+  it("toggles release notes preview, switches Changelog/PR formats, and copies output with toast feedback", async () => {
+    const relays: WorkspaceRelaySummary[] = [
+      makeRelay({
+        id: "r-feat",
+        issue_id: "i-1",
+        issue_identifier: "AGEN-39",
+        issue_title: "feat(relay): add release notes preview",
+        stage: "approved",
+        round: 2,
+        updated_at: "2026-12-25T01:00:00Z",
+        delivery: makeDelivery({
+          status: "pending_review",
+          branch: "selfdev/wave6-workbench",
+          commit_sha: "abcdef1234567890",
+          diff_stat: "3 files changed, 90 insertions(+)",
+          test_summary: "PASS (14 tests)",
+        }),
+      }),
+      makeRelay({
+        id: "r-fix",
+        issue_id: "i-2",
+        issue_identifier: "AGEN-40",
+        issue_title: "fix: repair copy tooltip",
+        stage: "approved",
+        round: 1,
+        updated_at: "2026-12-24T12:00:00Z",
+        delivery: makeDelivery({
+          status: "delivered",
+          branch: "fix/copy-tooltip",
+          commit_sha: "9876543210abcdef",
+          diff_stat: "1 file changed, 4 insertions(-)",
+          test_summary: "PASS (4 tests)",
+        }),
+      }),
+      makeRelay({
+        id: "r-old",
+        issue_id: "i-3",
+        issue_identifier: "AGEN-41",
+        issue_title: "Old approved item",
+        stage: "approved",
+        round: 1,
+        updated_at: "2026-12-20T00:00:00Z",
+        delivery: makeDelivery({ commit_sha: "00000001111111" }),
+      }),
+    ];
+
+    render(<RelayDigestPanel relays={relays} metrics={makeMetrics()} />);
+
+    expect(screen.queryByTestId("relay-release-notes-panel")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("relay-release-notes-toggle"));
+    expect(screen.getByTestId("relay-release-notes-panel")).toBeInTheDocument();
+    expect(screen.getByTestId("relay-release-notes-format-changelog")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    const preview = screen.getByTestId("relay-release-notes-preview");
+    expect(preview).toHaveTextContent("# Release Notes (24h)");
+    expect(preview).toHaveTextContent("AGEN-39");
+    expect(preview).toHaveTextContent("AGEN-40");
+    expect(preview).not.toHaveTextContent("AGEN-41");
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("relay-release-notes-copy-btn"));
+    });
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledTimes(1);
+    });
+    expect(writeText.mock.calls[0]?.[0]).toContain("# Release Notes (24h)");
+    expect(toast.success).toHaveBeenCalledWith("Changelog copied as Markdown");
+
+    fireEvent.click(screen.getByTestId("relay-release-notes-format-pr"));
+    expect(screen.getByTestId("relay-release-notes-format-pr")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(preview).toHaveTextContent("## Summary");
+    expect(preview).toHaveTextContent("## Verification");
+    expect(preview).toHaveTextContent("- [x] **AGEN-39** — PASS (14 tests)");
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("relay-release-notes-copy-btn"));
+    });
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledTimes(2);
+    });
+    expect(writeText.mock.calls[1]?.[0]).toContain("## Summary");
+    expect(toast.success).toHaveBeenCalledWith("PR description copied as Markdown");
+
+    // Switching window updates the preview content dynamically.
+    fireEvent.click(screen.getByTestId("relay-digest-window-7d"));
+    expect(preview).toHaveTextContent("AGEN-41");
+
+    fireEvent.click(screen.getByTestId("relay-release-notes-close-btn"));
+    expect(screen.queryByTestId("relay-release-notes-panel")).not.toBeInTheDocument();
+  });
+
+  it("shows localized Chinese labels and error toast when release notes copy fails", async () => {
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    localeState.locale = "zh-Hans";
+    writeText.mockRejectedValueOnce(new Error("Clipboard blocked"));
+
+    render(<RelayDigestPanel relays={[]} metrics={null} />);
+
+    fireEvent.click(screen.getByTestId("relay-release-notes-toggle"));
+    expect(screen.getByTestId("relay-release-notes-preview")).toHaveTextContent(
+      "# 发版日志（近 24 小时）",
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("relay-release-notes-copy-btn"));
+    });
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith("复制发版日志失败");
+    });
+    consoleErrorSpy.mockRestore();
+  });
 });
