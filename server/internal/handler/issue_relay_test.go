@@ -2005,7 +2005,7 @@ func TestIssueRelayBudgetCostThresholdBlocksAndResumesOrPauses(t *testing.T) {
 			t.Fatalf("inbox = %d live = %d", f.relayInboxCount(t), f.liveTasks(t))
 		}
 
-		// Resolve with Option A (Continue) -> advances to coding and dispatches
+		// Resolve with Option A (Continue) -> replays deferred coding -> reviewing transition without an extra coding round
 		w := httptest.NewRecorder()
 		testHandler.ResolveIssueRelayDecision(w, relayURLParam("POST", map[string]any{
 			"chosen_option": "A", "resolution_note": "approved extra spend",
@@ -2014,14 +2014,25 @@ func TestIssueRelayBudgetCostThresholdBlocksAndResumesOrPauses(t *testing.T) {
 			t.Fatalf("resolve option A: %d %s", w.Code, w.Body.String())
 		}
 		run = f.run(t)
-		if run.Stage != issuerelay.StageCoding || !run.ActiveTaskID.Valid {
-			t.Fatalf("expected coding with active task after Option A, got %+v", run)
+		if run.Stage != issuerelay.StageReviewing || run.Round != 1 || !run.ActiveTaskID.Valid {
+			t.Fatalf("expected reviewing round 1 with active task after Option A, got %+v", run)
 		}
-		// Next task completes still over budget -> override lets it advance to reviewing
-		completeRelayTask(t, uuidToString(run.ActiveTaskID), "Follow-up done.")
+		if strings.Contains(run.PendingHandoffNote.String, relayDeferredPlanPrefix) {
+			t.Fatalf("pending_handoff_note leaked deferred envelope: %q", run.PendingHandoffNote.String)
+		}
+		if f.taskCountFor(t, f.coderID) != 1 || f.taskCountFor(t, f.reviewerID) != 1 {
+			t.Fatalf("expected 1 coder and 1 reviewer task after Option A replay, got coder=%d reviewer=%d",
+				f.taskCountFor(t, f.coderID), f.taskCountFor(t, f.reviewerID))
+		}
+		activeTask := f.latestTaskFor(t, f.reviewerID)
+		if !sameUUID(run.ActiveTaskID, activeTask.ID) {
+			t.Fatalf("active task %v does not match reviewer task %v", run.ActiveTaskID, activeTask.ID)
+		}
+		// Reviewer finishes still over budget -> override lets it advance to approved
+		completeRelayTask(t, uuidToString(run.ActiveTaskID), "VERDICT: APPROVE")
 		run = f.run(t)
-		if run.Stage != issuerelay.StageReviewing {
-			t.Fatalf("expected reviewing after Option A budget override, got %+v", run)
+		if run.Stage != issuerelay.StageApproved {
+			t.Fatalf("expected approved after Option A budget override, got %+v", run)
 		}
 	})
 
@@ -2053,8 +2064,154 @@ func TestIssueRelayBudgetCostThresholdBlocksAndResumesOrPauses(t *testing.T) {
 		if run.Stage != issuerelay.StagePaused || run.ActiveTaskID.Valid {
 			t.Fatalf("expected paused after Option B, got %+v", run)
 		}
+		if strings.Contains(run.PendingHandoffNote.String, relayDeferredPlanPrefix) {
+			t.Fatalf("paused pending_handoff_note leaked deferred envelope: %q", run.PendingHandoffNote.String)
+		}
 		if f.taskCountFor(t, f.coderID) != coderCount {
 			t.Fatalf("Option B should not dispatch another coding task")
+		}
+	})
+}
+
+func TestIssueRelayBudgetContinueReplaysDeferredStages(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	t.Setenv("MULTICA_RELAY_MAX_COST_USD", "0.50")
+	t.Setenv("MULTICA_RELAY_MAX_DURATION_MINUTES", "0")
+
+	t.Run("reviewing to full_testing replays full test without extra coding round", func(t *testing.T) {
+		f := newRelayFixture(t)
+		f.start(t, false, "go test ./...")
+		coderTask := f.latestTaskFor(t, f.coderID)
+		completeRelayTask(t, uuidToString(coderTask.ID), "Implemented changes.")
+
+		reviewerTask := f.latestTaskFor(t, f.reviewerID)
+		dbfx.Insert(t, "task_usage", testutil.Cols{
+			"task_id": uuidToString(reviewerTask.ID), "provider": "antigravity", "model": "gemini-helium-high",
+			"input_tokens": 500000, "cost_usd_ticks": 7_500_000_000,
+		})
+		completeRelayTask(t, uuidToString(reviewerTask.ID), "VERDICT: APPROVE")
+
+		run := f.run(t)
+		if run.Stage != issuerelay.StageB2Blocked || run.Round != 1 {
+			t.Fatalf("expected b2_blocked at round 1, got %+v", run)
+		}
+		decisions := f.decisions(t, uuidToString(run.ID))
+		w := httptest.NewRecorder()
+		testHandler.ResolveIssueRelayDecision(w, relayURLParam("POST", map[string]any{
+			"chosen_option": "A", "resolution_note": "finish full test",
+		}, map[string]string{"id": f.issueID, "decisionId": uuidToString(decisions[0].ID)}))
+		if w.Code != http.StatusOK {
+			t.Fatalf("resolve option A: %d %s", w.Code, w.Body.String())
+		}
+
+		run = f.run(t)
+		if run.Stage != issuerelay.StageFullTesting || run.Round != 1 || run.FullTestCmd.String != "go test ./..." || !run.ActiveTaskID.Valid {
+			t.Fatalf("expected full_testing round 1 with full_test_cmd preserved, got %+v", run)
+		}
+		if strings.Contains(run.PendingHandoffNote.String, relayDeferredPlanPrefix) || !relayNoteMentionsFullTest(run.PendingHandoffNote.String) {
+			t.Fatalf("unexpected pending_handoff_note: %q", run.PendingHandoffNote.String)
+		}
+		if f.taskCountFor(t, f.coderID) != 2 {
+			t.Fatalf("expected 2 coder tasks (coding + full_test), got %d", f.taskCountFor(t, f.coderID))
+		}
+	})
+
+	t.Run("reviewing to b1_pending replays lead escalation and creates B1 decision", func(t *testing.T) {
+		f := newRelayFixture(t)
+		f.start(t, true, "go test ./...")
+		coderTask := f.latestTaskFor(t, f.coderID)
+		completeRelayTask(t, uuidToString(coderTask.ID), "Implemented changes.")
+
+		reviewerTask := f.latestTaskFor(t, f.reviewerID)
+		dbfx.Insert(t, "task_usage", testutil.Cols{
+			"task_id": uuidToString(reviewerTask.ID), "provider": "antigravity", "model": "gemini-helium-high",
+			"input_tokens": 500000, "cost_usd_ticks": 7_500_000_000,
+		})
+		completeRelayTask(t, uuidToString(reviewerTask.ID),
+			"VERDICT: REVISE\n[B1] Choose cache strategy\nOption A: In-memory\nOption B: Redis\nRecommended: A")
+
+		run := f.run(t)
+		if run.Stage != issuerelay.StageB2Blocked || run.Round != 1 {
+			t.Fatalf("expected b2_blocked at round 1, got %+v", run)
+		}
+		decisions := f.decisions(t, uuidToString(run.ID))
+		if len(decisions) != 1 || decisions[0].Category != issuerelay.DecisionB2 {
+			t.Fatalf("expected only pending B2 while blocked, got %+v", decisions)
+		}
+
+		w := httptest.NewRecorder()
+		testHandler.ResolveIssueRelayDecision(w, relayURLParam("POST", map[string]any{
+			"chosen_option": "A", "resolution_note": "let lead decide",
+		}, map[string]string{"id": f.issueID, "decisionId": uuidToString(decisions[0].ID)}))
+		if w.Code != http.StatusOK {
+			t.Fatalf("resolve option A: %d %s", w.Code, w.Body.String())
+		}
+
+		run = f.run(t)
+		if run.Stage != issuerelay.StageB1Pending || run.Round != 1 || !run.ActiveTaskID.Valid {
+			t.Fatalf("expected b1_pending round 1 with lead task, got %+v", run)
+		}
+		if f.taskCountFor(t, f.coderID) != 1 || f.taskCountFor(t, f.leadID) != 1 {
+			t.Fatalf("expected 1 coder and 1 lead task, got coder=%d lead=%d",
+				f.taskCountFor(t, f.coderID), f.taskCountFor(t, f.leadID))
+		}
+		leadTask := f.latestTaskFor(t, f.leadID)
+		if !sameUUID(run.ActiveTaskID, leadTask.ID) {
+			t.Fatalf("active task %v does not match lead task %v", run.ActiveTaskID, leadTask.ID)
+		}
+		var pendingB1 *db.IssueRelayDecision
+		for _, d := range f.decisions(t, uuidToString(run.ID)) {
+			if d.Category == issuerelay.DecisionB1 && d.Status == issuerelay.StatusPending {
+				copyD := d
+				pendingB1 = &copyD
+			}
+		}
+		if pendingB1 == nil || !strings.Contains(pendingB1.Title, "Choose cache strategy") {
+			t.Fatalf("expected replayed pending B1 decision, got %+v", f.decisions(t, uuidToString(run.ID)))
+		}
+		completeRelayTask(t, uuidToString(leadTask.ID), "LEAD_DECISION: A\nRATIONALE: simpler for now")
+		run = f.run(t)
+		if run.Stage != issuerelay.StageCoding || run.Round != 2 {
+			t.Fatalf("expected coding round 2 after lead answered replayed B1, got %+v", run)
+		}
+	})
+
+	t.Run("round 9 force_fresh_session survives budget block", func(t *testing.T) {
+		f := newRelayFixture(t)
+		f.start(t, false, "")
+		run := f.run(t)
+		dbfx.Exec(t, `UPDATE issue_relay_run SET round = 9 WHERE id = $1`, uuidToString(run.ID))
+		coderTask := f.latestTaskFor(t, f.coderID)
+		dbfx.Insert(t, "task_usage", testutil.Cols{
+			"task_id": uuidToString(coderTask.ID), "provider": "antigravity", "model": "gemini-helium-high",
+			"input_tokens": 500000, "cost_usd_ticks": 7_500_000_000,
+		})
+		completeRelayTask(t, uuidToString(coderTask.ID), "Round 9 changes.")
+
+		run = f.run(t)
+		if run.Stage != issuerelay.StageB2Blocked || run.Round != 9 {
+			t.Fatalf("expected b2_blocked at round 9, got %+v", run)
+		}
+		deferred, ok := decodeDeferredRelayPlan(run.PendingHandoffNote.String)
+		if !ok || deferred.Stage != issuerelay.StageReviewing || deferred.Round != 9 || !deferred.ForceFresh {
+			t.Fatalf("expected deferred reviewing round 9 with force_fresh=true, got ok=%v %+v", ok, deferred)
+		}
+		decisions := f.decisions(t, uuidToString(run.ID))
+		w := httptest.NewRecorder()
+		testHandler.ResolveIssueRelayDecision(w, relayURLParam("POST", map[string]any{
+			"chosen_option": "A",
+		}, map[string]string{"id": f.issueID, "decisionId": uuidToString(decisions[0].ID)}))
+		if w.Code != http.StatusOK {
+			t.Fatalf("resolve option A: %d %s", w.Code, w.Body.String())
+		}
+		var out relayCallResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if out.Run.Stage != issuerelay.StageReviewing || out.Run.Round != 9 || !out.Run.ForceFreshSession {
+			t.Fatalf("expected reviewing round 9 force_fresh_session=true, got %+v", out.Run)
 		}
 	})
 }

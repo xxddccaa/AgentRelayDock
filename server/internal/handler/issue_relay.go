@@ -34,6 +34,7 @@ const (
 	relayBudgetExceededTitle = "Relay budget threshold exceeded"
 	relayEnvMaxCostUSD       = "MULTICA_RELAY_MAX_COST_USD"
 	relayEnvMaxDurationMin   = "MULTICA_RELAY_MAX_DURATION_MINUTES"
+	relayDeferredPlanPrefix  = "[[RELAY_DEFERRED_PLAN]]\n"
 )
 
 // errRelayRunMoved reports that the run changed between computing a transition
@@ -1363,8 +1364,15 @@ func (h *Handler) ResolveIssueRelayDecision(w http.ResponseWriter, r *http.Reque
 // it so both apply the same CAS checks, source attribution, sibling settlement
 // and dispatch.
 func (h *Handler) applyIssueRelayDecisionChoice(ctx context.Context, issue db.Issue, run db.IssueRelayRun, decision db.IssueRelayDecision, fromStatus, newStatus, chosenOption, resolutionNote string, actorUserID pgtype.UUID) (db.IssueRelayRun, error) {
-	if decision.Category == issuerelay.DecisionB2 && decision.Title == relayBudgetExceededTitle && chosenOption == "B" {
-		return h.pauseIssueRelayByBudgetDecision(ctx, issue, run, decision, fromStatus, newStatus, chosenOption, resolutionNote, actorUserID)
+	if strings.EqualFold(decision.Category, issuerelay.DecisionB2) && decision.Title == relayBudgetExceededTitle {
+		if chosenOption == "B" {
+			return h.pauseIssueRelayByBudgetDecision(ctx, issue, run, decision, fromStatus, newStatus, chosenOption, resolutionNote, actorUserID)
+		}
+		if chosenOption == "A" {
+			if deferred, ok := decodeDeferredRelayPlan(run.PendingHandoffNote.String); ok {
+				return h.continueIssueRelayByBudgetDecision(ctx, issue, run, decision, deferred, fromStatus, newStatus, chosenOption, resolutionNote, actorUserID)
+			}
+		}
 	}
 	tx, err := h.TxStarter.Begin(ctx)
 	if err != nil {
@@ -1792,6 +1800,9 @@ func (h *Handler) relayStageResumeNote(ctx context.Context, run db.IssueRelayRun
 		return issuerelay.FullTestNote(int(run.Round), int(run.MaxTotalRounds), run.FullTestCmd.String)
 	}
 	if note := textToPtrValue(run.PendingHandoffNote); note != "" {
+		if deferred, ok := decodeDeferredRelayPlan(note); ok {
+			return deferred.Handoff
+		}
 		return note
 	}
 	lastTask, lastTaskOK := h.relayLastTask(ctx, run.LastProcessedTaskID)
@@ -2071,9 +2082,57 @@ func hasBudgetOverrideDecision(decisions []db.IssueRelayDecision) bool {
 	return false
 }
 
+type deferredRelayPlan struct {
+	Stage       string                   `json:"stage"`
+	Round       int                      `json:"round"`
+	Dispatch    string                   `json:"dispatch"`
+	ForceFresh  bool                     `json:"force_fresh,omitempty"`
+	Handoff     string                   `json:"handoff"`
+	FullTestCmd string                   `json:"full_test_cmd,omitempty"`
+	Summary     string                   `json:"summary,omitempty"`
+	NewDecision *issuerelay.DecisionPlan `json:"new_decision,omitempty"`
+}
+
+func encodeDeferredRelayPlan(plan issuerelay.Plan) string {
+	payload, err := json.Marshal(deferredRelayPlan{
+		Stage:       plan.Stage,
+		Round:       plan.Round,
+		Dispatch:    plan.Dispatch,
+		ForceFresh:  plan.ForceFresh,
+		Handoff:     plan.Handoff,
+		FullTestCmd: plan.FullTestCmd,
+		Summary:     plan.Summary,
+		NewDecision: plan.NewDecision,
+	})
+	if err != nil {
+		return ""
+	}
+	return relayDeferredPlanPrefix + string(payload)
+}
+
+func decodeDeferredRelayPlan(raw string) (deferredRelayPlan, bool) {
+	if !strings.HasPrefix(raw, relayDeferredPlanPrefix) {
+		return deferredRelayPlan{}, false
+	}
+	var deferred deferredRelayPlan
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(raw, relayDeferredPlanPrefix)), &deferred); err != nil {
+		return deferredRelayPlan{}, false
+	}
+	if deferred.Stage == "" || deferred.Round <= 0 {
+		return deferredRelayPlan{}, false
+	}
+	switch deferred.Dispatch {
+	case issuerelay.RoleCoder, issuerelay.RoleReviewer, issuerelay.RoleLead:
+		return deferred, true
+	default:
+		return deferredRelayPlan{}, false
+	}
+}
+
 // applyRelayBudgetGuardrail pauses the relay behind a B2 human decision before
 // dispatching another task when cumulative cost or duration exceeds an optional
-// environment limit. A resolved Option A override on the run lets it proceed.
+// environment limit. The intercepted plan is preserved in pending_handoff_note
+// so Option A replays the exact transition without burning an extra round.
 func (h *Handler) applyRelayBudgetGuardrail(ctx context.Context, run db.IssueRelayRun, plan issuerelay.Plan) issuerelay.Plan {
 	if plan.Dispatch == issuerelay.RoleNone {
 		return plan
@@ -2112,6 +2171,7 @@ func (h *Handler) applyRelayBudgetGuardrail(ctx context.Context, run db.IssueRel
 	return issuerelay.Plan{
 		Stage:         issuerelay.StageB2Blocked,
 		Round:         int(run.Round),
+		Handoff:       encodeDeferredRelayPlan(plan),
 		BlockedReason: clipText(reason, 500),
 		Summary:       clipText(reason, 600),
 		ResolveB1:     plan.ResolveB1,
@@ -2126,6 +2186,105 @@ func (h *Handler) applyRelayBudgetGuardrail(ctx context.Context, run db.IssueRel
 		},
 		Notify: true,
 	}
+}
+
+func (h *Handler) continueIssueRelayByBudgetDecision(ctx context.Context, issue db.Issue, run db.IssueRelayRun, decision db.IssueRelayDecision, deferred deferredRelayPlan, fromStatus, newStatus, chosenOption, resolutionNote string, actorUserID pgtype.UUID) (db.IssueRelayRun, error) {
+	tx, err := h.TxStarter.Begin(ctx)
+	if err != nil {
+		return run, err
+	}
+	defer tx.Rollback(ctx)
+	qtx := h.Queries.WithTx(tx)
+
+	if _, err := qtx.ResolveIssueRelayDecision(ctx, db.ResolveIssueRelayDecisionParams{
+		ID:                  decision.ID,
+		Status:              newStatus,
+		DecisionSource:      textOrNull(issuerelay.SourceHuman),
+		ChosenOption:        textOrNull(chosenOption),
+		ResolutionNote:      textOrNull(resolutionNote),
+		ResolvedByActorType: textOrNull("member"),
+		ResolvedByActorID:   actorUserID,
+		FromStatuses:        []string{fromStatus},
+	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return run, errRelayDecisionChanged
+		}
+		return run, err
+	}
+	if err := qtx.ResolvePendingIssueRelayDecisionsByRun(ctx, db.ResolvePendingIssueRelayDecisionsByRunParams{
+		RelayRunID:          run.ID,
+		ResolutionNote:      "Settled with another decision on this run",
+		ResolvedByActorType: textOrNull("member"),
+		ResolvedByActorID:   actorUserID,
+	}); err != nil {
+		return run, err
+	}
+	if deferred.NewDecision != nil {
+		options, marshalErr := json.Marshal(deferred.NewDecision.Options)
+		if marshalErr != nil || deferred.NewDecision.Options == nil {
+			options = []byte("[]")
+		}
+		if _, err := qtx.CreateIssueRelayDecision(ctx, db.CreateIssueRelayDecisionParams{
+			ID:             dbid.NewV7(),
+			RelayRunID:     run.ID,
+			WorkspaceID:    run.WorkspaceID,
+			IssueID:        run.IssueID,
+			Round:          int32(deferred.Round),
+			Category:       deferred.NewDecision.Category,
+			Title:          deferred.NewDecision.Title,
+			ContextSummary: deferred.NewDecision.Context,
+			OptionsJson:    options,
+			Status:         issuerelay.StatusPending,
+		}); err != nil {
+			return run, err
+		}
+	}
+	summary := deferred.Summary
+	if strings.TrimSpace(summary) == "" {
+		summary = "Human decision: continued relay after budget threshold exceeded"
+		if strings.TrimSpace(resolutionNote) != "" {
+			summary += " " + strings.TrimSpace(resolutionNote)
+		}
+	}
+	advanced, err := qtx.AdvanceIssueRelayRunWithRevision(ctx, db.AdvanceIssueRelayRunWithRevisionParams{
+		ID:                 run.ID,
+		Revision:           run.Revision,
+		Stage:              deferred.Stage,
+		Round:              int32(deferred.Round),
+		PendingHandoffNote: textOrNull(deferred.Handoff),
+		LastSummary:        textOrNull(clipText(summary, 600)),
+		BlockedReason:      pgtype.Text{},
+		FullTestCmd:        textOrNull(deferred.FullTestCmd),
+		SetDelivery:        true,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return run, errRelayRunChanged
+	}
+	if err != nil {
+		return run, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return run, err
+	}
+
+	if run.ActiveTaskID.Valid && h.relayTaskLive(ctx, run.ActiveTaskID) {
+		if _, err := h.TaskService.CancelTask(ctx, run.ActiveTaskID); err != nil {
+			slog.Warn("cancel superseded relay task failed", "task_id", uuidToString(run.ActiveTaskID), "error", err)
+		}
+	}
+	if _, err := h.dispatchRelayStage(ctx, issue, advanced, deferred.Dispatch, deferred.ForceFresh, deferred.Handoff, actorUserID); err != nil {
+		slog.Warn("dispatch deferred relay stage after budget override failed", "relay_run_id", uuidToString(advanced.ID), "stage", advanced.Stage, "error", err)
+		if !errors.Is(err, errRelayRunMoved) {
+			if failed, failErr := h.failRelayDispatch(ctx, advanced, err); failErr == nil {
+				advanced = failed
+			}
+		}
+	}
+	if reloaded, found, err := h.loadIssueRelayRun(ctx, issue.ID); err == nil && found {
+		advanced = reloaded
+	}
+	h.publishRelayUpdated(ctx, issue, advanced)
+	return advanced, nil
 }
 
 func (h *Handler) pauseIssueRelayByBudgetDecision(ctx context.Context, issue db.Issue, run db.IssueRelayRun, decision db.IssueRelayDecision, fromStatus, newStatus, chosenOption, resolutionNote string, actorUserID pgtype.UUID) (db.IssueRelayRun, error) {
@@ -2163,12 +2322,16 @@ func (h *Handler) pauseIssueRelayByBudgetDecision(ctx context.Context, issue db.
 	if strings.TrimSpace(resolutionNote) != "" {
 		summary += " " + strings.TrimSpace(resolutionNote)
 	}
+	handoffNote := run.PendingHandoffNote
+	if deferred, ok := decodeDeferredRelayPlan(run.PendingHandoffNote.String); ok {
+		handoffNote = textOrNull(deferred.Handoff)
+	}
 	paused, err := qtx.AdvanceIssueRelayRunWithRevision(ctx, db.AdvanceIssueRelayRunWithRevisionParams{
 		ID:                 run.ID,
 		Revision:           run.Revision,
 		Stage:              issuerelay.StagePaused,
 		Round:              run.Round,
-		PendingHandoffNote: run.PendingHandoffNote,
+		PendingHandoffNote: handoffNote,
 		LastSummary:        textOrNull(clipText(summary, 600)),
 		BlockedReason:      pgtype.Text{},
 		SetDelivery:        true,
