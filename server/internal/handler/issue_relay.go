@@ -1652,10 +1652,12 @@ func (h *Handler) bindRelayStageTask(ctx context.Context, run db.IssueRelayRun, 
 }
 
 // relayTaskStatusLive reports whether a task status can still reach a
-// terminal callback.
+// terminal callback. 'deferred' stays live because CreateRetryTask schedules
+// runtime-offline and network retries in that state and advanceRelayFrom
+// repoints active_task_id to them.
 func relayTaskStatusLive(status string) bool {
 	switch status {
-	case "queued", "dispatched", "running", "waiting_local_directory":
+	case "queued", "deferred", "dispatched", "running", "waiting_local_directory":
 		return true
 	}
 	return false
@@ -1732,7 +1734,11 @@ func (h *Handler) healOrphanedIssueRelay(ctx context.Context, run db.IssueRelayR
 	dispatched, dispatchErr := h.dispatchRelayStage(ctx, issue, claimed, role, fresh, h.relayStageResumeNote(ctx, claimed, role), claimed.CreatedByUserID)
 	if dispatchErr != nil {
 		slog.Warn("relay orphan sweep: redispatch failed", "relay_run_id", uuidToString(claimed.ID), "stage", claimed.Stage, "error", dispatchErr)
-		if errors.Is(dispatchErr, errRelayRunMoved) {
+		// ErrDuplicatePendingTask means an in-flight task already exists for
+		// this (issue, agent); failing the run would discard its callback.
+		// ClearOrphanedIssueRelayActiveTask already bumped updated_at so the
+		// sweep backs off for another grace window.
+		if errors.Is(dispatchErr, errRelayRunMoved) || errors.Is(dispatchErr, service.ErrDuplicatePendingTask) {
 			return
 		}
 		if failed, failErr := h.failRelayDispatch(ctx, claimed, dispatchErr); failErr == nil {

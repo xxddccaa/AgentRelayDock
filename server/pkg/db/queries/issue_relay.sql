@@ -501,7 +501,7 @@ WHERE r.stage IN ('coding', 'reviewing', 'b1_pending', 'full_testing')
       r.active_task_id IS NULL
       OR t.id IS NULL
       OR (
-          t.status NOT IN ('queued', 'dispatched', 'running', 'waiting_local_directory')
+          t.status NOT IN ('queued', 'deferred', 'dispatched', 'running', 'waiting_local_directory')
           AND (t.completed_at IS NULL OR t.completed_at <= sqlc.arg('cutoff')::timestamptz)
       )
   )

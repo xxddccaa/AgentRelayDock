@@ -271,3 +271,66 @@ func TestIssueRelaySweepMarksUnrecoverableDispatchFailed(t *testing.T) {
 		t.Fatalf("blocked_reason = %q, want Dispatch failed prefix", failed.BlockedReason.String)
 	}
 }
+
+func TestIssueRelayDeferredRetryTaskStaysLiveAndUnswept(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	started := f.start(t, false, "")
+	deferredTask := *started.Run.ActiveTaskID
+	dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'deferred', completed_at = NULL WHERE id = $1`, deferredTask)
+	dbfx.Exec(t, `UPDATE issue_relay_run SET updated_at = now() - interval '5 minutes' WHERE issue_id = $1`, f.issueID)
+
+	view := getRelayView(t, f.issueID)
+	if view.Run.CanResume {
+		t.Fatalf("working stage bound to deferred retry task must report can_resume=false: %+v", view.Run)
+	}
+	summary := findWorkspaceRelaySummary(t, listWorkspaceRelaySummaries(t, testWorkspaceID), f.issueID)
+	if summary.CanResume {
+		t.Fatalf("workspace relay list must report can_resume=false for deferred retry task: %+v", summary)
+	}
+	if w := resumeRelay(t, f.issueID); w.Code != http.StatusConflict {
+		t.Fatalf("resume deferred retry task: %d %s, want 409", w.Code, w.Body.String())
+	}
+	if err := testHandler.SweepOrphanedIssueRelays(context.Background()); err != nil {
+		t.Fatalf("SweepOrphanedIssueRelays: %v", err)
+	}
+	run := f.run(t)
+	if run.Stage != issuerelay.StageCoding || uuidToString(run.ActiveTaskID) != deferredTask {
+		t.Fatalf("deferred retry run must remain untouched: %+v", run)
+	}
+	if got := f.taskCountFor(t, f.coderID); got != 1 {
+		t.Fatalf("sweep must not enqueue a duplicate task for a deferred retry: coder tasks=%d, want 1", got)
+	}
+}
+
+func TestIssueRelaySweepKeepsWorkingStageOnDuplicatePendingTask(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	started := f.start(t, false, "")
+	inFlightTask := *started.Run.ActiveTaskID
+	// Simulate an unbound working run where the (issue, agent) already has a
+	// live pending task (e.g. crash between EnqueueRelayTask and bind, or a
+	// concurrent manual run).
+	dbfx.Exec(t, `UPDATE issue_relay_run SET active_task_id = NULL, updated_at = now() - interval '5 minutes' WHERE issue_id = $1`, f.issueID)
+
+	if err := testHandler.SweepOrphanedIssueRelays(context.Background()); err != nil {
+		t.Fatalf("SweepOrphanedIssueRelays: %v", err)
+	}
+	run := f.run(t)
+	if run.Stage != issuerelay.StageCoding {
+		t.Fatalf("duplicate pending task must keep run in coding, got stage=%s", run.Stage)
+	}
+	if run.ActiveTaskID.Valid {
+		t.Fatalf("active_task_id must remain NULL after duplicate-task backoff, got %v", run.ActiveTaskID)
+	}
+	if got := f.taskCountFor(t, f.coderID); got != 1 {
+		t.Fatalf("sweep must not create another task: coder tasks=%d, want 1", got)
+	}
+	if got := f.latestTaskFor(t, f.coderID); uuidToString(got.ID) != inFlightTask || got.Status != "queued" {
+		t.Fatalf("original in-flight task must stay queued: %+v", got)
+	}
+}
