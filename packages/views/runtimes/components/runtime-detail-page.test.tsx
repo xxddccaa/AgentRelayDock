@@ -233,6 +233,52 @@ describe("RuntimeDetailPage", () => {
     expect(screen.getByText("Owner")).toBeInTheDocument();
     expect(screen.getByText("Jiayuan")).toBeInTheDocument();
     expect(screen.getByText("Daemon ID")).toBeInTheDocument();
+
+    const disk = screen
+      .getByRole("heading", { level: 2, name: "Disk & Worktrees" })
+      .closest("section")!;
+    expect(within(disk).getByText("Storage health")).toBeInTheDocument();
+    expect(within(disk).getByText("Not reported")).toBeInTheDocument();
+    expect(within(disk).getByText("multica daemon disk-usage")).toBeInTheDocument();
+    expect(within(disk).getByText("make gc")).toBeInTheDocument();
+  });
+
+  it("renders disk usage metrics on local machines and hides the card for cloud machines", () => {
+    const GB = 1024 ** 3;
+    const { unmount } = renderPage({
+      runtimes: [
+        makeRuntime({
+          metadata: {
+            cli_version: "0.3.17",
+            disk_total_bytes: 100 * GB,
+            disk_used_bytes: 80 * GB,
+          },
+        }),
+      ],
+    });
+
+    const disk = screen
+      .getByRole("heading", { level: 2, name: "Disk & Worktrees" })
+      .closest("section")!;
+    expect(within(disk).getByText("Warning")).toBeInTheDocument();
+    expect(within(disk).getByRole("meter")).toHaveAttribute("aria-valuenow", "80");
+
+    unmount();
+    renderPage({
+      runtimeId: "rt-cloud",
+      runtimes: [
+        makeRuntime({
+          id: "rt-cloud",
+          runtime_mode: "cloud",
+          daemon_id: "cloud-1",
+          name: "Cloud Runtime",
+        }),
+      ],
+    });
+
+    expect(
+      screen.queryByRole("heading", { level: 2, name: "Disk & Worktrees" }),
+    ).not.toBeInTheDocument();
   });
 
   it("moves Rename machine into the ⋯ menu", async () => {

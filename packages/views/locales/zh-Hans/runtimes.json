@@ -658,5 +658,33 @@
     "duration_minutes": "{{minutes}} 分钟",
     "duration_hours": "{{hours}} 小时 {{minutes}} 分",
     "duration_days": "{{days}} 天 {{hours}} 小时"
+  },
+  "disk_guard": {
+    "title": "磁盘与 Worktree",
+    "heading": "空间健康度",
+    "meter_label": "守护进程磁盘占用",
+    "status": {
+      "unknown": "未上报",
+      "normal": "正常",
+      "warning": "提醒",
+      "critical": "高危"
+    },
+    "used_summary": "已用 {{percent}}% · {{used}} / {{total}}",
+    "available_summary": "可用 {{available}}",
+    "advice": {
+      "normal": "低于 70% 阈值，空间充足。",
+      "warning": "占用处于 70%–85% 提醒区间，建议尽快排查并清理过期目录。",
+      "critical": "占用已超过 85% 高危阈值，请立即清理以防运行爆盘。"
+    },
+    "unreported_hint": "当前守护进程尚未上报磁盘字节数（兼容旧版）。请在宿主机运行以下命令查看占用并清理过期目录。",
+    "worktree_usage": "Worktree 占用：{{size}}",
+    "worktree_count_other": "{{count}} 个 worktree 目录",
+    "cmd_inspect_label": "排查磁盘占用",
+    "cmd_gc_label": "清理过期环境",
+    "copy_inspect_aria": "复制磁盘排查命令",
+    "copy_gc_aria": "复制清理命令",
+    "copied_aria": "已复制",
+    "copy_failed": "复制命令失败",
+    "safety_note": "保留活跃运行中的 worktree，仅清理已结束或过期目录。"
   }
 }

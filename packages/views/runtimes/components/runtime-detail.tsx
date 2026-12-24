@@ -60,6 +60,7 @@ import { DeleteRuntimeDialog } from "./delete-runtime-dialog";
 import { RuntimeAccessEditor, RuntimeAccessReadout } from "./runtime-access-editor";
 import { RuntimeConcurrencyField } from "./runtime-concurrency-field";
 import { DeleteRuntimeProfileDialog } from "./delete-runtime-profile-dialog";
+import { RuntimeDiskGuardCard } from "./runtime-disk-guard-card";
 import { runtimeRowLabel } from "./runtime-machines";
 import { useT, useTimeAgo } from "../../i18n";
 import { TruncatedTooltip } from "@multica/ui/components/common/truncated-tooltip";
@@ -233,6 +234,12 @@ export function RuntimeDetail({
               agentHref={(id) => paths.agentDetail(id)}
             />
           </ObjectSection>
+
+          {runtime.runtime_mode === "local" && (
+            <ObjectSection title={t(($) => $.disk_guard.title)}>
+              <RuntimeDiskGuardCard metadata={runtime.metadata} />
+            </ObjectSection>
+          )}
 
           {canReadRuntime && runtimeReportsRateLimits(runtime.provider) && (
             <ObjectSection title={t(($) => $.rate_limits.title)}>

@@ -65,6 +65,10 @@ import {
   machineHasCliInfo,
   machineUpdateRuntime,
 } from "./machine-cli-section";
+import {
+  RuntimeDiskGuardCard,
+  selectMachineDiskMetadata,
+} from "./runtime-disk-guard-card";
 import { isQoderLocator, QoderDetailPage } from "./qoder-detail-page";
 import {
   HealthIcon,
@@ -369,6 +373,14 @@ export function RuntimeDetailPage({
                   />
                 </ObjectSectionCard>
               )}
+            </ObjectSection>
+          )}
+
+          {machine.mode === "local" && (
+            <ObjectSection title={t(($) => $.disk_guard.title)}>
+              <RuntimeDiskGuardCard
+                metadata={selectMachineDiskMetadata(machine.runtimes)}
+              />
             </ObjectSection>
           )}
 

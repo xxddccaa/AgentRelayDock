@@ -675,5 +675,34 @@
     "duration_minutes": "{{minutes}}m",
     "duration_hours": "{{hours}}h {{minutes}}m",
     "duration_days": "{{days}}d {{hours}}h"
+  },
+  "disk_guard": {
+    "title": "Disk & Worktrees",
+    "heading": "Storage health",
+    "meter_label": "Daemon disk usage",
+    "status": {
+      "unknown": "Not reported",
+      "normal": "Healthy",
+      "warning": "Warning",
+      "critical": "Critical"
+    },
+    "used_summary": "{{percent}}% used · {{used}} / {{total}}",
+    "available_summary": "{{available}} free",
+    "advice": {
+      "normal": "Below 70% threshold. Automatic cleanup stays on standby.",
+      "warning": "Usage is between 70% and 85%. Inspect worktree usage and clean expired directories soon.",
+      "critical": "Usage exceeds 85%. Run cleanup to avoid disk exhaustion during active runs."
+    },
+    "unreported_hint": "This daemon has not reported disk bytes yet. Use the commands below on the host machine to inspect usage and reclaim space.",
+    "worktree_usage": "Worktree usage: {{size}}",
+    "worktree_count_one": "{{count}} worktree directory",
+    "worktree_count_other": "{{count}} worktree directories",
+    "cmd_inspect_label": "Inspect disk usage",
+    "cmd_gc_label": "Clean expired environments",
+    "copy_inspect_aria": "Copy disk usage command",
+    "copy_gc_aria": "Copy cleanup command",
+    "copied_aria": "Copied",
+    "copy_failed": "Failed to copy command",
+    "safety_note": "Active running worktrees are preserved; cleanup only removes finished or expired directories."
   }
 }
