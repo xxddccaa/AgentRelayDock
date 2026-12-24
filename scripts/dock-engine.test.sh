@@ -14,19 +14,23 @@ for tool in git node curl make tar lsof; do
   command -v "$tool" >/dev/null 2>&1 || { echo "skipping dock-engine tests: $tool is not installed"; exit 0; }
 done
 
-tmp_dir="$(mktemp -d)"
+tmp_dir="$(cd "$(mktemp -d)" && pwd -P)"
 cleanup() {
   pkill -f -- "$tmp_dir/stubs/" 2>/dev/null || true
   # A release's web is `node apps/web/server.js` from its own directory, so the
   # process is found by the working directory it was started in.
   local pid cwd
   for pid in $(pgrep -f 'node apps/web/server.js' 2>/dev/null || true); do
-    cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+    cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1 || true)"
     case "$cwd" in "$tmp_dir"/*) kill "$pid" 2>/dev/null || true ;; esac
   done
   rm -rf "$tmp_dir"
 }
 trap cleanup EXIT
+
+file_mode() {
+  stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"
+}
 
 fail() {
   echo "FAIL: $*" >&2
@@ -59,7 +63,8 @@ require_absent() {
 unset ENV_FILE DESKTOP_ENV_FILE AGENTRELAYDOCK_RUNTIME_HOME MULTICA_DEV_HOME MULTICA_DEV_PROFILES_HOME \
   MULTICA_DEV_WORKSPACES_PARENT MULTICA_DEV_TMPDIR MULTICA_DEV_WORKSPACE_NAME MULTICA_DEV_WORKSPACE_SLUG \
   MULTICA_DEV_DESKTOP_APP_DATA MULTICA_DEV_EMAIL WEB_MODE DOCK_STABLE_DIR DOCK_STABLE_ENV DOCK_COLLAB DOCK_DAEMON \
-  GOFLAGS GOPROXY npm_config_virtual_store_dir MULTICA_TRUSTED_PROXIES
+  GOFLAGS GOPROXY npm_config_virtual_store_dir MULTICA_TRUSTED_PROXIES \
+  COMMIT BUILD_COMMIT VERSION DATE
 export HOME="$tmp_dir/home"
 mkdir -p "$HOME"
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.test GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.test
@@ -200,7 +205,11 @@ active() { cat "$STUB_STATE/active_tasks" 2>/dev/null || echo 0; }
 case "$sub" in
   start)
     if [ -f "$state" ]; then exit 0; fi
-    setsid nohup node "$STUBS_DIR/idle.js" >/dev/null 2>&1 < /dev/null &
+    if command -v setsid >/dev/null 2>&1; then
+      setsid nohup node "$STUBS_DIR/idle.js" >/dev/null 2>&1 < /dev/null &
+    else
+      nohup node "$STUBS_DIR/idle.js" >/dev/null 2>&1 < /dev/null &
+    fi
     recorded_commit="$commit"
     [ ! -f "$STUB_STATE/daemon_lie" ] || recorded_commit="$(cat "$STUB_STATE/daemon_lie")"
     printf '%s %s\n' "$!" "$recorded_commit" > "$state"
@@ -552,7 +561,7 @@ assert_stable_files_untouched "first promote"
 [ "$(backup_count)" = 1 ] || fail "promote took $(backup_count) backups, want 1"
 backup_a="$(latest_backup)"
 [ "$(tr '\n' ' ' < "$backup_a.migrations" | sed 's/ $//')" = "001_init 002_users" ] || fail "backup recorded $(cat "$backup_a.migrations")"
-[ "$(stat -c %a "$backup_a")" = 600 ] || fail "backup is readable beyond its owner"
+[ "$(file_mode "$backup_a")" = 600 ] || fail "backup is readable beyond its owner"
 grep -Fq "exe=$release_a/bin/migrate" "$STUB_STATE/migrate.log" || fail "migrations ran from $(tail -1 "$STUB_STATE/migrate.log"), not the new release's bin/migrate"
 grep -Fq "dir=$release_a/migrations" "$STUB_STATE/migrate.log" || fail "migrate used a migrations directory other than the release's"
 api_start="$(tail -1 "$STUB_STATE/api-starts.log")"
@@ -929,7 +938,7 @@ for expected in "--offline" "--frozen-lockfile" "cwd=$sandbox_wt" "ENV_FILE=<uns
   case "$install_line" in *"$expected"*) ;; *) fail "pnpm install ran as '$install_line', missing $expected" ;; esac
 done
 sandbox_env="$sandbox_wt/.env.worktree"
-[ -f "$sandbox_env" ] && [ "$(stat -c %a "$sandbox_env")" = 600 ] || fail "the sandbox env file is missing or readable beyond its owner"
+[ -f "$sandbox_env" ] && [ "$(file_mode "$sandbox_env")" = 600 ] || fail "the sandbox env file is missing or readable beyond its owner"
 sandbox_db="$(sed -n 's/^POSTGRES_DB=//p' "$sandbox_env")"
 [ -n "$sandbox_db" ] && [ "$sandbox_db" != "$stable_db" ] || fail "the sandbox database is '$sandbox_db'"
 grep -Fq "/$sandbox_db?" "$sandbox_env" || fail "the sandbox DATABASE_URL does not name its own database"
@@ -1028,6 +1037,132 @@ require_contains "$out" "Offline dependency install failed"
 [ ! -e "$runtime/selfdev/worktrees/broken" ] || fail "a failed create left its worktree"
 git -C "$sandbox_repo" show-ref --verify --quiet refs/heads/selfdev/broken && fail "a failed create left its branch"
 echo "✓ sandboxes get their own worktree, database, ports and profile, and cannot reach the stable ones"
+
+# ------------------------------------------------- non-/proc (macOS/BSD) helpers ---
+
+(
+  # shellcheck source=scripts/dock-engine.sh
+  . "$root_dir/scripts/dock-engine.sh"
+  export DOCK_PROC_ROOT="$tmp_dir/no-proc"
+
+  rel_root="$tmp_dir/macos-rel"
+  rel_a="$rel_root/release a"
+  rel_b="$rel_root/release b"
+  rel_a_link="$rel_root/link-a"
+  mkdir -p "$rel_a/bin" "$rel_a/web" "$rel_b/bin" "$rel_b/web"
+  printf '#!/bin/sh\n' > "$rel_a/bin/server"
+  printf '#!/bin/sh\n' > "$rel_b/bin/server"
+  ln -s "$rel_a" "$rel_a_link"
+
+  # 1. Real subprocess with symlinked DOCK_RELEASE_DIR (including a space)
+  child_pid="$(DOCK_RELEASE_DIR="$rel_a_link" node -e '
+    const cp = require("node:child_process");
+    const c = cp.spawn("node", ["-e", "setInterval(()=>{}, 10000)"], { stdio: "ignore", detached: true });
+    process.stdout.write(String(c.pid));
+    c.unref();
+  ')"
+  sleep 0.2
+  trap 'kill "$child_pid" 2>/dev/null || true' EXIT
+  process_belongs_to_release "$child_pid" "$rel_a" || fail "macOS branch failed to match symlinked DOCK_RELEASE_DIR"
+  if process_belongs_to_release "$child_pid" "$rel_b"; then
+    fail "macOS branch matched wrong release for DOCK_RELEASE_DIR"
+  fi
+  kill "$child_pid" 2>/dev/null || true
+  wait "$child_pid" 2>/dev/null || true
+
+  # 2. Real subprocess matching only via lsof cwd=<release>/web
+  child_pid="$(env -u DOCK_RELEASE_DIR node -e '
+    const cp = require("node:child_process");
+    const c = cp.spawn("node", ["-e", "setInterval(()=>{}, 10000)"], { cwd: process.argv[1], stdio: "ignore", detached: true });
+    process.stdout.write(String(c.pid));
+    c.unref();
+  ' "$rel_a/web")"
+  sleep 0.2
+  process_belongs_to_release "$child_pid" "$rel_a" || fail "macOS branch failed to match lsof cwd"
+  if process_belongs_to_release "$child_pid" "$rel_b"; then
+    fail "macOS branch matched wrong release for lsof cwd"
+  fi
+  kill "$child_pid" 2>/dev/null || true
+  wait "$child_pid" 2>/dev/null || true
+
+  # 3. Real subprocess allowlisted env capture without leaking secrets
+  child_pid="$(env -i PATH="$PATH" \
+    MULTICA_CLAUDE_PATH="$tmp_dir/my tools/claude" \
+    MULTICA_CLAUDE_ARGS="--model opus --effort=high" \
+    MULTICA_CODEX_MODEL="o3-pro" \
+    MULTICA_XDCODE_ENDPOINT="http://127.0.0.1:9999/v1" \
+    MULTICA_ALLOW_PROCESS_DUMP="true" \
+    CODEX_HOME="$tmp_dir/codex" \
+    XDCODE_HOME="$tmp_dir/xdcode" \
+    JWT_SECRET="super-secret-jwt" \
+    DATABASE_URL="postgres://user:pass@127.0.0.1/db" \
+    TOKEN="raw-token-value" \
+    MULTICA_TOKEN="mc-token-value" \
+    node -e '
+      const cp = require("node:child_process");
+      const c = cp.spawn("node", ["-e", "setInterval(()=>{}, 10000)"], { stdio: "ignore", detached: true });
+      process.stdout.write(String(c.pid));
+      c.unref();
+    ')"
+  sleep 0.2
+  capture_daemon_env "$child_pid"
+  kill "$child_pid" 2>/dev/null || true
+  wait "$child_pid" 2>/dev/null || true
+  captured="$(printf '%s\n' "${DAEMON_CARRY_ENV[@]}")"
+  for expected in \
+    "MULTICA_CLAUDE_PATH=$tmp_dir/my tools/claude" \
+    "MULTICA_CLAUDE_ARGS=--model opus --effort=high" \
+    "MULTICA_CODEX_MODEL=o3-pro" \
+    "MULTICA_XDCODE_ENDPOINT=http://127.0.0.1:9999/v1" \
+    "MULTICA_ALLOW_PROCESS_DUMP=true" \
+    "CODEX_HOME=$tmp_dir/codex" \
+    "XDCODE_HOME=$tmp_dir/xdcode"; do
+    printf '%s\n' "$captured" | grep -Fxq -- "$expected" || fail "macOS capture_daemon_env missed '$expected' (got: $captured)"
+  done
+  for secret in JWT_SECRET DATABASE_URL TOKEN MULTICA_TOKEN super-secret-jwt raw-token-value mc-token-value; do
+    if printf '%s\n' "$captured" | grep -Fq -- "$secret"; then
+      fail "macOS capture_daemon_env leaked '$secret'"
+    fi
+  done
+
+  # 4. Deterministic hook tests for bin/server (txt & cmdline) and argv spoofing
+  child_pid="$(node -e '
+    const cp = require("node:child_process");
+    const c = cp.spawn("node", ["-e", "setInterval(()=>{}, 10000)"], { stdio: "ignore", detached: true });
+    process.stdout.write(String(c.pid));
+    c.unref();
+  ')"
+  sleep 0.1
+  process_ps_command() { printf '%s' "node wrapper.js DOCK_RELEASE_DIR=$rel_a MULTICA_CLAUDE_PATH=/from/argv"; }
+  process_ps_eww() { printf '%s' "node wrapper.js DOCK_RELEASE_DIR=$rel_a MULTICA_CLAUDE_PATH=/from/argv DOCK_RELEASE_DIR=$rel_b JWT_SECRET=nope MULTICA_CLAUDE_PATH=/from/env"; }
+  process_lsof_paths() { printf 'p%s\nfcwd\nn%s\nftxt\nn/usr/bin/node\n' "$1" "$rel_b"; }
+  if process_belongs_to_release "$child_pid" "$rel_a"; then
+    fail "macOS branch let argv spoof DOCK_RELEASE_DIR"
+  fi
+  process_belongs_to_release "$child_pid" "$rel_b" || fail "macOS branch failed to match hooked DOCK_RELEASE_DIR"
+  capture_daemon_env "$child_pid"
+  [ "${#DAEMON_CARRY_ENV[@]}" -eq 1 ] && [ "${DAEMON_CARRY_ENV[0]}" = "MULTICA_CLAUDE_PATH=/from/env" ] \
+    || fail "macOS capture_daemon_env did not strip argv prefix (${DAEMON_CARRY_ENV[*]-})"
+
+  process_ps_command() { printf '%s' "node wrapper.js"; }
+  process_ps_eww() { printf '%s' "node wrapper.js FOO=bar"; }
+  process_lsof_paths() { printf 'p%s\nfcwd\nn%s\nftxt\nn%s/bin/server\n' "$1" "$tmp_dir" "$rel_a_link"; }
+  process_belongs_to_release "$child_pid" "$rel_a" || fail "macOS branch failed to match symlinked lsof txt bin/server"
+  if process_belongs_to_release "$child_pid" "$rel_b"; then
+    fail "macOS branch matched wrong release for lsof txt"
+  fi
+
+  process_ps_command() { printf '%s' "$rel_a/bin/server --port 8080"; }
+  process_ps_eww() { printf '%s' "$rel_a/bin/server --port 8080 FOO=bar"; }
+  process_lsof_paths() { printf 'p%s\nfcwd\nn%s\nftxt\nn/bin/sh\n' "$1" "$tmp_dir"; }
+  process_belongs_to_release "$child_pid" "$rel_a" || fail "macOS branch failed to match cmdline bin/server"
+  if process_belongs_to_release "$child_pid" "$rel_b"; then
+    fail "macOS branch matched wrong release for cmdline bin/server"
+  fi
+  kill "$child_pid" 2>/dev/null || true
+  wait "$child_pid" 2>/dev/null || true
+)
+echo "✓ non-/proc (macOS/BSD) drift detection and daemon env capture verified"
 
 # ----------------------------------------------------------- nothing leaked out ---
 

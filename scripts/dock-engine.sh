@@ -95,6 +95,74 @@ link_id() {
   basename "$target"
 }
 
+# Resolve symlinks on both GNU and BSD systems; macOS readlink -f rejects
+# missing paths and older macOS lacks -f altogether.
+resolve_abs_path() {
+  local path=$1
+  [ -n "$path" ] || return 1
+  if readlink -f "$path" 2>/dev/null; then
+    return 0
+  fi
+  node -e '
+    const fs = require("node:fs");
+    try { process.stdout.write(fs.realpathSync(process.argv[1])); }
+    catch { process.exit(1); }
+  ' "$path" 2>/dev/null
+}
+
+process_ps_command() {
+  ps ww -p "$1" -o command= 2>/dev/null || true
+}
+
+process_ps_eww() {
+  ps eww -p "$1" -o command= 2>/dev/null || true
+}
+
+process_lsof_paths() {
+  lsof -a -p "$1" -d cwd,txt -Fn 2>/dev/null || true
+}
+
+# Extract NUL-delimited KEY=VALUE entries from `ps eww -o command=`.
+# Stripping the `ps ww` argv prefix first keeps arguments containing `KEY=val`
+# from impersonating environment variables.
+parse_ps_eww_env() {
+  node -e '
+    const eww = (process.argv[1] || "").replace(/\r?\n$/, "");
+    const cmd = (process.argv[2] || "").replace(/\r?\n$/, "");
+    let envPart = "";
+    if (!eww) process.exit(0);
+    if (cmd && eww === cmd) process.exit(0);
+    if (cmd && eww.startsWith(cmd + " ")) {
+      envPart = eww.slice(cmd.length + 1);
+    } else {
+      const first = /(?:^| )([A-Za-z_][A-Za-z0-9_]*)=/.exec(eww);
+      if (!first) process.exit(0);
+      envPart = eww.slice(first.index + (first[0].startsWith(" ") ? 1 : 0));
+    }
+    const re = /(?:^| )([A-Za-z_][A-Za-z0-9_]*)=/g;
+    const matches = [];
+    let m;
+    while ((m = re.exec(envPart)) !== null) {
+      const start = m.index;
+      const valStart = m.index + m[0].length;
+      matches.push({ key: m[1], start, valStart });
+    }
+    for (let i = 0; i < matches.length; i++) {
+      const end = i + 1 < matches.length ? matches[i + 1].start : envPart.length;
+      const value = envPart.slice(matches[i].valStart, end);
+      process.stdout.write(matches[i].key + "=" + value + "\0");
+    }
+  ' "$1" "${2:-}" 2>/dev/null || true
+}
+
+is_daemon_carry_env() {
+  case "$1" in
+    MULTICA_*_PATH=*|MULTICA_*_ARGS=*|MULTICA_*_MODEL=*|MULTICA_*_ENDPOINT=*|MULTICA_ALLOW_PROCESS_DUMP=*|CODEX_HOME=*|XDCODE_HOME=*)
+      return 0 ;;
+  esac
+  return 1
+}
+
 # Whether pid runs a file from release directory release. The launch stamps
 # DOCK_RELEASE_DIR into the process environment: a wrapper script, or a launcher
 # that execs node, leaves /proc/pid/exe pointing at the interpreter, so the
@@ -102,24 +170,73 @@ link_id() {
 # exe and argv are checked too, as absolute paths, so a symlinked runtime home
 # cannot be mistaken for drift.
 process_belongs_to_release() {
-  local pid=$1 release=$2 arg want
-  [ -n "$pid" ] && [ -r "/proc/$pid/environ" ] || return 0
-  # The stamped value is compared after resolution: a run through a symlinked
-  # runtime home stamps the path it was given, not the resolved one.
-  while IFS= read -r -d '' arg; do
-    case "$arg" in
-      DOCK_RELEASE_DIR=*) [ "$(readlink -f "${arg#DOCK_RELEASE_DIR=}")" = "$release" ] && return 0 ;;
+  local pid=$1 release=$2 proc_root="${DOCK_PROC_ROOT:-/proc}" arg want
+  [ -n "$pid" ] || return 0
+  if [ -r "$proc_root/$pid/environ" ]; then
+    # The stamped value is compared after resolution: a run through a symlinked
+    # runtime home stamps the path it was given, not the resolved one.
+    while IFS= read -r -d '' arg; do
+      case "$arg" in
+        DOCK_RELEASE_DIR=*) [ "$(readlink -f "${arg#DOCK_RELEASE_DIR=}")" = "$release" ] && return 0 ;;
+      esac
+    done < "$proc_root/$pid/environ" 2>/dev/null || true
+    for want in "$release"; do
+      [ "$(readlink -f "$proc_root/$pid/exe" 2>/dev/null)" = "$want/bin/server" ] && return 0
+      [ "$(readlink -f "$proc_root/$pid/cwd" 2>/dev/null)" = "$want/web" ] && return 0
+    done
+    while IFS= read -r -d '' arg; do
+      case "$arg" in
+        /*) [ "$(readlink -f "$arg" 2>/dev/null)" = "$release/bin/server" ] && return 0 ;;
+      esac
+    done < "$proc_root/$pid/cmdline" 2>/dev/null || true
+    return 1
+  fi
+  # Keep the existing skip when /proc/$pid exists with an unreadable environ
+  # (e.g. another user's process) or when pid has already exited.
+  [ ! -d "$proc_root/$pid" ] && kill -0 "$pid" 2>/dev/null || return 0
+  local resolved_release cmd_out eww_out lsof_out fd line path
+  resolved_release="$(resolve_abs_path "$release" || printf '%s' "$release")"
+  cmd_out="$(process_ps_command "$pid")"
+  eww_out="$(process_ps_eww "$pid")"
+  lsof_out="$(process_lsof_paths "$pid")"
+  [ -n "$cmd_out$eww_out$lsof_out" ] || return 0
+  if [ -n "$eww_out" ]; then
+    while IFS= read -r -d '' arg; do
+      case "$arg" in
+        DOCK_RELEASE_DIR=*)
+          [ "$(resolve_abs_path "${arg#DOCK_RELEASE_DIR=}" || true)" = "$resolved_release" ] && return 0 ;;
+      esac
+    done < <(parse_ps_eww_env "$eww_out" "$cmd_out")
+  fi
+  if [ -n "$lsof_out" ]; then
+    fd=""
+    while IFS= read -r line; do
+      case "$line" in
+        f*) fd="${line#f}" ;;
+        n*)
+          path="${line#n}"
+          case "$fd" in
+            txt) [ "$(resolve_abs_path "$path" || true)" = "$resolved_release/bin/server" ] && return 0 ;;
+            cwd) [ "$(resolve_abs_path "$path" || true)" = "$resolved_release/web" ] && return 0 ;;
+          esac
+          ;;
+      esac
+    done <<< "$lsof_out"
+  fi
+  if [ -n "$cmd_out" ]; then
+    case "$cmd_out" in
+      "$resolved_release/bin/server"|"$resolved_release/bin/server "*) return 0 ;;
     esac
-  done < "/proc/$pid/environ" 2>/dev/null || true
-  for want in "$release"; do
-    [ "$(readlink -f "/proc/$pid/exe" 2>/dev/null)" = "$want/bin/server" ] && return 0
-    [ "$(readlink -f "/proc/$pid/cwd" 2>/dev/null)" = "$want/web" ] && return 0
-  done
-  while IFS= read -r -d '' arg; do
-    case "$arg" in
-      /*) [ "$(readlink -f "$arg" 2>/dev/null)" = "$release/bin/server" ] && return 0 ;;
-    esac
-  done < "/proc/$pid/cmdline" 2>/dev/null || true
+    local -a cmd_args=()
+    read -r -a cmd_args <<< "$cmd_out" || true
+    if [ "${#cmd_args[@]}" -gt 0 ]; then
+      for arg in "${cmd_args[@]}"; do
+        case "$arg" in
+          /*) [ "$(resolve_abs_path "$arg" || true)" = "$resolved_release/bin/server" ] && return 0 ;;
+        esac
+      done
+    fi
+  fi
   return 1
 }
 
@@ -501,15 +618,27 @@ rotate_log() {
 # without it would silently re-probe whatever real CLIs the machine has.
 DAEMON_CARRY_ENV=()
 capture_daemon_env() {
-  local pid=$1 kv
+  local pid=$1 proc_root="${DOCK_PROC_ROOT:-/proc}" kv
   DAEMON_CARRY_ENV=()
-  [ -n "$pid" ] && [ -r "/proc/$pid/environ" ] || return 0
+  [ -n "$pid" ] || return 0
+  if [ -r "$proc_root/$pid/environ" ]; then
+    while IFS= read -r -d '' kv; do
+      if is_daemon_carry_env "$kv"; then
+        DAEMON_CARRY_ENV+=("$kv")
+      fi
+    done < "$proc_root/$pid/environ"
+    return 0
+  fi
+  [ ! -d "$proc_root/$pid" ] && kill -0 "$pid" 2>/dev/null || return 0
+  local cmd_out eww_out
+  cmd_out="$(process_ps_command "$pid")"
+  eww_out="$(process_ps_eww "$pid")"
+  [ -n "$eww_out" ] || return 0
   while IFS= read -r -d '' kv; do
-    case "$kv" in
-      MULTICA_*_PATH=*|MULTICA_*_ARGS=*|MULTICA_*_MODEL=*|MULTICA_*_ENDPOINT=*|MULTICA_ALLOW_PROCESS_DUMP=*|CODEX_HOME=*|XDCODE_HOME=*)
-        DAEMON_CARRY_ENV+=("$kv") ;;
-    esac
-  done < "/proc/$pid/environ"
+    if is_daemon_carry_env "$kv"; then
+      DAEMON_CARRY_ENV+=("$kv")
+    fi
+  done < <(parse_ps_eww_env "$eww_out" "$cmd_out")
   return 0
 }
 
