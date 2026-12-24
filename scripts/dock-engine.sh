@@ -1909,7 +1909,7 @@ cmd_selfdev_ship() {
     mkdir -p "$ENGINE_LOG_DIR"
     build_log="$ENGINE_LOG_DIR/selfdev-ship-build-$$.log"
     build_rc=0
-    cmd_release_build --source "$main_wt" | tee "$build_log" || build_rc=$?
+    env DOCK_RUNTIME_HOME="$DOCK_RUNTIME_HOME" bash "${BASH_SOURCE[0]}" release build --source "$main_wt" | tee "$build_log" || build_rc=$?
     if [ "$build_rc" -ne 0 ]; then
       rm -f "$build_log"
       die "Release build failed; $MAIN_BRANCH is at $(git -C "$SANDBOX_REPO" rev-parse --short "refs/heads/$MAIN_BRANCH") (sandboxes were kept)."
@@ -1920,7 +1920,7 @@ cmd_selfdev_ship() {
     release_id="$(basename "$release_dir")"
     promote_args=("$release_id")
     [ -z "$drain_timeout" ] || promote_args+=(--drain-timeout "$drain_timeout")
-    (cmd_release_promote "${promote_args[@]}") \
+    env DOCK_RUNTIME_HOME="$DOCK_RUNTIME_HOME" bash "${BASH_SOURCE[0]}" release promote "${promote_args[@]}" \
       || die "Release promote of $release_id failed; sandboxes were kept."
     cmd_release_status
   else

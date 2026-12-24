@@ -1456,6 +1456,28 @@ require_contains "$out" "sandboxes were kept"
 [ -d "$ship_rel_fail_wt" ] || fail "failed ship promote deleted ship-rel-fail worktree"
 git -C "$ship_rel_repo" show-ref --verify --quiet refs/heads/selfdev/ship-rel-fail || fail "failed ship promote deleted selfdev/ship-rel-fail branch"
 engine sandbox destroy ship-rel-fail --force --drop-branch > "$out" 2>&1 || fail "destroy ship-rel-fail failed"
+
+# ERR-trap-triggered promote failure (unswappable releases/current link) must
+# still roll back and preserve the sandbox when invoked through selfdev ship.
+engine sandbox create ship-rel-linkfail --no-install > "$out" 2>&1 || fail "sandbox create ship-rel-linkfail failed"
+ship_rel_lf_wt="$runtime/selfdev/worktrees/ship-rel-linkfail"
+printf 'SHIPLINKFAIL\n' > "$ship_rel_lf_wt/marker"
+git -C "$ship_rel_lf_wt" add marker
+git -C "$ship_rel_lf_wt" commit -q -m "release SHIPLINKFAIL"
+prev_current_id="$(current_id)"
+touch "$STUB_STATE/link_swap_fail"
+status=0
+engine selfdev ship ship-rel-linkfail --yes --cleanup > "$out" 2>&1 || status=$?
+rm -f "$STUB_STATE/link_swap_fail"
+[ "$status" -ne 0 ] || fail "selfdev ship succeeded although releases/current could not be swapped"
+require_contains "$out" "unexpected error during the swap"
+require_contains "$out" "failed and was rolled back"
+require_contains "$out" "sandboxes were kept"
+[ "$(current_id)" = "$prev_current_id" ] || fail "ERR-trap ship rollback moved current to $(current_id), want $prev_current_id"
+[ "$(api_commit_now)" = "$ship_rel_short" ] || fail "ERR-trap ship rollback did not restore api (got $(api_commit_now), want $ship_rel_short)"
+[ -d "$ship_rel_lf_wt" ] || fail "ERR-trap ship rollback deleted ship-rel-linkfail worktree"
+git -C "$ship_rel_repo" show-ref --verify --quiet refs/heads/selfdev/ship-rel-linkfail || fail "ERR-trap ship rollback deleted selfdev/ship-rel-linkfail branch"
+engine sandbox destroy ship-rel-linkfail --force --drop-branch > "$out" 2>&1 || fail "destroy ship-rel-linkfail failed"
 export DOCK_SANDBOX_REPO="$old_sandbox_repo"
 echo "✓ selfdev ship handles single/multi-sandbox rebase queues, conflict abort, promote gates and guarded cleanup"
 
