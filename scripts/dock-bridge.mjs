@@ -4,6 +4,7 @@
 //
 //   node scripts/dock-bridge.mjs doctor
 //   node scripts/dock-bridge.mjs bootstrap [--project TITLE] [--repo DIR]
+//   node scripts/dock-bridge.mjs onboard --repo DIR [--project TITLE] [--create-worktree SLUG] [--daemon-id ID] [--dry-run] [--json]
 //   node scripts/dock-bridge.mjs rebind --project TITLE --repo DIR [--daemon-id ID] [--execution-mode in_place|worktree]
 //   node scripts/dock-bridge.mjs ask --to AGENT --body TEXT [--issue REF] [--wait]
 //   node scripts/dock-bridge.mjs relays [--stage STAGE]
@@ -21,9 +22,10 @@
 // or a log.
 
 import { execFile } from "node:child_process";
-import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 const MANAGER_SYSTEM_KEY = "relay_manager";
@@ -103,6 +105,7 @@ const USAGE = `Usage: dock-bridge.mjs <command> [options]
 Commands:
   doctor      Check the API, the credential, the relay team and the project
   bootstrap   Ensure the self-development project exists and has a repository
+  onboard     Detect a repo's stack, optionally create a worktree, register it, and print a 6-section brief
   rebind      Replace all local_directory resources on a project with a new repo path
   ask         Send a question or task to an agent, optionally waiting for its run
   relays      List 8+2 relay runs, with pending red-line (B2) decisions
@@ -121,6 +124,7 @@ Options accepted by every command (give them after the command):
 
 doctor      [--project TITLE]
 bootstrap   [--project TITLE] [--repo DIR] [--daemon-id ID]
+onboard     --repo DIR [--project TITLE] [--create-worktree SLUG] [--daemon-id ID] [--dry-run] [--json]
 rebind      --project TITLE --repo DIR [--daemon-id ID] [--execution-mode in_place|worktree] [--json]
 ask         --to AGENT (--body TEXT | --body-file PATH)
             [--issue REF | --project TITLE_OR_ID] [--title TEXT]
@@ -155,6 +159,13 @@ const GLOBAL_OPTIONS = {
 const COMMAND_OPTIONS = {
   doctor: { project: STRING },
   bootstrap: { project: STRING, repo: STRING, "daemon-id": STRING },
+  onboard: {
+    repo: STRING,
+    project: STRING,
+    "create-worktree": STRING,
+    "daemon-id": STRING,
+    "dry-run": FLAG,
+  },
   rebind: { project: STRING, repo: STRING, "daemon-id": STRING, "execution-mode": STRING },
   ask: {
     to: STRING,
@@ -593,6 +604,637 @@ async function cmdBootstrap({ client, opts }) {
 
   if (opts.json) printJson({ project: { id: project.id, title: project.title }, actions, relay_team: { missing } });
   else for (const line of [...actions, team]) print(line);
+}
+
+// ---------------------------------------------------------------- onboard ---
+
+const ONBOARD_SCAN_SKIP_DIRS = new Set([
+  "node_modules",
+  "vendor",
+  "dist",
+  "build",
+  "target",
+  "out",
+  "coverage",
+  "venv",
+  "__pycache__",
+  "tmp",
+  "logs",
+]);
+
+function shellQuote(value) {
+  const s = String(value);
+  if (/^[A-Za-z0-9_./:@=-]+$/.test(s)) return s;
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+function joinRel(relPath, fileName) {
+  return !relPath || relPath === "." ? fileName : `${relPath}/${fileName}`;
+}
+
+function sanitizePathSegment(name) {
+  const cleaned = String(name || "")
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[.-]+|[.-]+$/g, "");
+  return cleaned || "project";
+}
+
+function validateWorktreeSlug(slug) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(slug) || slug.includes("..")) {
+    throw new BridgeError(`invalid --create-worktree slug '${slug}' (use letters, numbers, '.', '_' or '-')`, EXIT_USAGE);
+  }
+  return slug;
+}
+
+function parseMakeTargets(content) {
+  const targets = [];
+  const seen = new Set();
+  const re = /^([A-Za-z0-9][A-Za-z0-9_.-]*)\s*:(?!=)/gm;
+  let match;
+  while ((match = re.exec(content)) !== null) {
+    const name = match[1];
+    if (name.startsWith(".") || seen.has(name)) continue;
+    seen.add(name);
+    targets.push(name);
+  }
+  return targets;
+}
+
+function readJsonIfPresent(path) {
+  if (!existsSync(path)) return { exists: false, data: null, error: false };
+  try {
+    return { exists: true, data: JSON.parse(readFileSync(path, "utf8")), error: false };
+  } catch {
+    return { exists: true, data: null, error: true };
+  }
+}
+
+function detectNodePackageManager(pkgDir, pkgData, rootDir) {
+  const declared = typeof pkgData?.packageManager === "string" ? pkgData.packageManager.trim() : "";
+  const match = /^(pnpm|yarn|npm)(?:@|$)/.exec(declared);
+  if (match) return match[1];
+  const dirs = pkgDir === rootDir ? [pkgDir] : [pkgDir, rootDir];
+  for (const dir of dirs) {
+    if (existsSync(join(dir, "pnpm-lock.yaml"))) return "pnpm";
+    if (existsSync(join(dir, "yarn.lock"))) return "yarn";
+    if (existsSync(join(dir, "package-lock.json")) || existsSync(join(dir, "npm-shrinkwrap.json"))) return "npm";
+  }
+  return "npm";
+}
+
+function detectStacksInDir(dir, relPath, rootDir) {
+  const found = [];
+
+  if (existsSync(join(dir, "go.mod"))) {
+    found.push({
+      stack: "go",
+      path: relPath,
+      manifest: joinRel(relPath, "go.mod"),
+    });
+  }
+
+  const pkg = readJsonIfPresent(join(dir, "package.json"));
+  if (pkg.exists) {
+    const pm = detectNodePackageManager(dir, pkg.data, rootDir);
+    // Expose script names only; values may carry inline env vars or tokens.
+    const scripts =
+      pkg.data && pkg.data.scripts && typeof pkg.data.scripts === "object" && !Array.isArray(pkg.data.scripts)
+        ? Object.entries(pkg.data.scripts)
+            .filter(([, value]) => typeof value === "string")
+            .map(([name]) => name)
+        : [];
+    const isWorkspace = existsSync(join(dir, "pnpm-workspace.yaml")) || Boolean(pkg.data?.workspaces);
+    found.push({
+      stack: "node",
+      path: relPath,
+      manifest: joinRel(relPath, "package.json"),
+      package_manager: pm,
+      scripts,
+      is_workspace: isWorkspace,
+      ...(pkg.error ? { manifest_error: true } : {}),
+    });
+  }
+
+  const hasPyproject = existsSync(join(dir, "pyproject.toml"));
+  const hasRequirements = existsSync(join(dir, "requirements.txt"));
+  if (hasPyproject || hasRequirements) {
+    const pyprojectText = hasPyproject ? readFileSync(join(dir, "pyproject.toml"), "utf8") : "";
+    const reqText = hasRequirements ? readFileSync(join(dir, "requirements.txt"), "utf8") : "";
+    const checkDirs = dir === rootDir ? [dir] : [dir, rootDir];
+    let runner = "pip";
+    if (checkDirs.some((d) => existsSync(join(d, "uv.lock")))) {
+      runner = "uv";
+    } else if (checkDirs.some((d) => existsSync(join(d, "poetry.lock"))) || /^\s*\[tool\.poetry\]/m.test(pyprojectText)) {
+      runner = "poetry";
+    }
+    const hasRuff =
+      /^\s*\[tool\.ruff\b/m.test(pyprojectText) ||
+      /\bruff\b/i.test(pyprojectText) ||
+      existsSync(join(dir, "ruff.toml")) ||
+      existsSync(join(dir, ".ruff.toml"));
+    const hasPytest = /\bpytest\b/i.test(pyprojectText) || /^\s*pytest\b/im.test(reqText) || existsSync(join(dir, "pytest.ini"));
+    const manifests = [];
+    if (hasPyproject) manifests.push(joinRel(relPath, "pyproject.toml"));
+    if (hasRequirements) manifests.push(joinRel(relPath, "requirements.txt"));
+    found.push({
+      stack: "python",
+      path: relPath,
+      manifest: manifests[0],
+      manifests,
+      runner,
+      has_ruff: hasRuff,
+      has_pytest: hasPytest,
+    });
+  }
+
+  if (existsSync(join(dir, "Cargo.toml"))) {
+    const cargoText = readFileSync(join(dir, "Cargo.toml"), "utf8");
+    found.push({
+      stack: "rust",
+      path: relPath,
+      manifest: joinRel(relPath, "Cargo.toml"),
+      is_workspace: /^\s*\[workspace\]/m.test(cargoText),
+    });
+  }
+
+  return found;
+}
+
+function detectMakefile(dir) {
+  for (const name of ["Makefile", "makefile"]) {
+    const full = join(dir, name);
+    if (!existsSync(full)) continue;
+    const info = statSync(full);
+    if (!info.isFile()) continue;
+    const targets = parseMakeTargets(readFileSync(full, "utf8"));
+    return { path: name, targets };
+  }
+  return null;
+}
+
+// Pure read-only stack probe: inspects only manifests and directory structure
+// at root and depth 1, never reading .env files or executing project code.
+function detectTechStack(repoDir) {
+  const entries = [...detectStacksInDir(repoDir, ".", repoDir)];
+
+  let subdirs = [];
+  try {
+    subdirs = readdirSync(repoDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && !d.name.startsWith(".") && !ONBOARD_SCAN_SKIP_DIRS.has(d.name))
+      .map((d) => d.name)
+      .sort();
+  } catch {
+    subdirs = [];
+  }
+  for (const name of subdirs) {
+    entries.push(...detectStacksInDir(join(repoDir, name), name, repoDir));
+  }
+
+  const makefile = detectMakefile(repoDir);
+  const stackSet = new Set(entries.map((e) => e.stack));
+  const stacks = [...stackSet];
+  let kind = "unknown";
+  if (stacks.length > 1) kind = "mixed";
+  else if (stacks.length === 1) kind = stacks[0];
+  else if (makefile) kind = "make";
+
+  const nodeEntry = entries.find((e) => e.stack === "node");
+  const distinctPaths = new Set(entries.map((e) => e.path));
+  const isMonorepo = distinctPaths.size > 1 || entries.some((e) => Boolean(e.is_workspace));
+
+  return {
+    kind,
+    stacks: stacks.length > 0 ? stacks : makefile ? ["make"] : [],
+    package_manager: nodeEntry ? nodeEntry.package_manager : null,
+    entries,
+    makefile,
+    is_monorepo: isMonorepo,
+  };
+}
+
+function wrapInDir(relPath, cmd) {
+  if (!relPath || relPath === ".") return cmd;
+  return `(cd ${shellQuote(relPath)} && ${cmd})`;
+}
+
+function dedupeStrings(items) {
+  const seen = new Set();
+  const out = [];
+  for (const item of items) {
+    if (!item || seen.has(item)) continue;
+    seen.add(item);
+    out.push(item);
+  }
+  return out;
+}
+
+// Pure recommender mapping a detectTechStack() result to directly runnable
+// focused and full verification commands.
+function recommendTestCommands(detection) {
+  const focusedParts = [];
+  const fullParts = [];
+  const notes = [];
+
+  for (const entry of list(detection?.entries)) {
+    if (entry.stack === "go") {
+      focusedParts.push(wrapInDir(entry.path, "go test ./..."));
+      fullParts.push(wrapInDir(entry.path, "go vet ./... && go test ./..."));
+      continue;
+    }
+
+    if (entry.stack === "node") {
+      const pm = entry.package_manager || "npm";
+      const scripts = new Set(list(entry.scripts));
+      const runScript = (name) => (name === "test" ? `${pm} test` : `${pm} run ${name}`);
+      if (entry.manifest_error) {
+        notes.push(`${entry.manifest} could not be parsed as JSON; defaulting to ${pm} test.`);
+      }
+      if (scripts.has("test")) focusedParts.push(wrapInDir(entry.path, runScript("test")));
+      else if (scripts.has("typecheck")) focusedParts.push(wrapInDir(entry.path, runScript("typecheck")));
+      else if (scripts.has("lint")) focusedParts.push(wrapInDir(entry.path, runScript("lint")));
+      else if (scripts.has("build")) focusedParts.push(wrapInDir(entry.path, runScript("build")));
+      else {
+        focusedParts.push(wrapInDir(entry.path, runScript("test")));
+        if (!entry.manifest_error) {
+          notes.push(`${entry.manifest} has no test/typecheck/lint/build script; configure one before running the relay.`);
+        }
+      }
+
+      const fullScripts = ["typecheck", "lint", "test", "build"].filter((name) => scripts.has(name)).map(runScript);
+      fullParts.push(wrapInDir(entry.path, fullScripts.length > 0 ? fullScripts.join(" && ") : runScript("test")));
+      continue;
+    }
+
+    if (entry.stack === "python") {
+      const prefix = entry.runner === "uv" ? "uv run " : entry.runner === "poetry" ? "poetry run " : "";
+      focusedParts.push(wrapInDir(entry.path, `${prefix}pytest`));
+      fullParts.push(wrapInDir(entry.path, entry.has_ruff ? `${prefix}ruff check . && ${prefix}pytest` : `${prefix}pytest`));
+      continue;
+    }
+
+    if (entry.stack === "rust") {
+      const ws = entry.is_workspace ? " --workspace" : "";
+      focusedParts.push(wrapInDir(entry.path, `cargo test${ws}`));
+      fullParts.push(wrapInDir(entry.path, `cargo check${ws} --all-targets && cargo test${ws}`));
+      continue;
+    }
+  }
+
+  if (focusedParts.length === 0 && detection?.makefile) {
+    const targets = new Set(list(detection.makefile.targets));
+    const focused = targets.has("test")
+      ? "make test"
+      : targets.has("check")
+        ? "make check"
+        : targets.has("build")
+          ? "make build"
+          : "make";
+    focusedParts.push(focused);
+    if (targets.has("check")) {
+      fullParts.push("make check");
+    } else {
+      const parts = [targets.has("test") && "make test", targets.has("build") && "make build"].filter(Boolean);
+      fullParts.push(parts.length > 0 ? parts.join(" && ") : focused);
+    }
+  } else if (detection?.makefile) {
+    const useful = list(detection.makefile.targets).filter((t) => t === "test" || t === "check" || t === "build");
+    if (useful.length > 0) {
+      notes.push(`${detection.makefile.path} also defines target(s): ${useful.join(", ")}.`);
+    }
+  }
+
+  if (focusedParts.length === 0) {
+    notes.push("No recognized project manifest found; fill in focused_test_cmd and full_test_cmd manually.");
+  }
+
+  const focusedCmds = dedupeStrings(focusedParts);
+  const fullCmds = dedupeStrings(fullParts);
+  return {
+    focused_test_cmd: focusedCmds.length > 0 ? focusedCmds.join(" && ") : null,
+    full_test_cmd: fullCmds.length > 0 ? fullCmds.join(" && ") : null,
+    notes,
+  };
+}
+
+function runGit(args, { cwd }) {
+  return new Promise((done) => {
+    execFile("git", args, { cwd, timeout: REQUEST_TIMEOUT_MS, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+      done({
+        ok: !error,
+        stdout: String(stdout ?? ""),
+        stderr: String(stderr ?? ""),
+        code: error?.code ?? 0,
+      });
+    });
+  });
+}
+
+async function inspectGitRepo(dir) {
+  const top = await runGit(["rev-parse", "--show-toplevel"], { cwd: dir });
+  if (!top.ok) {
+    return { is_git: false, root: null, branch: null, commit_sha: null, short_sha: null };
+  }
+  const [branchRes, headRes] = await Promise.all([
+    runGit(["rev-parse", "--abbrev-ref", "HEAD"], { cwd: dir }),
+    runGit(["rev-parse", "HEAD"], { cwd: dir }),
+  ]);
+  const commitSha = headRes.ok ? headRes.stdout.trim() : null;
+  return {
+    is_git: true,
+    root: realOrResolved(top.stdout.trim()),
+    branch: branchRes.ok ? branchRes.stdout.trim() : null,
+    commit_sha: commitSha,
+    short_sha: commitSha ? shortId(commitSha) : null,
+  };
+}
+
+async function ensureGitWorktree({ repoDir, worktreePath, branch }) {
+  const headCheck = await runGit(["rev-parse", "--verify", "HEAD"], { cwd: repoDir });
+  if (!headCheck.ok) {
+    throw new BridgeError("--create-worktree requires the repository to have at least one commit");
+  }
+
+  if (existsSync(worktreePath)) {
+    const existing = await inspectGitRepo(worktreePath);
+    if (existing.is_git && existing.root === realOrResolved(worktreePath)) {
+      return {
+        path: existing.root,
+        branch: existing.branch || branch,
+        commit_sha: existing.commit_sha,
+        short_sha: existing.short_sha,
+        created: false,
+      };
+    }
+    throw new BridgeError(`worktree path ${worktreePath} already exists and is not a git worktree`);
+  }
+
+  mkdirSync(dirname(worktreePath), { recursive: true });
+  const refCheck = await runGit(["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], { cwd: repoDir });
+  const addArgs = refCheck.ok
+    ? ["worktree", "add", worktreePath, branch]
+    : ["worktree", "add", "-b", branch, worktreePath, "HEAD"];
+  const added = await runGit(addArgs, { cwd: repoDir });
+  if (!added.ok) {
+    const detail = (added.stderr || added.stdout).trim();
+    throw new BridgeError(`git worktree add failed${detail ? `: ${detail}` : ""}`);
+  }
+  const createdInfo = await inspectGitRepo(worktreePath);
+  return {
+    path: realOrResolved(worktreePath),
+    branch: createdInfo.branch || branch,
+    commit_sha: createdInfo.commit_sha,
+    short_sha: createdInfo.short_sha,
+    created: true,
+  };
+}
+
+function evaluateRelayTeam(agents) {
+  const missing = RELAY_TEAM_KEYS.filter((key) => !agents.some((a) => a.system_key === key));
+  const unbound = [];
+  const roles = {};
+  for (const key of RELAY_TEAM_KEYS) {
+    const agent = agents.find((a) => a.system_key === key);
+    if (!agent) continue;
+    const bound = agent.runtime_bound !== false;
+    if (!bound) unbound.push(key);
+    roles[key] = { id: agent.id, name: agent.name, system_key: key, runtime_bound: bound };
+  }
+  return {
+    ready: missing.length === 0 && unbound.length === 0,
+    missing,
+    unbound,
+    agents: roles,
+  };
+}
+
+function renderOnboardBrief({ projectTitle, targetDir, baseRepo, isWorktree, branch, commitSha, detection, recommendations, relayTeam }) {
+  const team = relayTeam?.agents || {};
+  const managerRef = team.relay_manager?.id || MANAGER_SYSTEM_KEY;
+  const leadId = team.relay_lead?.id || "<LEAD_ID>";
+  const coderId = team.relay_coder?.id || "<CODER_ID>";
+  const reviewerId = team.relay_reviewer?.id || "<REVIEWER_ID>";
+  const branchText = branch || "<BRANCH>";
+  const shaText = commitSha ? shortId(commitSha) : "<BASE_SHA>";
+  const stackLabel =
+    detection?.stacks?.length > 0
+      ? detection.package_manager
+        ? `${detection.stacks.join(" + ")} (${detection.package_manager})`
+        : detection.stacks.join(" + ")
+      : detection?.kind || "unknown";
+  const focusedCmd = recommendations?.focused_test_cmd || "<请补充精确单测命令>";
+  const fullCmd = recommendations?.full_test_cmd || "<请补充全量测试命令>";
+  const forbiddenTarget = isWorktree && baseRepo && baseRepo !== targetDir ? `主仓库 \`${baseRepo}\`` : "无关目录";
+  const fileMapLines =
+    list(detection?.entries).length > 0
+      ? detection.entries.map((e) => `- \`${e.manifest}\`：${e.stack} 模块入口（请补充具体改动文件与函数）`)
+      : ["- `<path/to/file>`：说明负责哪个函数 / 类型 / 配置", "- `<path/to/test_file>`：说明需同步补齐或修改哪几个用例"];
+
+  const brief = [
+    `请为 Project \`${projectTitle}\` 创建 1 个 Issue 并立即启动 8+2 接力（研发小队队长 \`${leadId}\`、开发工程师 \`${coderId}\`、评审工程师 \`${reviewerId}\`）。`,
+    "",
+    "## 1. 工作区与红线",
+    `- 固定目录：\`${targetDir}\`（分支 \`${branchText}\`，基线 \`${shaText}\`）`,
+    `- 严禁触碰：${forbiddenTarget}、\`git push\`、\`sandbox *\`、\`release *\`。`,
+    "",
+    "## 2. 已核实的 File Map（禁止盲搜，按此落点修改）",
+    ...fileMapLines,
+    "",
+    "## 3. 改动需求（按条编号）",
+    "1. 在 `<前提>` 下 -> 对 `<目标>` 执行 `<具体改动>` -> 达到 `<可验证结果>`。",
+    "",
+    "## 4. 明确不做（Non-Goals）",
+    "- 严禁改动无关模块、数据库迁移或提交运行时注入文件（如 `.agents/skills/`）。",
+    "- 严禁在 `docs/` 或仓库根目录新建多余总结文档；代码注释使用英文且只写 Why。",
+    "",
+    "## 5. 环境与执行约束",
+    `- 探测技术栈：\`${stackLabel}\``,
+    "- **所有测试/构建命令一律前台同步等待退出**，严禁 `&`、`nohup`、后台任务或先回“还在跑”。",
+    "",
+    "## 6. 测试与验收契约",
+    `- \`focused_test_cmd\`: \`${focusedCmd}\``,
+    `- \`full_test_cmd\`: \`${fullCmd}\``,
+    `- 验收标准：工作区 \`git status --short\` 干净、改动已本地 \`git commit\` 在分支 \`${branchText}\`、\`评审工程师\` \`VERDICT: APPROVE\` 且 \`relay_submit_full_test\` 附带完整交付字段。`,
+  ].join("\n");
+
+  const askCommand = [
+    "node scripts/dock-bridge.mjs ask",
+    `--to ${shellQuote(managerRef)}`,
+    `--project ${shellQuote(projectTitle)}`,
+    `--title ${shellQuote(`<任务标题>`)}`,
+    "--body-file ./brief.md",
+    "--wait --timeout 600 --json",
+  ].join(" ");
+
+  return { brief, ask_command: askCommand };
+}
+
+async function cmdOnboard({ client, opts, env }) {
+  const repoInput = requireOpt(opts, "repo");
+  const repo = realOrResolved(repoInput);
+  if (!existsSync(repo) || !statSync(repo).isDirectory()) {
+    throw new BridgeError(`--repo ${repoInput} is not a directory`);
+  }
+
+  const projectTitle = (opts.project !== undefined ? requireOpt(opts, "project") : basename(repo)).trim();
+  const dryRun = Boolean(opts["dry-run"]);
+  const slug = opts["create-worktree"] !== undefined ? validateWorktreeSlug(requireOpt(opts, "create-worktree")) : null;
+
+  const baseGit = await inspectGitRepo(repo);
+  if (slug && !baseGit.is_git) {
+    throw new BridgeError("--create-worktree requires --repo to be a git repository", EXIT_USAGE);
+  }
+
+  const projectSegment = sanitizePathSegment(projectTitle);
+  const worktreePlan = slug
+    ? {
+        slug,
+        path: join(runtimeHome(env), "worktrees", projectSegment, slug),
+        branch: `dock/${slug}`,
+      }
+    : null;
+
+  const detection = detectTechStack(repo);
+  const recommendations = recommendTestCommands(detection);
+
+  let targetDir = worktreePlan ? worktreePlan.path : repo;
+  let gitInfo = worktreePlan
+    ? { is_git: true, root: worktreePlan.path, branch: worktreePlan.branch, commit_sha: baseGit.commit_sha, short_sha: baseGit.short_sha }
+    : baseGit;
+  let worktree = worktreePlan ? { ...worktreePlan, created: false, planned: dryRun } : null;
+  let project = { id: null, title: projectTitle, created: false };
+  let binding = { local_path: targetDir, daemon_id: opts["daemon-id"] || null, execution_mode: "in_place", attached: false };
+  let relayTeam = null;
+  const actions = [];
+
+  if (dryRun) {
+    actions.push("dry-run: no worktree created and no API requests sent");
+  } else {
+    await ensureWorkspace(client);
+    const existingProject = findProject(await listProjects(client), projectTitle);
+    const existingResources = existingProject
+      ? list((await client.get(`/api/projects/${enc(existingProject.id)}/resources`))?.resources)
+      : [];
+    const wantPath = realOrResolved(targetDir);
+    const preAttached = existingResources.find(
+      (r) => r.resource_type === "local_directory" && r.resource_ref?.local_path && realOrResolved(r.resource_ref.local_path) === wantPath,
+    );
+
+    // Resolve the target daemon before creating a worktree or project so an
+    // ambiguous daemon list never leaves behind partial state.
+    const daemonId = preAttached ? preAttached.resource_ref?.daemon_id || null : pickDaemonId(list(await client.get("/api/runtimes?owner=me")), opts["daemon-id"]);
+
+    if (worktreePlan) {
+      const wt = await ensureGitWorktree({ repoDir: repo, worktreePath: worktreePlan.path, branch: worktreePlan.branch });
+      targetDir = wt.path;
+      gitInfo = { is_git: true, root: wt.path, branch: wt.branch, commit_sha: wt.commit_sha, short_sha: wt.short_sha };
+      worktree = { slug, path: wt.path, branch: wt.branch, created: wt.created, planned: false };
+      actions.push(wt.created ? `created worktree ${wt.path} (branch ${wt.branch})` : `reused worktree ${wt.path} (branch ${wt.branch})`);
+    }
+
+    if (existingProject) {
+      project = { id: existingProject.id, title: existingProject.title, created: false };
+      actions.push(`project '${existingProject.title}' already exists (${existingProject.id})`);
+    } else {
+      const created = await client.post("/api/projects", {
+        title: projectTitle,
+        description: `Onboarded repository (${detection.kind}) for the 8+2 relay.`,
+      });
+      project = { id: created.id, title: created.title, created: true };
+      actions.push(`created project '${created.title}' (${created.id})`);
+    }
+
+    const resources = existingProject ? existingResources : [];
+    const attached = resources.find(
+      (r) => r.resource_type === "local_directory" && r.resource_ref?.local_path && realOrResolved(r.resource_ref.local_path) === targetDir,
+    );
+    if (attached) {
+      binding = {
+        id: attached.id ?? null,
+        local_path: targetDir,
+        daemon_id: attached.resource_ref?.daemon_id ?? daemonId,
+        execution_mode: attached.resource_ref?.execution_mode ?? "in_place",
+        attached: false,
+      };
+      actions.push(`directory ${targetDir} is already attached`);
+    } else {
+      const createdRes = await client.post(`/api/projects/${enc(project.id)}/resources`, {
+        resource_type: "local_directory",
+        resource_ref: { local_path: targetDir, daemon_id: daemonId, execution_mode: "in_place" },
+        label: basename(targetDir),
+      });
+      binding = {
+        id: createdRes?.id ?? null,
+        local_path: targetDir,
+        daemon_id: daemonId,
+        execution_mode: "in_place",
+        attached: true,
+      };
+      actions.push(`attached directory ${targetDir} (daemon=${daemonId}, mode=in_place)`);
+    }
+
+    relayTeam = evaluateRelayTeam(list(await client.get("/api/agents")));
+    if (relayTeam.ready) {
+      actions.push("relay team ready");
+    } else {
+      const parts = [];
+      if (relayTeam.missing.length) parts.push(`missing ${relayTeam.missing.join(", ")}`);
+      if (relayTeam.unbound.length) parts.push(`unbound runtime: ${relayTeam.unbound.join(", ")}`);
+      actions.push(`relay team not ready (${parts.join("; ")})`);
+    }
+  }
+
+  const { brief, ask_command: askCommand } = renderOnboardBrief({
+    projectTitle: project.title,
+    targetDir,
+    baseRepo: repo,
+    isWorktree: Boolean(worktree),
+    branch: gitInfo.branch,
+    commitSha: gitInfo.commit_sha,
+    detection,
+    recommendations,
+    relayTeam,
+  });
+
+  const payload = {
+    dry_run: dryRun,
+    project,
+    repo,
+    target_dir: targetDir,
+    worktree,
+    git: gitInfo,
+    detection,
+    recommendations,
+    binding,
+    relay_team: relayTeam,
+    actions,
+    brief,
+    ask_command: askCommand,
+  };
+
+  if (opts.json) {
+    printJson(payload);
+    return;
+  }
+
+  print(`# Dock Onboard${dryRun ? " (dry-run)" : ""}: ${project.title}`);
+  print(`Repo: ${repo}`);
+  if (worktree) print(`Worktree: ${worktree.path} (branch ${worktree.branch}${worktree.planned ? ", planned" : ""})`);
+  print(`Git: ${gitInfo.is_git ? `branch=${gitInfo.branch || "?"} sha=${gitInfo.short_sha || "?"}` : "not a git repository"}`);
+  print(`Stack: ${detection.kind}${detection.stacks.length ? ` [${detection.stacks.join(", ")}]` : ""}${detection.package_manager ? ` (pm=${detection.package_manager})` : ""}`);
+  print(`focused_test_cmd: ${recommendations.focused_test_cmd || "(none detected)"}`);
+  print(`full_test_cmd: ${recommendations.full_test_cmd || "(none detected)"}`);
+  for (const note of recommendations.notes) print(`note: ${note}`);
+  if (actions.length) {
+    print("");
+    for (const action of actions) print(`- ${action}`);
+  }
+  print("");
+  print("## 6-Section Task Brief Template");
+  print(brief);
+  print("");
+  print("## Quick Dispatch Command");
+  print(askCommand);
 }
 
 // ----------------------------------------------------------------- rebind ---
@@ -1415,6 +2057,7 @@ async function cmdResolveB2({ client, opts }) {
 const HANDLERS = {
   doctor: cmdDoctor,
   bootstrap: cmdBootstrap,
+  onboard: cmdOnboard,
   rebind: cmdRebind,
   ask: cmdAsk,
   relays: cmdRelays,
@@ -1438,11 +2081,20 @@ async function main(argv, env) {
       EXIT_USAGE,
     );
   }
+  if (command === "onboard" && opts["dry-run"]) {
+    await cmdOnboard({ client: null, opts, env });
+    return;
+  }
   const client = createClient(resolveConnection(opts, env));
   await HANDLERS[command]({ client, opts, env });
 }
 
-main(process.argv.slice(2), process.env).catch((error) => {
-  warn(`dock-bridge: ${error?.message ?? error}`);
-  process.exitCode = error instanceof BridgeError ? error.code : EXIT_FAILURE;
-});
+const isDirectRun = Boolean(process.argv[1]) && realOrResolved(process.argv[1]) === realOrResolved(fileURLToPath(import.meta.url));
+if (isDirectRun) {
+  main(process.argv.slice(2), process.env).catch((error) => {
+    warn(`dock-bridge: ${error?.message ?? error}`);
+    process.exitCode = error instanceof BridgeError ? error.code : EXIT_FAILURE;
+  });
+}
+
+export { detectTechStack, recommendTestCommands, renderOnboardBrief };

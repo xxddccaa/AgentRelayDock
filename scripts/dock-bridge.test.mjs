@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { detectTechStack, recommendTestCommands, renderOnboardBrief } from "./dock-bridge.mjs";
 
 const BRIDGE = join(dirname(fileURLToPath(import.meta.url)), "dock-bridge.mjs");
 const TOKEN = "tok_test_7f3a9c2e51d84b60";
@@ -1489,6 +1490,371 @@ describe("digest", () => {
         assert.match(result.stderr, /--since/);
       }
       assert.equal(mock.requests.length, 0);
+    });
+  });
+});
+
+describe("onboard", () => {
+  function makeFixture(name, files) {
+    const dir = join(sandbox, `onboard-${name}`);
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+    for (const [rel, content] of Object.entries(files)) {
+      const full = join(dir, rel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, content);
+    }
+    return dir;
+  }
+
+  function initGitRepo(dir, initialFiles = { "README.md": "# fixture\n" }) {
+    mkdirSync(dir, { recursive: true });
+    for (const [rel, content] of Object.entries(initialFiles)) {
+      const full = join(dir, rel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, content);
+    }
+    execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Fixture User"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "fixture@example.com"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["add", "-A"], { cwd: dir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "initial commit"], { cwd: dir, stdio: "ignore" });
+    return {
+      branch: execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: dir, encoding: "utf8" }).trim(),
+      sha: execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim(),
+    };
+  }
+
+  it("detects Go, Node (pnpm/yarn/npm), Python (pip/poetry/uv), Rust, Make, mixed, monorepo and unknown stacks", () => {
+    const goDir = makeFixture("go", { "go.mod": "module example.com/app\n\ngo 1.23\n" });
+    const goDet = detectTechStack(goDir);
+    assert.equal(goDet.kind, "go");
+    assert.deepEqual(goDet.stacks, ["go"]);
+    assert.equal(goDet.is_monorepo, false);
+    const goRec = recommendTestCommands(goDet);
+    assert.equal(goRec.focused_test_cmd, "go test ./...");
+    assert.equal(goRec.full_test_cmd, "go vet ./... && go test ./...");
+
+    const pnpmDir = makeFixture("node-pnpm", {
+      "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+      "package.json": JSON.stringify({
+        name: "app",
+        scripts: { typecheck: "tsc", lint: "eslint .", test: `SECRET=${TOKEN} vitest run`, build: "vite build" },
+      }),
+    });
+    const pnpmDet = detectTechStack(pnpmDir);
+    assert.equal(pnpmDet.kind, "node");
+    assert.equal(pnpmDet.package_manager, "pnpm");
+    // Script values must never leak into the detection payload.
+    assert.doesNotMatch(JSON.stringify(pnpmDet), new RegExp(TOKEN));
+    const pnpmRec = recommendTestCommands(pnpmDet);
+    assert.equal(pnpmRec.focused_test_cmd, "pnpm test");
+    assert.equal(pnpmRec.full_test_cmd, "pnpm run typecheck && pnpm run lint && pnpm test && pnpm run build");
+
+    const yarnDir = makeFixture("node-yarn", {
+      "yarn.lock": "",
+      "package.json": JSON.stringify({ name: "yarn-app", packageManager: "yarn@4.1.0", scripts: { test: "jest" } }),
+    });
+    const yarnRec = recommendTestCommands(detectTechStack(yarnDir));
+    assert.equal(yarnRec.focused_test_cmd, "yarn test");
+    assert.equal(yarnRec.full_test_cmd, "yarn test");
+
+    const npmBareDir = makeFixture("node-npm-bare", {
+      "package-lock.json": "{}",
+      "package.json": JSON.stringify({ name: "bare" }),
+    });
+    const npmBareRec = recommendTestCommands(detectTechStack(npmBareDir));
+    assert.equal(npmBareRec.focused_test_cmd, "npm test");
+    assert.ok(npmBareRec.notes.some((n) => /no test\/typecheck\/lint\/build script/.test(n)));
+
+    const pyPoetryDir = makeFixture("py-poetry", {
+      "pyproject.toml": "[tool.poetry]\nname = \"svc\"\n[tool.ruff]\nline-length = 100\n",
+      "poetry.lock": "",
+    });
+    const pyPoetryDet = detectTechStack(pyPoetryDir);
+    assert.equal(pyPoetryDet.kind, "python");
+    const pyPoetryRec = recommendTestCommands(pyPoetryDet);
+    assert.equal(pyPoetryRec.focused_test_cmd, "poetry run pytest");
+    assert.equal(pyPoetryRec.full_test_cmd, "poetry run ruff check . && poetry run pytest");
+
+    const pyUvDir = makeFixture("py-uv", {
+      "pyproject.toml": "[project]\nname = \"uvsvc\"\n",
+      "uv.lock": "",
+    });
+    const pyUvRec = recommendTestCommands(detectTechStack(pyUvDir));
+    assert.equal(pyUvRec.focused_test_cmd, "uv run pytest");
+    assert.equal(pyUvRec.full_test_cmd, "uv run pytest");
+
+    const pyReqDir = makeFixture("py-req", {
+      "requirements.txt": "pytest==8.0.0\n",
+    });
+    const pyReqRec = recommendTestCommands(detectTechStack(pyReqDir));
+    assert.equal(pyReqRec.focused_test_cmd, "pytest");
+    assert.equal(pyReqRec.full_test_cmd, "pytest");
+
+    const rustDir = makeFixture("rust", {
+      "Cargo.toml": "[package]\nname = \"cli\"\nversion = \"0.1.0\"\n",
+    });
+    const rustRec = recommendTestCommands(detectTechStack(rustDir));
+    assert.equal(rustRec.focused_test_cmd, "cargo test");
+    assert.equal(rustRec.full_test_cmd, "cargo check --all-targets && cargo test");
+
+    const rustWsDir = makeFixture("rust-ws", {
+      "Cargo.toml": "[workspace]\nmembers = [\"crates/a\"]\n",
+    });
+    const rustWsDet = detectTechStack(rustWsDir);
+    assert.equal(rustWsDet.is_monorepo, true);
+    const rustWsRec = recommendTestCommands(rustWsDet);
+    assert.equal(rustWsRec.focused_test_cmd, "cargo test --workspace");
+    assert.equal(rustWsRec.full_test_cmd, "cargo check --workspace --all-targets && cargo test --workspace");
+
+    const makeDir = makeFixture("make", {
+      Makefile: ".PHONY: test check build\n\ntest:\n\techo ok\ncheck:\n\techo check\nbuild:\n\techo build\n",
+    });
+    const makeDet = detectTechStack(makeDir);
+    assert.equal(makeDet.kind, "make");
+    assert.deepEqual(makeDet.makefile.targets, ["test", "check", "build"]);
+    const makeRec = recommendTestCommands(makeDet);
+    assert.equal(makeRec.focused_test_cmd, "make test");
+    assert.equal(makeRec.full_test_cmd, "make check");
+
+    const monoDir = makeFixture("monorepo", {
+      "Makefile": ".PHONY: test check\ntest:\n\techo t\ncheck:\n\techo c\n",
+      "server/go.mod": "module example.com/server\n",
+      "web/pnpm-lock.yaml": "",
+      "web/package.json": JSON.stringify({ name: "web", scripts: { test: "vitest", build: "next build" } }),
+      "api/requirements.txt": "pytest\n",
+      "node_modules/ignored/go.mod": "module ignored\n",
+      ".hidden/Cargo.toml": "[package]\nname = \"hidden\"\n",
+    });
+    const monoDet = detectTechStack(monoDir);
+    assert.equal(monoDet.kind, "mixed");
+    assert.equal(monoDet.is_monorepo, true);
+    assert.deepEqual(monoDet.stacks, ["python", "go", "node"]);
+    const monoRec = recommendTestCommands(monoDet);
+    assert.equal(monoRec.focused_test_cmd, "(cd api && pytest) && (cd server && go test ./...) && (cd web && pnpm test)");
+    assert.equal(
+      monoRec.full_test_cmd,
+      "(cd api && pytest) && (cd server && go vet ./... && go test ./...) && (cd web && pnpm test && pnpm run build)",
+    );
+    assert.ok(monoRec.notes.some((n) => /Makefile also defines target\(s\): test, check/.test(n)));
+
+    const unknownDir = makeFixture("unknown", { "README.md": "hello\n" });
+    const unknownDet = detectTechStack(unknownDir);
+    assert.equal(unknownDet.kind, "unknown");
+    assert.deepEqual(unknownDet.stacks, []);
+    const unknownRec = recommendTestCommands(unknownDet);
+    assert.equal(unknownRec.focused_test_cmd, null);
+    assert.equal(unknownRec.full_test_cmd, null);
+    assert.ok(unknownRec.notes.length > 0);
+  });
+
+  it("renders a standard 6-section task brief template with ask dispatch example", () => {
+    const detection = { kind: "go", stacks: ["go"], package_manager: null, entries: [{ stack: "go", path: ".", manifest: "go.mod" }] };
+    const recommendations = { focused_test_cmd: "go test ./...", full_test_cmd: "go vet ./... && go test ./..." };
+    const { brief, ask_command } = renderOnboardBrief({
+      projectTitle: "My App",
+      targetDir: "/srv/wt/my-app/feat",
+      baseRepo: "/srv/my-app",
+      isWorktree: true,
+      branch: "dock/feat",
+      commitSha: "0123456789abcdef",
+      detection,
+      recommendations,
+      relayTeam: {
+        agents: {
+          relay_manager: MANAGER,
+          relay_lead: LEAD,
+          relay_coder: CODER,
+          relay_reviewer: REVIEWER,
+        },
+      },
+    });
+    for (let i = 1; i <= 6; i++) {
+      assert.match(brief, new RegExp(`^## ${i}\\. `, "m"));
+    }
+    assert.match(brief, /My App/);
+    assert.match(brief, /\/srv\/wt\/my-app\/feat/);
+    assert.match(brief, /主仓库 `\/srv\/my-app`/);
+    assert.match(brief, /dock\/feat/);
+    assert.match(brief, /01234567/);
+    assert.match(brief, /go test \.\//);
+    assert.match(brief, new RegExp(LEAD.id));
+    assert.match(brief, new RegExp(CODER.id));
+    assert.match(brief, new RegExp(REVIEWER.id));
+    assert.match(ask_command, /^node scripts\/dock-bridge\.mjs ask /);
+    assert.match(ask_command, new RegExp(`--to ${MANAGER.id}`));
+    assert.match(ask_command, /--project 'My App'/);
+  });
+
+  it("supports --dry-run offline without credentials, writes, or worktree creation", async () => {
+    const repo = join(sandbox, "onboard-dry-git");
+    rmSync(repo, { recursive: true, force: true });
+    const git = initGitRepo(repo, { "go.mod": "module example.com/dry\n" });
+
+    const offline = await runBridge(["onboard", "--repo", repo, "--project", "DryProj", "--create-worktree", "wt-1", "--dry-run", "--json"]);
+    assert.equal(offline.code, 0, offline.all);
+    const parsed = JSON.parse(offline.stdout);
+    assert.equal(parsed.dry_run, true);
+    assert.equal(parsed.project.title, "DryProj");
+    assert.equal(parsed.detection.kind, "go");
+    assert.equal(parsed.recommendations.focused_test_cmd, "go test ./...");
+    assert.equal(parsed.worktree.planned, true);
+    assert.equal(parsed.worktree.created, false);
+    assert.equal(parsed.worktree.path, join(runtimeHome, "worktrees", "DryProj", "wt-1"));
+    assert.equal(existsSync(parsed.worktree.path), false);
+    assert.equal(parsed.git.short_sha, git.sha.slice(0, 8));
+    assert.match(parsed.brief, /## 1\. 工作区与红线/);
+    assert.match(parsed.brief, /## 6\. 测试与验收契约/);
+    assert.match(parsed.ask_command, /dock-bridge\.mjs ask/);
+
+    await withMock(healthyRoutes(), async (mock) => {
+      const text = await bridge(mock, "onboard", ["--repo", repo, "--dry-run"]);
+      assert.equal(text.code, 0, text.all);
+      assert.equal(mock.requests.length, 0);
+      assert.match(text.stdout, /# Dock Onboard \(dry-run\)/);
+      assert.match(text.stdout, /## 6-Section Task Brief Template/);
+      assert.match(text.stdout, /## Quick Dispatch Command/);
+    });
+  });
+
+  it("creates an isolated git worktree, creates a project, binds in_place, and checks relay team readiness", async () => {
+    const repo = join(sandbox, "onboard-live-git");
+    rmSync(repo, { recursive: true, force: true });
+    const git = initGitRepo(repo, {
+      "pnpm-lock.yaml": "",
+      "package.json": JSON.stringify({ name: "ext", scripts: { test: "vitest run", typecheck: "tsc" } }),
+    });
+    const expectedWorktree = join(runtimeHome, "worktrees", "ExtApp", "feat-1");
+    const newProjectId = "55555555-5555-4555-8555-555555555555";
+    const routes = healthyRoutes({
+      "GET /api/projects": { projects: [], total: 0, has_more: false },
+      "POST /api/projects": (req) => [201, { id: newProjectId, title: req.body.title }],
+      [`POST /api/projects/${newProjectId}/resources`]: [201, { id: "res-ext-1" }],
+      "GET /api/agents": [MANAGER, CODER, { ...REVIEWER, runtime_bound: false }],
+    });
+
+    await withMock(routes, async (mock) => {
+      const result = await bridge(mock, "onboard", [
+        "--repo",
+        repo,
+        "--project",
+        "ExtApp",
+        "--create-worktree",
+        "feat-1",
+        "--json",
+      ]);
+      assert.equal(result.code, 0, result.all);
+      const parsed = JSON.parse(result.stdout);
+      assert.equal(parsed.dry_run, false);
+      assert.equal(parsed.project.id, newProjectId);
+      assert.equal(parsed.project.created, true);
+      assert.equal(parsed.worktree.created, true);
+      assert.equal(parsed.worktree.path, expectedWorktree);
+      assert.equal(parsed.worktree.branch, "dock/feat-1");
+      assert.equal(existsSync(expectedWorktree), true);
+
+      // Original repo must remain untouched on main at its original commit.
+      const mainBranch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+      const mainSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+      const mainStatus = execFileSync("git", ["status", "--short"], { cwd: repo, encoding: "utf8" }).trim();
+      assert.equal(mainBranch, git.branch);
+      assert.equal(mainSha, git.sha);
+      assert.equal(mainStatus, "");
+
+      const resourcePost = mock.seen("POST", `/api/projects/${newProjectId}/resources`)[0].body;
+      assert.equal(resourcePost.resource_type, "local_directory");
+      assert.deepEqual(resourcePost.resource_ref, {
+        local_path: expectedWorktree,
+        daemon_id: "daemon-1",
+        execution_mode: "in_place",
+      });
+      assert.equal(parsed.binding.attached, true);
+      assert.equal(parsed.binding.execution_mode, "in_place");
+      assert.equal(parsed.relay_team.ready, false);
+      assert.deepEqual(parsed.relay_team.missing, ["relay_lead"]);
+      assert.deepEqual(parsed.relay_team.unbound, ["relay_reviewer"]);
+      assert.match(parsed.brief, new RegExp(CODER.id));
+      assert.match(parsed.ask_command, new RegExp(`--to ${MANAGER.id}`));
+      assert.doesNotMatch(result.all, new RegExp(TOKEN));
+    });
+
+    // Re-running is idempotent: reuses project, worktree, and existing attachment.
+    const reuseRoutes = healthyRoutes({
+      "GET /api/projects": { projects: [{ id: newProjectId, title: "ExtApp" }], total: 1, has_more: false },
+      [`GET /api/projects/${newProjectId}/resources`]: {
+        resources: [{ id: "res-ext-1", resource_type: "local_directory", resource_ref: { local_path: expectedWorktree, daemon_id: "daemon-1", execution_mode: "in_place" } }],
+        total: 1,
+      },
+    });
+    await withMock(reuseRoutes, async (mock) => {
+      const result = await bridge(mock, "onboard", [
+        "--repo",
+        repo,
+        "--project",
+        "ExtApp",
+        "--create-worktree",
+        "feat-1",
+        "--json",
+      ]);
+      assert.equal(result.code, 0, result.all);
+      const parsed = JSON.parse(result.stdout);
+      assert.equal(parsed.project.created, false);
+      assert.equal(parsed.worktree.created, false);
+      assert.equal(parsed.binding.attached, false);
+      assert.equal(parsed.relay_team.ready, true);
+      assert.deepEqual(mock.writes(), []);
+    });
+  });
+
+  it("refuses invalid worktree slugs, non-git worktree requests, and ambiguous daemons before mutating state", async () => {
+    const plainDir = makeFixture("not-git", { "go.mod": "module example.com/plain\n" });
+    const gitRepo = join(sandbox, "onboard-guard-git");
+    rmSync(gitRepo, { recursive: true, force: true });
+    initGitRepo(gitRepo, { "go.mod": "module example.com/guard\n" });
+
+    await withMock(healthyRoutes(), async (mock) => {
+      for (const badSlug of ["../escape", "a/b", "..", ".hidden"]) {
+        const res = await bridge(mock, "onboard", ["--repo", gitRepo, "--create-worktree", badSlug, "--dry-run"]);
+        assert.equal(res.code, 2, badSlug);
+        assert.match(res.stderr, /invalid --create-worktree slug/);
+      }
+
+      const nonGit = await bridge(mock, "onboard", ["--repo", plainDir, "--create-worktree", "wt-x", "--dry-run"]);
+      assert.equal(nonGit.code, 2);
+      assert.match(nonGit.stderr, /requires --repo to be a git repository/);
+
+      const missingRepo = await bridge(mock, "onboard", ["--repo", join(sandbox, "does-not-exist"), "--dry-run"]);
+      assert.equal(missingRepo.code, 1);
+      assert.match(missingRepo.stderr, /is not a directory/);
+      assert.equal(mock.requests.length, 0);
+    });
+
+    const ambiguousWt = join(runtimeHome, "worktrees", "GuardProj", "wt-ambig");
+    const ambiguousRoutes = healthyRoutes({
+      "GET /api/projects": { projects: [], total: 0, has_more: false },
+      "GET /api/runtimes": [RUNTIME, { ...RUNTIME, id: "bbbbbbbb-0000-4000-8000-000000000002", daemon_id: "daemon-2" }],
+    });
+    await withMock(ambiguousRoutes, async (mock) => {
+      const res = await bridge(mock, "onboard", ["--repo", gitRepo, "--project", "GuardProj", "--create-worktree", "wt-ambig"]);
+      assert.equal(res.code, 1);
+      assert.match(res.stderr, /2 daemons are online/);
+      assert.equal(existsSync(ambiguousWt), false);
+      assert.deepEqual(mock.writes(), []);
+    });
+  });
+
+  it("redacts tokens and database URLs echoed by server errors during onboard", async () => {
+    const repo = makeFixture("redact", { "go.mod": "module example.com/redact\n" });
+    const routes = healthyRoutes({
+      "GET /api/projects": [500, { error: `failed with Bearer ${TOKEN} and ${DB_URL}` }],
+    });
+    await withMock(routes, async (mock) => {
+      const res = await bridge(mock, "onboard", ["--repo", repo, "--project", "RedactProj"]);
+      assert.equal(res.code, 1);
+      assert.doesNotMatch(res.all, new RegExp(TOKEN));
+      assert.doesNotMatch(res.all, /fixture_pw|fixture_user/);
+      assert.match(res.all, /\[redacted\]/);
     });
   });
 });
