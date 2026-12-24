@@ -4215,3 +4215,80 @@ describe("ApiClient 8+2 relay", () => {
     );
   });
 });
+
+describe("ApiClient applyRelayTeamTier", () => {
+  it("posts the tier payload and returns parsed agents", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          tier_name: "flagship",
+          updated_agents: [{ id: "ag-1", name: "Coder" }],
+          agents: [{ id: "ag-1", name: "Coder" }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ApiClient("https://api.example.test");
+
+    const res = await client.applyRelayTeamTier({
+      tier_name: "flagship",
+      roles: { coder: { runtime_id: "rt-1", model: "m-1", max_concurrent_tasks: 2 } },
+    });
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "https://api.example.test/api/agents/relay-team/tier",
+    );
+    expect(res.tier_name).toBe("flagship");
+    expect(res.updated_agents).toHaveLength(1);
+    expect(res.agents).toHaveLength(1);
+  });
+
+  it("falls back to custom on unknown tier_name", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            tier_name: "turbo",
+            updated_agents: [{ id: "ag-1" }],
+            agents: [{ id: "ag-1" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      ),
+    );
+    const client = new ApiClient("https://api.example.test");
+
+    const res = await client.applyRelayTeamTier({
+      roles: { coder: { runtime_id: "rt-1" } },
+    });
+    expect(res.tier_name).toBe("custom");
+    expect(res.updated_agents).toHaveLength(1);
+  });
+
+  it("falls back to empty response on malformed payload", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            tier_name: "balanced",
+            updated_agents: [{ not_an_id: 123 }],
+            agents: "invalid",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      ),
+    );
+    const client = new ApiClient("https://api.example.test");
+
+    await expect(
+      client.applyRelayTeamTier({ roles: { coder: { runtime_id: "rt-1" } } }),
+    ).resolves.toEqual({
+      tier_name: "custom",
+      updated_agents: [],
+      agents: [],
+    });
+  });
+});

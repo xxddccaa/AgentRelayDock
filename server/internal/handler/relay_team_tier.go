@@ -62,6 +62,14 @@ type resolvedRelayTeamTierRole struct {
 	MaxConcurrentTasks *int32
 }
 
+type preparedRelayTeamTierUpdate struct {
+	Update        resolvedRelayTeamTierRole
+	Existing      db.Agent
+	TargetRuntime db.AgentRuntime
+	ModelParam    pgtype.Text
+	ModelChanged  bool
+}
+
 func normalizeRelayTeamTierName(raw string) (string, error) {
 	tier := strings.ToLower(strings.TrimSpace(raw))
 	if tier == "" {
@@ -170,6 +178,27 @@ func (h *Handler) resolveRelayTeamTierInputs(
 	return tierName, resolved, locks, true
 }
 
+func resolveTierModelParam(
+	existing db.Agent, targetRuntime db.AgentRuntime, requested *string,
+) (pgtype.Text, bool, error) {
+	if requested != nil {
+		if agent.ModelKnownIncompatibleWithProvider(targetRuntime.Provider, *requested) {
+			return pgtype.Text{}, false, fmt.Errorf("model %q is not valid for a %q runtime", *requested, targetRuntime.Provider)
+		}
+		param := pgtype.Text{String: *requested, Valid: true}
+		return param, param.String != existing.Model.String, nil
+	}
+	if existing.RuntimeID != targetRuntime.ID &&
+		existing.Model.Valid &&
+		agent.ModelKnownIncompatibleWithProvider(targetRuntime.Provider, existing.Model.String) {
+		// Clear an incompatible foreign model when switching runtimes without
+		// specifying a replacement, matching UpdateAgent semantics.
+		param := pgtype.Text{String: "", Valid: true}
+		return param, param.String != existing.Model.String, nil
+	}
+	return pgtype.Text{}, false, nil
+}
+
 // ApplyRelayTeamTier atomically updates runtime, model, and optional
 // concurrency bindings across the workspace's built-in 8+2 relay team roles.
 // Restricted to human workspace owners/admins. Any validation failure rolls
@@ -220,9 +249,11 @@ func (h *Handler) ApplyRelayTeamTier(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Lock distinct runtimes in ascending ID order before touching any agent
-	// row, preserving the runtime -> agent lock order required by teardown and
-	// access revocation.
+	// Lock order across the batch:
+	//   1. runtimes (FOR NO KEY UPDATE, ascending ID)
+	//   2. chat_session rows for affected agents (FOR UPDATE, ascending agent ID, ORDER BY id)
+	//   3. agent rows (FOR UPDATE, ascending agent ID)
+	//   4. task / session writes via ReassignPendingAgentTasksToRuntime / RetireAgentSessionsForModelChange
 	lockedRuntimes := make(map[pgtype.UUID]db.AgentRuntime, len(runtimeLocks))
 	for _, lock := range runtimeLocks {
 		runtime, err := qtx.LockAgentRuntimeForAccessChange(ctx, lock.ID)
@@ -236,10 +267,7 @@ func (h *Handler) ApplyRelayTeamTier(w http.ResponseWriter, r *http.Request) {
 		lockedRuntimes[lock.ID] = runtime
 	}
 
-	updatedRows := make([]db.Agent, 0, len(roleUpdates))
-	updatedBySystemKey := make(map[string]db.Agent, len(roleUpdates))
-	runtimeChangedIDs := make(map[pgtype.UUID]bool, len(roleUpdates))
-
+	prepared := make([]preparedRelayTeamTierUpdate, 0, len(roleUpdates))
 	for _, upd := range roleUpdates {
 		existing, err := qtx.GetAgentBySystemKey(ctx, db.GetAgentBySystemKeyParams{
 			WorkspaceID: wsUUID,
@@ -255,49 +283,157 @@ func (h *Handler) ApplyRelayTeamTier(w http.ResponseWriter, r *http.Request) {
 		}
 
 		targetRuntime := lockedRuntimes[upd.RuntimeID]
-		params := db.UpdateAgentParams{
-			ID:        existing.ID,
-			RuntimeID: upd.RuntimeID,
+		if targetRuntime.Visibility == "private" && !service.RuntimeAllowsUser(targetRuntime, existing.OwnerID) {
+			writeError(w, http.StatusForbidden, "the agent owner does not have access to this runtime")
+			return
 		}
-		if upd.Model != nil {
-			if err := h.validateAgentModel(targetRuntime.Provider, *upd.Model); err != nil {
-				writeError(w, http.StatusBadRequest, fmt.Sprintf("roles.%s.model: %v", upd.Role, err))
+
+		modelParam, modelChanged, err := resolveTierModelParam(existing, targetRuntime, upd.Model)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("roles.%s.model: %v", upd.Role, err))
+			return
+		}
+
+		prepared = append(prepared, preparedRelayTeamTierUpdate{
+			Update:        upd,
+			Existing:      existing,
+			TargetRuntime: targetRuntime,
+			ModelParam:    modelParam,
+			ModelChanged:  modelChanged,
+		})
+	}
+
+	// Sort affected roles by ascending agent ID before locking chat sessions and
+	// agent rows so concurrent multi-role updates never invert row lock order.
+	sortedPrepared := slices.Clone(prepared)
+	slices.SortFunc(sortedPrepared, func(a, b preparedRelayTeamTierUpdate) int {
+		return bytes.Compare(a.Existing.ID.Bytes[:], b.Existing.ID.Bytes[:])
+	})
+
+	chatSessionsLocked := make(map[pgtype.UUID]bool, len(sortedPrepared))
+	for _, item := range sortedPrepared {
+		if !item.ModelChanged {
+			continue
+		}
+		if _, err := qtx.LockChatSessionsByAgent(ctx, item.Existing.ID); err != nil {
+			slog.Warn("apply relay team tier: lock agent chat sessions failed",
+				append(logger.RequestAttrs(r), "error", err, "agent_id", uuidToString(item.Existing.ID), "role", item.Update.Role)...)
+			writeError(w, http.StatusInternalServerError, "failed to lock the agent's previous sessions")
+			return
+		}
+		chatSessionsLocked[item.Existing.ID] = true
+	}
+
+	lockedAgents := make(map[pgtype.UUID]db.Agent, len(sortedPrepared))
+	for _, item := range sortedPrepared {
+		locked, err := qtx.GetAgentForUpdate(ctx, item.Existing.ID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to lock relay team role")
+			return
+		}
+		if locked.ArchivedAt.Valid {
+			writeError(w, http.StatusNotFound, fmt.Sprintf("relay team role %q is not provisioned in this workspace", item.Update.Role))
+			return
+		}
+		if item.TargetRuntime.Visibility == "private" && !service.RuntimeAllowsUser(item.TargetRuntime, locked.OwnerID) {
+			writeError(w, http.StatusForbidden, "the agent owner does not have access to this runtime")
+			return
+		}
+		lockedAgents[item.Existing.ID] = locked
+	}
+
+	updatedBySystemKey := make(map[string]db.Agent, len(prepared))
+	runtimeChangedIDs := make(map[pgtype.UUID]bool, len(prepared))
+	pendingMovedTo := make(map[pgtype.UUID]bool, len(prepared))
+	capChangedRuntimes := make(map[pgtype.UUID]bool, len(prepared))
+
+	for _, item := range prepared {
+		upd := item.Update
+		locked := lockedAgents[item.Existing.ID]
+		targetRuntime := item.TargetRuntime
+
+		modelParam, modelChanged, err := resolveTierModelParam(locked, targetRuntime, upd.Model)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("roles.%s.model: %v", upd.Role, err))
+			return
+		}
+		// Never clear chat resume pointers unless chat_session rows were locked
+		// before agent rows above.
+		if modelChanged && !chatSessionsLocked[locked.ID] {
+			writeError(w, http.StatusConflict, "the agent changed while switching tiers; please retry")
+			return
+		}
+
+		runtimeChanged := locked.RuntimeID != upd.RuntimeID
+		if runtimeChanged {
+			reassignment, err := qtx.ReassignPendingAgentTasksToRuntime(ctx, db.ReassignPendingAgentTasksToRuntimeParams{
+				AgentID:      locked.ID,
+				NewRuntimeID: upd.RuntimeID,
+			})
+			if err != nil {
+				slog.Warn("apply relay team tier: reassign pending tasks failed",
+					append(logger.RequestAttrs(r), "error", err, "agent_id", uuidToString(locked.ID), "role", upd.Role)...)
+				writeError(w, http.StatusInternalServerError, "failed to move queued tasks to the new runtime")
 				return
 			}
-			params.Model = pgtype.Text{String: *upd.Model, Valid: true}
-		} else if existing.RuntimeID != upd.RuntimeID &&
-			existing.Model.Valid &&
-			agent.ModelKnownIncompatibleWithProvider(targetRuntime.Provider, existing.Model.String) {
-			// Clear an incompatible foreign model when switching runtimes without
-			// specifying a replacement, matching UpdateAgent semantics.
-			params.Model = pgtype.Text{String: "", Valid: true}
+			if !reassignment.FenceOk {
+				writeError(w, http.StatusConflict, "the agent or runtime was removed while switching runtimes")
+				return
+			}
+			pendingMovedTo[upd.RuntimeID] = true
+		}
+
+		bindsModel := modelChanged || runtimeChanged
+		if bindsModel {
+			if _, err := qtx.RetireAgentSessionsForModelChange(ctx, db.RetireAgentSessionsForModelChangeParams{
+				AgentID:       locked.ID,
+				IncludeActive: modelChanged,
+			}); err != nil {
+				slog.Warn("apply relay team tier: retire agent sessions failed",
+					append(logger.RequestAttrs(r), "error", err, "agent_id", uuidToString(locked.ID), "role", upd.Role)...)
+				writeError(w, http.StatusInternalServerError, "failed to retire the agent's previous sessions")
+				return
+			}
+			if modelChanged {
+				if _, err := qtx.ClearAgentChatSessionResumePointers(ctx, locked.ID); err != nil {
+					slog.Warn("apply relay team tier: clear chat resume pointers failed",
+						append(logger.RequestAttrs(r), "error", err, "agent_id", uuidToString(locked.ID), "role", upd.Role)...)
+					writeError(w, http.StatusInternalServerError, "failed to clear the agent's previous chat sessions")
+					return
+				}
+			}
+		}
+
+		params := db.UpdateAgentParams{
+			ID:          locked.ID,
+			RuntimeID:   upd.RuntimeID,
+			RuntimeMode: pgtype.Text{String: targetRuntime.RuntimeMode, Valid: true},
+			Model:       modelParam,
 		}
 		if upd.MaxConcurrentTasks != nil {
 			params.MaxConcurrentTasks = pgtype.Int4{Int32: *upd.MaxConcurrentTasks, Valid: true}
 		}
 
-		modelChanged := params.Model.Valid && params.Model.String != existing.Model.String
-		if modelChanged {
-			if _, err := qtx.ClearAgentChatSessionResumePointers(ctx, existing.ID); err != nil {
-				slog.Warn("apply relay team tier: clear chat resume pointers failed",
-					append(logger.RequestAttrs(r), "error", err, "agent_id", uuidToString(existing.ID), "role", upd.Role)...)
-				writeError(w, http.StatusInternalServerError, "failed to clear the agent's previous chat sessions")
-				return
-			}
-		}
-
 		updated, err := qtx.UpdateAgent(ctx, params)
 		if err != nil {
 			slog.Warn("apply relay team tier: update agent failed",
-				append(logger.RequestAttrs(r), "error", err, "agent_id", uuidToString(existing.ID), "role", upd.Role)...)
+				append(logger.RequestAttrs(r), "error", err, "agent_id", uuidToString(locked.ID), "role", upd.Role)...)
 			writeError(w, http.StatusInternalServerError, "failed to update relay team role")
 			return
 		}
-		if existing.RuntimeID != updated.RuntimeID {
+		if runtimeChanged {
 			runtimeChangedIDs[updated.ID] = true
 		}
-		updatedRows = append(updatedRows, updated)
+		if upd.MaxConcurrentTasks != nil && int32(*upd.MaxConcurrentTasks) != locked.MaxConcurrentTasks && updated.RuntimeID.Valid {
+			capChangedRuntimes[updated.RuntimeID] = true
+		}
 		updatedBySystemKey[upd.SystemKey] = updated
+	}
+
+	// Build updatedRows in canonical role order for deterministic responses.
+	updatedRows := make([]db.Agent, 0, len(roleUpdates))
+	for _, upd := range roleUpdates {
+		updatedRows = append(updatedRows, updatedBySystemKey[upd.SystemKey])
 	}
 
 	// Collect all live relay team roles in canonical order so callers always
@@ -328,14 +464,24 @@ func (h *Handler) ApplyRelayTeamTier(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	for i, row := range updatedRows {
-		if !runtimeChangedIDs[row.ID] {
-			continue
+	if h.TaskService != nil {
+		for rtID := range pendingMovedTo {
+			h.TaskService.NotifyRuntimeMayHaveWork(rtID)
 		}
-		h.TaskService.ReconcileAgentStatus(ctx, row.ID)
-		if refreshed, err := h.Queries.GetAgent(ctx, row.ID); err == nil {
-			updatedRows[i] = refreshed
-			updatedBySystemKey[refreshed.SystemKey.String] = refreshed
+		for rtID := range capChangedRuntimes {
+			if !pendingMovedTo[rtID] {
+				h.TaskService.NotifyRuntimeCapacityChanged(rtID)
+			}
+		}
+		for i, row := range updatedRows {
+			if !runtimeChangedIDs[row.ID] {
+				continue
+			}
+			h.TaskService.ReconcileAgentStatus(ctx, row.ID)
+			if refreshed, err := h.Queries.GetAgent(ctx, row.ID); err == nil {
+				updatedRows[i] = refreshed
+				updatedBySystemKey[refreshed.SystemKey.String] = refreshed
+			}
 		}
 	}
 	for i, row := range teamRows {
@@ -347,17 +493,8 @@ func (h *Handler) ApplyRelayTeamTier(w http.ResponseWriter, r *http.Request) {
 	actorType, actorID := h.resolveActor(r, userID, workspaceID)
 	updatedResponses := make([]AgentResponse, 0, len(updatedRows))
 	for _, row := range updatedRows {
-		resp := h.agentToResponse(row)
-		if err := h.enrichAgentResponseWithTargets(ctx, &resp, row.ID); err != nil {
-			slog.Warn("apply relay team tier: load invocation targets failed",
-				append(logger.RequestAttrs(r), "error", err, "agent_id", uuidToString(row.ID))...)
-			writeError(w, http.StatusInternalServerError, "failed to load agent invocation targets")
-			return
-		}
-		if err := h.attachAgentSkills(ctx, &resp, row.ID); err != nil {
-			slog.Warn("apply relay team tier: load agent skills failed",
-				append(logger.RequestAttrs(r), "error", err, "agent_id", uuidToString(row.ID))...)
-			writeError(w, http.StatusInternalServerError, "failed to load agent skills")
+		resp, ok := h.buildEnrichedRelayTierAgentResponse(w, r, row)
+		if !ok {
 			return
 		}
 		h.publish(protocol.EventAgentStatus, workspaceID, actorType, actorID, map[string]any{
@@ -380,7 +517,10 @@ func (h *Handler) ApplyRelayTeamTier(w http.ResponseWriter, r *http.Request) {
 			teamResponses = append(teamResponses, existing)
 			continue
 		}
-		resp := h.agentToResponse(row)
+		resp, ok := h.buildEnrichedRelayTierAgentResponse(w, r, row)
+		if !ok {
+			return
+		}
 		h.redactAgentMutationResponse(r, row, actorType, userID, &resp)
 		if h.composioMCPAppsEnabled(ctx) && !h.requestIsUser(r, row.OwnerID) {
 			redactComposioToolkitAllowlist(&resp)
@@ -399,4 +539,24 @@ func (h *Handler) ApplyRelayTeamTier(w http.ResponseWriter, r *http.Request) {
 		UpdatedAgents: updatedResponses,
 		Agents:        teamResponses,
 	})
+}
+
+func (h *Handler) buildEnrichedRelayTierAgentResponse(
+	w http.ResponseWriter, r *http.Request, row db.Agent,
+) (AgentResponse, bool) {
+	ctx := r.Context()
+	resp := h.agentToResponse(row)
+	if err := h.enrichAgentResponseWithTargets(ctx, &resp, row.ID); err != nil {
+		slog.Warn("apply relay team tier: load invocation targets failed",
+			append(logger.RequestAttrs(r), "error", err, "agent_id", uuidToString(row.ID))...)
+		writeError(w, http.StatusInternalServerError, "failed to load agent invocation targets")
+		return AgentResponse{}, false
+	}
+	if err := h.attachAgentSkills(ctx, &resp, row.ID); err != nil {
+		slog.Warn("apply relay team tier: load agent skills failed",
+			append(logger.RequestAttrs(r), "error", err, "agent_id", uuidToString(row.ID))...)
+		writeError(w, http.StatusInternalServerError, "failed to load agent skills")
+		return AgentResponse{}, false
+	}
+	return resp, true
 }

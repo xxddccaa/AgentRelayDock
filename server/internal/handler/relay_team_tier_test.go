@@ -327,3 +327,245 @@ func TestApplyRelayTeamTier_AuthAndValidation(t *testing.T) {
 		t.Fatalf("expected coder switched to codex with cleared model and max=2, got (%s, %q, %d)", rtID, model, maxConc)
 	}
 }
+
+func TestApplyRelayTeamTier_ReassignsPendingTasksAndUpdatesRuntimeMode(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	claudeRuntimeID, codexRuntimeID, initial := setupRelayTeamWithProviders(t)
+	dbfx.Exec(t, `UPDATE agent_runtime SET runtime_mode = 'cloud' WHERE id = $1`, codexRuntimeID)
+
+	coderID := initial[service.RelayCoderSystemKey].ID
+	queuedTaskID := dbfx.Task(t, coderID, testutil.Cols{
+		"runtime_id": claudeRuntimeID,
+		"status":     "queued",
+	})
+	deferredTaskID := dbfx.Task(t, coderID, testutil.Cols{
+		"runtime_id": claudeRuntimeID,
+		"status":     "deferred",
+	})
+	runningTaskID := dbfx.Task(t, coderID, testutil.Cols{
+		"runtime_id": claudeRuntimeID,
+		"status":     "running",
+	})
+
+	w := callApplyRelayTeamTierAs(t, testUserID, map[string]any{
+		"tier_name": "flagship",
+		"roles": map[string]any{
+			"coder": map[string]any{"runtime_id": codexRuntimeID, "model": "gpt-5.5", "max_concurrent_tasks": 2},
+		},
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	taskRuntime := func(taskID string) string {
+		var rt string
+		dbfx.QueryRow(t, `SELECT runtime_id::text FROM agent_task_queue WHERE id = $1`, taskID).Scan(&rt)
+		return rt
+	}
+	if got := taskRuntime(queuedTaskID); got != codexRuntimeID {
+		t.Fatalf("queued task runtime_id = %s, want %s", got, codexRuntimeID)
+	}
+	if got := taskRuntime(deferredTaskID); got != codexRuntimeID {
+		t.Fatalf("deferred task runtime_id = %s, want %s", got, codexRuntimeID)
+	}
+	if got := taskRuntime(runningTaskID); got != claudeRuntimeID {
+		t.Fatalf("running task runtime_id = %s, want old runtime %s", got, claudeRuntimeID)
+	}
+
+	var runtimeMode string
+	dbfx.QueryRow(t, `SELECT runtime_mode FROM agent WHERE id = $1`, coderID).Scan(&runtimeMode)
+	if runtimeMode != "cloud" {
+		t.Fatalf("coder runtime_mode = %q, want cloud", runtimeMode)
+	}
+}
+
+func TestApplyRelayTeamTier_RetiresSessionsAndClearsChatPointers(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	claudeRuntimeID, codexRuntimeID, initial := setupRelayTeamWithProviders(t)
+
+	// Part 1: model change retires both completed and active task sessions, and
+	// clears chat_session.session_id/runtime_id.
+	coderID := initial[service.RelayCoderSystemKey].ID
+	issueA := dbfx.Issue(t, "tier-model-change issue", testutil.Cols{"status": "in_progress"})
+	completedTaskA := dbfx.Task(t, coderID, testutil.Cols{
+		"runtime_id": claudeRuntimeID,
+		"issue_id":   issueA,
+		"status":     "completed",
+		"session_id": "ses-coder-completed",
+	})
+	runningTaskA := dbfx.Task(t, coderID, testutil.Cols{
+		"runtime_id": claudeRuntimeID,
+		"issue_id":   issueA,
+		"status":     "running",
+		"session_id": "ses-coder-running",
+	})
+	var chatA string
+	dbfx.QueryRow(t, `
+		INSERT INTO chat_session (workspace_id, agent_id, creator_id, title, status, runtime_id, session_id, work_dir)
+		VALUES ($1, $2, $3, 'tier chat A', 'active', $4, 'chat-ses-a', '/tmp/tier-a')
+		RETURNING id::text
+	`, testWorkspaceID, coderID, testUserID, claudeRuntimeID).Scan(&chatA)
+	t.Cleanup(func() {
+		dbfx.Exec(t, `DELETE FROM chat_session WHERE id = $1`, chatA)
+	})
+
+	// Part 2: runtime-only change (keeping model compatible/omitted) retires
+	// completed task session, leaves running task session and chat pointer intact.
+	leadID := initial[service.RelayLeadSystemKey].ID
+	dbfx.Exec(t, `UPDATE agent SET model = 'shared-custom-model' WHERE id = $1`, leadID)
+	issueB := dbfx.Issue(t, "tier-runtime-only issue", testutil.Cols{"status": "in_progress"})
+	completedTaskB := dbfx.Task(t, leadID, testutil.Cols{
+		"runtime_id": claudeRuntimeID,
+		"issue_id":   issueB,
+		"status":     "completed",
+		"session_id": "ses-lead-completed",
+	})
+	runningTaskB := dbfx.Task(t, leadID, testutil.Cols{
+		"runtime_id": claudeRuntimeID,
+		"issue_id":   issueB,
+		"status":     "running",
+		"session_id": "ses-lead-running",
+	})
+	var chatB string
+	dbfx.QueryRow(t, `
+		INSERT INTO chat_session (workspace_id, agent_id, creator_id, title, status, runtime_id, session_id, work_dir)
+		VALUES ($1, $2, $3, 'tier chat B', 'active', $4, 'chat-ses-b', '/tmp/tier-b')
+		RETURNING id::text
+	`, testWorkspaceID, leadID, testUserID, claudeRuntimeID).Scan(&chatB)
+	t.Cleanup(func() {
+		dbfx.Exec(t, `DELETE FROM chat_session WHERE id = $1`, chatB)
+	})
+
+	w := callApplyRelayTeamTierAs(t, testUserID, map[string]any{
+		"tier_name": "flagship",
+		"roles": map[string]any{
+			"coder": map[string]any{"runtime_id": codexRuntimeID, "model": "gpt-5.5"},
+			"lead":  map[string]any{"runtime_id": codexRuntimeID},
+		},
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	retiredOf := func(taskID string) string {
+		var retired string
+		dbfx.QueryRow(t, `SELECT COALESCE(retired_session_id, '') FROM agent_task_queue WHERE id = $1`, taskID).Scan(&retired)
+		return retired
+	}
+	if got := retiredOf(completedTaskA); got != "ses-coder-completed" {
+		t.Fatalf("coder completed retired_session_id = %q, want ses-coder-completed", got)
+	}
+	if got := retiredOf(runningTaskA); got != "ses-coder-running" {
+		t.Fatalf("coder running retired_session_id = %q, want ses-coder-running", got)
+	}
+	if got := retiredOf(completedTaskB); got != "ses-lead-completed" {
+		t.Fatalf("lead completed retired_session_id = %q, want ses-lead-completed", got)
+	}
+	if got := retiredOf(runningTaskB); got != "" {
+		t.Fatalf("lead running retired_session_id = %q, want empty on runtime-only change", got)
+	}
+
+	var chatASes, chatARt, chatBSes string
+	dbfx.QueryRow(t, `SELECT COALESCE(session_id, ''), COALESCE(runtime_id::text, '') FROM chat_session WHERE id = $1`, chatA).Scan(&chatASes, &chatARt)
+	if chatASes != "" || chatARt != "" {
+		t.Fatalf("chatA pointers after model change = (session=%q, runtime=%q), want both empty", chatASes, chatARt)
+	}
+	dbfx.QueryRow(t, `SELECT COALESCE(session_id, '') FROM chat_session WHERE id = $1`, chatB).Scan(&chatBSes)
+	if chatBSes != "chat-ses-b" {
+		t.Fatalf("chatB session_id after runtime-only change = %q, want chat-ses-b", chatBSes)
+	}
+}
+
+func TestApplyRelayTeamTier_RejectsPrivateRuntimeInaccessibleToAgentOwner(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	_, _, initial := setupRelayTeamWithProviders(t)
+
+	nonce := time.Now().UnixNano()
+	adminUser := dbfx.User(t, "Relay Tier Private Admin", fmt.Sprintf("relay-tier-priv-admin-%d@multica.ai", nonce))
+	dbfx.Member(t, testWorkspaceID, adminUser, "admin")
+
+	// Runtime is owned by adminUser and private, so testUserID (owner of the
+	// relay agents) does NOT have access to it.
+	adminPrivateRT := dbfx.Runtime(t, "Admin Private Runtime", testutil.Cols{
+		"owner_id":   adminUser,
+		"visibility": "private",
+		"provider":   "claude",
+		"status":     "online",
+	})
+
+	w := callApplyRelayTeamTierAs(t, adminUser, map[string]any{
+		"tier_name": "economy",
+		"roles": map[string]any{
+			"manager":  map[string]any{"runtime_id": adminPrivateRT, "max_concurrent_tasks": 2},
+			"lead":     map[string]any{"runtime_id": adminPrivateRT, "max_concurrent_tasks": 2},
+			"coder":    map[string]any{"runtime_id": adminPrivateRT, "max_concurrent_tasks": 2},
+			"reviewer": map[string]any{"runtime_id": adminPrivateRT, "max_concurrent_tasks": 2},
+		},
+	})
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when agent owner lacks private runtime access, got %d: %s", w.Code, w.Body.String())
+	}
+
+	for _, sysKey := range relayTeamSystemKeys {
+		orig := initial[sysKey]
+		rtID, model, maxConc := readAgentTierSnapshot(t, orig.ID)
+		if rtID != orig.RuntimeID || model != orig.Model || maxConc != orig.MaxConcurrentTasks {
+			t.Fatalf("role %s mutated despite 403 rollback", sysKey)
+		}
+	}
+}
+
+func TestApplyRelayTeamTier_EnrichesUnchangedAgentsInResponse(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	_, codexRuntimeID, initial := setupRelayTeamWithProviders(t)
+
+	reviewerID := initial[service.RelayReviewerSystemKey].ID
+	var skillID string
+	dbfx.QueryRow(t, `
+		INSERT INTO skill (workspace_id, name, description, content, config, created_by)
+		VALUES ($1, $2, 'tier test skill', 'body', '{}'::jsonb, $3)
+		RETURNING id::text
+	`, testWorkspaceID, fmt.Sprintf("relay-tier-skill-%d", time.Now().UnixNano()), testUserID).Scan(&skillID)
+	dbfx.Exec(t, `INSERT INTO agent_skill (agent_id, skill_id) VALUES ($1, $2)`, reviewerID, skillID)
+	dbfx.Exec(t, `UPDATE agent SET permission_mode = 'public_to', visibility = 'workspace' WHERE id = $1`, reviewerID)
+	dbfx.Exec(t, `
+		INSERT INTO agent_invocation_target (agent_id, target_type, target_id, created_by)
+		VALUES ($1, 'workspace', $2, $3)
+	`, reviewerID, testWorkspaceID, testUserID)
+	t.Cleanup(func() {
+		dbfx.Exec(t, `DELETE FROM agent_invocation_target WHERE agent_id = $1`, reviewerID)
+		dbfx.Exec(t, `DELETE FROM agent_skill WHERE agent_id = $1 AND skill_id = $2`, reviewerID, skillID)
+		dbfx.Exec(t, `DELETE FROM skill WHERE id = $1`, skillID)
+	})
+
+	// Update only coder; reviewer stays unchanged.
+	w := callApplyRelayTeamTierAs(t, testUserID, map[string]any{
+		"tier_name": "custom",
+		"roles": map[string]any{
+			"coder": map[string]any{"runtime_id": codexRuntimeID, "model": "gpt-5.5"},
+		},
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var resp ApplyRelayTeamTierResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	rev := relayTeamAgent(resp.Agents, service.RelayReviewerSystemKey)
+	if len(rev.Skills) != 1 || rev.Skills[0].ID != skillID {
+		t.Fatalf("unchanged reviewer skills = %+v, want skill %s", rev.Skills, skillID)
+	}
+	if len(rev.InvocationTargets) != 1 || rev.InvocationTargets[0].TargetType != "workspace" {
+		t.Fatalf("unchanged reviewer invocation_targets = %+v, want workspace target", rev.InvocationTargets)
+	}
+}

@@ -132,9 +132,10 @@ function pickModelForTier(
   tier: PresetTierName,
   models: RuntimeModel[],
   currentModel: string,
+  sameRuntime: boolean,
 ): string {
   if (models.length === 0) {
-    return tier === "balanced" ? currentModel : "";
+    return tier === "balanced" && sameRuntime ? currentModel : "";
   }
   if (tier === "economy") {
     return models[models.length - 1]?.id ?? "";
@@ -175,7 +176,12 @@ export function buildRelayTeamTierDraft(
     }
 
     const models = modelsByRuntimeId[runtimeId] ?? [];
-    const model = pickModelForTier(tier, models, agent.model ?? "");
+    const model = pickModelForTier(
+      tier,
+      models,
+      agent.model ?? "",
+      runtimeId === agent.runtime_id,
+    );
     const maxConcurrent =
       tier === "economy" ? 1 : role === "coder" ? 2 : 1;
 

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { normalizeIssueStatusCategory } from "../issues/config/status";
 import type {
+  Agent,
   BatchIssueOutcome,
   BatchIssueResult,
   BatchUpdateIssuesResponse,

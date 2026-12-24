@@ -368,6 +368,66 @@ describe("RelayTeamTierCard", () => {
     expect(screen.getByRole("button", { name: "Apply tier" })).toBeDisabled();
   });
 
+  it("clears model when balanced switches an agent from an offline runtime to an online runtime without models", async () => {
+    const user = userEvent.setup();
+    const emptyOnline = makeRuntime("rt-empty", "Empty Online", "codex", "online");
+    const offlineCoder = makeRelayAgent(
+      "ag-coder",
+      "relay_coder",
+      "Coder",
+      "rt-off",
+      "old-claude-model",
+      1,
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, staleTime: Infinity },
+        mutations: { retry: false },
+      },
+    });
+    queryClient.setQueryData(runtimeModelsKeys.forRuntime("rt-empty"), {
+      supported: false,
+      models: [],
+    });
+    applyRelayTeamTierMock.mockResolvedValue({
+      tier_name: "balanced",
+      updated_agents: [offlineCoder],
+      agents: [offlineCoder],
+    });
+
+    renderWithI18n(
+      <QueryClientProvider client={queryClient}>
+        <RelayTeamTierCard
+          agents={[offlineCoder]}
+          runtimes={[runtimeOffline, emptyOnline]}
+          canManage
+          wsId="ws-1"
+        />
+      </QueryClientProvider>,
+      { locale: "en" },
+    );
+
+    await user.click(screen.getByRole("button", { name: /Balanced/i }));
+    await user.click(screen.getByRole("button", { name: "Apply tier" }));
+    const dialog = await screen.findByRole("alertdialog");
+    await user.click(
+      within(dialog).getByRole("button", { name: "Confirm switch" }),
+    );
+
+    await waitFor(() => {
+      expect(applyRelayTeamTierMock).toHaveBeenCalledWith({
+        tier_name: "balanced",
+        roles: {
+          coder: {
+            runtime_id: "rt-empty",
+            model: "",
+            max_concurrent_tasks: 2,
+          },
+        },
+      });
+    });
+  });
+
   it("renders Chinese copy under zh-Hans locale", () => {
     renderCard({}, "zh-Hans");
 
