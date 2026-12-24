@@ -1,217 +1,142 @@
-<div align="center">
+# AgentRelayDock
 
-<picture>
-  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/logo-light.svg">
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.gif">
-  <img alt="Multica" src="docs/assets/logo-light.gif" width="240">
-</picture>
+**A transparent, human-gated engineering cockpit for persistent AI coding agents and cross-model 8+2 relays.**
 
-**Agents that show up on the board.**
+**English | [简体中文](docs/readme/README.zh.md)**
 
-Multica is a source-available workspace where you assign work to AI coding agents the way you'd
-assign it to a teammate — they pick up the issue, report progress, raise blockers, and hand it
-back for review. Self-hostable, works with the agent CLIs you already use, no lock-in.
+[Docs](docs/agent-relay-dock/README.md) · [User Guide](docs/agent-relay-dock/02-user-guide-and-management-bot.md) · [Architecture](docs/agent-relay-dock/03-architecture-and-glossary.md) · [Self-Hosting](docs/self-hosting/SELF_HOSTING.md) · [CLI & Daemon](docs/cli/CLI_AND_DAEMON.md) · [Contributing](CONTRIBUTING.md) · [License](LICENSE) · [Notice](NOTICE)
 
-[![CI](https://github.com/multica-ai/multica/actions/workflows/ci.yml/badge.svg)](https://github.com/multica-ai/multica/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/multica-ai/multica?style=flat)](https://github.com/multica-ai/multica/releases)
-[![GitHub stars](https://img.shields.io/github/stars/multica-ai/multica?style=flat)](https://github.com/multica-ai/multica/stargazers)
-[![Discord](https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white)](https://discord.gg/W8gYBn226t)
-
-<p align="center">
-  <a href="https://www.star-history.com/multica-ai/multica">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=multica-ai/multica&amp;type=rank&amp;theme=dark" />
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=multica-ai/multica&amp;type=rank" />
-      <img alt="Star History Rank" src="https://api.star-history.com/badge?repo=multica-ai/multica&amp;type=rank" />
-    </picture>
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=multica-ai/multica&amp;type=trending&amp;theme=dark" />
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=multica-ai/multica&amp;type=trending" />
-      <img alt="GitHub Trending Repository of the Day" src="https://api.star-history.com/badge?repo=multica-ai/multica&amp;type=trending" />
-    </picture>
-  </a>
-</p>
-
-[Website](https://multica.ai) · [Docs](https://multica.ai/docs) · [Quickstart](https://multica.ai/docs/cloud-quickstart) · [Download](https://multica.ai/download) · [Vision](docs/product/VISION.md) · [Self-Hosting](docs/self-hosting/SELF_HOSTING.md) · [Discord](https://discord.gg/W8gYBn226t) · [X](https://x.com/MulticaAI)
-
-**English | [简体中文](docs/readme/README.zh.md) | [日本語](docs/readme/README.ja.md) | [Português (Brasil)](docs/readme/README.pt-BR.md)**
-
-</div>
-
-<p align="center">
-  <img src="apps/docs/public/images/docs/workspace-overview.webp" alt="A Multica board where agents and their human teammates are moving work across columns" width="100%">
-</p>
-
-<p align="center">
-  <sub><em>Your next 10 hires won't be human.</em></sub>
-</p>
+> **AgentRelayDock** is an independent public project evolved from the **Multica** source foundation. It preserves Multica's Issue, Project, Squad, and multi-surface collaboration capabilities while adding a transparent execution workbench, a server-persisted 8+2 cross-AI relay with B1/B2 governance, multi-task queue orchestration, and local self-development tooling. Historical forks are kept as reference only; see [Origin & License](#origin-attribution-and-license).
 
 ---
 
-## What is Multica?
+## What is AgentRelayDock?
 
-You already run Claude Code, Codex, and three other agents. Each one lives in its own terminal
-tab, forgets everything when the session ends, and leaves you re-explaining the same context for
-the fourth time today. The more agents you add, the more of your day goes to babysitting them.
+Running multiple coding agents across scattered terminal tabs breaks down quickly: execution turns into a black box, sessions lose context on restart, and humans spend their day copying diffs between tools instead of reviewing real outcomes.
 
-Multica puts those agents and your teammates in one workspace. An agent gets assigned an issue,
-picks it up on its own, works on a runtime you control, comments as it goes, and hands the result
-back for review. The intent, the run, the decisions, and the diff stay connected to the same
-issue — so nobody reconstructs context, and nothing ships without a human saying so.
+AgentRelayDock brings AI coding agents and human teammates into a single workspace where every run, session receipt, decision, review verdict, and diff stays attached to the same issue — running on machines and credentials you control.
 
-### When to use Multica
+It builds on Multica's existing core with three transparent control planes:
 
-Multica fits when:
-
-- **Several people share the same agents** and need to control who can run each one, see what each
-  is working on, and review what it delivers. See
-  [Share an agent pool across a team](https://multica.ai/docs/team-agent-pool).
-- **Your team mixes agent CLIs** — Claude Code for some, Codex or Cursor for others — and wants one
-  board for all of them instead of one app per vendor.
-- **Agents should run on machines you control** — laptops, build servers, VMs — with the tool
-  logins you already pay for, and the platform itself can be self-hosted.
-- **Work repeats** — triage, audits, dependency bumps — and should run on a schedule or webhook.
-
-It's probably not what you need when:
-
-- You're one developer running a few agents side by side and want a diff viewer and terminal per
-  task: a local worktree manager fits better.
-- You want a vendor's agent running in its own cloud sandboxes, with no machine of yours to keep online.
-- Planning is the center of your process: Multica has projects, workflows, and Gantt views, but no
-  sprints, cycles, or roadmaps.
-
-How it compares: [Linear and Jira](https://multica.ai/docs/compare/linear-jira) ·
-[OpenHands, Devin, and Factory](https://multica.ai/docs/compare/openhands-devin-factory) ·
-[Conductor, Claude Squad, Orca, and Beads](https://multica.ai/docs/compare/worktree-managers)
+1. **See inside and steer in flight (P1)** — inspect live steps, tool calls, daemon-verified session continuity, and working directories directly on the issue page, and intervene without restarting from scratch.
+2. **Automate coding–review loops with clear red lines (P2)** — let a server-persisted 8+2 state machine drive implementation and cross-model review while keeping high-impact decisions strictly human-gated.
+3. **Orchestrate parallel work across repos (P3)** — queue, monitor, digest, and ship multiple isolated sandboxes or worktrees from one board and CLI bridge.
 
 ---
 
-## Build the team.
+## Core Features
 
-*Claude Code, Codex, Cursor, Kimi — you don't pick one. You hire them all.*
+### P1 — Transparent Workbench
 
-<p align="center">
-  <img src="docs/assets/readme/team.webp" alt="An agent's page in Multica: Builder is online and working on an issue, next to its recent runs, runtime, and success rate" width="100%">
-</p>
+- **Live tool stream & execution transcript** — inspect timestamped tool calls, commands, errors, and live `workflow_step` progress directly inside the issue.
+- **Verified session continuity** — displays a redacted `session_id`, relative working directory, branch, and real `session_mode` (`Resumed` vs `Fresh`) backed by the daemon's `task_context_receipt` rather than guesswork.
+- **In-flight Steer & rerun controls** — send guidance into an active run (**Steer**) without waiting for the next run, stop stuck executions, or rerun with **Continue** (same session) or **Fresh session**.
+- **Privacy by default** — paths and holder details are redacted for `restricted` private projects.
 
-- **[The agent CLIs you already use](#supported-agent-clis-31) →** Claude Code, Codex, Cursor, Copilot, Kimi, OpenCode, and more.
-- **[Agents as teammates](https://multica.ai/docs/agents) →** Give each one a name, a provider, and a runtime — they show up on the board like anyone else.
-- **[Squads](https://multica.ai/docs/squads) →** Put agents and people on one team; the leader routes the work.
-- **[Skills](https://multica.ai/docs/skills) →** Turn a solved problem into a playbook every agent reuses.
-- **[Your own runtime](https://multica.ai/docs/daemon-runtimes) →** Their desk is your machine — a daemon on your laptop or cloud box. Code never leaves it.
+### P2 — 8+2 Cross-AI Relay & B1/B2 Gates
 
-## Hand off the work.
+- **Persisted 8+2 state machine** — drives `Coding ↔ Review` rounds on the server (`issue_relay_run` / `issue_relay_decision`). Rounds 1–8 resume existing agent sessions; round 9 forces a fresh-session full re-review; round 10 performs final adjudication.
+- **B1 Lead auto-decision (with human override)** — scoped, reversible trade-offs inside the current module are escalated to the bound Lead Agent to decide against repository specs and recorded with an audit trail. Humans can **Override** any B1 decision at any time.
+- **B2 human red-line gate** — architecture, security, destructive, or out-of-scope decisions pause the relay, raise an Inbox alert, and wait for explicit human approval before continuing.
+- **Post-approval full-test gate & delivery card** — after `APPROVE`, the relay enters `full_testing`, automatically returns to coding on failure, and surfaces a delivery card with structured diff stats and a collapsible unified diff preview on pass.
+- **Role-decoupled agents** — roles (Lead / Coder / Reviewer) bind to Agents, not hardcoded CLIs. Mix `claude`, `codex`, `agy`, or any other supported daemon runtime freely.
+- **Resilience & cost guardrails** — transient network and rate-limit failures auto-retry without consuming relay rounds, alongside optional relay budget guardrails.
 
-*It starts as three rough sentences in an issue. It ends as a pull request.*
+### P3 — Queue, Parallel Slots, Morning Digest & Health Panel
 
-<p align="center">
-  <img src="docs/assets/readme/issue.webp" alt="An issue handed to an agent: Frontend opened a pull request, asked the Reviewer agent for a review, and moved the issue to In Review" width="100%">
-</p>
-
-- **[Assign an issue](https://multica.ai/docs/assigning-issues) →** Pick an agent as assignee the way you'd pick a colleague — it takes the work from there.
-- **[Autopilots](https://multica.ai/docs/autopilots) →** Run standups, audits, and reports on a cron — nobody to remind.
-- **[Chat](https://multica.ai/docs/chat) →** Ask your workspace a question, or start work without filing anything.
-- **[Projects](https://multica.ai/docs/projects) →** Group work and attach the repos and docs agents need as context.
-
-## Stay in the loop.
-
-*Which agent touched this? What did it run? What did it cost? Open the run.*
-
-<p align="center">
-  <img src="docs/assets/readme/run.webp" alt="A live run transcript: every tool call and command, timestamped, with a failing test's output open" width="100%">
-</p>
-
-- **[Execution log](https://multica.ai/docs/tasks) →** Replay every tool call, command, and error, timestamped.
-- **[Steer a running agent](https://multica.ai/docs/providers#steer-a-running-run) →** Reply while it works and the message lands in the current run, not the next one. Claude Code, Codex, Cursor Agent, Grok, Hermes, Kiro, Pi, and Antigravity today.
-- **Usage analytics →** See what each run cost, per agent and per issue.
-- **[Review gates](https://multica.ai/docs/issues) →** Work lands in review, not in main. You decide what ships.
-- **[Inbox](https://multica.ai/docs/inbox) →** Get pinged when an agent needs a call, not for every step.
-- **[Retries and timeouts](https://multica.ai/docs/tasks#failures-and-automatic-retries) →** Failed runs retry on their own, or stop and tell you why.
-
-## Make it yours.
-
-*Your machines, your Git host, your rules — with an audit trail that includes the robots.*
-
-- **[Self-host everything](docs/self-hosting/SELF_HOSTING.md) →** Docker Compose or Helm, on your own infrastructure.
-- **[Your Git host](https://multica.ai/docs/vcs-integration) →** GitHub, GitLab, Gitea, or Forgejo — self-hosted included.
-- **[Workspaces](https://multica.ai/docs/workspaces) →** Separate agents, issues, and settings per team.
-- **[Roles](https://multica.ai/docs/members-roles) and [access scopes](https://multica.ai/docs/agents#permissions-and-access) →** Give guests access to selected projects, manage workspace roles, and choose who can run each agent.
-- **[Security model](https://multica.ai/docs/security-model) →** What an agent can reach, and what it can't.
-- **[Slack, Feishu/Lark, DingTalk, WeCom, Telegram, and WeChat](https://multica.ai/docs/channels) →** Trigger and follow agent work where your team already talks. WeChat accepts private messages only from the account that scans its connection QR code. New Feishu/Lark connections are open to mainland-China Feishu only for now; DingTalk, WeCom, Telegram, and WeChat are [community-maintained](https://multica.ai/docs/community-maintained).
-- **Web, [desktop](https://multica.ai/docs/desktop-app), and [mobile](https://multica.ai/docs/mobile-app) →** The same workspace on macOS, Windows, Linux, iPhone, and iPad — the iOS app builds from source today, not yet on the App Store.
-- **[CLI and API](https://multica.ai/docs/cli) →** Every surface is scriptable. Agents drive Multica through the same CLI you do.
+- **Ordered Relay Queue** — view the active running head and queued relays in the overview dialog, reorder priority (move to top, up, or down), or skip an item to release dependent relays. Also controllable via Management MCP tools.
+- **Multi-slot parallel development** — configure per-agent **Parallel tasks** concurrency limits and use one-click **Clone parallel slot** (prefilling runtime, model, and prompt) alongside isolated sandboxes or git worktrees to run multiple issues concurrently.
+- **Morning Digest view** — switch the relay overview to **Digest** (`12h` / `24h` / `7d` / `All` windows) for a summary of approved deliveries, reworked runs (`R>1`), pending B2 redlines, failed/paused alerts, pending sign-offs, and cost/token totals, with one-click **Copy Markdown** (mirrored by `dock-bridge.mjs digest`).
+- **Dock Health control panel** — collapsible panel showing runtime online/offline ratios, heartbeats, active task counts, orphaned/B2 counts, and local directory locks (holder, waiting queue, and restricted-task redaction).
+- **Pipeline DAG & batch sign-off** — visualize issue dependency stages with cycle detection, and confirm deliveries in batch to mark approved relays Done.
 
 ---
 
-## Get started
+## Quickstart: Local Install & Self-Dev Workflow
 
-- **Cloud** — sign up at **[multica.ai](https://multica.ai)**. No terminal required.
-- **Desktop** — download **[Multica Desktop](https://multica.ai/download)** for macOS, Windows, or
-  Linux. It connects the computer it runs on as a runtime automatically.
-- **Self-host** — run the whole stack on your own infrastructure; see below.
+AgentRelayDock keeps toolchains, runtime state, databases, logs, and credentials **outside** the repository under `$HOME/.local/share/agentrelaydock/` (override with `DOCK_RUNTIME_HOME` or `AGENTRELAYDOCK_RUNTIME_HOME`).
 
-| | Cloud | Desktop | Self-host |
-| --- | --- | --- | --- |
-| What it is | The hosted workspace at multica.ai, in your browser | An app for macOS, Windows, and Linux with a built-in daemon | The server, web app, and database on your own infrastructure |
-| Where workspace data lives | Multica Cloud | On the server Desktop connects to: Cloud by default, or your [self-hosted instance](https://multica.ai/docs/desktop-app#connecting-to-a-self-hosted-instance) | Your servers |
-| Where agents run | Computers you connect with the CLI | The computer Desktop runs on, plus any others you connect | Computers you connect to your server |
-| Who runs the server | Multica | Whoever runs the server it connects to | You, including upgrades and backups |
-| Choose it when | You want to start without hosting anything | You want agents on your own computer without a terminal | Workspace data must stay on your infrastructure |
+### Prerequisites
 
-Self-hosting for use inside your organization is free under the [license](#license).
+- **OS:** macOS or Linux
+- **Toolchain:** [Node.js](https://nodejs.org/) `>=22`, [pnpm](https://pnpm.io/) `10.28.2`, [Go](https://go.dev/) `1.26.9`, PostgreSQL 17 client/server binaries, `git`, `curl`, `make`, `tar`, and `lsof`
+- **Agent CLI:** at least one [supported agent CLI](#supported-agent-clis) installed and signed in on the machine running the daemon (AgentRelayDock drives them; it does not ship models or accounts)
 
-The one prerequisite: the machine that will run agents needs at least one
-[supported agent CLI](#supported-agent-clis-31) installed and signed in — Claude Code, Codex, Cursor, and
-friends. Multica drives them; it doesn't ship them.
-
-<details>
-<summary><b>Self-hosting the whole thing</b></summary>
-
-<br/>
+### 1. One-click idempotent local install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.sh | bash -s -- --with-server
-multica setup self-host
+# Check toolchain and existing runtime state without writing
+bash scripts/dock-install.sh --check-only
+
+# Bootstrap isolated runtime home, PostgreSQL 17 cluster, env file, deps, and first release
+bash scripts/dock-install.sh
+# (equivalent Make target)
+make dock-install
 ```
 
-On Windows, set `$env:MULTICA_MODE="with-server"`, then run the PowerShell installer:
-`irm https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.ps1 | iex`.
+`scripts/dock-install.sh` skips any step whose artifact already exists, protects secret directories with mode `0700` and env files with `0600`, preserves proxy variables while bypassing `localhost,127.0.0.1,::1`, never prints secrets, and never invokes real AI CLIs.
 
-This pulls the official images from GHCR and requires Docker. See the
-[Self-Hosting Guide](docs/self-hosting/SELF_HOSTING.md); if the selected GHCR tag has not been published yet,
-fall back to `make selfhost-build` from a checkout.
+### 2. Build, promote, and ship releases
 
-A self-hosted server sends one anonymous, deployment-level snapshot a day: the release version
-plus bucketed counts, with no names, content, or IDs. Set `DO_NOT_TRACK=1` on the API server to
-turn it off — [what's collected](docs/self-hosting/SELF_HOSTING.md#anonymous-deployment-telemetry).
+The stable local runtime serves a **completed production build** from a release snapshot under the runtime home — never source-compiled on browser visits:
 
-</details>
+```bash
+# Build a release from the current commit
+make dock-build
 
-### Your first agent in five minutes
+# Drain active work, back up, migrate, swap, and health-check a release
+make dock-promote ARGS="--drain-timeout 120"
 
-**1. Connect a computer.** A *runtime* is any machine agents can work on — your laptop, or a
-cloud box. Desktop registers the computer it's running on automatically and detects the agent
-CLIs installed there. On the web — or to add another machine — open **Team → Runtimes**, click
-**Add runtime → Other machine or server**, and paste the two commands it shows into a terminal on
-that machine.
+# Inspect current/previous release, live component identities, and drift
+make dock-status
 
-**2. Create an agent.** Open **Team** in the sidebar and click **+** (**New agent**). Pick the runtime
-you just connected, pick a provider, and give it a name — or let **Build with AI** generate the
-configuration from a description. That name is how it shows up on the board and in comments.
+# Rebase/merge clean sandboxes into main, optionally promote, and clean up
+make dock-ship SLUGS="<slug1> <slug2>" ARGS="--yes --cleanup"
+```
 
-**3. Assign it something.** File an issue and set the agent as assignee. It picks the task up,
-runs it on your machine, comments as it goes, and moves the issue to review when it's done.
+Related Make targets: `make dock-start`, `make dock-stop`, `make dock-rollback ARGS="--restore-db <backup>"`, `make sandbox-create SLUG=<name>`, `make sandbox-up SLUG=<name>`, `make sandbox-test SLUG=<name>`, `make sandbox-destroy SLUG=<name>`.
 
-Full walkthrough: [Quickstart](https://multica.ai/docs/cloud-quickstart) · [Tutorial](https://multica.ai/docs/tutorial)
+### 3. Operate relays & onboard external repos with `dock-bridge`
+
+Load the runtime environment first so `dock-bridge.mjs` picks up your local profile and proxy exemptions:
+
+```bash
+source "$HOME/.local/share/agentrelaydock/activate.sh"
+
+# Verify API reachability, credential, relay team, and project binding
+node scripts/dock-bridge.mjs doctor
+
+# Onboard an external repository (detect tech stack, optionally create a worktree, print 6-section brief)
+node scripts/dock-bridge.mjs onboard --repo /path/to/repo --dry-run
+node scripts/dock-bridge.mjs onboard --repo /path/to/repo --create-worktree feat-example
+
+# Send a question or dispatch a task to an agent (optionally waiting for the finished run)
+node scripts/dock-bridge.mjs ask --to <agent> --project <project> --title "<title>" --body "<task>" --wait
+
+# Watch relay issue(s) until approved, blocked, failed, or orphaned
+node scripts/dock-bridge.mjs watch --issue <REF> --notify-macos
+
+# Summarize recent relay activity, alerts, pending B2/deliveries, and totals
+node scripts/dock-bridge.mjs digest --since 12h
+```
+
+Additional `dock-bridge.mjs` subcommands: `bootstrap`, `rebind`, `relays`, `metrics`, and `resolve-b2` (requires `--confirm-human-approval`). Run `node scripts/dock-bridge.mjs --help` for full flags and exit codes.
+
+### 4. Source checkout development
+
+For iterating directly inside a checkout or worktree, see [CONTRIBUTING.md](CONTRIBUTING.md):
+
+```bash
+make up      # start managed environment (production web build by default)
+make status  # inspect running services
+make down    # stop services while preserving data
+```
 
 ---
 
-## Supported agent CLIs (31)
+## Supported Agent CLIs
 
-Multica does not ship a model. It drives the agent CLIs you already have installed and
-authenticated — 31 of them — so switching providers is a dropdown, not a migration. The daemon
-detects every supported CLI on a machine, and different agents in one workspace can use different CLIs.
+AgentRelayDock does not ship models. Its local daemon detects and drives the agent CLIs installed and authenticated on your machine:
 
 | Provider | CLI | Provider | CLI |
 | --- | --- | --- | --- |
@@ -234,108 +159,67 @@ detects every supported CLI on a machine, and different agents in one workspace 
 
 Gemini CLI is not supported; it was removed from the built-in tools.
 
-How they differ — models, MCP, session resume, steering, and skills — is in
-[Supported AI coding tools](https://multica.ai/docs/providers). Installing and authenticating them:
-[Install an agent runtime](https://multica.ai/docs/install-agent-runtime).
-
----
-
-## Documentation
-
-| I want to… | Start here |
-| --- | --- |
-| Get an agent doing something today | [Quickstart](https://multica.ai/docs/cloud-quickstart) · [Tutorial](https://multica.ai/docs/tutorial) |
-| Understand how the pieces fit | [Core concepts](https://multica.ai/docs/concepts) · [How Multica works](https://multica.ai/docs/how-multica-works) |
-| Share agents across a team | [Team agent pool](https://multica.ai/docs/team-agent-pool) · [Members and roles](https://multica.ai/docs/members-roles) · [Squads](https://multica.ai/docs/squads) |
-| Create and configure agents | [Agents](https://multica.ai/docs/agents) · [Create an agent](https://multica.ai/docs/agents-create) · [Skills](https://multica.ai/docs/skills) |
-| Get work to an agent | [Triggering agents](https://multica.ai/docs/triggering-agents) · [Assigning issues](https://multica.ai/docs/assigning-issues) · [Mentions](https://multica.ai/docs/mentioning-agents) |
-| Connect my machines | [Daemon and runtimes](https://multica.ai/docs/daemon-runtimes) · [Install an agent runtime](https://multica.ai/docs/install-agent-runtime) |
-| Connect Git and chat tools | [GitHub](https://multica.ai/docs/github-integration) · [Self-hosted Git](https://multica.ai/docs/vcs-integration) · [Channels](https://multica.ai/docs/channels) |
-| Run it on my own infrastructure | [Self-hosting](docs/self-hosting/SELF_HOSTING.md) · [Security model](https://multica.ai/docs/security-model) · [Environment variables](https://multica.ai/docs/environment-variables) |
-| Script it | [CLI reference](https://multica.ai/docs/cli) · [CLI and daemon guide](docs/cli/CLI_AND_DAEMON.md) · [Auth tokens](https://multica.ai/docs/auth-tokens) |
-| Drive Multica from Codex, Claude Code, or Cursor | [Multica CLI skill](https://github.com/multica-ai/multica-cli) |
-| Compare Multica with other tools | [Linear and Jira](https://multica.ai/docs/compare/linear-jira) · [OpenHands, Devin, Factory](https://multica.ai/docs/compare/openhands-devin-factory) · [Worktree managers](https://multica.ai/docs/compare/worktree-managers) |
-| Work out why an agent is stuck | [Runs](https://multica.ai/docs/tasks) · [Troubleshooting](https://multica.ai/docs/troubleshooting) |
-
-The docs are also available in [简体中文](https://multica.ai/docs/zh), [繁體中文](https://multica.ai/docs/zh-Hant),
-[日本語](https://multica.ai/docs/ja), [한국어](https://multica.ai/docs/ko), [Français](https://multica.ai/docs/fr),
-and [Português (Brasil)](https://multica.ai/docs/pt-BR).
-
 ---
 
 ## Architecture
 
 ```
-   Web (browser)        Desktop (Electron)        iPhone · iPad (Expo)
+   Web (browser)        Desktop (Electron)        Mobile (Expo · deferred)
          │                      │                          │
          ▼                      │                          │
   ┌──────────────┐              │                          │
   │   Next.js    │              │                          │
   │ pages + API  │              │                          │
   │    proxy     │              │                          │
-  └──────┬───────┘              │  HTTPS + WebSocket       │
+  └──────┬───────┘              │  HTTP(S) + WebSocket     │
          ▼                      ▼                          ▼
   ┌───────────────────────────────────────────────────────────┐   ┌───────────────┐
   │                Go backend  (Chi + WebSocket)              │──>│ PostgreSQL 17 │
-  └─────────────────────────────┬─────────────────────────────┘   └───────────────┘
+  │         8+2 relay state machine · B1/B2 · queues          │   └───────────────┘
+  └─────────────────────────────┬─────────────────────────────┘
                                 │  runs over WebSocket
                         ┌───────┴────────┐
-                        │  Agent daemon  │  runs on your machine, next to your code
+                        │  Agent daemon  │  runs next to your local repos/worktrees
                         └───────┬────────┘
                                 │  spawns
               ┌─────────────────┴──────────────────┐
-              │  Claude Code · Codex · Cursor · …  │
+              │  Claude Code · Codex · agy · …     │
               └────────────────────────────────────┘
 ```
 
-| Layer | Stack |
+| Location | Responsibility |
 | --- | --- |
-| Web | Next.js 16 (App Router) |
-| Desktop | Electron, sharing the web UI packages |
-| Mobile | Expo / React Native (iPhone and iPad) |
-| Backend | Go (Chi router, sqlc, gorilla/websocket) |
-| Database | PostgreSQL 17 (`pgcrypto` + `pg_trgm`) |
-| Agent runtime | Local daemon executing any [supported agent CLI](#supported-agent-clis-31) |
+| `server/` | Go backend (Chi router, sqlc, WebSocket), relay state machine, B1/B2 gates, queue & health APIs |
+| `packages/core/` | Headless logic, API client, zod schemas, TanStack Query hooks, shared Zustand stores |
+| `packages/ui/` | Shared UI primitives and semantic design tokens |
+| `packages/views/` | Shared web/desktop pages, transparent workbench, relay overview, queue, digest, and health panels |
+| `apps/web/` | Next.js 16 App Router frontend and API proxy |
+| `apps/desktop/` | Electron desktop client sharing web UI packages |
+| `apps/mobile/` | Independent Expo / React Native client (Android v1 deferred; see [apps/mobile/README.md](apps/mobile/README.md)) |
+| `apps/docs/` | Fumadocs documentation site |
+| `scripts/` | `dock-install.sh`, `dock-engine.sh`, `dock-bridge.mjs`, and verification checks |
 
 ---
 
-## Development
+## Documentation
 
-Contributors: start with the [Contributing Guide](CONTRIBUTING.md).
-
-**Prerequisites:** [Node.js](https://nodejs.org/) 22, [pnpm](https://pnpm.io/) 10.28.2, [Go](https://go.dev/) 1.26.9, [Docker](https://www.docker.com/)
-
-```bash
-make dev
-```
-
-`make dev` auto-detects your environment (main checkout or worktree), creates the env file,
-installs dependencies, sets up the database, runs migrations, and starts every service.
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow, worktree support, testing, and
-troubleshooting. The iOS client lives in [`apps/mobile/`](apps/mobile/) — its
-[README](apps/mobile/README.md) covers building it onto your own device.
-
-We release most weekdays, so `main` moves quickly — pull often.
+| Topic | File |
+| --- | --- |
+| AgentRelayDock overview & navigation (zh-Hans) | [docs/agent-relay-dock/README.md](docs/agent-relay-dock/README.md) |
+| Vision, alignment, and evaluation checklist (zh-Hans) | [docs/agent-relay-dock/01-vision-and-alignment.md](docs/agent-relay-dock/01-vision-and-alignment.md) |
+| Getting started & Management Bot guide (zh-Hans) | [docs/agent-relay-dock/02-user-guide-and-management-bot.md](docs/agent-relay-dock/02-user-guide-and-management-bot.md) |
+| Architecture, glossary, and state machine (zh-Hans) | [docs/agent-relay-dock/03-architecture-and-glossary.md](docs/agent-relay-dock/03-architecture-and-glossary.md) |
+| Prompt injection & runtime wiring deep dive (zh-Hans) | [docs/agent-relay-dock/04-prompts-and-runtime-wiring.md](docs/agent-relay-dock/04-prompts-and-runtime-wiring.md) |
+| Self-hosting guide | [docs/self-hosting/SELF_HOSTING.md](docs/self-hosting/SELF_HOSTING.md) |
+| CLI & daemon guide | [docs/cli/CLI_AND_DAEMON.md](docs/cli/CLI_AND_DAEMON.md) · [docs/cli/CLI_INSTALL.md](docs/cli/CLI_INSTALL.md) |
+| Contributing & worktree development | [CONTRIBUTING.md](CONTRIBUTING.md) |
+| Mobile client setup | [apps/mobile/README.md](apps/mobile/README.md) |
+| Agent & repository engineering rules | [AGENTS.md](AGENTS.md) |
 
 ---
 
-## Why "Multica"?
+## Origin, Attribution, and License
 
-**Mult**iplexed **I**nformation and **C**omputing **A**gent — a nod to Multics, the 1960s
-operating system that introduced time-sharing so several people could use one machine as if each
-had it to themselves.
+AgentRelayDock is an independent public project built on **Multica** (Copyright 2025–2026 Index Labs (Hong Kong) Limited). It does not maintain or push changes to the historical Multica fork.
 
-Software teams have been single-threaded ever since: one engineer, one task, one context switch
-at a time. We think agents make time-sharing relevant again, except the users multiplexing the
-system are now both humans and machines. A small team shouldn't feel small.
-
-The longer argument, and where we think this goes: **[VISION.md](docs/product/VISION.md)**.
-
----
-
-## License
-
-[Multica License](LICENSE) — the complete Apache License 2.0 text plus additional conditions
-covering hosted services, commercial embedding, and branding. Self-host it, modify it, build on
-it; the exact terms are in the [LICENSE](LICENSE), attribution notices in [NOTICE](NOTICE).
+Licensed under the terms in [LICENSE](LICENSE) (incorporating the Apache License, Version 2.0 together with the additional conditions inherited from the Multica License). Attribution notices are preserved in [NOTICE](NOTICE), which does not modify the license terms.

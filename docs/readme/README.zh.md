@@ -1,203 +1,142 @@
-<div align="center">
+# AgentRelayDock
 
-<picture>
-  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="../assets/logo-dark.svg">
-  <source media="(prefers-reduced-motion: reduce)" srcset="../assets/logo-light.svg">
-  <source media="(prefers-color-scheme: dark)" srcset="../assets/logo-dark.gif">
-  <img alt="Multica" src="../assets/logo-light.gif" width="240">
-</picture>
+**面向持久 AI 编码智能体与跨模型 8+2 接力的透明化、人类门禁研发驾驶舱。**
 
-**智能体，也在看板上。**
+**[English](../../README.md) | 简体中文**
 
-Multica 是一个源码公开的团队工作区。你像给同事派活一样，把任务交给 AI 编码智能体——它自己接手、边做边
-汇报、卡住了主动说，做完交回来给你审。可自托管，支持你已经在用的智能体 CLI，不绑定任何厂商。
+[文档导航](../agent-relay-dock/README.md) · [上手指南](../agent-relay-dock/02-user-guide-and-management-bot.md) · [架构原理](../agent-relay-dock/03-architecture-and-glossary.md) · [自托管指南](../self-hosting/SELF_HOSTING.md) · [CLI 与守护进程](../cli/CLI_AND_DAEMON.md) · [贡献指南](../../CONTRIBUTING.md) · [许可协议](../../LICENSE) · [来源声明](../../NOTICE)
 
-[![CI](https://github.com/multica-ai/multica/actions/workflows/ci.yml/badge.svg)](https://github.com/multica-ai/multica/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/multica-ai/multica?style=flat)](https://github.com/multica-ai/multica/releases)
-[![GitHub stars](https://img.shields.io/github/stars/multica-ai/multica?style=flat)](https://github.com/multica-ai/multica/stargazers)
-[![Discord](https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white)](https://discord.gg/W8gYBn226t)
-
-<p align="center">
-  <a href="https://www.star-history.com/multica-ai/multica">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=multica-ai/multica&amp;type=rank&amp;theme=dark" />
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=multica-ai/multica&amp;type=rank" />
-      <img alt="Star History Rank" src="https://api.star-history.com/badge?repo=multica-ai/multica&amp;type=rank" />
-    </picture>
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/badge?repo=multica-ai/multica&amp;type=trending&amp;theme=dark" />
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/badge?repo=multica-ai/multica&amp;type=trending" />
-      <img alt="GitHub Trending Repository of the Day" src="https://api.star-history.com/badge?repo=multica-ai/multica&amp;type=trending" />
-    </picture>
-  </a>
-</p>
-
-[官网](https://multica.ai) · [文档](https://multica.ai/docs/zh) · [快速开始](https://multica.ai/docs/zh/cloud-quickstart) · [下载](https://multica.ai/download) · [愿景](../product/VISION.zh.md) · [自托管](https://multica.ai/docs/zh/self-host-quickstart) · [Discord](https://discord.gg/W8gYBn226t) · [X](https://x.com/MulticaAI)
-
-**[English](../../README.md) | 简体中文 | [日本語](README.ja.md) | [Português (Brasil)](README.pt-BR.md)**
-
-</div>
-
-<p align="center">
-  <img src="../../apps/docs/public/images/docs/workspace-overview.webp" alt="Multica 看板：智能体和它们的人类队友一起推进工作" width="100%">
-</p>
-
-<p align="center">
-  <sub><em>你的下一批员工，不是人类。</em></sub>
-</p>
+> **AgentRelayDock** 是基于 **Multica** 源码独立演进的公开项目。它在保留 Multica 的任务（Issue）、项目、小队（Squad）与多端协作能力的基础上，新增透明执行工作台、服务端持久化 8+2 跨 AI 接力与 B1/B2 门禁、有序研发队列、晨报视图、健康中控面板以及本地自开发工具链。本项目不再向历史 fork 维护或推送；详见[来源声明与许可协议](#来源声明与许可协议)。
 
 ---
 
-## Multica 是什么
+## AgentRelayDock 是什么？
 
-你手上已经同时开着 Claude Code、Codex，还有另外三个智能体。每一个都关在自己的终端标签页里，会话
-一关就什么都不记得，同一段上下文你今天已经讲到第四遍。结果是智能体越加越多，你越忙。
+把多个编码智能体散落在不同的终端标签页里很容易失控：执行过程像黑盒，会话重启丢上下文，人类每天都在不同工具之间搬运 diff 和复述需求。
 
-Multica 把这些智能体和你的队友放进同一个工作区。任务派给智能体，它自己接手，在你自己的机器上跑，
-边做边评论，做完挪到审核中等你验收。从最初的想法，到中间的每一次执行、每一个决定，再到最后的
-diff，全都挂在同一个任务下——没人需要重新捋一遍上下文，也没有任何东西能不经人点头就上线。
+AgentRelayDock 把 AI 编码智能体和人类队友放进同一个工作区，所有运行记录、会话回执、决策、评审结论与代码 diff 都锚定在同一个任务（Issue）下——并且运行在你自己掌控的机器与账号上。
 
-### 什么时候用 Multica
+在 Multica 既有能力之上，它补齐了三层透明控制面：
 
-适合这些情况：
-
-- **多人共用同一批智能体**，需要控制谁能运行哪个、看到每个在做什么，并审查它交付的结果。见
-  [团队共享智能体池](https://multica.ai/docs/zh/team-agent-pool)。
-- **团队混用多种智能体 CLI**——有人用 Claude Code，有人用 Codex 或 Cursor——希望所有智能体在一个看板上，
-  而不是每家供应商各开一个应用。
-- **智能体要跑在你能掌控的机器上**——笔记本、构建服务器、虚拟机——用的是你已经付费的工具账号，平台本身也能自托管。
-- **有重复性的工作**——分诊、巡检、依赖升级——需要按计划或 webhook 自动跑。
-
-这些情况可能不需要它：
-
-- 你是一个人，同时跑几个智能体，想要每个任务都有 diff 查看器和终端：本地 worktree 管理工具更合适。
-- 你想用供应商在自家云端沙箱里运行的智能体，不想维护任何在线的机器。
-- 规划是流程的核心：Multica 有项目、工作流和甘特图，但没有冲刺、周期或路线图。
-
-和其他工具的对比：[Linear 与 Jira](https://multica.ai/docs/zh/compare/linear-jira) ·
-[OpenHands、Devin 与 Factory](https://multica.ai/docs/zh/compare/openhands-devin-factory) ·
-[Conductor、Claude Squad、Orca 与 Beads](https://multica.ai/docs/zh/compare/worktree-managers)
+1. **P1 — 看得见、插得进**：在 Issue 页面直接查看实时步骤、工具调用、由 Daemon 回执校验的会话续用状态与工作目录，运行中可随时插话（Steer）而不必从头重来。
+2. **P2 — 8+2 跨 AI 自动接力与红线门禁**：由服务端持久化状态机驱动“编码 ↔ 评审”循环，把局部技术取舍交给队长代决，把重大风险严格留给人类拍板。
+3. **P3 — 多任务并行编排与可观测**：在一张看板和一套 CLI 桥里完成队列排序、多工位并行、晨报复盘、健康巡检与多沙箱合并发版。
 
 ---
 
-## 组一支队伍
+## 核心特性
 
-*Claude Code、Codex、Cursor、Kimi——不用挑一个，全都招进来。*
+### P1 — 透明工作台
 
-<p align="center">
-  <img src="../assets/readme/team.webp" alt="智能体页面：Builder 在线，正在处理一个任务，旁边是它最近的运行、运行时和成功率" width="100%">
-</p>
+- **实时工具流与执行日志**：在任务页直接查看带时间戳的工具调用、命令输出、报错以及实时 `workflow_step` 进度。
+- **可校验的会话续跑**：基于 Daemon 真实回执（`task_context_receipt`）展示脱敏后的 `session_id`、相对工作目录、分支与真实会话模式（`Resumed` / `Fresh`），拒绝把新开会话伪装成续跑。
+- **运行中 Steer 与重跑控制**：智能体运行期间直接 **Steer** 插话，消息进入当前运行而不必等下一轮；支持停止以及按原会话 **Continue** 或切换 **Fresh session** 重跑。
+- **私有项目脱敏**：对 `restricted` 私有项目严格脱敏路径与占用信息。
 
-- **[你已经在用的智能体 CLI](#支持的智能体-cli) →** Claude Code、Codex、Cursor、Copilot、Kimi、OpenCode 等等。
-- **[智能体也是队友](https://multica.ai/docs/zh/agents) →** 起个名字、选个提供方、配台运行时，它就上了看板，跟其他同事没两样。
-- **[小队](https://multica.ai/docs/zh/squads) →** 人和智能体混编成队，leader 决定谁来接活。
-- **[Skills](https://multica.ai/docs/zh/skills) →** 解决过一次的问题沉淀下来，全团队的智能体都能复用。
-- **[你自己的运行时](https://multica.ai/docs/zh/daemon-runtimes) →** 它们的"工位"就是你的机器——守护进程跑在你的笔记本或云主机上，代码不出门。
+### P2 — 8+2 跨 AI 接力与 B1/B2 门禁
 
-## 把活交出去
+- **服务端持久化 8+2 状态机**：由 `issue_relay_run` / `issue_relay_decision` 驱动“编码 ↔ 评审”闭环——第 1–8 轮续会话迭代，第 9 轮强制新开会话全量重审，第 10 轮终审收口。
+- **B1 队长代决（人类可随时 Override）**：模块边界内的可逆取舍自动升级给绑定的 Lead Agent 对照仓库规格裁决并留下审计记录；人类随时可以推翻覆盖。
+- **B2 人类红线门禁**：涉及架构、安全、破坏性操作或越界的决策会立即挂起接力、推送 Inbox 告警，必须由人类明确拍板后才继续。
+- **APPROVE 后全量测试门禁与交付卡片**：评审通过后自动进入 `full_testing`，失败回炉修复，全绿后产出带结构化 diff 统计与可折叠 unified diff 预览的交付卡片。
+- **角色与 CLI 解耦**：队长 / 开发 / 评审角色绑定到 Agent，不写死 CLI；可自由混编 `claude`、`codex`、`agy` 及其他受支持的本地运行时。
+- **瞬态容错与预算护栏**：网络抖动和限流失败自动重试且不消耗接力轮次，同时支持接力预算护栏。
 
-*一开始只是任务里潦草的三句话，最后变成一个 pull request。*
+### P3 — 有序队列、多工位并行、晨报视图与健康中控面板
 
-<p align="center">
-  <img src="../assets/readme/issue.webp" alt="交给智能体的任务：Frontend 开了 PR，请 Reviewer 智能体来审，并把任务挪到了审核中" width="100%">
-</p>
-
-- **[分配任务](https://multica.ai/docs/zh/assigning-issues) →** 像挑同事一样挑个智能体当负责人，剩下的它自己来。
-- **[自动化](https://multica.ai/docs/zh/autopilots) →** 日报、巡检、周报按 cron 自己跑，不用有人催。
-- **[聊天](https://multica.ai/docs/zh/chat) →** 直接问工作区，或者不建任务就把活派出去。
-- **[项目](https://multica.ai/docs/zh/projects) →** 把工作归类，顺手挂上智能体要用的仓库和文档。
-
-## 看得见，也管得住
-
-*这活哪个智能体动过？它到底跑了什么？花了多少？点开那次运行。*
-
-<p align="center">
-  <img src="../assets/readme/run.webp" alt="一次运行的实时记录：每次工具调用和命令都带时间戳，右侧展开的是一次失败测试的输出" width="100%">
-</p>
-
-- **[执行日志](https://multica.ai/docs/zh/tasks) →** 每次工具调用、命令和报错都带时间戳，可以完整回放。
-- **[运行中插话](https://multica.ai/docs/zh/providers#插话支持) →** 智能体干活时直接回复，消息会进到当前这次运行，不用等下一次。目前支持 Claude Code、Codex、Cursor Agent、Grok、Hermes、Kiro、Pi 和 Antigravity。
-- **用量统计 →** 每次运行花了多少，按智能体、按任务都看得到。
-- **[人来验收](https://multica.ai/docs/zh/issues) →** 活先进入审核中，不直接进 main。上不上线你说了算。
-- **[收件箱](https://multica.ai/docs/zh/inbox) →** 只在智能体需要你拍板时提醒你，而不是每一步都来烦你。
-- **[重试与超时](https://multica.ai/docs/zh/tasks#失败与自动重试) →** 失败的运行会自己重试，或者停下来告诉你为什么。
-
-## 整套都归你
-
-*你的机器、你的 Git 服务、你的规矩——还有一份把智能体也算进去的审计记录。*
-
-- **[整套自托管](../self-hosting/SELF_HOSTING.md) →** Docker Compose 或 Helm，装在你自己的基础设施上。
-- **[你的 Git 服务](https://multica.ai/docs/zh/vcs-integration) →** GitHub、GitLab、Gitea、Forgejo，自建实例也行。
-- **[工作区](https://multica.ai/docs/zh/workspaces) →** 按团队隔离智能体、任务和设置。
-- **[角色](https://multica.ai/docs/zh/members-roles)与[使用权限](https://multica.ai/docs/zh/agents#权限与-access) →** 向访客分享指定项目，管理工作区角色，并设置谁能运行每个智能体。
-- **[安全模型](https://multica.ai/docs/zh/security-model) →** 智能体碰得到什么，碰不到什么。
-- **[Slack、飞书/Lark、钉钉、企业微信、Telegram、微信](https://multica.ai/docs/zh/channels) →** 在团队本来就在聊天的地方，触发和跟进智能体的工作。微信仅接收扫码连接账号的私聊消息。飞书/Lark 目前只开放中国大陆飞书的新连接；钉钉、企业微信、Telegram 和微信由[社区维护](https://multica.ai/docs/zh/community-maintained)。
-- **Web、[桌面端](https://multica.ai/docs/zh/desktop-app)、[移动端](https://multica.ai/docs/zh/mobile-app) →** macOS、Windows、Linux、iPhone、iPad，打开都是同一个工作区——iOS App 现在要自己从源码编译安装，还没上 App Store。
-- **[CLI 与 API](https://multica.ai/docs/zh/cli) →** 界面上能点的，CLI 和 API 里都能调。智能体操作 Multica，用的就是你那套 CLI。
+- **有序研发队列（Ordered Relay Queue）**：在总览弹窗查看当前运行队首与排队任务，支持调整优先级（置顶 / 上移 / 下移）或跳过条目以释放下游依赖；同时提供 Management MCP 工具接口。
+- **多工位并行开发**：支持为 Agent 配置**并行任务数**并发上限，配合一键**克隆并行工位**（自动预填同运行时、模型与提示词）与多沙箱 / git worktree，实现多 Issue 并行推进。
+- **晨报视图（Morning Digest）**：在总览弹窗切换至**晨报**视图（支持 `12h` / `24h` / `7d` / `All` 时间窗口），汇总已通过交付、返工（`R>1`）、待拍板 B2 红线、失败/暂停告警、待签收交付及成本/Token 统计，支持一键**复制 Markdown**（与 `dock-bridge.mjs digest` 对应）。
+- **健康中控面板（Dock Health）**：可折叠面板实时呈现运行时在线/总数比例、心跳状态、活跃任务数、孤儿/B2 数量以及本地目录锁（占用者、等待队列及私有任务脱敏）。
+- **依赖流水线与批量签收**：提供带环检测的依赖阶段视图（Pipeline DAG），并支持对已通过交付批量确认收口至 Done。
 
 ---
 
-## 开始使用
+## 快速上手：本地安装与自开发流程
 
-- **云端**——直接在 **[multica.ai](https://multica.ai)** 注册，不用打开终端。
-- **桌面端**——下载 **[Multica 桌面端](https://multica.ai/download)**（macOS / Windows / Linux）。打开它，
-  这台电脑就自动成了一个运行时。
-- **自托管**——整套跑在你自己的基础设施上，见下方。
+AgentRelayDock 将工具链、运行状态、数据库、日志与凭据统一外置到仓库外的 `$HOME/.local/share/agentrelaydock/`（可通过 `DOCK_RUNTIME_HOME` 或 `AGENTRELAYDOCK_RUNTIME_HOME` 覆盖）。
 
-| | 云端 | 桌面端 | 自托管 |
-| --- | --- | --- | --- |
-| 是什么 | multica.ai 上的托管工作区，在浏览器里用 | macOS、Windows、Linux 应用，内置守护进程 | 服务端、网页端和数据库都跑在你自己的基础设施上 |
-| 工作区数据在哪里 | Multica 云端 | 桌面端连接的服务器：默认是云端，也可以是你的[自托管实例](https://multica.ai/docs/zh/desktop-app#连接自托管实例) | 你的服务器 |
-| 智能体在哪里运行 | 你用 CLI 连接的电脑 | 桌面端所在的电脑，以及你连接的其他电脑 | 连接到你服务器的电脑 |
-| 谁来运维服务器 | Multica | 它所连接服务器的运维方 | 你自己，包括升级和备份 |
-| 适合 | 不想自己部署任何东西，马上开始 | 想让智能体跑在自己电脑上，又不想碰终端 | 工作区数据必须留在自己的基础设施上 |
+### 环境要求
 
-在组织内部自托管使用是免费的，详见[许可协议](#许可协议)。
+- **操作系统**：macOS 或 Linux
+- **工具链**：[Node.js](https://nodejs.org/) `>=22`、[pnpm](https://pnpm.io/) `10.28.2`、[Go](https://go.dev/) `1.26.9`、PostgreSQL 17 客户端与服务端二进制、`git`、`curl`、`make`、`tar`、`lsof`
+- **智能体 CLI**：在运行守护进程的机器上安装并登录至少一个[受支持的智能体 CLI](#支持的智能体-cli)（AgentRelayDock 只负责驱动，不内置模型或账号）
 
-唯一的前提：跑智能体的那台机器上，得装好、登录好至少一个[受支持的智能体 CLI](#支持的智能体-cli)——
-Claude Code、Codex、Cursor 都行。Multica 负责驱动它们，但不替你安装。
-
-<details>
-<summary><b>整套自托管</b></summary>
-
-<br/>
+### 1. 一键幂等本地安装与自检
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.sh | bash -s -- --with-server
-multica setup self-host
+# 仅检查工具链与现有运行目录状态，不做写入
+bash scripts/dock-install.sh --check-only
+
+# 初始化隔离运行目录、PostgreSQL 17 集群、env 配置、依赖并构建发布首版
+bash scripts/dock-install.sh
+# （等价 Make 目标）
+make dock-install
 ```
 
-Windows 上先设 `$env:MULTICA_MODE="with-server"`，再跑 PowerShell 安装脚本：
-`irm https://raw.githubusercontent.com/multica-ai/multica/main/scripts/install.ps1 | iex`。
+`scripts/dock-install.sh` 会自动跳过已就绪步骤，对密钥目录设置 `0700`、环境文件设置 `0600`，保留代理变量并豁免 `localhost,127.0.0.1,::1`；绝不打印密钥，也不会擅自调用真实 AI CLI。
 
-这会拉取 GHCR 上的官方镜像，需要 Docker。详见[自托管快速上手](https://multica.ai/docs/zh/self-host-quickstart)。
-如果你选的 GHCR 标签还没发布，可以在代码目录里跑 `make selfhost-build` 兜底。
+### 2. 构建、晋升与多沙箱合并发版
 
-自托管的服务端每天会发送一份匿名的部署级快照：只有版本号和分桶计数，不含名称、内容或任何标识符。
-在 API 服务端设置 `DO_NOT_TRACK=1` 即可关闭——[具体收集哪些数据](https://multica.ai/docs/zh/environment-variables#观测与统计)。
+本地稳定版始终运行运行目录下已完成构建的**生产发布快照**，浏览网页不会触发按访问编译或热更新：
 
-</details>
+```bash
+# 基于当前提交构建 release 快照
+make dock-build
 
-### 五分钟跑通第一个智能体
+# 排空在途任务、备份、迁移、原子切换并执行健康门禁
+make dock-promote ARGS="--drain-timeout 120"
 
-**1. 接入一台电脑。** 所谓*运行时*，就是智能体干活用的机器——你的笔记本，或者一台云主机。用桌面端，
-这一步是自动的：它会注册好这台电脑，顺便检测装了哪些智能体 CLI。用网页版、或者想再接一台机器，就
-打开**团队 → 运行时**，点**添加运行时 → 其他机器或服务器**，把弹窗里的两条命令粘到那台机器的终端里。
+# 查看当前/上一版 release、各组件真实身份与漂移
+make dock-status
 
-**2. 创建智能体。** 打开侧边栏的**团队**，点 **+**（**新建智能体**）。选中刚接入的运行时，选一个提供方，
-起个名字——或者选**通过 AI 创建**，描述几句，配置自动生成。这个名字就是它之后在看板和评论里的身份。
+# 将已验收的多个干净沙箱按序 rebase/合并到 main，可选晋升与清理
+make dock-ship SLUGS="<slug1> <slug2>" ARGS="--yes --cleanup"
+```
 
-**3. 派给它一件事。** 建一个任务，负责人选成这个智能体。它会自己接手、在你的机器上跑、边做边评论，
-干完把任务挪到审核中。
+相关 Make 目标：`make dock-start`、`make dock-stop`、`make dock-rollback ARGS="--restore-db <backup>"`、`make sandbox-create SLUG=<name>`、`make sandbox-up SLUG=<name>`、`make sandbox-test SLUG=<name>`、`make sandbox-destroy SLUG=<name>`。
 
-完整流程：[快速开始](https://multica.ai/docs/zh/cloud-quickstart) · [上手教程](https://multica.ai/docs/zh/tutorial)
+### 3. 使用 `dock-bridge` 巡检、接入外部项目与操控接力
+
+先加载运行环境，使 `dock-bridge.mjs` 自动读取本地 profile 与代理豁免配置：
+
+```bash
+source "$HOME/.local/share/agentrelaydock/activate.sh"
+
+# 检查 API 连通性、凭据、8+2 团队与项目绑定
+node scripts/dock-bridge.mjs doctor
+
+# 外部项目一键接入（探测技术栈、可选创建 worktree、输出 6 段任务书模板）
+node scripts/dock-bridge.mjs onboard --repo /path/to/repo --dry-run
+node scripts/dock-bridge.mjs onboard --repo /path/to/repo --create-worktree feat-example
+
+# 向智能体提问或派发任务（可选同步等待本次运行结束）
+node scripts/dock-bridge.mjs ask --to <agent> --project <project> --title "<title>" --body "<task>" --wait
+
+# 监听接力任务直至通过、B2 阻塞、失败或孤儿
+node scripts/dock-bridge.mjs watch --issue <REF> --notify-macos
+
+# 输出近期接力活动、告警、待办 B2/交付与汇总统计
+node scripts/dock-bridge.mjs digest --since 12h
+```
+
+更多 `dock-bridge.mjs` 子命令：`bootstrap`、`rebind`、`relays`、`metrics`、`resolve-b2`（需显式传入 `--confirm-human-approval`）。执行 `node scripts/dock-bridge.mjs --help` 查看完整参数与退出码。
+
+### 4. 源码目录开发
+
+在主 checkout 或 worktree 内直接调试源码，详见 [CONTRIBUTING.md](../../CONTRIBUTING.md)：
+
+```bash
+make up      # 启动受管环境（默认生产构建 Web）
+make status  # 查看运行状态
+make down    # 停止服务并保留数据
+```
 
 ---
 
 ## 支持的智能体 CLI
 
-Multica 不自带模型。它驱动的是你本来就装好、登录好的那些智能体 CLI——一共支持 31 种——所以换提供方
-就是切个下拉框，谈不上迁移。守护进程会检测一台机器上所有受支持的 CLI，同一个工作区里不同的智能体可以用不同的 CLI。
+AgentRelayDock 不自带模型。本地守护进程会自动探测并驱动你已安装、已登录的智能体 CLI：
 
 | Provider | CLI | Provider | CLI |
 | --- | --- | --- | --- |
@@ -220,105 +159,67 @@ Multica 不自带模型。它驱动的是你本来就装好、登录好的那些
 
 不支持 Gemini CLI，它已从内置工具中移除。
 
-各工具在模型、MCP、会话恢复、插话和 Skills 上的差异见[支持的 AI 编程工具](https://multica.ai/docs/zh/providers)。
-怎么装、怎么登录：[安装智能体运行时](https://multica.ai/docs/zh/install-agent-runtime)。
-
----
-
-## 文档
-
-| 我想…… | 从这里看 |
-| --- | --- |
-| 今天就让智能体干点活 | [快速开始](https://multica.ai/docs/zh/cloud-quickstart) · [上手教程](https://multica.ai/docs/zh/tutorial) |
-| 搞清楚这套系统怎么运转 | [核心概念](https://multica.ai/docs/zh/concepts) · [Multica 如何工作](https://multica.ai/docs/zh/how-multica-works) |
-| 让团队共用智能体 | [团队共享智能体池](https://multica.ai/docs/zh/team-agent-pool) · [成员与权限](https://multica.ai/docs/zh/members-roles) · [小队](https://multica.ai/docs/zh/squads) |
-| 创建和配置智能体 | [智能体](https://multica.ai/docs/zh/agents) · [创建智能体](https://multica.ai/docs/zh/agents-create) · [Skills](https://multica.ai/docs/zh/skills) |
-| 把活交到智能体手上 | [触发智能体](https://multica.ai/docs/zh/triggering-agents) · [分配任务](https://multica.ai/docs/zh/assigning-issues) · [提及](https://multica.ai/docs/zh/mentioning-agents) |
-| 把我的机器接进来 | [守护进程与运行时](https://multica.ai/docs/zh/daemon-runtimes) · [安装智能体运行时](https://multica.ai/docs/zh/install-agent-runtime) |
-| 接上 Git 和聊天工具 | [GitHub](https://multica.ai/docs/zh/github-integration) · [自建 Git](https://multica.ai/docs/zh/vcs-integration) · [消息渠道](https://multica.ai/docs/zh/channels) |
-| 部署在自己的基础设施上 | [自托管快速上手](https://multica.ai/docs/zh/self-host-quickstart) · [安全模型](https://multica.ai/docs/zh/security-model) · [环境变量](https://multica.ai/docs/zh/environment-variables) · [完整自托管指南（英文）](../self-hosting/SELF_HOSTING.md) |
-| 用脚本驱动它 | [CLI 参考](https://multica.ai/docs/zh/cli) · [CLI 与守护进程指南](../cli/CLI_AND_DAEMON.md) · [认证令牌](https://multica.ai/docs/zh/auth-tokens) |
-| 在 Codex、Claude Code 或 Cursor 里驱动 Multica | [Multica CLI skill](https://github.com/multica-ai/multica-cli) |
-| 和其他工具对比 | [Linear 与 Jira](https://multica.ai/docs/zh/compare/linear-jira) · [OpenHands、Devin 与 Factory](https://multica.ai/docs/zh/compare/openhands-devin-factory) · [worktree 管理工具](https://multica.ai/docs/zh/compare/worktree-managers) |
-| 查智能体为什么卡住了 | [运行](https://multica.ai/docs/zh/tasks) · [问题排查](https://multica.ai/docs/zh/troubleshooting) |
-
-文档另有 [English](https://multica.ai/docs)、[繁體中文](https://multica.ai/docs/zh-Hant)、[日本語](https://multica.ai/docs/ja)、[한국어](https://multica.ai/docs/ko)、[Français](https://multica.ai/docs/fr)
-和 [Português (Brasil)](https://multica.ai/docs/pt-BR) 版本。
-
 ---
 
 ## 架构
 
 ```
-   Web（浏览器）        桌面端（Electron）        iPhone · iPad（Expo）
+   Web（浏览器）        桌面端（Electron）        移动端（Expo · 延期）
          │                      │                          │
          ▼                      │                          │
   ┌──────────────┐              │                          │
   │   Next.js    │              │                          │
   │  页面与 API  │              │                          │
   │     代理     │              │                          │
-  └──────┬───────┘              │  HTTPS + WebSocket       │
+  └──────┬───────┘              │  HTTP(S) + WebSocket     │
          ▼                      ▼                          ▼
   ┌───────────────────────────────────────────────────────────┐   ┌───────────────┐
   │                 Go 后端（Chi + WebSocket）                │──>│ PostgreSQL 17 │
-  └─────────────────────────────┬─────────────────────────────┘   └───────────────┘
+  │         8+2 接力状态机 · B1/B2 门禁 · 有序队列            │   └───────────────┘
+  └─────────────────────────────┬─────────────────────────────┘
                                 │  通过 WebSocket 下发运行
                         ┌───────┴────────┐
-                        │    守护进程    │  跑在你的机器上，紧挨着你的代码
+                        │    守护进程    │  紧挨着你的本地仓库与 worktree 运行
                         └───────┬────────┘
                                 │  拉起
               ┌─────────────────┴──────────────────┐
-              │  Claude Code · Codex · Cursor · …  │
+              │  Claude Code · Codex · agy · …     │
               └────────────────────────────────────┘
 ```
 
-| 层级 | 技术栈 |
+| 目录 | 职责 |
 | --- | --- |
-| Web | Next.js 16 (App Router) |
-| 桌面端 | Electron，复用 Web 的 UI 包 |
-| 移动端 | Expo / React Native（iPhone 与 iPad） |
-| 后端 | Go (Chi router, sqlc, gorilla/websocket) |
-| 数据库 | PostgreSQL 17（`pgcrypto` + `pg_trgm`） |
-| 智能体运行时 | 本地守护进程拉起任意一种[受支持的智能体 CLI](#支持的智能体-cli) |
+| `server/` | Go 后端（Chi、sqlc、WebSocket）、8+2 接力状态机、B1/B2 门禁、队列与健康接口 |
+| `packages/core/` | 无界面逻辑、API 客户端、zod schema、TanStack Query hooks 与共享 Zustand stores |
+| `packages/ui/` | 基础 UI 原语与语义化设计令牌 |
+| `packages/views/` | Web/桌面共享页面、透明工作台、接力总览、队列、晨报与健康面板 |
+| `apps/web/` | Next.js 16 App Router 前端与 API 代理 |
+| `apps/desktop/` | Electron 桌面端，复用 Web UI 包 |
+| `apps/mobile/` | 独立 Expo / React Native 客户端（Android 第一版延期，详见 [apps/mobile/README.md](../../apps/mobile/README.md)） |
+| `apps/docs/` | Fumadocs 文档站 |
+| `scripts/` | `dock-install.sh`、`dock-engine.sh`、`dock-bridge.mjs` 及校验脚本 |
 
 ---
 
-## 开发
+## 文档导航
 
-想参与贡献，先看[贡献指南](../../CONTRIBUTING.md)。
-
-**环境要求：**[Node.js](https://nodejs.org/) 22、[pnpm](https://pnpm.io/) 10.28.2、[Go](https://go.dev/) 1.26.9、[Docker](https://www.docker.com/)
-
-```bash
-make dev
-```
-
-`make dev` 会自己认出你在主 checkout 还是 worktree 里，然后创建 env 文件、装依赖、初始化数据库、
-跑迁移，最后把所有服务拉起来。
-
-完整的开发流程、worktree 支持、测试和问题排查见 [CONTRIBUTING.md](../../CONTRIBUTING.md)。
-iOS 客户端在 [`apps/mobile/`](../../apps/mobile/)，怎么编译装到自己的设备上见它的
-[README](../../apps/mobile/README.md)。
-
-我们几乎每个工作日都发版，`main` 走得很快——记得常拉最新代码。
+| 主题 | 文件 |
+| --- | --- |
+| AgentRelayDock 文档总览 | [docs/agent-relay-dock/README.md](../agent-relay-dock/README.md) |
+| 最初构想、需求对齐与实践标尺 | [docs/agent-relay-dock/01-vision-and-alignment.md](../agent-relay-dock/01-vision-and-alignment.md) |
+| 从零上手指南与 Management Bot 实战 | [docs/agent-relay-dock/02-user-guide-and-management-bot.md](../agent-relay-dock/02-user-guide-and-management-bot.md) |
+| 系统架构、核心名词与流转机制 | [docs/agent-relay-dock/03-architecture-and-glossary.md](../agent-relay-dock/03-architecture-and-glossary.md) |
+| 提示词注入与运行时接线白盒揭秘 | [docs/agent-relay-dock/04-prompts-and-runtime-wiring.md](../agent-relay-dock/04-prompts-and-runtime-wiring.md) |
+| 自托管指南（英文） | [docs/self-hosting/SELF_HOSTING.md](../self-hosting/SELF_HOSTING.md) |
+| CLI 与守护进程指南 | [docs/cli/CLI_AND_DAEMON.md](../cli/CLI_AND_DAEMON.md) · [docs/cli/CLI_INSTALL.md](../cli/CLI_INSTALL.md) |
+| 贡献指南与 worktree 开发 | [CONTRIBUTING.md](../../CONTRIBUTING.md) |
+| 移动端客户端说明 | [apps/mobile/README.md](../../apps/mobile/README.md) |
+| 智能体与仓库工程规则 | [AGENTS.md](../../AGENTS.md) |
 
 ---
 
-## 为什么叫 "Multica"
+## 来源声明与许可协议
 
-**Mult**iplexed **I**nformation and **C**omputing **A**gent —— 向 Multics 致意。那是 20 世纪
-60 年代的操作系统，它首创了分时：多个人共享同一台机器，却又都像独占它一样。
+AgentRelayDock 是基于 **Multica**（Copyright 2025–2026 Index Labs (Hong Kong) Limited）独立演进的公开项目，不向历史 Multica fork 维护或推送更改。
 
-此后几十年，软件团队一直是单线程的：一个工程师、一个任务、一次一个上下文切换。我们认为，智能体让
-"分时"重新成立了——只不过这一次，系统里被多路复用的"用户"，既是人，也是机器。小团队不该因为人少，
-就只能干出小团队的量。
-
-更长的论证，以及我们认为这件事会走到哪里：**[VISION.zh.md](../product/VISION.zh.md)**。
-
----
-
-## 许可协议
-
-[Multica License](../../LICENSE) —— Apache License 2.0 全文并入，外加针对托管服务、商业嵌入和品牌标识的
-附加条件。自托管、改代码、在它之上做东西都可以；准确条款以 [LICENSE](../../LICENSE) 为准，署名信息见
-[NOTICE](../../NOTICE)。
+本项目遵循 [LICENSE](../../LICENSE) 中的许可条款（并入 Apache License 2.0 全文以及继承自 Multica License 的附加条件）。署名与来源声明保留在 [NOTICE](../../NOTICE) 中，该文件不修改许可协议正文。
