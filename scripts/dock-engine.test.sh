@@ -1144,6 +1144,26 @@ echo "✓ sandboxes get their own worktree, database, ports and profile, and can
   [ "${#DAEMON_CARRY_ENV[@]}" -eq 1 ] && [ "${DAEMON_CARRY_ENV[0]}" = "MULTICA_CLAUDE_PATH=/from/env" ] \
     || fail "macOS capture_daemon_env did not strip argv prefix (${DAEMON_CARRY_ENV[*]-})"
 
+  # Empty or mismatched `ps ww` output must fail closed on env parsing (without breaking lsof).
+  process_ps_command() { :; }
+  process_ps_eww() { printf '%s' "node wrapper.js DOCK_RELEASE_DIR=$rel_a MULTICA_CLAUDE_PATH=/from/argv"; }
+  process_lsof_paths() { printf 'p%s\nfcwd\nn%s/web\nftxt\nn/usr/bin/node\n' "$1" "$rel_b"; }
+  if process_belongs_to_release "$child_pid" "$rel_a"; then
+    fail "macOS branch parsed argv as DOCK_RELEASE_DIR when ps ww returned empty"
+  fi
+  process_belongs_to_release "$child_pid" "$rel_b" || fail "macOS branch broke lsof cwd fallback when ps ww returned empty"
+  capture_daemon_env "$child_pid"
+  [ "${#DAEMON_CARRY_ENV[@]}" -eq 0 ] \
+    || fail "macOS capture_daemon_env extracted env when ps ww returned empty (${DAEMON_CARRY_ENV[*]-})"
+
+  process_ps_command() { printf '%s' "other cmd"; }
+  if process_belongs_to_release "$child_pid" "$rel_a"; then
+    fail "macOS branch parsed argv as DOCK_RELEASE_DIR when ps ww prefix mismatched"
+  fi
+  capture_daemon_env "$child_pid"
+  [ "${#DAEMON_CARRY_ENV[@]}" -eq 0 ] \
+    || fail "macOS capture_daemon_env extracted env when ps ww prefix mismatched (${DAEMON_CARRY_ENV[*]-})"
+
   process_ps_command() { printf '%s' "node wrapper.js"; }
   process_ps_eww() { printf '%s' "node wrapper.js FOO=bar"; }
   process_lsof_paths() { printf 'p%s\nfcwd\nn%s\nftxt\nn%s/bin/server\n' "$1" "$tmp_dir" "$rel_a_link"; }

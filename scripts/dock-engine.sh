@@ -123,22 +123,15 @@ process_lsof_paths() {
 }
 
 # Extract NUL-delimited KEY=VALUE entries from `ps eww -o command=`.
-# Stripping the `ps ww` argv prefix first keeps arguments containing `KEY=val`
-# from impersonating environment variables.
+# Require an exact `ps ww` argv prefix match (fail closed otherwise) so
+# arguments containing `KEY=val` cannot impersonate environment variables when
+# `ps ww` fails or races with `ps eww`.
 parse_ps_eww_env() {
   node -e '
     const eww = (process.argv[1] || "").replace(/\r?\n$/, "");
     const cmd = (process.argv[2] || "").replace(/\r?\n$/, "");
-    let envPart = "";
-    if (!eww) process.exit(0);
-    if (cmd && eww === cmd) process.exit(0);
-    if (cmd && eww.startsWith(cmd + " ")) {
-      envPart = eww.slice(cmd.length + 1);
-    } else {
-      const first = /(?:^| )([A-Za-z_][A-Za-z0-9_]*)=/.exec(eww);
-      if (!first) process.exit(0);
-      envPart = eww.slice(first.index + (first[0].startsWith(" ") ? 1 : 0));
-    }
+    if (!eww || !cmd || !eww.startsWith(cmd + " ")) process.exit(0);
+    const envPart = eww.slice(cmd.length + 1);
     const re = /(?:^| )([A-Za-z_][A-Za-z0-9_]*)=/g;
     const matches = [];
     let m;
