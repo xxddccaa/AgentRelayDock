@@ -2637,10 +2637,10 @@ func sameRelayTaskStage(a, b db.AgentTaskQueue) bool {
 		return false
 	}
 	ka, kb := relayTaskStageKey(a), relayTaskStageKey(b)
-	if strings.HasPrefix(ka, "Relay round ") && strings.HasPrefix(kb, "Relay round ") {
-		return ka == kb
+	if !strings.HasPrefix(ka, "Relay round ") || !strings.HasPrefix(kb, "Relay round ") {
+		return false
 	}
-	return true
+	return ka == kb
 }
 
 func relayTaskStageKey(task db.AgentTaskQueue) string {
@@ -2649,15 +2649,22 @@ func relayTaskStageKey(task db.AgentTaskQueue) string {
 
 func relayTaskErrorText(task db.AgentTaskQueue, rawOutput, failureReason string) string {
 	var parts []string
-	if s := strings.TrimSpace(task.Error.String); s != "" {
+	add := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return
+		}
+		for _, existing := range parts {
+			if strings.Contains(existing, s) {
+				return
+			}
+		}
 		parts = append(parts, s)
 	}
-	if s := strings.TrimSpace(rawOutput); s != "" && !strings.Contains(task.Error.String, s) {
-		parts = append(parts, s)
-	}
-	if s := strings.TrimSpace(failureReason); s != "" && !strings.Contains(task.Error.String, s) && !strings.Contains(rawOutput, s) {
-		parts = append(parts, s)
-	}
+	add(task.Error.String)
+	add(rawOutput)
+	add(task.FailureReason.String)
+	add(failureReason)
 	return strings.Join(parts, "\n")
 }
 

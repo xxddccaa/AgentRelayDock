@@ -2500,3 +2500,80 @@ func TestIssueRelayTransientRetryPreservesReviewStageAndFreshSession(t *testing.
 		t.Fatalf("expected approved round 9 after retry succeeded, got %+v", final)
 	}
 }
+
+func TestIssueRelayTransientFailureReasonOnlyRetriesCapAtThree(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	t.Cleanup(func() { dbfx.Exec(t, `DELETE FROM comment WHERE issue_id = $1`, f.issueID) })
+
+	started := f.start(t, false, "")
+	prevTaskID := *started.Run.ActiveTaskID
+	for i := 0; i < issuerelay.MaxTransientRelayRetries; i++ {
+		// Force attempt=max_attempts so FailTask exercises the relay retry path directly
+		// instead of creating a queue-level retry child first.
+		dbfx.Exec(t, `UPDATE agent_task_queue SET attempt = 3, max_attempts = 3 WHERE id = $1`, prevTaskID)
+		failRelayTaskWithError(t, prevTaskID, "exit status 1", "agent_error.provider_network")
+
+		run := f.run(t)
+		if run.Stage != issuerelay.StageCoding || run.Round != 1 || !run.ActiveTaskID.Valid {
+			t.Fatalf("attempt %d: expected coding round 1 with active task, got %+v", i+1, run)
+		}
+		comments := f.relaySystemComments(t)
+		if len(comments) != i+1 {
+			t.Fatalf("attempt %d: system comments = %d, want %d (%v)", i+1, len(comments), i+1, comments)
+		}
+		wantMsg := "检测到瞬时网络/限流抖动，已自动重试第 " + string(rune('1'+i)) + "/3 次，未消耗评审轮次"
+		if !strings.Contains(comments[i], wantMsg) {
+			t.Fatalf("attempt %d: comment = %q, want substring %q", i+1, comments[i], wantMsg)
+		}
+		prevTaskID = uuidToString(run.ActiveTaskID)
+	}
+
+	// Fourth consecutive failure_reason-only transient failure must hit the cap and escalate.
+	dbfx.Exec(t, `UPDATE agent_task_queue SET attempt = 3, max_attempts = 3 WHERE id = $1`, prevTaskID)
+	failRelayTaskWithError(t, prevTaskID, "exit status 1", "agent_error.provider_network")
+
+	blocked := f.run(t)
+	if blocked.Stage != issuerelay.StageB2Blocked || blocked.Round != 1 || blocked.ActiveTaskID.Valid {
+		t.Fatalf("4th failure_reason-only failure: expected b2_blocked at round 1, got %+v", blocked)
+	}
+	if f.relayInboxCount(t) != 1 || f.liveTasks(t) != 0 {
+		t.Fatalf("4th failure: inbox = %d live = %d", f.relayInboxCount(t), f.liveTasks(t))
+	}
+	if got := len(f.relaySystemComments(t)); got != issuerelay.MaxTransientRelayRetries {
+		t.Fatalf("4th failure must not add another retry comment, got %d", got)
+	}
+}
+
+func TestIssueRelayTransientIgnoresUnrelatedTaskFromSameAgent(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	t.Cleanup(func() { dbfx.Exec(t, `DELETE FROM comment WHERE issue_id = $1`, f.issueID) })
+
+	// Seed an earlier unrelated failed task (no "Relay round " header) by the same coder agent.
+	dbfx.Insert(t, "agent_task_queue", testutil.Cols{
+		"agent_id":     f.coderID,
+		"runtime_id":   f.runtimeID,
+		"issue_id":     f.issueID,
+		"status":       "failed",
+		"error":        "HTTP 429 Too Many Requests",
+		"handoff_note": "Manual mention task unrelated to relay",
+		"created_at":   time.Now().Add(-5 * time.Minute),
+	})
+
+	started := f.start(t, false, "")
+	failRelayTaskWithError(t, *started.Run.ActiveTaskID, "HTTP 429 Too Many Requests", "agent_error")
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageCoding || run.Round != 1 || !run.ActiveTaskID.Valid {
+		t.Fatalf("expected coding round 1 with active task, got %+v", run)
+	}
+	comments := f.relaySystemComments(t)
+	if len(comments) != 1 || !strings.Contains(comments[0], "第 1/3 次") {
+		t.Fatalf("unrelated manual task must not count against relay retries; comments = %v", comments)
+	}
+}
