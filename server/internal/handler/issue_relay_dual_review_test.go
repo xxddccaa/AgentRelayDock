@@ -73,9 +73,24 @@ func TestIssueRelayDualReviewDispatchesFreshTaskWithoutTouchingStateMachine(t *t
 		t.Fatalf("expected handoff_note to be set")
 	}
 	note := task.HandoffNote.String
-	for _, want := range []string{"read-only", focusNote, "VERDICT:"} {
+	for _, want := range []string{
+		"Relay round",
+		"read-only",
+		"Focus note:\n" + focusNote,
+		"Do not call relay_submit_review or multica relay submit-review",
+		"issue comment",
+		"VERDICT:",
+	} {
 		if !strings.Contains(note, want) {
 			t.Errorf("handoff_note %q missing %q", note, want)
+		}
+	}
+	for _, forbid := range []string{
+		"Coder summary:",
+		"calling the multica-relay MCP tool",
+	} {
+		if strings.Contains(note, forbid) {
+			t.Errorf("handoff_note must not contain %q: %q", forbid, note)
 		}
 	}
 
@@ -275,4 +290,26 @@ func TestIssueRelayDualReviewPermissionsAndProjectVisibility(t *testing.T) {
 			t.Fatalf("outsider private project status = %d (%s), want 404", w.Code, w.Body.String())
 		}
 	})
+}
+
+func TestIssueRelayDualReviewBlockedIssueReturns409(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	blockerIssue := dbfx.Issue(t, "dual review blocker "+uuid.NewString()[:8], testutil.Cols{"status": "in_progress"})
+	linkRelayBlocker(t, f.issueID, blockerIssue)
+	startRelayWaiting(t, f, true)
+
+	secondaryID := dbfx.Agent(t, "blocked secondary "+uuid.NewString()[:8], f.runtimeID)
+	w := httptest.NewRecorder()
+	testHandler.DispatchIssueRelayDualReview(w, dualReviewReq("", testWorkspaceID, f.issueID, map[string]any{
+		"secondary_reviewer_agent_id": secondaryID,
+	}))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("blocked issue status = %d (%s), want 409", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "blocker") {
+		t.Fatalf("expected blocker message, got %s", w.Body.String())
+	}
 }

@@ -89,6 +89,36 @@ When a Lead agent handles [B1], reserve [B2] strictly for irreversible destructi
 	return b.String()
 }
 
+// DualReviewNote is the handoff for a standalone, read-only secondary review
+// task that is intentionally not bound to the relay's active_task_id. It keeps
+// the review protocol lines while forbidding active-task submission tools that
+// would reject an unbound task.
+func DualReviewNote(round, maxTotalRounds int, focusNote string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Relay round %d/%d — Review\n", round, maxTotalRounds)
+	b.WriteString("\nIndependent secondary dual-review (read-only: inspect the diff for bugs, security risks, edge cases, and regressions; do not edit files).\n")
+	if focusNote = strings.TrimSpace(focusNote); focusNote != "" {
+		fmt.Fprintf(&b, "\nFocus note:\n%s\n", focusNote)
+	}
+	b.WriteString(`
+Do not call relay_submit_review or multica relay submit-review; this secondary review task is not bound as the relay's active task.
+Submit your independent findings via an issue comment and in your final reply, using exactly this format:
+VERDICT: APPROVE | REVISE | BLOCKED
+[A] a change the coder can just make
+[B1] an engineering trade-off inside one module
+  Option A: ...
+  Option B: ...
+  Recommended: A
+[B2] a human red line (schema, API contract, cross-repo, ambiguity)
+  Option A: ...
+  Option B: ...
+  Recommended: B
+[D] a finding you are ignoring, with the reason
+Use VERDICT: APPROVE only when there is no [A], [B1] or [B2] item.
+` + commentReminder)
+	return b.String()
+}
+
 // LeadNote is the lead agent's handoff for a B1. The answers it asks for
 // depend on the question: a reviewer's trade-off is settled with A or B, a
 // full test the host could not run with the two test-command decisions.

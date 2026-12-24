@@ -210,3 +210,38 @@ func TestDualReviewConsensusMergesOptionsAndDoesNotMutateInput(t *testing.T) {
 		t.Fatalf("input slice mutated: %+v", pItems)
 	}
 }
+
+func TestDualReviewNoteProtocolAndIsolation(t *testing.T) {
+	longFocus := strings.Repeat("x", handoffOutputRunes+100)
+	note := DualReviewNote(2, 10, longFocus)
+	for _, want := range []string{
+		"Relay round 2/10 — Review",
+		"read-only",
+		"Focus note:\n" + longFocus,
+		"Do not call relay_submit_review or multica relay submit-review",
+		"issue comment",
+		"VERDICT: APPROVE | REVISE | BLOCKED",
+		"[A]",
+		"[B1]",
+		"[B2]",
+		"[D]",
+		commentReminder,
+	} {
+		if !strings.Contains(note, want) {
+			t.Errorf("DualReviewNote missing %q", want)
+		}
+	}
+	for _, forbid := range []string{
+		"Coder summary:",
+		"calling the multica-relay MCP tool",
+	} {
+		if strings.Contains(note, forbid) {
+			t.Errorf("DualReviewNote must not contain %q", forbid)
+		}
+	}
+
+	emptyFocus := DualReviewNote(1, 10, "   ")
+	if strings.Contains(emptyFocus, "Focus note:") {
+		t.Errorf("DualReviewNote with blank focus should omit Focus note heading: %q", emptyFocus)
+	}
+}

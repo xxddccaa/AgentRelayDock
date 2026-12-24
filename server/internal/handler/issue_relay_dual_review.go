@@ -10,13 +10,11 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/multica-ai/multica/server/internal/issuerelay"
+	"github.com/multica-ai/multica/server/internal/service"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
-const (
-	dualReviewNoteMaxRunes = 1200
-	dualReviewContextIntro = "Independent secondary dual-review (read-only: inspect the diff for bugs, security risks, edge cases, and regressions; do not edit files)."
-)
+const dualReviewNoteMaxRunes = 1200
 
 // DispatchIssueRelayDualReviewRequest asks a second independent reviewer agent
 // to review the issue's relay changes in a clean session.
@@ -113,16 +111,16 @@ func (h *Handler) DispatchIssueRelayDualReview(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
-	reviewContext := dualReviewContextIntro
-	if note != "" {
-		reviewContext += "\n\nFocus note:\n" + note
-	}
-	handoff := issuerelay.ReviewNote(int(run.Round), int(run.MaxTotalRounds), int(run.MaxContextRounds), reviewContext)
+	handoff := issuerelay.DualReviewNote(int(run.Round), int(run.MaxTotalRounds), note)
 
 	// Do not bind active_task_id: relayShouldProcess ignores unbound tasks so
 	// the secondary review never mutates the single-reviewer 8+2 state machine.
 	task, err := h.TaskService.EnqueueRelayTask(r.Context(), issue, secondaryAgent.ID, true, handoff, parseUUID(userID))
 	if err != nil {
+		if errors.Is(err, service.ErrIssueHasBlockers) {
+			writeError(w, http.StatusConflict, "this issue has unready prerequisite blockers; resolve or close them before requesting a dual review")
+			return
+		}
 		h.writeRelayDispatchError(w, r, issue, run, err)
 		return
 	}
