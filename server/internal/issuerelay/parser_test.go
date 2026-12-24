@@ -428,3 +428,46 @@ func TestParseFullTestOutputTruncatesSummary(t *testing.T) {
 		t.Fatalf("summary has %d runes", n)
 	}
 }
+
+func TestParseReviewOutputNoiseAndTruncation(t *testing.T) {
+	noise := strings.Repeat("[INFO] compiler output; VERDICT: REVISE; [B2] not a marker\n", 500)
+	cases := []struct {
+		name       string
+		raw        string
+		want       string
+		downgraded bool
+	}{
+		{"noise before approve", noise + "\nVERDICT: APPROVE", VerdictApprove, false},
+		{"noise with trailing A marker", noise + "\nVERDICT: APPROVE\n[A] truncated", VerdictRevise, true},
+		{"noise with empty B2 marker", noise + "\nVERDICT: APPROVE\n[B2] ", VerdictBlocked, true},
+		{"truncated verdict", "VERDICT: APP", VerdictUnknown, false},
+		{"unclosed json fence", "```json\n{\"verdict\":\"APPROVE\",\"items\":[{\"cat", VerdictUnknown, false},
+		{"truncated json inside closed fence", "```json\n{\"verdict\":\"REVISE\",\"items\":[{\"category\":\"A\",\"text\":\"cut\n```", VerdictUnknown, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseReviewOutput(tc.raw)
+			if got.Verdict != tc.want || got.Downgraded != tc.downgraded {
+				t.Fatalf("got %+v, want verdict=%s downgraded=%v", got, tc.want, tc.downgraded)
+			}
+		})
+	}
+}
+
+func TestParseFullTestOutputNoiseAndDirtyFiles(t *testing.T) {
+	noise := strings.Repeat("[INFO] test log; FULL_TEST: FAIL\n", 500)
+	got := ParseFullTestOutput(noise + "\nFULL_TEST: PASS\ndirty_files: [\"M a.go\"]\n" + strings.Repeat("z", fullTestSummaryMaxRunes*2))
+	if got.Status != FullTestPass {
+		t.Fatalf("status = %q, want PASS", got.Status)
+	}
+	if !strings.Contains(got.Summary, "dirty_files") {
+		t.Fatalf("summary lost dirty_files text: %q", got.Summary)
+	}
+	if n := len([]rune(got.Summary)); n > fullTestSummaryMaxRunes+1 {
+		t.Fatalf("summary has %d runes, want <= %d", n, fullTestSummaryMaxRunes+1)
+	}
+
+	if trunc := ParseFullTestOutput("FULL_TEST: PA"); trunc.Status != FullTestUnknown {
+		t.Fatalf("truncated status = %q, want UNKNOWN", trunc.Status)
+	}
+}

@@ -455,3 +455,26 @@ func TestResumeStage(t *testing.T) {
 		}
 	}
 }
+
+func TestDeliveryNormalizationCapsDirtyFiles(t *testing.T) {
+	files := make([]string, 0, 210)
+	files = append(files, "   ", "\t")
+	files = append(files, "  M "+strings.Repeat("a", 600)+"  ")
+	for i := range 205 {
+		files = append(files, "?? file-"+string(rune('a'+(i%26))))
+	}
+	sub, err := (FullTestSubmission{
+		Status:     FullTestPass,
+		DirtyFiles: files,
+	}).Normalize()
+	if err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	delivery := sub.Delivery()
+	if len(delivery.DirtyFiles) != 200 {
+		t.Fatalf("dirty_files count = %d, want 200", len(delivery.DirtyFiles))
+	}
+	if n := len([]rune(delivery.DirtyFiles[0])); n != 513 {
+		t.Fatalf("clipped dirty_file rune len = %d, want 513 (512 + ellipsis)", n)
+	}
+}
