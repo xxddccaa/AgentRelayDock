@@ -8,9 +8,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
@@ -104,6 +107,13 @@ var managementTools = []managementTool{
 	newManagementTool("relay_pause", "Pause an active 8+2 relay on an issue.", map[string]string{"issue_id": "string"}, "issue_id"),
 	newManagementTool("relay_resume", "Resume a paused or unblocked 8+2 relay on an issue (refuses while a B2 human redline decision is pending).", map[string]string{"issue_id": "string"}, "issue_id"),
 	newManagementTool("relay_update_commands", "Change an 8+2 relay's test commands without restarting it, keeping its round and stage. Omit a command to keep the stored one; send an empty string to clear it. Refused once the relay is approved, while a full test is running, or while a human B2 decision is pending.", map[string]string{"issue_id": "string", "focused_test_cmd": "string", "full_test_cmd": "string"}, "issue_id"),
+	newManagementTool("autopilot_list", "List visible autopilots (scheduled tasks) in the current workspace. Optional status filter (active, paused, archived).", map[string]string{"status": "string"}),
+	newManagementTool("autopilot_get", "Read one autopilot with its triggers and collaborators.", map[string]string{"autopilot_id": "string"}, "autopilot_id"),
+	newManagementTool("autopilot_create", "Create an autopilot (scheduled task) in the current workspace. execution_mode must be create_issue or run_only.", map[string]string{"title": "string", "description": "string", "assignee_id": "string", "execution_mode": "string", "project_id": "string"}, "title", "assignee_id", "execution_mode"),
+	newManagementTool("autopilot_update", "Update an autopilot's title, description, or status (active or paused). Send only the fields to change.", map[string]string{"autopilot_id": "string", "title": "string", "description": "string", "status": "string"}, "autopilot_id"),
+	newManagementTool("autopilot_trigger", "Trigger one manual run of an active autopilot.", map[string]string{"autopilot_id": "string"}, "autopilot_id"),
+	newManagementTool("autopilot_runs", "List recent runs for an autopilot, newest first. Use limit and offset to page through them.", map[string]string{"autopilot_id": "string", "limit": "integer", "offset": "integer"}, "autopilot_id"),
+	newManagementTool("usage_summary", "Read workspace-wide token and cost totals across all tasks (including Management AI and non-relay runs), with a per-agent cost breakdown. Optional days defaults to 30 (max 371).", map[string]string{"days": "integer"}),
 }
 
 // Page sizes for the run tools. An issue's run history and a run's transcript
@@ -285,7 +295,7 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 	body := make(map[string]json.RawMessage, len(args))
 	for key, value := range args {
 		switch key {
-		case "issue_id", "squad_id", "agent_id":
+		case "issue_id", "squad_id", "agent_id", "autopilot_id":
 			if key == "agent_id" && name == "squad_bind_roles" {
 				body["member_id"] = value
 			} else {
@@ -315,11 +325,19 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 				query.Set(key, managementString(body, key))
 			}
 		}
-	case "comment_list":
+	case "comment_list", "autopilot_runs":
 		for _, key := range []string{"limit", "offset"} {
 			if value, found := body[key]; found {
 				query.Set(key, string(value))
 			}
+		}
+	case "autopilot_list":
+		if _, found := body["status"]; found {
+			query.Set("status", managementString(body, "status"))
+		}
+	case "usage_summary":
+		if value, found := body["days"]; found {
+			query.Set("days", string(value))
 		}
 	case "task_messages":
 		if value, found := body["since"]; found {
@@ -358,6 +376,17 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 		// workflow step with a handler, would otherwise start that assignee's
 		// run. Starting runs stays an explicit run_trigger call.
 		body["suppress_run"] = json.RawMessage("true")
+	}
+	if name == "autopilot_update" {
+		if len(body) == 0 {
+			return managementToolRefusal("autopilot_update needs at least one of title, description, status")
+		}
+		if _, found := body["status"]; found {
+			status := managementString(body, "status")
+			if status != "active" && status != "paused" {
+				return managementToolRefusal("status must be active or paused")
+			}
+		}
 	}
 	if name == "squad_bind_roles" {
 		params.URLParams.Add("workspaceId", h.resolveWorkspaceID(r))
@@ -453,6 +482,20 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 		h.ResumeIssueRelay(result, request)
 	case "relay_update_commands":
 		h.UpdateIssueRelayCommands(result, request)
+	case "autopilot_list":
+		h.ListAutopilots(result, request)
+	case "autopilot_get":
+		h.GetAutopilot(result, request)
+	case "autopilot_create":
+		h.CreateAutopilot(result, request)
+	case "autopilot_update":
+		h.UpdateAutopilot(result, request)
+	case "autopilot_trigger":
+		h.TriggerAutopilot(result, request)
+	case "autopilot_runs":
+		h.ListAutopilotRuns(result, request)
+	case "usage_summary":
+		h.managementUsageSummary(result, request)
 	}
 	return managementToolResult(result)
 }
@@ -544,4 +587,125 @@ func (h *Handler) managementRunStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"id": uuidToString(task.ID), "status": task.Status})
+}
+
+const managementUSDTicksPerDollar = 1e10
+
+type managementUsageAgentSummary struct {
+	AgentID                  string  `json:"agent_id"`
+	AgentName                string  `json:"agent_name,omitempty"`
+	InputTokens              int64   `json:"input_tokens"`
+	OutputTokens             int64   `json:"output_tokens"`
+	CacheReadTokens          int64   `json:"cache_read_tokens"`
+	CacheWriteTokens         int64   `json:"cache_write_tokens"`
+	TotalTokens              int64   `json:"total_tokens"`
+	CostUSDTicks             int64   `json:"cost_usd_ticks"`
+	CostUSD                  float64 `json:"cost_usd"`
+	UncostedInputTokens      int64   `json:"uncosted_input_tokens"`
+	UncostedOutputTokens     int64   `json:"uncosted_output_tokens"`
+	UncostedCacheReadTokens  int64   `json:"uncosted_cache_read_tokens"`
+	UncostedCacheWriteTokens int64   `json:"uncosted_cache_write_tokens"`
+}
+
+type managementUsageSummaryResponse struct {
+	Days                     int                           `json:"days"`
+	WindowStart              string                        `json:"window_start"`
+	InputTokens              int64                         `json:"input_tokens"`
+	OutputTokens             int64                         `json:"output_tokens"`
+	CacheReadTokens          int64                         `json:"cache_read_tokens"`
+	CacheWriteTokens         int64                         `json:"cache_write_tokens"`
+	TotalTokens              int64                         `json:"total_tokens"`
+	CostUSDTicks             int64                         `json:"cost_usd_ticks"`
+	TotalCostUSD             float64                       `json:"total_cost_usd"`
+	UncostedInputTokens      int64                         `json:"uncosted_input_tokens"`
+	UncostedOutputTokens     int64                         `json:"uncosted_output_tokens"`
+	UncostedCacheReadTokens  int64                         `json:"uncosted_cache_read_tokens"`
+	UncostedCacheWriteTokens int64                         `json:"uncosted_cache_write_tokens"`
+	ByAgent                  []managementUsageAgentSummary `json:"by_agent"`
+}
+
+func (h *Handler) managementUsageSummary(w http.ResponseWriter, r *http.Request) {
+	workspaceID := h.resolveWorkspaceID(r)
+	member, ok := h.workspaceMember(w, r, workspaceID)
+	if !ok {
+		return
+	}
+	restricted, ok := h.dashboardRestrictedAgents(w, r, workspaceID, member.Role)
+	if !ok {
+		return
+	}
+	tz := h.resolveViewingTZ(r)
+	window := h.dashboardCutoff(w, r, workspaceID, tz, 1)
+
+	rows, err := h.listDashboardUsageByAgent(r.Context(), parseUUID(workspaceID), window.since, pgtype.UUID{}, "", pgtype.UUID{})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load usage summary")
+		return
+	}
+	folded := foldRestrictedUsageByAgent(rows, restricted)
+
+	agentNames := map[string]string{}
+	if agents, err := h.Queries.ListAgents(r.Context(), parseUUID(workspaceID)); err == nil {
+		for _, a := range agents {
+			id := uuidToString(a.ID)
+			if _, hidden := restricted[id]; !hidden {
+				agentNames[id] = a.Name
+			}
+		}
+	}
+
+	summary := managementUsageSummaryResponse{
+		Days:        window.returnedDays(),
+		WindowStart: window.since.Time.UTC().Format(time.RFC3339),
+	}
+	byAgentMap := make(map[string]*managementUsageAgentSummary)
+	for _, row := range folded {
+		summary.InputTokens += row.InputTokens
+		summary.OutputTokens += row.OutputTokens
+		summary.CacheReadTokens += row.CacheReadTokens
+		summary.CacheWriteTokens += row.CacheWriteTokens
+		summary.CostUSDTicks += row.CostUSDTicks
+		summary.UncostedInputTokens += row.UncostedInputTokens
+		summary.UncostedOutputTokens += row.UncostedOutputTokens
+		summary.UncostedCacheReadTokens += row.UncostedCacheReadTokens
+		summary.UncostedCacheWriteTokens += row.UncostedCacheWriteTokens
+
+		entry, exists := byAgentMap[row.AgentID]
+		if !exists {
+			entry = &managementUsageAgentSummary{
+				AgentID:   row.AgentID,
+				AgentName: agentNames[row.AgentID],
+			}
+			byAgentMap[row.AgentID] = entry
+		}
+		entry.InputTokens += row.InputTokens
+		entry.OutputTokens += row.OutputTokens
+		entry.CacheReadTokens += row.CacheReadTokens
+		entry.CacheWriteTokens += row.CacheWriteTokens
+		entry.CostUSDTicks += row.CostUSDTicks
+		entry.UncostedInputTokens += row.UncostedInputTokens
+		entry.UncostedOutputTokens += row.UncostedOutputTokens
+		entry.UncostedCacheReadTokens += row.UncostedCacheReadTokens
+		entry.UncostedCacheWriteTokens += row.UncostedCacheWriteTokens
+	}
+	summary.TotalTokens = summary.InputTokens + summary.OutputTokens + summary.CacheReadTokens + summary.CacheWriteTokens
+	summary.TotalCostUSD = float64(summary.CostUSDTicks) / managementUSDTicksPerDollar
+
+	byAgent := make([]managementUsageAgentSummary, 0, len(byAgentMap))
+	for _, entry := range byAgentMap {
+		entry.TotalTokens = entry.InputTokens + entry.OutputTokens + entry.CacheReadTokens + entry.CacheWriteTokens
+		entry.CostUSD = float64(entry.CostUSDTicks) / managementUSDTicksPerDollar
+		byAgent = append(byAgent, *entry)
+	}
+	sort.Slice(byAgent, func(i, j int) bool {
+		if byAgent[i].CostUSDTicks != byAgent[j].CostUSDTicks {
+			return byAgent[i].CostUSDTicks > byAgent[j].CostUSDTicks
+		}
+		if byAgent[i].TotalTokens != byAgent[j].TotalTokens {
+			return byAgent[i].TotalTokens > byAgent[j].TotalTokens
+		}
+		return byAgent[i].AgentID < byAgent[j].AgentID
+	})
+	summary.ByAgent = byAgent
+	writeJSON(w, http.StatusOK, summary)
 }

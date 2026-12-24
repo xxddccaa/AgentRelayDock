@@ -69,8 +69,8 @@ func TestManagementRunPermissionsAndToolCalls(t *testing.T) {
 	testutil.Call(t, router.ServeHTTP, wrongWorkspace).Want(http.StatusForbidden)
 	var listed managementTestResponse
 	testutil.Call(t, router.ServeHTTP, request(managerToken, "tools/list", nil)).Want(http.StatusOK).JSON(&listed)
-	if len(listed.Result.Tools) != 32 {
-		t.Fatalf("got %d management tools, want 32", len(listed.Result.Tools))
+	if len(listed.Result.Tools) != 39 {
+		t.Fatalf("got %d management tools, want 39", len(listed.Result.Tools))
 	}
 	listedNames := make(map[string]bool, len(listed.Result.Tools))
 	for _, tool := range listed.Result.Tools {
@@ -79,6 +79,8 @@ func TestManagementRunPermissionsAndToolCalls(t *testing.T) {
 	for _, name := range []string{
 		"project_resources", "project_resource_add", "project_resource_remove", "issue_get", "issue_update",
 		"comment_list", "squad_list", "task_list", "task_messages", "relay_update_commands", "relay_metrics",
+		"autopilot_list", "autopilot_get", "autopilot_create", "autopilot_update", "autopilot_trigger", "autopilot_runs",
+		"usage_summary",
 	} {
 		if !listedNames[name] {
 			t.Fatalf("management tool %s is not listed", name)
@@ -108,7 +110,7 @@ func TestManagementRunPermissionsAndToolCalls(t *testing.T) {
 	if result := call("issue_assign", map[string]string{"issue_id": privateIssue, "assignee_type": "agent", "assignee_id": worker}); !result.Result.IsError {
 		t.Fatal("management must not assign an issue in another workspace")
 	}
-	for _, tool := range []string{"review_approve", "approval_grant", "set_agent_management", "relay_decision_resolve"} {
+	for _, tool := range []string{"review_approve", "approval_grant", "set_agent_management", "relay_decision_resolve", "autopilot_delete"} {
 		if result := call(tool, nil); result.Error == nil {
 			t.Fatalf("management tool %s must not exist", tool)
 		}
@@ -1524,4 +1526,285 @@ func managementTaskToken(t *testing.T, agent, issue, originator string) string {
 	}
 	t.Cleanup(func() { _ = testHandler.Queries.DeleteTaskTokensByTask(context.Background(), parseUUID(task)) })
 	return token
+}
+
+func TestAgentManagementAutopilotTools(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	manager := createHandlerTestAgent(t, "Autopilot management agent", nil)
+	worker := createHandlerTestAgent(t, "Autopilot worker", nil)
+	project := dbfx.Project(t, "Autopilot management project")
+	tokenIssue := dbfx.Issue(t, "Autopilot management token issue", testutil.Cols{"project_id": project})
+	foreignWorkspace := dbfx.Workspace(t, "Autopilot foreign workspace", "autopilot-management-foreign")
+	foreignProject := dbfx.Project(t, "Autopilot foreign project", testutil.Cols{"workspace_id": foreignWorkspace})
+	foreignRuntime := dbfx.Runtime(t, "Autopilot foreign runtime", testutil.Cols{"workspace_id": foreignWorkspace})
+	foreignAgent := dbfx.Agent(t, "Autopilot foreign agent", foreignRuntime, testutil.Cols{"workspace_id": foreignWorkspace})
+	foreignAutopilot := dbfx.Insert(t, "autopilot", testutil.Cols{
+		"workspace_id": foreignWorkspace, "title": "Foreign autopilot", "assignee_type": "agent", "assignee_id": foreignAgent,
+		"status": "active", "execution_mode": "run_only", "created_by_type": "member", "created_by_id": testUserID,
+	})
+	privateProject := dbfx.Project(t, "Autopilot private project", testutil.Cols{"visibility": "private"})
+	privateAutopilot := dbfx.Insert(t, "autopilot", testutil.Cols{
+		"workspace_id": testWorkspaceID, "project_id": privateProject, "title": "Private autopilot",
+		"assignee_type": "agent", "assignee_id": worker, "status": "active", "execution_mode": "run_only",
+		"created_by_type": "member", "created_by_id": testUserID,
+	})
+
+	managerToken := managementTaskToken(t, manager, tokenIssue, testUserID)
+	workerToken := managementTaskToken(t, worker, tokenIssue, testUserID)
+	tools := newManagementToolClient(t, manager, managerToken)
+
+	// Non-management agent is rejected at MCP auth.
+	workerReq := newRequest(http.MethodPost, "/api/management/mcp", map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "autopilot_list", "arguments": map[string]any{}},
+	})
+	workerReq.Header.Set("Authorization", "Bearer "+workerToken)
+	testutil.Call(t, tools.router.ServeHTTP, workerReq).Want(http.StatusForbidden)
+
+	// Destructive delete stays human-only and must not exist.
+	tools.rejected("autopilot_delete", map[string]string{"autopilot_id": privateAutopilot})
+
+	// Create rejects foreign / hidden private projects and invalid execution_mode.
+	tools.refused("autopilot_create", map[string]any{
+		"title": "Bad foreign project", "assignee_id": worker, "execution_mode": "create_issue", "project_id": foreignProject,
+	})
+	tools.refused("autopilot_create", map[string]any{
+		"title": "Bad private project", "assignee_id": worker, "execution_mode": "create_issue", "project_id": privateProject,
+	})
+	tools.refused("autopilot_create", map[string]any{
+		"title": "Bad mode", "assignee_id": worker, "execution_mode": "invalid_mode",
+	})
+
+	var created AutopilotResponse
+	if err := json.Unmarshal([]byte(tools.success("autopilot_create", map[string]any{
+		"title":          "Nightly check",
+		"description":    "Run daily smoke check",
+		"assignee_id":    worker,
+		"execution_mode": "create_issue",
+		"project_id":     project,
+	})), &created); err != nil {
+		t.Fatalf("decode autopilot_create: %v", err)
+	}
+	dbfx.Cleanup(t, `DELETE FROM autopilot_run WHERE autopilot_id = $1`, created.ID)
+	dbfx.Cleanup(t, `DELETE FROM autopilot_rule_version WHERE autopilot_id = $1`, created.ID)
+	dbfx.Cleanup(t, `DELETE FROM autopilot WHERE id = $1`, created.ID)
+	if created.Title != "Nightly check" || created.Status != "active" || created.ExecutionMode != "create_issue" ||
+		created.AssigneeID != worker || created.ProjectID == nil || *created.ProjectID != project {
+		t.Fatalf("autopilot_create returned unexpected row: %+v", created)
+	}
+
+	// List includes the visible autopilot and filters out foreign and private ones.
+	listActive := tools.success("autopilot_list", map[string]string{"status": "active"})
+	if !strings.Contains(listActive, created.ID) {
+		t.Fatalf("autopilot_list active missing created autopilot: %s", listActive)
+	}
+	if strings.Contains(listActive, foreignAutopilot) || strings.Contains(listActive, privateAutopilot) {
+		t.Fatalf("autopilot_list leaked hidden or foreign autopilot: %s", listActive)
+	}
+
+	// Get returns the autopilot and triggers, and refuses hidden/foreign ones.
+	var detail struct {
+		Autopilot AutopilotResponse          `json:"autopilot"`
+		Triggers  []AutopilotTriggerResponse `json:"triggers"`
+	}
+	if err := json.Unmarshal([]byte(tools.success("autopilot_get", map[string]string{"autopilot_id": created.ID})), &detail); err != nil {
+		t.Fatalf("decode autopilot_get: %v", err)
+	}
+	if detail.Autopilot.ID != created.ID || detail.Autopilot.Title != "Nightly check" {
+		t.Fatalf("autopilot_get returned %+v", detail)
+	}
+	for _, hidden := range []string{foreignAutopilot, privateAutopilot} {
+		tools.refusedWith("autopilot_get", map[string]string{"autopilot_id": hidden}, "autopilot not found")
+	}
+
+	// Update enforces non-empty body and active|paused status only.
+	tools.refused("autopilot_update", map[string]string{"autopilot_id": created.ID})
+	tools.refusedWith("autopilot_update", map[string]string{"autopilot_id": created.ID, "status": "archived"}, "status must be active or paused")
+	for _, hidden := range []string{foreignAutopilot, privateAutopilot} {
+		tools.refusedWith("autopilot_update", map[string]string{"autopilot_id": hidden, "title": "Tampered"}, "autopilot not found")
+	}
+
+	var updated AutopilotResponse
+	if err := json.Unmarshal([]byte(tools.success("autopilot_update", map[string]string{
+		"autopilot_id": created.ID,
+		"title":        "Nightly check v2",
+		"description":  "Updated prompt",
+		"status":       "paused",
+	})), &updated); err != nil {
+		t.Fatalf("decode autopilot_update: %v", err)
+	}
+	if updated.Title != "Nightly check v2" || updated.Description == nil || *updated.Description != "Updated prompt" || updated.Status != "paused" {
+		t.Fatalf("autopilot_update stored %+v", updated)
+	}
+	if got := tools.success("autopilot_list", map[string]string{"status": "active"}); strings.Contains(got, created.ID) {
+		t.Fatalf("paused autopilot still appeared in active list: %s", got)
+	}
+	if got := tools.success("autopilot_list", map[string]string{"status": "paused"}); !strings.Contains(got, created.ID) {
+		t.Fatalf("paused autopilot missing from paused list: %s", got)
+	}
+
+	// Trigger refuses paused, foreign, and private autopilots.
+	tools.refused("autopilot_trigger", map[string]string{"autopilot_id": created.ID})
+	for _, hidden := range []string{foreignAutopilot, privateAutopilot} {
+		tools.refusedWith("autopilot_trigger", map[string]string{"autopilot_id": hidden}, "autopilot not found")
+	}
+
+	// Reactivate, trigger once, and inspect recent runs.
+	tools.success("autopilot_update", map[string]string{"autopilot_id": created.ID, "status": "active"})
+	var run AutopilotRunResponse
+	if err := json.Unmarshal([]byte(tools.success("autopilot_trigger", map[string]string{"autopilot_id": created.ID})), &run); err != nil {
+		t.Fatalf("decode autopilot_trigger: %v", err)
+	}
+	if run.ID == "" || run.AutopilotID != created.ID {
+		t.Fatalf("autopilot_trigger returned unexpected run: %+v", run)
+	}
+	if run.IssueID != nil {
+		dbfx.Cleanup(t, `DELETE FROM agent_task_queue WHERE issue_id = $1`, *run.IssueID)
+		dbfx.Cleanup(t, `DELETE FROM issue WHERE id = $1`, *run.IssueID)
+	}
+	var runsOut struct {
+		Runs  []AutopilotRunResponse `json:"runs"`
+		Total int64                  `json:"total"`
+	}
+	if err := json.Unmarshal([]byte(tools.success("autopilot_runs", map[string]any{"autopilot_id": created.ID, "limit": 5, "offset": 0})), &runsOut); err != nil {
+		t.Fatalf("decode autopilot_runs: %v", err)
+	}
+	if runsOut.Total != 1 || len(runsOut.Runs) != 1 || runsOut.Runs[0].ID != run.ID {
+		t.Fatalf("autopilot_runs returned %+v, want run %s", runsOut, run.ID)
+	}
+	for _, hidden := range []string{foreignAutopilot, privateAutopilot} {
+		tools.refusedWith("autopilot_runs", map[string]string{"autopilot_id": hidden}, "autopilot not found")
+	}
+}
+
+func TestAgentManagementUsageSummary(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	owner := dbfx.User(t, "Usage summary owner", "usage-summary-owner@example.test")
+	ws := dbfx.Workspace(t, "Usage summary workspace", "usage-summary-ws")
+	dbfx.Member(t, ws, owner, "owner")
+	rt := dbfx.Runtime(t, "Usage summary runtime", testutil.Cols{"workspace_id": ws, "owner_id": owner})
+	manager := dbfx.Agent(t, "Manager Bot", rt, testutil.Cols{"workspace_id": ws, "owner_id": owner, "management_enabled": true})
+	worker := dbfx.Agent(t, "Worker Bot", rt, testutil.Cols{"workspace_id": ws, "owner_id": owner})
+	systemAgent := dbfx.Agent(t, "Hidden System Builder", rt, testutil.Cols{"workspace_id": ws, "owner_id": owner, "kind": "system"})
+	issue := dbfx.Issue(t, "Usage summary issue", testutil.Cols{"workspace_id": ws})
+	foreignWS := dbfx.Workspace(t, "Usage summary foreign workspace", "usage-summary-foreign")
+	foreignRT := dbfx.Runtime(t, "Usage summary foreign runtime", testutil.Cols{"workspace_id": foreignWS, "owner_id": owner})
+	foreignAgent := dbfx.Agent(t, "Foreign Bot", foreignRT, testutil.Cols{"workspace_id": foreignWS})
+
+	task := dbfx.Task(t, manager, testutil.Cols{
+		"runtime_id": rt, "status": "running", "issue_id": issue,
+		"originator_user_id": owner, "accountable_user_id": owner,
+	})
+	token := "mat_usage_summary_" + task
+	_, err := testHandler.Queries.CreateTaskToken(context.Background(), db.CreateTaskTokenParams{
+		TokenHash: auth.HashToken(token), TaskID: parseUUID(task), AgentID: parseUUID(manager), UserID: parseUUID(owner),
+		WorkspaceID: parseUUID(ws), ExpiresAt: pgtype.Timestamptz{Time: time.Now().Add(time.Hour), Valid: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = testHandler.Queries.DeleteTaskTokensByTask(context.Background(), parseUUID(task)) })
+
+	seedHourly := func(workspaceID, runtimeID, agentID, provider, model, age string, inTok, outTok, cacheRead, cacheWrite, costTicks, uncostedIn int64) {
+		t.Helper()
+		dbfx.InsertNoID(t, "task_usage_hourly", testutil.Cols{
+			"bucket_hour":           testutil.Raw("date_trunc('hour', now() - interval '" + age + "')"),
+			"workspace_id":          workspaceID,
+			"runtime_id":            runtimeID,
+			"agent_id":              agentID,
+			"provider":              provider,
+			"model":                 model,
+			"input_tokens":          inTok,
+			"output_tokens":         outTok,
+			"cache_read_tokens":     cacheRead,
+			"cache_write_tokens":    cacheWrite,
+			"cost_usd_ticks":        costTicks,
+			"uncosted_input_tokens": uncostedIn,
+			"task_count":            1,
+		}, "workspace_id = $1 AND agent_id = $2 AND model = $3", workspaceID, agentID, model)
+	}
+	// Within default 30d window.
+	seedHourly(ws, rt, manager, "antigravity", "gemini-helium", "0 hours", 1000, 200, 300, 50, 5_000_000_000, 0)
+	seedHourly(ws, rt, worker, "claude", "claude-sonnet", "1 hour", 2000, 500, 0, 0, 15_000_000_000, 0)
+	seedHourly(ws, rt, worker, "claude", "claude-uncosted", "2 hours", 400, 100, 0, 0, 0, 400)
+	seedHourly(ws, rt, systemAgent, "codex", "gpt-hidden", "0 hours", 500, 100, 0, 0, 2_500_000_000, 0)
+	// Outside default 30d window, inside 60d window.
+	seedHourly(ws, rt, worker, "claude", "claude-old", "960 hours", 10000, 2000, 0, 0, 30_000_000_000, 0)
+	// Foreign workspace must never appear.
+	seedHourly(foreignWS, foreignRT, foreignAgent, "claude", "claude-foreign", "0 hours", 99999, 99999, 0, 0, 999_000_000_000, 0)
+
+	router := chi.NewRouter()
+	router.Use(middleware.Auth(testHandler.Queries, nil, nil))
+	router.Use(middleware.RequireWorkspaceRole(testHandler.Queries, "owner", "admin"))
+	router.Post("/api/management/mcp", testHandler.AgentManagementMCP)
+	call := func(args any) managementTestResponse {
+		t.Helper()
+		req := newRequest(http.MethodPost, "/api/management/mcp", map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "usage_summary", "arguments": args},
+		})
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-Workspace-ID", ws)
+		var resp managementTestResponse
+		testutil.Call(t, router.ServeHTTP, req).Want(http.StatusOK).JSON(&resp)
+		return resp
+	}
+
+	if resp := call(map[string]any{"days": -1}); resp.Error == nil {
+		t.Fatal("usage_summary accepted negative days")
+	}
+
+	resp := call(nil)
+	if resp.Error != nil || resp.Result.IsError || len(resp.Result.Content) != 1 {
+		t.Fatalf("usage_summary failed: %+v", resp)
+	}
+	var sum managementUsageSummaryResponse
+	if err := json.Unmarshal([]byte(resp.Result.Content[0].Text), &sum); err != nil {
+		t.Fatalf("decode usage_summary: %v", err)
+	}
+	if sum.Days != 30 {
+		t.Fatalf("days = %d, want 30", sum.Days)
+	}
+	if sum.InputTokens != 3900 || sum.OutputTokens != 900 || sum.CacheReadTokens != 300 || sum.CacheWriteTokens != 50 {
+		t.Fatalf("unexpected token totals: %+v", sum)
+	}
+	if sum.TotalTokens != 5150 {
+		t.Fatalf("total_tokens = %d, want 5150", sum.TotalTokens)
+	}
+	if sum.CostUSDTicks != 22_500_000_000 || sum.TotalCostUSD != 2.25 {
+		t.Fatalf("cost = %d ticks ($%v), want 22500000000 ($2.25)", sum.CostUSDTicks, sum.TotalCostUSD)
+	}
+	if sum.UncostedInputTokens != 400 {
+		t.Fatalf("uncosted_input_tokens = %d, want 400", sum.UncostedInputTokens)
+	}
+	if len(sum.ByAgent) != 3 {
+		t.Fatalf("len(by_agent) = %d, want 3: %+v", len(sum.ByAgent), sum.ByAgent)
+	}
+	if sum.ByAgent[0].AgentID != worker || sum.ByAgent[0].AgentName != "Worker Bot" || sum.ByAgent[0].CostUSDTicks != 15_000_000_000 || sum.ByAgent[0].CostUSD != 1.5 {
+		t.Fatalf("top agent = %+v, want Worker Bot $1.5", sum.ByAgent[0])
+	}
+	if sum.ByAgent[1].AgentID != manager || sum.ByAgent[1].AgentName != "Manager Bot" || sum.ByAgent[1].CostUSDTicks != 5_000_000_000 || sum.ByAgent[1].CostUSD != 0.5 {
+		t.Fatalf("second agent = %+v, want Manager Bot $0.5", sum.ByAgent[1])
+	}
+	if sum.ByAgent[2].AgentID != restrictedAgentsRowID || sum.ByAgent[2].AgentName != "" || sum.ByAgent[2].CostUSDTicks != 2_500_000_000 || sum.ByAgent[2].CostUSD != 0.25 {
+		t.Fatalf("third agent = %+v, want %s $0.25 with no leaked name", sum.ByAgent[2], restrictedAgentsRowID)
+	}
+	if strings.Contains(resp.Result.Content[0].Text, systemAgent) || strings.Contains(resp.Result.Content[0].Text, "Hidden System Builder") {
+		t.Fatalf("usage_summary leaked system agent identity: %s", resp.Result.Content[0].Text)
+	}
+
+	// Expanding the window to 60 days pulls in the 40-day-old bucket.
+	resp60 := call(map[string]any{"days": 60})
+	if resp60.Error != nil || resp60.Result.IsError {
+		t.Fatalf("usage_summary days=60 failed: %+v", resp60)
+	}
+	var sum60 managementUsageSummaryResponse
+	if err := json.Unmarshal([]byte(resp60.Result.Content[0].Text), &sum60); err != nil {
+		t.Fatalf("decode usage_summary 60d: %v", err)
+	}
+	if sum60.Days != 60 || sum60.CostUSDTicks != 52_500_000_000 || sum60.TotalCostUSD != 5.25 {
+		t.Fatalf("60d summary = days %d ticks %d ($%v), want 60 / 52500000000 ($5.25)", sum60.Days, sum60.CostUSDTicks, sum60.TotalCostUSD)
+	}
 }
