@@ -123,7 +123,39 @@ http.createServer((req, res) => {
     return send(201, { id: `issue-${commit}` });
   }
   if (req.method === "POST" && url.pathname === "/api/daemon/tasks/claim") return send(200, { tasks: [] });
-  if (url.pathname === "/api/me") return send(200, {});
+  const auth = req.headers.authorization || "";
+  const validAuth = auth === "Bearer stub-smoke-secret-token-9f8e7d" || auth === "Bearer stub-pat";
+  if (req.method === "GET" && url.pathname === "/api/me") {
+    const statusFile = `${state}/smoke_me_status_${commit}`;
+    if (fs.existsSync(statusFile)) {
+      return send(Number(fs.readFileSync(statusFile, "utf8").trim()), { error: "stub me failure" });
+    }
+    if (!validAuth) return send(401, { error: "unauthorized" });
+    return send(200, { id: "user-stub", name: "Smoke User", email: "smoke@example.test" });
+  }
+  const relaysMatch = req.method === "GET" && url.pathname.match(/^\/api\/workspaces\/([^/]+)\/relays$/);
+  if (relaysMatch) {
+    const statusFile = `${state}/smoke_relays_status_${commit}`;
+    if (fs.existsSync(statusFile)) {
+      return send(Number(fs.readFileSync(statusFile, "utf8").trim()), { error: "stub relays failure" });
+    }
+    if (!validAuth) return send(401, { error: "unauthorized" });
+    const bodyFile = `${state}/smoke_relays_body_${commit}`;
+    if (fs.existsSync(bodyFile)) {
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(fs.readFileSync(bodyFile, "utf8"));
+    }
+    return send(200, { relays: [] });
+  }
+  const wsMatch = req.method === "GET" && url.pathname.match(/^\/api\/workspaces\/([^/]+)$/);
+  if (wsMatch) {
+    const statusFile = `${state}/smoke_ws_status_${commit}`;
+    if (fs.existsSync(statusFile)) {
+      return send(Number(fs.readFileSync(statusFile, "utf8").trim()), { error: "stub workspace failure" });
+    }
+    if (!validAuth) return send(401, { error: "unauthorized" });
+    return send(200, { id: decodeURIComponent(wsMatch[1]), slug: "stable-ws" });
+  }
   if (url.pathname === "/api/issues") return send(200, { total: 2, issues: [] });
   send(404, {});
 }).listen(Number(process.env.PORT));
@@ -146,9 +178,55 @@ fs.appendFileSync(`${state}/web-starts.log`, JSON.stringify({
   hostname: process.env.HOSTNAME ?? null, node_env: process.env.NODE_ENV ?? null,
 }) + "\n");
 http.createServer((req, res) => {
+  const url = new URL(req.url, "http://localhost");
+  if (url.pathname === "/api/me") {
+    const statusFile = `${state}/web_me_status_${tag}`;
+    if (fs.existsSync(statusFile)) {
+      res.writeHead(Number(fs.readFileSync(statusFile, "utf8").trim()), { "content-type": "application/json" });
+      return res.end(JSON.stringify({ error: "stub web proxy failure" }));
+    }
+    const bodyFile = `${state}/web_me_body_${tag}`;
+    if (fs.existsSync(bodyFile)) {
+      res.writeHead(200, { "content-type": "text/html" });
+      return res.end(fs.readFileSync(bodyFile, "utf8"));
+    }
+    const upstream = process.env.REMOTE_API_URL || "";
+    if (!upstream) {
+      res.writeHead(502, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ error: "missing REMOTE_API_URL" }));
+    }
+    const target = new URL(req.url, upstream);
+    const proxyReq = http.request(
+      {
+        hostname: target.hostname,
+        port: target.port,
+        path: `${target.pathname}${target.search}`,
+        method: req.method,
+        headers: req.headers.authorization ? { authorization: req.headers.authorization } : {},
+      },
+      (proxyRes) => {
+        res.writeHead(proxyRes.statusCode || 502, proxyRes.headers);
+        proxyRes.pipe(res);
+      },
+    );
+    proxyReq.on("error", () => {
+      res.writeHead(502, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "upstream error" }));
+    });
+    return proxyReq.end();
+  }
+  if (/^\/[^/]+\/issues$/.test(url.pathname)) {
+    const statusFile = `${state}/web_issues_status_${tag}`;
+    const bodyFile = `${state}/web_issues_body_${tag}`;
+    const code = fs.existsSync(statusFile) ? Number(fs.readFileSync(statusFile, "utf8").trim()) : 200;
+    const body = fs.existsSync(bodyFile) ? fs.readFileSync(bodyFile, "utf8") : "<html><body>issues</body></html>";
+    res.writeHead(code, { "content-type": "text/html" });
+    return res.end(body);
+  }
   const file = `${state}/web_status_${tag}`;
+  const bodyFile = `${state}/web_body_${tag}`;
   res.writeHead(fs.existsSync(file) ? Number(fs.readFileSync(file, "utf8")) : 200);
-  res.end("ok");
+  res.end(fs.existsSync(bodyFile) ? fs.readFileSync(bodyFile, "utf8") : "ok");
 }).listen(Number(process.env.PORT));
 EOF
 
@@ -423,7 +501,10 @@ chmod 600 "$stable_env"
 printf '001_init\n002_users\n' > "$STUB_STATE/pg/$stable_db.versions"
 echo row-seed > "$STUB_STATE/pg/$stable_db.rows"
 
-mkdir -p "$runtime/dev/envs/stable-960/logs"
+mkdir -p "$runtime/dev/envs/stable-960/logs" "$runtime/profiles/stable-test"
+smoke_secret_token="stub-smoke-secret-token-9f8e7d"
+printf '{"token":"%s","workspace_id":"ws-stable-test"}\n' "$smoke_secret_token" > "$runtime/profiles/stable-test/config.json"
+chmod 600 "$runtime/profiles/stable-test/config.json"
 export DOCK_TEST_STABLE_STATE_DIR="$runtime/dev/envs/stable-960"
 {
   printf 'NAME=stable-960\n'
@@ -484,6 +565,10 @@ assert_stable_files_untouched() {
 assert_no_secret() {
   ! grep -rFq -- secretpw "$out" || fail "$1: the database password reached the output"
   ! grep -Fq -- secretpw "$STUB_STATE/pg_tools.log" 2>/dev/null || fail "$1: the database password reached a tool's argv"
+  ! grep -rFq -- "$smoke_secret_token" "$out" || fail "$1: the profile token reached the output"
+  ! grep -Fq -- "$smoke_secret_token" "$STUB_STATE/api-starts.log" 2>/dev/null || fail "$1: the profile token reached api-starts.log"
+  ! grep -Fq -- "$smoke_secret_token" "$STUB_STATE/daemon-starts.log" 2>/dev/null || fail "$1: the profile token reached daemon-starts.log"
+  ! grep -Fq -- "$smoke_secret_token" "$runtime/releases/promotions.log" 2>/dev/null || fail "$1: the profile token reached promotions.log"
 }
 
 # ------------------------------------------------------------- release build ---
@@ -786,6 +871,92 @@ rm -f "$STUB_STATE/daemon_stop_fail_$short_e" "$STUB_STATE/daemon_lie" "$runtime
 "$release_b/bin/multica" daemon stop --force --profile stable-test >/dev/null 2>&1 || true
 MULTICA_CLAUDE_PATH="$tmp_dir/fake-claude" "$release_b/bin/multica" daemon start --profile stable-test >/dev/null 2>&1
 echo "✓ partial stop_stack rollback preserves the gate lock on disk without locking the recovered api"
+
+# ---------------------------------------------------- business smoke gate ---
+
+assert_smoke_rollback() {
+  local label=$1 expected_detail=$2
+  local status=0
+  engine release promote "$id_e" > "$out" 2>&1 || status=$?
+  [ "$status" -ne 0 ] || fail "$label: promote unexpectedly succeeded"
+  require_contains "$out" "gate failed: business smoke checks pass"
+  require_contains "$out" "$expected_detail"
+  require_contains "$out" "failed and was rolled back"
+  assert_no_secret "$label"
+  [ "$(current_id)" = "$id_b" ] && [ "$(previous_id)" = "$(basename "$release_a")" ] \
+    || fail "$label: links are $(current_id)/$(previous_id) after rollback"
+  [ "$(api_commit_now)" = "$short_b" ] || fail "$label: old api did not restart (got $(api_commit_now))"
+  [ "$(daemon_commit_now)" = "$commit_b" ] || fail "$label: old daemon did not restart"
+  [ "$(local_curl -s -o /dev/null -w '%{http_code}' "http://localhost:$frontend_port/")" = 200 ] \
+    || fail "$label: old web did not restart"
+  [ "$(tail -1 "$STUB_STATE/api-sigterm.log" 2>/dev/null || true)" = "$short_e lock_exists=true" ] \
+    || fail "$label: gate lock was removed before the doomed api stopped"
+}
+
+echo 401 > "$STUB_STATE/smoke_me_status_$short_e"
+assert_smoke_rollback "smoke /api/me 401" "GET api /api/me returned HTTP 401"
+rm -f "$STUB_STATE/smoke_me_status_$short_e"
+
+echo 500 > "$STUB_STATE/smoke_me_status_$short_e"
+assert_smoke_rollback "smoke /api/me 500" "GET api /api/me returned HTTP 500"
+rm -f "$STUB_STATE/smoke_me_status_$short_e"
+
+echo 500 > "$STUB_STATE/smoke_relays_status_$short_e"
+assert_smoke_rollback "smoke relays 500" "GET api /api/workspaces/ws-stable-test/relays returned HTTP 500"
+rm -f "$STUB_STATE/smoke_relays_status_$short_e"
+
+printf '{not-json' > "$STUB_STATE/smoke_relays_body_$short_e"
+assert_smoke_rollback "smoke relays invalid JSON" "returned invalid JSON"
+rm -f "$STUB_STATE/smoke_relays_body_$short_e"
+
+printf '{"relays":"nope"}' > "$STUB_STATE/smoke_relays_body_$short_e"
+assert_smoke_rollback "smoke relays missing array" "missing relays array"
+rm -f "$STUB_STATE/smoke_relays_body_$short_e"
+
+echo 500 > "$STUB_STATE/web_me_status_E"
+assert_smoke_rollback "smoke web proxy /api/me 500" "GET web /api/me returned HTTP 500"
+rm -f "$STUB_STATE/web_me_status_E"
+
+echo 500 > "$STUB_STATE/web_issues_status_E"
+assert_smoke_rollback "smoke web /stable-ws/issues 500" "GET web /stable-ws/issues returned HTTP 500"
+rm -f "$STUB_STATE/web_issues_status_E"
+
+printf '<html><body>__next_error__</body></html>' > "$STUB_STATE/web_issues_body_E"
+assert_smoke_rollback "smoke web /stable-ws/issues __next_error__" "contains __next_error__"
+rm -f "$STUB_STATE/web_issues_body_E"
+
+printf '<html><body>Application error: a client-side exception has occurred</body></html>' > "$STUB_STATE/web_issues_body_E"
+assert_smoke_rollback "smoke web /stable-ws/issues Application error" "contains Application error"
+rm -f "$STUB_STATE/web_issues_body_E"
+
+# Missing profile config fails closed instead of silently skipping the smoke gate.
+mv "$runtime/profiles/stable-test/config.json" "$tmp_dir/config.json.bak"
+status=0
+engine release promote "$id_e" > "$out" 2>&1 || status=$?
+mv "$tmp_dir/config.json.bak" "$runtime/profiles/stable-test/config.json"
+[ "$status" -ne 0 ] || fail "smoke missing config: promote unexpectedly succeeded"
+require_contains "$out" "profile config unreadable"
+require_contains "$out" "failed and was rolled back"
+assert_no_secret "smoke missing config"
+[ "$(current_id)" = "$id_b" ] && [ "$(api_commit_now)" = "$short_b" ] \
+  || fail "smoke missing config: old release was not restored"
+
+# Explicit opt-out via DOCK_SMOKE_GATE=off bypasses the business smoke gate.
+echo 500 > "$STUB_STATE/smoke_me_status_$short_e"
+DOCK_SMOKE_GATE=off engine release promote "$id_e" > "$out" 2>&1 \
+  || { sed 's/^/  /' "$out" >&2; fail "DOCK_SMOKE_GATE=off promote failed"; }
+require_contains "$out" "business smoke gate disabled (DOCK_SMOKE_GATE=off)"
+require_contains "$out" "$id_e is the current release"
+assert_no_secret "DOCK_SMOKE_GATE=off"
+[ "$(current_id)" = "$id_e" ] && [ "$(api_commit_now)" = "$short_e" ] \
+  || fail "DOCK_SMOKE_GATE=off did not promote E"
+rm -f "$STUB_STATE/smoke_me_status_$short_e"
+engine release rollback > "$out" 2>&1 || { sed 's/^/  /' "$out" >&2; fail "rollback from E back to B failed"; }
+[ "$(current_id)" = "$id_b" ] && [ "$(previous_id)" = "$id_e" ] \
+  || fail "rollback from E left links $(current_id)/$(previous_id)"
+# Restore previous -> release_a so the manual rollback checks below start from B/A.
+ln -sfn "$(basename "$release_a")" "$runtime/releases/previous"
+echo "✓ business smoke gate rolls back on API/proxy/web failures without leaking tokens and supports DOCK_SMOKE_GATE=off"
 
 # ------------------------------------------------------------ manual rollback ---
 

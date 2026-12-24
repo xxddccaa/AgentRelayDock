@@ -811,6 +811,192 @@ gate_collab() {
   collab_healthy && listener_belongs_to_component collab "$COLLAB_PORT"
 }
 
+SMOKE_GATE_REASON=""
+gate_business_smoke() {
+  local profile_config="${MULTICA_DEV_PROFILES_HOME}/${PROFILE}/config.json" reason
+  if reason="$(
+    DOCK_SMOKE_PROFILE_CONFIG="$profile_config" \
+    DOCK_SMOKE_BACKEND_PORT="$BACKEND_PORT" \
+    DOCK_SMOKE_FRONTEND_PORT="$FRONTEND_PORT" \
+    node -e '
+      const fs = require("node:fs");
+      const http = require("node:http");
+
+      const configPath = process.env.DOCK_SMOKE_PROFILE_CONFIG || "";
+      const backendPort = Number(process.env.DOCK_SMOKE_BACKEND_PORT || 0);
+      const frontendPort = Number(process.env.DOCK_SMOKE_FRONTEND_PORT || 0);
+      const reqTimeoutMs = 10000;
+      const maxBodyBytes = 2 * 1024 * 1024;
+      const errorMarkers = ["__next_error__", "Application error"];
+      const redirectStatuses = new Set([301, 302, 303, 307, 308]);
+
+      const fail = (msg) => {
+        process.stdout.write(msg);
+        process.exit(1);
+      };
+
+      let cfg;
+      try {
+        cfg = JSON.parse(fs.readFileSync(configPath, "utf8"));
+      } catch (err) {
+        const code = err && err.code ? ` (${err.code})` : "";
+        fail(`profile config unreadable${code}`);
+      }
+      if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) {
+        fail("profile config must be a JSON object");
+      }
+      const token = typeof cfg.token === "string" ? cfg.token.trim() : "";
+      const workspaceId = typeof cfg.workspace_id === "string" ? cfg.workspace_id.trim() : "";
+      let workspaceSlug = typeof cfg.workspace_slug === "string" ? cfg.workspace_slug.trim() : "";
+      if (!token) fail("profile config missing token");
+      if (!workspaceId) fail("profile config missing workspace_id");
+      if (!backendPort || !frontendPort) fail("invalid backend or frontend port");
+
+      const safeText = (s) => String(s || "").split(token).join("[REDACTED]");
+
+      // Use node:http directly so loopback probes bypass proxy env vars and
+      // the bearer token never appears in process argv or curl error output.
+      const requestOnce = (port, path, headers = {}) =>
+        new Promise((resolve, reject) => {
+          const req = http.request(
+            { hostname: "localhost", port, path, method: "GET", headers, timeout: reqTimeoutMs },
+            (res) => {
+              const chunks = [];
+              let size = 0;
+              res.on("data", (chunk) => {
+                size += chunk.length;
+                if (size <= maxBodyBytes) chunks.push(chunk);
+              });
+              res.on("end", () => {
+                resolve({
+                  status: res.statusCode || 0,
+                  headers: res.headers,
+                  body: Buffer.concat(chunks).toString("utf8"),
+                });
+              });
+              res.on("error", reject);
+            },
+          );
+          req.on("timeout", () => req.destroy(Object.assign(new Error("timeout"), { code: "ETIMEDOUT" })));
+          req.on("error", reject);
+          req.end();
+        });
+
+      const requestFollowLocal = async (port, startPath, maxRedirects = 3) => {
+        let currentPath = startPath;
+        for (let hop = 0; hop <= maxRedirects; hop++) {
+          const res = await requestOnce(port, currentPath);
+          if (!redirectStatuses.has(res.status) || !res.headers.location) {
+            return { ...res, finalPath: currentPath };
+          }
+          if (hop === maxRedirects) {
+            fail(`GET web ${startPath} exceeded ${maxRedirects} redirects`);
+          }
+          let nextUrl;
+          try {
+            nextUrl = new URL(res.headers.location, `http://localhost:${port}${currentPath}`);
+          } catch {
+            fail(`GET web ${startPath} returned invalid redirect location`);
+          }
+          const isLocal = ["localhost", "127.0.0.1", "[::1]"].includes(nextUrl.hostname);
+          const nextPort = nextUrl.port ? Number(nextUrl.port) : 80;
+          if (!isLocal || nextPort !== port || nextUrl.protocol !== "http:") {
+            fail(`GET web ${startPath} redirected off-origin`);
+          }
+          currentPath = `${nextUrl.pathname}${nextUrl.search}`;
+        }
+      };
+
+      const checkNoNextError = (label, body) => {
+        for (const marker of errorMarkers) {
+          if (body.includes(marker)) {
+            fail(`${label} contains ${marker}`);
+          }
+        }
+      };
+
+      const parseJsonObject = (label, body) => {
+        let parsed;
+        try {
+          parsed = JSON.parse(body);
+        } catch {
+          fail(`${label} returned invalid JSON`);
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          fail(`${label} did not return a JSON object`);
+        }
+        return parsed;
+      };
+
+      (async () => {
+        const authHeaders = { Authorization: `Bearer ${token}` };
+
+        const meRes = await requestOnce(backendPort, "/api/me", authHeaders);
+        if (meRes.status !== 200) fail(`GET api /api/me returned HTTP ${meRes.status}`);
+        const me = parseJsonObject("GET api /api/me", meRes.body);
+        if (typeof me.id !== "string" || !me.id.trim()) {
+          fail("GET api /api/me missing valid user id");
+        }
+
+        const relaysPath = `/api/workspaces/${encodeURIComponent(workspaceId)}/relays`;
+        const relaysRes = await requestOnce(backendPort, relaysPath, {
+          ...authHeaders,
+          "X-Workspace-ID": workspaceId,
+        });
+        if (relaysRes.status !== 200) fail(`GET api ${relaysPath} returned HTTP ${relaysRes.status}`);
+        const relays = parseJsonObject(`GET api ${relaysPath}`, relaysRes.body);
+        if (!Array.isArray(relays.relays)) {
+          fail(`GET api ${relaysPath} missing relays array`);
+        }
+
+        if (!workspaceSlug) {
+          const wsPath = `/api/workspaces/${encodeURIComponent(workspaceId)}`;
+          const wsRes = await requestOnce(backendPort, wsPath, {
+            ...authHeaders,
+            "X-Workspace-ID": workspaceId,
+          });
+          if (wsRes.status >= 500) fail(`GET api ${wsPath} returned HTTP ${wsRes.status}`);
+          if (wsRes.status === 200) {
+            const ws = parseJsonObject(`GET api ${wsPath}`, wsRes.body);
+            if (typeof ws.slug === "string" && ws.slug.trim()) {
+              workspaceSlug = ws.slug.trim();
+            }
+          }
+        }
+
+        const webRoot = await requestFollowLocal(frontendPort, "/");
+        if (webRoot.status !== 200) fail(`GET web / returned HTTP ${webRoot.status}`);
+        checkNoNextError("GET web /", webRoot.body);
+
+        const webMe = await requestOnce(frontendPort, "/api/me", authHeaders);
+        if (webMe.status !== 200) fail(`GET web /api/me returned HTTP ${webMe.status}`);
+        checkNoNextError("GET web /api/me", webMe.body);
+        const webMeJson = parseJsonObject("GET web /api/me", webMe.body);
+        if (typeof webMeJson.id !== "string" || !webMeJson.id.trim()) {
+          fail("GET web /api/me missing valid user id");
+        }
+
+        if (workspaceSlug) {
+          const issuesPath = `/${encodeURIComponent(workspaceSlug)}/issues`;
+          const webIssues = await requestFollowLocal(frontendPort, issuesPath);
+          if (webIssues.status < 200 || webIssues.status >= 500) {
+            fail(`GET web ${issuesPath} returned HTTP ${webIssues.status}`);
+          }
+          checkNoNextError(`GET web ${issuesPath}`, webIssues.body);
+        }
+      })().catch((err) => {
+        const code = err && err.code ? String(err.code) : "error";
+        fail(safeText(`business smoke request failed (${code})`));
+      });
+    ' 2>&1
+  )"; then
+    SMOKE_GATE_REASON=""
+    return 0
+  fi
+  SMOKE_GATE_REASON="${reason:-business smoke check failed}"
+  return 1
+}
+
 wait_gate() {
   local label=$1 deadline
   shift
@@ -843,6 +1029,15 @@ run_gates() {
   fi
   if [ "$WANT_COLLAB" = 1 ]; then
     wait_gate "collab /health answers on :$COLLAB_PORT" gate_collab || return 1
+  fi
+  if [ "${DOCK_SMOKE_GATE:-on}" != "off" ]; then
+    SMOKE_GATE_REASON=""
+    if ! wait_gate "business smoke checks pass" gate_business_smoke; then
+      [ -z "$SMOKE_GATE_REASON" ] || warn "business smoke detail: $SMOKE_GATE_REASON"
+      return 1
+    fi
+  else
+    info "business smoke gate disabled (DOCK_SMOKE_GATE=off)"
   fi
   # Recorded so a later stop (dev-env.sh down, or the next promote) can find a
   # listener that moved to a nested process group.
@@ -1058,6 +1253,13 @@ cmd_release_promote() {
   if [ "$WANT_DAEMON" = 1 ]; then
     start_daemon_release "$release"
     wait_gate "daemon is running commit ${new_full_gate:0:10}" gate_daemon "$new_full_gate" || promote_fail "Health gate failed: $GATE_FAILURE"
+  fi
+  if [ "${DOCK_SMOKE_GATE:-on}" != "off" ]; then
+    SMOKE_GATE_REASON=""
+    wait_gate "business smoke checks pass" gate_business_smoke \
+      || promote_fail "Health gate failed: $GATE_FAILURE${SMOKE_GATE_REASON:+ ($SMOKE_GATE_REASON)}"
+  else
+    info "business smoke gate disabled (DOCK_SMOKE_GATE=off)"
   fi
   record_component_listener api "$BACKEND_PORT" >/dev/null || true
   record_component_listener web "$FRONTEND_PORT" >/dev/null || true
@@ -1472,7 +1674,7 @@ Release slots and candidate sandboxes for AgentRelayDock.
 Paths: DOCK_RUNTIME_HOME (default $AGENTRELAYDOCK_RUNTIME_HOME or
 ~/.local/share/agentrelaydock), DOCK_STABLE_ENV, DOCK_STABLE_DIR.
 Optional: DOCK_DAEMON_ENV_FILE (variables for the restarted daemon),
-DOCK_COLLAB / DOCK_DAEMON = on|off|auto.
+DOCK_COLLAB / DOCK_DAEMON = on|off|auto, DOCK_SMOKE_GATE = on|off.
 EOF
 }
 
