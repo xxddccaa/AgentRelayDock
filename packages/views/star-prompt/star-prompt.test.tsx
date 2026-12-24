@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setApiInstance, type ApiClient } from "@multica/core/api";
@@ -250,18 +250,8 @@ describe("StarPrompt", () => {
   });
 });
 
-describe("StarPrompt after the source survey", () => {
-  it.each([
-    [
-      "answering",
-      async () => {
-        fireEvent.click(await screen.findByText("Friends or colleagues"));
-        fireEvent.click(screen.getByRole("button", { name: "Submit" }));
-      },
-    ],
-    ["skipping", async () => fireEvent.click(await screen.findByRole("button", { name: "Skip" }))],
-    ["closing", async () => fireEvent.click(await screen.findByRole("button", { name: "Close" }))],
-  ])("does not ask again in the session after %s the survey", async (_name, finishSurvey) => {
+describe("StarPrompt with disabled source survey", () => {
+  it("does not render the source survey or claim a star prompt while source is still owed", async () => {
     stores.auth.setState({ user: { ...eligibleUser(), onboarding_questionnaire: { source: [] } } });
     renderPrompt(
       <>
@@ -272,10 +262,10 @@ describe("StarPrompt after the source survey", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1000);
     });
-    expect(screen.getByText("How did you hear about Multica?")).toBeInTheDocument();
+    expect(screen.queryByText("How did you hear about Multica?")).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(useSessionPromptStore.getState().surveyPending).toBe(false);
 
-    await finishSurvey();
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     await agentFinishesIssue();
 
     expect(claimStarPromptShowing).not.toHaveBeenCalled();
@@ -292,40 +282,19 @@ describe("StarPrompt for a workspace that finishes work in custom done statuses"
     }));
   }
 
-  function renderSession() {
-    return renderPrompt(
+  it("never renders the source survey and still counts custom done-category issues when eligible", async () => {
+    customDoneIssues();
+    renderPrompt(
       <>
         <SourceBackfillModal />
         <StarPrompt />
       </>,
     );
-  }
-
-  it.each([
-    ["answering", async () => {
-      fireEvent.click(await screen.findByText("Friends or colleagues"));
-      fireEvent.click(screen.getByRole("button", { name: "Submit" }));
-    }],
-    ["skipping", async () => fireEvent.click(await screen.findByRole("button", { name: "Skip" }))],
-  ])("asks for the survey first, then for a star only in a later session after %s it", async (_name, finishSurvey) => {
-    customDoneIssues();
-    stores.auth.setState({ user: { ...eligibleUser(), onboarding_questionnaire: { source: [] } } });
-
-    const first = renderSession();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1000);
     });
-    expect(screen.getByText("How did you hear about Multica?")).toBeInTheDocument();
-    await finishSurvey();
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-    await agentFinishesIssue();
-    expect(claimStarPromptShowing).not.toHaveBeenCalled();
-    first.unmount();
+    expect(screen.queryByText("How did you hear about Multica?")).not.toBeInTheDocument();
 
-    // A new app session: fresh module state and caches, same signed-in user.
-    useSessionPromptStore.setState({ prompted: false, deckDealt: false, surveyPending: false, corner: null });
-    qc.clear();
-    renderSession();
     await agentFinishesIssue();
 
     expect(await screen.findByText("Lambda has completed 3 issues")).toBeInTheDocument();

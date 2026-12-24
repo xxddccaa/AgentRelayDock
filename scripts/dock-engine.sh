@@ -177,7 +177,9 @@ process_belongs_to_release() {
     done < "$proc_root/$pid/environ" 2>/dev/null || true
     for want in "$release"; do
       [ "$(readlink -f "$proc_root/$pid/exe" 2>/dev/null)" = "$want/bin/server" ] && return 0
-      [ "$(readlink -f "$proc_root/$pid/cwd" 2>/dev/null)" = "$want/web" ] && return 0
+      case "$(readlink -f "$proc_root/$pid/cwd" 2>/dev/null)" in
+        "$want/web"|"$want/web/"*) return 0 ;;
+      esac
     done
     while IFS= read -r -d '' arg; do
       case "$arg" in
@@ -212,7 +214,11 @@ process_belongs_to_release() {
           path="${line#n}"
           case "$fd" in
             txt) [ "$(resolve_abs_path "$path" || true)" = "$resolved_release/bin/server" ] && return 0 ;;
-            cwd) [ "$(resolve_abs_path "$path" || true)" = "$resolved_release/web" ] && return 0 ;;
+            cwd)
+              case "$(resolve_abs_path "$path" || true)" in
+                "$resolved_release/web"|"$resolved_release/web/"*) return 0 ;;
+              esac
+              ;;
           esac
           ;;
       esac

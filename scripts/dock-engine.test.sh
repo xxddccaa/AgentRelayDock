@@ -1266,7 +1266,7 @@ echo "✓ sandboxes get their own worktree, database, ports and profile, and can
   rel_a="$rel_root/release a"
   rel_b="$rel_root/release b"
   rel_a_link="$rel_root/link-a"
-  mkdir -p "$rel_a/bin" "$rel_a/web" "$rel_b/bin" "$rel_b/web"
+  mkdir -p "$rel_a/bin" "$rel_a/web/apps/web" "$rel_a/web-other" "$rel_b/bin" "$rel_b/web"
   printf '#!/bin/sh\n' > "$rel_a/bin/server"
   printf '#!/bin/sh\n' > "$rel_b/bin/server"
   ln -s "$rel_a" "$rel_a_link"
@@ -1298,6 +1298,35 @@ echo "✓ sandboxes get their own worktree, database, ports and profile, and can
   process_belongs_to_release "$child_pid" "$rel_a" || fail "macOS branch failed to match lsof cwd"
   if process_belongs_to_release "$child_pid" "$rel_b"; then
     fail "macOS branch matched wrong release for lsof cwd"
+  fi
+  kill "$child_pid" 2>/dev/null || true
+  wait "$child_pid" 2>/dev/null || true
+
+  # 2b. Real subprocess with Next.js standalone cwd=<release>/web/apps/web
+  child_pid="$(env -u DOCK_RELEASE_DIR node -e '
+    const cp = require("node:child_process");
+    const c = cp.spawn("node", ["-e", "setInterval(()=>{}, 10000)"], { cwd: process.argv[1], stdio: "ignore", detached: true });
+    process.stdout.write(String(c.pid));
+    c.unref();
+  ' "$rel_a/web/apps/web")"
+  sleep 0.2
+  process_belongs_to_release "$child_pid" "$rel_a" || fail "macOS branch failed to match standalone lsof cwd under web/"
+  if process_belongs_to_release "$child_pid" "$rel_b"; then
+    fail "macOS branch matched wrong release for standalone lsof cwd under web/"
+  fi
+  kill "$child_pid" 2>/dev/null || true
+  wait "$child_pid" 2>/dev/null || true
+
+  # 2c. Sibling directory web-other must not match web/ prefix
+  child_pid="$(env -u DOCK_RELEASE_DIR node -e '
+    const cp = require("node:child_process");
+    const c = cp.spawn("node", ["-e", "setInterval(()=>{}, 10000)"], { cwd: process.argv[1], stdio: "ignore", detached: true });
+    process.stdout.write(String(c.pid));
+    c.unref();
+  ' "$rel_a/web-other")"
+  sleep 0.2
+  if process_belongs_to_release "$child_pid" "$rel_a"; then
+    fail "macOS branch matched sibling web-other directory as release web/"
   fi
   kill "$child_pid" 2>/dev/null || true
   wait "$child_pid" 2>/dev/null || true
