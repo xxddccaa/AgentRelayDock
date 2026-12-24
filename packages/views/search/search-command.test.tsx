@@ -31,6 +31,7 @@ import {
 import { RESOURCES } from "../locales";
 import enLayout from "../locales/en/layout.json";
 import zhHansProjects from "../locales/zh-Hans/projects.json";
+import zhHansSearch from "../locales/zh-Hans/search.json";
 import { registerComposerFocus } from "../issues/components/composer-focus";
 import { SearchCommand } from "./search-command";
 import { DOC_SEARCH_DEBOUNCE_MS } from "./use-doc-search";
@@ -1847,5 +1848,124 @@ describe("SearchCommand", () => {
 
       expect(selectedValue()).toBe("doc:doc-oncall");
     });
+  });
+
+  describe("8+2 relay quick commands", () => {
+    const RELAY_COMMANDS = [
+      {
+        id: "command:relay-overview",
+        query: "relay",
+        zhQuery: "总览",
+        enLabel: "Open Relay Overview",
+        zhLabel: "打开 8+2 接力总览",
+        href: "/ws-test/issues?relay=overview",
+      },
+      {
+        id: "command:relay-b2-decisions",
+        query: "b2",
+        zhQuery: "红线",
+        enLabel: "View Pending B2 Decisions",
+        zhLabel: "查看待决 B2 人类红线",
+        href: "/ws-test/issues?relay=b2",
+      },
+      {
+        id: "command:relay-morning-digest",
+        query: "digest",
+        zhQuery: "晨报",
+        enLabel: "Open Morning Digest",
+        zhLabel: "打开 8+2 晨报视图",
+        href: "/ws-test/issues?relay=digest",
+      },
+      {
+        id: "command:relay-queue",
+        query: "queue",
+        zhQuery: "队列",
+        enLabel: "Open Ordered Relay Queue",
+        zhLabel: "打开有序研发队列",
+        href: "/ws-test/issues?relay=queue",
+      },
+      {
+        id: "command:relay-pipeline-dag",
+        query: "dag",
+        zhQuery: "流水线",
+        enLabel: "Open Relay Pipeline DAG",
+        zhLabel: "打开依赖流水线图",
+        href: "/ws-test/issues?relay=pipeline",
+      },
+    ] as const;
+
+    function FullChineseSearchWrapper({ children }: { children: ReactNode }) {
+      return (
+        <I18nProvider
+          locale="zh-Hans"
+          resources={{ "zh-Hans": { ...RESOURCES.en, search: zhHansSearch } }}
+        >
+          {children}
+        </I18nProvider>
+      );
+    }
+
+    it("surfaces all 5 relay commands when searching 'relay' and lists them under '>'", async () => {
+      const user = userEvent.setup();
+      renderSearch();
+      await user.type(input(), "relay");
+
+      for (const cmd of RELAY_COMMANDS) {
+        expect(await rowText(cmd.enLabel)).toBeInTheDocument();
+        expect(renderedValues()).toContain(cmd.id);
+      }
+
+      await user.clear(input());
+      await user.type(input(), ">");
+      const commandValues = renderedValues().filter((v) => v.startsWith("command:"));
+      for (const cmd of RELAY_COMMANDS) {
+        expect(commandValues).toContain(cmd.id);
+      }
+    });
+
+    it.each(RELAY_COMMANDS)(
+      "finds $enLabel by '$query' and navigates to $href",
+      async ({ query, enLabel, href }) => {
+        const user = userEvent.setup();
+        renderSearch();
+        await user.type(input(), query);
+        await user.click(await rowText(enLabel));
+
+        expect(mockPush).toHaveBeenCalledWith(href);
+        expect(useSearchStore.getState().open).toBe(false);
+      },
+    );
+
+    it("finds all 5 relay commands in Chinese and navigates on click", async () => {
+      const user = userEvent.setup();
+      render(<SearchCommand />, { wrapper: FullChineseSearchWrapper });
+      const zhInput = () =>
+        screen.getByPlaceholderText(zhHansSearch.placeholder) as HTMLInputElement;
+
+      await user.type(zhInput(), "接力");
+      for (const cmd of RELAY_COMMANDS) {
+        expect(await rowText(cmd.zhLabel)).toBeInTheDocument();
+      }
+
+      await user.clear(zhInput());
+      await user.type(zhInput(), "流水线");
+      await user.click(await rowText("打开依赖流水线图"));
+
+      expect(mockPush).toHaveBeenCalledWith("/ws-test/issues?relay=pipeline");
+      expect(useSearchStore.getState().open).toBe(false);
+    });
+
+    it.each(RELAY_COMMANDS)(
+      "finds $zhLabel by Chinese keyword '$zhQuery'",
+      async ({ zhQuery, zhLabel, id }) => {
+        const user = userEvent.setup();
+        render(<SearchCommand />, { wrapper: FullChineseSearchWrapper });
+        const zhInput = screen.getByPlaceholderText(zhHansSearch.placeholder) as HTMLInputElement;
+
+        await user.type(zhInput, zhQuery);
+        expect(await rowText(zhLabel)).toBeInTheDocument();
+        expect(renderedValues()).toContain(id);
+      },
+    );
   });
 });

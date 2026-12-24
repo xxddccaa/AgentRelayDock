@@ -6,10 +6,15 @@ import {
   Archive,
   CheckCheck,
   FolderPlus,
+  ListChecks,
+  ListOrdered,
   MessageCircleQuestion,
   MessageSquare,
+  Newspaper,
   Palette,
+  Shield,
   SquarePen,
+  Workflow,
   Zap,
 } from "@multica/ui/icons";
 import { useChatStore } from "@multica/core/chat";
@@ -26,7 +31,17 @@ import { useT } from "../../i18n";
 import { usePalette } from "../palette-context";
 import type { PaletteCommand } from "../types";
 
-const MEMBER_ONLY_COMMAND_IDS = new Set(["new-issue", "chat-with-agent", "new-project", "new-autopilot"]);
+const MEMBER_ONLY_COMMAND_IDS = new Set([
+  "new-issue",
+  "chat-with-agent",
+  "new-project",
+  "new-autopilot",
+  "relay-overview",
+  "relay-b2-decisions",
+  "relay-morning-digest",
+  "relay-queue",
+  "relay-pipeline-dag",
+]);
 
 /**
  * Commands that exist everywhere. `primary` ones form the empty state's New
@@ -53,6 +68,7 @@ export function useGlobalCommands(contexts: readonly CommandBarContext[]): Palet
 
   return useMemo<PaletteCommand[]>(() => {
     const chatPath = p.chat();
+    const issuesPath = p.issues();
     const commands: PaletteCommand[] = [
       {
         id: "new-issue",
@@ -146,6 +162,41 @@ export function useGlobalCommands(contexts: readonly CommandBarContext[]): Palet
         icon: MessageCircleQuestion,
         keywords: ["feedback", "bug", "report", "support", "反馈"],
         run: () => useModalStore.getState().open("feedback"),
+      },
+      {
+        id: "relay-overview",
+        label: t(($) => $.commands.relay_overview),
+        icon: ListChecks,
+        keywords: ["relay", "8+2", "overview", "dock", "board", "接力", "总览", "面板"],
+        run: () => navigation.push(`${issuesPath}?relay=overview`),
+      },
+      {
+        id: "relay-b2-decisions",
+        label: t(($) => $.commands.relay_b2_decisions),
+        icon: Shield,
+        keywords: ["relay", "8+2", "b2", "decision", "decisions", "approval", "redline", "blocked", "接力", "红线", "审批", "待决", "决策"],
+        run: () => navigation.push(`${issuesPath}?relay=b2`),
+      },
+      {
+        id: "relay-morning-digest",
+        label: t(($) => $.commands.relay_morning_digest),
+        icon: Newspaper,
+        keywords: ["relay", "8+2", "digest", "morning", "daily", "summary", "report", "接力", "晨报", "日报", "简报", "汇总"],
+        run: () => navigation.push(`${issuesPath}?relay=digest`),
+      },
+      {
+        id: "relay-queue",
+        label: t(($) => $.commands.relay_queue),
+        icon: ListOrdered,
+        keywords: ["relay", "8+2", "queue", "ordered", "backlog", "dev", "接力", "队列", "研发", "有序", "排队"],
+        run: () => navigation.push(`${issuesPath}?relay=queue`),
+      },
+      {
+        id: "relay-pipeline-dag",
+        label: t(($) => $.commands.relay_pipeline_dag),
+        icon: Workflow,
+        keywords: ["relay", "8+2", "dag", "pipeline", "dependency", "dependencies", "graph", "flow", "接力", "流水线", "依赖", "拓扑", "流程图"],
+        run: () => navigation.push(`${issuesPath}?relay=pipeline`),
       },
     ];
     return guest ? commands.filter((command) => !MEMBER_ONLY_COMMAND_IDS.has(command.id)) : commands;

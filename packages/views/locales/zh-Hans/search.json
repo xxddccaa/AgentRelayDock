@@ -45,7 +45,12 @@
     "copy_issue_link": "复制任务链接",
     "copy_identifier": "复制编号（{{identifier}}）",
     "fold_all_comments": "收起全部评论",
-    "unfold_all_comments": "展开全部评论"
+    "unfold_all_comments": "展开全部评论",
+    "relay_overview": "打开 8+2 接力总览",
+    "relay_b2_decisions": "查看待决 B2 人类红线",
+    "relay_morning_digest": "打开 8+2 晨报视图",
+    "relay_queue": "打开有序研发队列",
+    "relay_pipeline_dag": "打开依赖流水线图"
   },
   "issue": {
     "change_status": "更改状态...",
