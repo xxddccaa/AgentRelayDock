@@ -689,7 +689,7 @@
     "used_summary": "{{percent}}% used · {{used}} / {{total}}",
     "available_summary": "{{available}} free",
     "advice": {
-      "normal": "Below 70% threshold. Automatic cleanup stays on standby.",
+      "normal": "Below 70% threshold. Disk space is sufficient.",
       "warning": "Usage is between 70% and 85%. Inspect worktree usage and clean expired directories soon.",
       "critical": "Usage exceeds 85%. Run cleanup to avoid disk exhaustion during active runs."
     },

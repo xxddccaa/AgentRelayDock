@@ -147,6 +147,18 @@ export function selectMachineDiskMetadata(
   return withWorktree?.metadata ?? runtimes[0]?.metadata ?? {};
 }
 
+export function formatDiskPercent(percent: number): number {
+  const clamped = Math.min(100, Math.max(0, percent));
+  const level = classifyDiskUsageLevel(clamped);
+  if (level === "normal" && Math.round(clamped) >= DISK_WARNING_THRESHOLD) {
+    return Math.min(69.9, Math.floor(clamped * 10) / 10);
+  }
+  if (level === "critical" && Math.round(clamped) <= DISK_CRITICAL_THRESHOLD) {
+    return Math.max(85.1, Math.ceil(clamped * 10) / 10);
+  }
+  return Math.round(clamped);
+}
+
 export function formatDiskBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];
@@ -232,8 +244,8 @@ export function RuntimeDiskGuardCard({
   const metrics = parseRuntimeDiskMetrics(metadata);
   const style = LEVEL_STYLES[metrics.level];
   const StatusIcon = style.icon;
-  const roundedPercent =
-    metrics.usedPercent !== null ? Math.round(metrics.usedPercent) : null;
+  const displayPercent =
+    metrics.usedPercent !== null ? formatDiskPercent(metrics.usedPercent) : null;
 
   const hasWorktreeStats =
     metrics.worktreeUsedBytes !== null || metrics.worktreeCount !== null;
@@ -275,7 +287,7 @@ export function RuntimeDiskGuardCard({
               aria-label={t(($) => $.disk_guard.meter_label)}
               aria-valuemin={0}
               aria-valuemax={100}
-              aria-valuenow={roundedPercent ?? 0}
+              aria-valuenow={displayPercent ?? 0}
               className="relative h-2 overflow-hidden rounded-full bg-foreground/10"
             >
               <div
@@ -290,7 +302,7 @@ export function RuntimeDiskGuardCard({
             <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-caption">
               <span className={cn("font-medium tabular-nums", style.text)}>
                 {t(($) => $.disk_guard.used_summary, {
-                  percent: roundedPercent ?? 0,
+                  percent: displayPercent ?? 0,
                   used: formatDiskBytes(metrics.usedBytes),
                   total: formatDiskBytes(metrics.totalBytes),
                 })}

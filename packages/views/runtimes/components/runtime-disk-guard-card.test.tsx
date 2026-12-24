@@ -9,6 +9,7 @@ import {
   RuntimeDiskGuardCard,
   classifyDiskUsageLevel,
   formatDiskBytes,
+  formatDiskPercent,
   parseRuntimeDiskMetrics,
   selectMachineDiskMetadata,
 } from "./runtime-disk-guard-card";
@@ -146,6 +147,21 @@ describe("selectMachineDiskMetadata", () => {
   });
 });
 
+describe("formatDiskPercent", () => {
+  it("never rounds across the 70% or 85% threshold boundaries", () => {
+    expect(formatDiskPercent(55)).toBe(55);
+    expect(formatDiskPercent(69.4)).toBe(69);
+    expect(formatDiskPercent(69.6)).toBe(69.6);
+    expect(formatDiskPercent(69.99)).toBe(69.9);
+    expect(formatDiskPercent(70)).toBe(70);
+    expect(formatDiskPercent(85)).toBe(85);
+    expect(formatDiskPercent(85.01)).toBe(85.1);
+    expect(formatDiskPercent(85.4)).toBe(85.4);
+    expect(formatDiskPercent(85.6)).toBe(86);
+    expect(formatDiskPercent(100)).toBe(100);
+  });
+});
+
 describe("formatDiskBytes", () => {
   it("formats zero, bytes, KB, MB, GB and TB cleanly", () => {
     expect(formatDiskBytes(-10)).toBe("0 B");
@@ -204,9 +220,37 @@ describe("RuntimeDiskGuardCard", () => {
     expect(meter.firstElementChild).toHaveClass("bg-success");
     expect(screen.getByText("55% used · 55.0 GB / 100 GB")).toBeInTheDocument();
     expect(screen.getByText("45.0 GB free")).toBeInTheDocument();
-    expect(screen.getByText(/Below 70% threshold/)).toBeInTheDocument();
+    expect(screen.getByText("Below 70% threshold. Disk space is sufficient.")).toBeInTheDocument();
     expect(screen.getByText("Worktree usage: 6.0 GB")).toBeInTheDocument();
     expect(screen.getByText("4 worktree directories")).toBeInTheDocument();
+  });
+
+  it("keeps displayed percentages consistent with threshold badge and advice at 69.6% and 85.4%", () => {
+    const { rerender } = renderCard({
+      disk_total_bytes: 1000 * GB,
+      disk_used_bytes: 696 * GB,
+    });
+
+    expect(screen.getByText("Healthy")).toBeInTheDocument();
+    expect(screen.getByRole("meter")).toHaveAttribute("aria-valuenow", "69.6");
+    expect(screen.getByText("69.6% used · 696 GB / 1000 GB")).toBeInTheDocument();
+    expect(screen.getByText("Below 70% threshold. Disk space is sufficient.")).toBeInTheDocument();
+
+    rerender(
+      <I18nProvider locale="en" resources={TEST_RESOURCES}>
+        <RuntimeDiskGuardCard
+          metadata={{
+            disk_total_bytes: 1000 * GB,
+            disk_used_bytes: 854 * GB,
+          }}
+        />
+      </I18nProvider>,
+    );
+
+    expect(screen.getByText("Critical")).toBeInTheDocument();
+    expect(screen.getByRole("meter")).toHaveAttribute("aria-valuenow", "85.4");
+    expect(screen.getByText("85.4% used · 854 GB / 1000 GB")).toBeInTheDocument();
+    expect(screen.getByText(/Usage exceeds 85%/)).toBeInTheDocument();
   });
 
   it("renders warning state at 70% and 85% boundaries", () => {
