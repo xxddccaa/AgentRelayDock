@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { issueRouteRef, useWorkspacePaths } from "@multica/core/paths";
 import {
@@ -16,10 +16,12 @@ import {
   Loader2,
   Shield,
   SkipForward,
+  Sparkles,
 } from "@multica/ui/icons";
 import { AppLink } from "../../navigation";
 import { useT } from "../../i18n";
 import { useWorkspaceRelayQueue } from "../hooks/use-workspace-relays";
+import { RelayEpicDecomposeDialog } from "./relay-epic-decompose-dialog";
 
 function isActiveHead(stage: RelayStage | string): boolean {
   return (
@@ -70,6 +72,7 @@ export function RelayQueuePanel({
 }) {
   const { t } = useT("issues");
   const paths = useWorkspacePaths();
+  const [decomposeOpen, setDecomposeOpen] = useState(false);
   const { items, isLoading, isError } = useWorkspaceRelayQueue(wsId, {
     projectId,
   });
@@ -156,51 +159,63 @@ export function RelayQueuePanel({
     );
   };
 
-  if (isLoading) {
-    return (
-      <div
-        className="flex items-center justify-center gap-2 rounded-md border bg-background/60 px-3 py-8 text-caption text-muted-foreground"
-        data-testid="relay-queue-loading"
-      >
-        <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden />
-        <span>{t(($) => $.relay.overview.queue.loading)}</span>
-      </div>
-    );
-  }
-
-  if (isError) {
-    return (
-      <div
-        className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-4 text-caption text-destructive"
-        data-testid="relay-queue-error"
-      >
-        {t(($) => $.relay.overview.queue.load_failed)}
-      </div>
-    );
-  }
-
-  if (items.length === 0) {
-    return (
-      <div
-        className="rounded-md border bg-background/60 px-3 py-6 text-center text-caption text-muted-foreground"
-        data-testid="relay-queue-empty"
-      >
-        {t(($) => $.relay.overview.queue.empty)}
-      </div>
-    );
-  }
+  const decomposeTrigger = (
+    <Button
+      type="button"
+      size="xs"
+      variant="outline"
+      data-testid="relay-epic-decompose-trigger"
+    >
+      <Sparkles className="size-3.5" aria-hidden />
+      {t(($) => $.relay.overview.queue.epic_decompose.trigger)}
+    </Button>
+  );
 
   return (
     <section className="min-w-0 space-y-2" data-testid="relay-queue-panel">
-      <div className="flex min-w-0 items-center justify-between gap-2">
-        <h3 className="text-label font-medium">
-          {t(($) => $.relay.overview.queue.title)}
-        </h3>
-        <span className="shrink-0 font-mono text-caption text-muted-foreground tabular-nums">
-          {t(($) => $.relay.overview.queue.count, { count: items.length })}
-        </span>
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <h3 className="text-label font-medium">
+            {t(($) => $.relay.overview.queue.title)}
+          </h3>
+          {!isLoading && !isError && items.length > 0 && (
+            <span className="shrink-0 font-mono text-caption text-muted-foreground tabular-nums">
+              {t(($) => $.relay.overview.queue.count, { count: items.length })}
+            </span>
+          )}
+        </div>
+        <RelayEpicDecomposeDialog
+          open={decomposeOpen}
+          onOpenChange={setDecomposeOpen}
+          wsId={wsId}
+          defaultProjectId={projectId}
+          trigger={decomposeTrigger}
+        />
       </div>
 
+      {isLoading ? (
+        <div
+          className="flex items-center justify-center gap-2 rounded-md border bg-background/60 px-3 py-8 text-caption text-muted-foreground"
+          data-testid="relay-queue-loading"
+        >
+          <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden />
+          <span>{t(($) => $.relay.overview.queue.loading)}</span>
+        </div>
+      ) : isError ? (
+        <div
+          className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-4 text-caption text-destructive"
+          data-testid="relay-queue-error"
+        >
+          {t(($) => $.relay.overview.queue.load_failed)}
+        </div>
+      ) : items.length === 0 ? (
+        <div
+          className="rounded-md border bg-background/60 px-3 py-6 text-center text-caption text-muted-foreground"
+          data-testid="relay-queue-empty"
+        >
+          {t(($) => $.relay.overview.queue.empty)}
+        </div>
+      ) : (
       <div className="min-w-0 space-y-1.5">
         {items.map((item) => {
           const active = isActiveHead(item.stage);
@@ -373,6 +388,7 @@ export function RelayQueuePanel({
           );
         })}
       </div>
+      )}
     </section>
   );
 }
