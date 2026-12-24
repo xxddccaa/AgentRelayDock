@@ -96,6 +96,7 @@ import { RemoteRuntimeDialog } from "./remote-runtime-dialog";
 import { ConnectRemoteDialog } from "./connect-remote-dialog";
 import { ProviderLogo } from "./provider-logo";
 import { RuntimeList, buildWorkloadIndex } from "./runtime-list";
+import { RuntimeFailoverCard } from "./runtime-failover-card";
 import { RuntimesIntro } from "./runtimes-intro";
 import {
   isPendingCustomRuntime,
@@ -503,6 +504,11 @@ export function RuntimesPage({
           data-tab-scroll-root="runtimes"
           className="min-h-0 flex-1 overflow-y-auto"
         >
+          {!listLoading && machineList.length > 0 && (
+            <div className="px-6 pt-4 pb-2 empty:hidden">
+              <RuntimeFailoverCard workspaceId={wsId} />
+            </div>
+          )}
           <CollectionList
             embedded
             pageShortcuts

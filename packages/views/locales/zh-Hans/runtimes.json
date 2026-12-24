@@ -686,5 +686,18 @@
     "copied_aria": "已复制",
     "copy_failed": "复制命令失败",
     "safety_note": "保留活跃运行中的 worktree，仅清理已结束或过期目录。"
+  },
+  "failover": {
+    "title": "故障切换与容灾建议",
+    "status_healthy": "全部在线无容灾告警",
+    "status_alerts_other": "{{count}} 条告警",
+    "summary_healthy": "{{online}}/{{total}} 个可见运行时在线，连续失败次数均低于 {{threshold}} 次。",
+    "reason_offline": "离线",
+    "reason_consecutive_failures": "连续失败 {{count}} 次",
+    "recommended_label": "推荐备用：",
+    "same_provider": "同提供方",
+    "cross_provider": "跨提供方",
+    "no_backup": "当前暂无在线可用备用运行时",
+    "safety_note": "仅提供故障切换与人工改绑建议，不会自动静默更换 Agent 绑定主机。"
   }
 }

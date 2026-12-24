@@ -8,7 +8,11 @@ import { agentTaskSnapshotOptions } from "@multica/core/agents";
 import { chatSessionsOptions } from "@multica/core/chat/queries";
 import { runtimeProfileListOptions } from "@multica/core/runtimes";
 import { qoderOptions, type QoderConnection } from "@multica/core/runtimes/qoder";
-import { runtimeListOptions } from "@multica/core/runtimes/queries";
+import { EMPTY_RUNTIME_FAILOVER_ADVISORY_RESPONSE } from "@multica/core/api/schemas";
+import {
+  runtimeFailoverAdvisoryOptions,
+  runtimeListOptions,
+} from "@multica/core/runtimes/queries";
 import type { AgentRuntime } from "@multica/core/types";
 import {
   agentListOptions,
@@ -121,6 +125,10 @@ function renderPage({
   qc.setQueryData(agentTaskSnapshotOptions(WS).queryKey, []);
   qc.setQueryData(chatSessionsOptions(WS).queryKey, []);
   qc.setQueryData(qoderOptions(WS).queryKey, connection);
+  qc.setQueryData(
+    runtimeFailoverAdvisoryOptions(WS).queryKey,
+    EMPTY_RUNTIME_FAILOVER_ADVISORY_RESPONSE,
+  );
   return render(
     <QueryClientProvider client={qc}>
       <I18nProvider locale="en" resources={TEST_RESOURCES}>

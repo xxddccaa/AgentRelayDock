@@ -32,6 +32,7 @@ import type {
 } from "../types/doc";
 import type { ZodType } from "zod";
 import { AgentRuntimeSchema, EMPTY_RUNTIME } from "../runtimes/schema";
+import type { RuntimeFailoverAdvisoryResponse } from "../runtimes/types";
 import type { IssueWakeup, IssueWakeupInput, IssueWakeupSummaryRow, PausedWakeup, SystemWakeup, WakeupRun, WorkspaceSystemWakeup } from "../types/issue-wakeup";
 import type { WorkspaceWakeupPage, WorkspaceWakeupFilters } from "../types/issue-wakeup";
 import { WorkspaceWakeupPageSchema, IssueWakeupSchema, IssueWakeupSummaryRowSchema, PausedWakeupSchema, SystemWakeupSchema, WakeupRunSchema, WorkspaceSystemWakeupSchema } from "./schemas";
@@ -453,6 +454,8 @@ import {
   RuntimeRateLimitsResponseSchema,
   RuntimeUpdateSchema,
   ActiveRuntimeUpdateResponseSchema,
+  RuntimeFailoverAdvisoryResponseSchema,
+  EMPTY_RUNTIME_FAILOVER_ADVISORY_RESPONSE,
   SearchIssuesResponseSchema,
   ProjectSchema,
   ArchiveProjectResponseSchema,
@@ -3305,6 +3308,20 @@ export class ApiClient {
         shared_with: sharedWith,
       }),
     });
+  }
+
+  async getWorkspaceRuntimeFailoverAdvisory(
+    workspaceId: string,
+  ): Promise<RuntimeFailoverAdvisoryResponse> {
+    const raw = await this.fetch<unknown>(
+      `/api/workspaces/${workspaceId}/runtimes/failover-advisory`,
+    );
+    return parseWithFallback<RuntimeFailoverAdvisoryResponse>(
+      raw,
+      RuntimeFailoverAdvisoryResponseSchema,
+      EMPTY_RUNTIME_FAILOVER_ADVISORY_RESPONSE,
+      { endpoint: "GET /api/workspaces/:id/runtimes/failover-advisory" },
+    );
   }
 
   // Custom runtime profiles (MUL-3284). All workspace-scoped: the caller

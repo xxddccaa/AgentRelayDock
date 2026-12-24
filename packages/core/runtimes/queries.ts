@@ -13,7 +13,18 @@ export const runtimeKeys = {
   usageByHour: (rid: string, days: number, tz: string) =>
     ["runtimes", "usage", "by-hour", rid, days, tz] as const,
   rateLimits: (rid: string) => ["runtimes", "rate-limits", rid] as const,
+  failoverAdvisory: (wsId: string) =>
+    [...runtimeKeys.all(wsId), "failover-advisory"] as const,
 };
+
+export function runtimeFailoverAdvisoryOptions(wsId: string) {
+  return queryOptions({
+    queryKey: runtimeKeys.failoverAdvisory(wsId),
+    queryFn: () => api.getWorkspaceRuntimeFailoverAdvisory(wsId),
+    staleTime: 30 * 1000,
+    refetchInterval: 60 * 1000,
+  });
+}
 
 // The daemon posts a runtime's rate limits while its tasks run, so the
 // snapshot only moves while something is running. A slow poll keeps an open

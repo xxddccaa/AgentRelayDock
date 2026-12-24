@@ -704,5 +704,19 @@
     "copied_aria": "Copied",
     "copy_failed": "Failed to copy command",
     "safety_note": "Active running worktrees are preserved; cleanup only removes finished or expired directories."
+  },
+  "failover": {
+    "title": "Failover & disaster recovery",
+    "status_healthy": "All online · No failover alerts",
+    "status_alerts_one": "{{count}} alert",
+    "status_alerts_other": "{{count}} alerts",
+    "summary_healthy": "{{online}} of {{total}} visible runtimes online with consecutive failures below {{threshold}}.",
+    "reason_offline": "Offline",
+    "reason_consecutive_failures": "{{count}} consecutive failures",
+    "recommended_label": "Recommended backup:",
+    "same_provider": "Same provider",
+    "cross_provider": "Cross provider",
+    "no_backup": "No healthy backup runtime available",
+    "safety_note": "Failover is advisory only — agents are never silently rebound to another machine."
   }
 }

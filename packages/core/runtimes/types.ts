@@ -8,3 +8,35 @@ export type RuntimeHealth =
   | "recently_lost" // amber — offline < 5 minutes (likely transient)
   | "offline" // grey — offline 5 minutes ~ 6 days
   | "long_offline"; // destructive — offline beyond 6 days
+
+export type RuntimeFailoverReason =
+  | "runtime_offline"
+  | "consecutive_failures";
+
+export interface RuntimeFailoverRecommendation {
+  id: string;
+  name: string;
+  provider: string;
+  same_provider: boolean;
+}
+
+export interface RuntimeFailoverAdvisory {
+  runtime_id: string;
+  runtime_name: string;
+  provider: string;
+  status: string;
+  reason: RuntimeFailoverReason;
+  consecutive_failures: number;
+  threshold: number;
+  recommended: RuntimeFailoverRecommendation | null;
+  candidates: RuntimeFailoverRecommendation[];
+}
+
+export interface RuntimeFailoverAdvisoryResponse {
+  threshold: number;
+  total_runtimes: number;
+  online_runtimes: number;
+  offline_runtimes: number;
+  affected_runtimes: number;
+  advisories: RuntimeFailoverAdvisory[];
+}

@@ -2058,6 +2058,8 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Get("/relays/analytics", h.GetWorkspaceRelayAnalytics)
 					// Dock runtime, local_directory lock queue, and orphan/B2 health.
 					r.Get("/relays/health", h.GetWorkspaceRelayHealth)
+					// Failover advisories for visible runtimes (offline or repeated failures).
+					r.Get("/runtimes/failover-advisory", h.GetWorkspaceRuntimeFailoverAdvisory)
 					// Ordered 8+2 relay queue backed by issue_blocker edges.
 					r.Get("/relays/queue", h.GetWorkspaceRelayQueue)
 					r.Post("/relays/queue/reorder", h.ReorderWorkspaceRelayQueue)

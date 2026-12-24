@@ -1,6 +1,9 @@
 import { z } from "zod";
 import { normalizeIssueStatusCategory } from "../issues/config/status";
 import type {
+  RuntimeFailoverAdvisoryResponse,
+} from "../runtimes/types";
+import type {
   Agent,
   BatchIssueOutcome,
   BatchIssueResult,
@@ -2457,6 +2460,43 @@ export const RuntimeUpdateSchema = z.object({
 
 export const ActiveRuntimeUpdateResponseSchema = z.object({
   update: RuntimeUpdateSchema.nullable().catch(null),
+}).loose();
+
+export const RuntimeFailoverRecommendationSchema = z.object({
+  id: z.string(),
+  name: z.string().default(""),
+  provider: z.string().default(""),
+  same_provider: z.boolean().default(false),
+}).loose();
+
+export const RuntimeFailoverAdvisorySchema = z.object({
+  runtime_id: z.string(),
+  runtime_name: z.string().default(""),
+  provider: z.string().default(""),
+  status: z.string().default("offline"),
+  reason: z.enum(["runtime_offline", "consecutive_failures"]).catch("runtime_offline"),
+  consecutive_failures: z.number().int().nonnegative().default(0),
+  threshold: z.number().int().positive().default(3),
+  recommended: RuntimeFailoverRecommendationSchema.nullable().catch(null),
+  candidates: z.array(RuntimeFailoverRecommendationSchema).default([]),
+}).loose();
+
+export const EMPTY_RUNTIME_FAILOVER_ADVISORY_RESPONSE: RuntimeFailoverAdvisoryResponse = {
+  threshold: 3,
+  total_runtimes: 0,
+  online_runtimes: 0,
+  offline_runtimes: 0,
+  affected_runtimes: 0,
+  advisories: [],
+};
+
+export const RuntimeFailoverAdvisoryResponseSchema = z.object({
+  threshold: z.number().int().positive().default(3),
+  total_runtimes: z.number().int().nonnegative().default(0),
+  online_runtimes: z.number().int().nonnegative().default(0),
+  offline_runtimes: z.number().int().nonnegative().default(0),
+  affected_runtimes: z.number().int().nonnegative().default(0),
+  advisories: z.array(RuntimeFailoverAdvisorySchema).default([]),
 }).loose();
 
 // Agent task responses. The base object stays loose so daemon/runtime fields
