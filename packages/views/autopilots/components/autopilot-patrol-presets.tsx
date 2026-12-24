@@ -1,6 +1,8 @@
 "use client";
 
+import { useId } from "react";
 import { CalendarClock, ShieldCheck } from "@multica/ui/icons";
+import { cn } from "@multica/ui/lib/utils";
 import { Badge } from "@multica/ui/components/ui/badge";
 import { Button } from "@multica/ui/components/ui/button";
 import { useT } from "../../i18n";
@@ -34,9 +36,13 @@ export function AutopilotPatrolPresets({
 }: AutopilotPatrolPresetsProps) {
   const { t } = useT("autopilots");
   const describeSchedule = useDescribeSchedule();
+  const idPrefix = useId();
 
   return (
-    <section aria-label={t(($) => $.patrol_presets.heading)}>
+    <section
+      aria-label={t(($) => $.patrol_presets.heading)}
+      className="@container"
+    >
       {showHeading && (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -55,7 +61,10 @@ export function AutopilotPatrolPresets({
       )}
       <ul
         aria-label={t(($) => $.patrol_presets.list_aria)}
-        className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2"
+        className={cn(
+          showHeading && "mt-3",
+          "grid grid-cols-1 gap-3 @xl:grid-cols-2",
+        )}
       >
         {AUTOPILOT_PATROL_PRESETS.map((preset) => {
           const Icon = preset.icon;
@@ -67,7 +76,7 @@ export function AutopilotPatrolPresets({
             timezone: "UTC",
             raw: null,
           });
-          const titleId = `patrol-preset-${preset.id}`;
+          const titleId = `${idPrefix}-${preset.id}`;
 
           return (
             <li
@@ -107,7 +116,7 @@ export function AutopilotPatrolPresets({
                 <span>{safetyBoundary}</span>
               </div>
 
-              <div className="mt-3 flex justify-end">
+              <div className="mt-auto flex justify-end pt-3">
                 <Button
                   type="button"
                   variant="outline"

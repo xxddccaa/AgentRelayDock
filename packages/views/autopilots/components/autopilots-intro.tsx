@@ -5,8 +5,10 @@ import { Button } from "@multica/ui/components/ui/button";
 import { FeatureIntro } from "../../layout/feature-intro";
 import { useT } from "../../i18n";
 import { AUTOPILOT_TEMPLATES, type AutopilotTemplate } from "./autopilot-templates";
-import { AutopilotPatrolPresets } from "./autopilot-patrol-presets";
-import type { AutopilotPatrolPresetDraft } from "./autopilot-patrol-presets";
+import {
+  AutopilotPatrolPresets,
+  type AutopilotPatrolPresetDraft,
+} from "./autopilot-patrol-presets";
 import { useDescribeSchedule } from "./schedule-editor/describe";
 
 export function AutopilotsIntro({

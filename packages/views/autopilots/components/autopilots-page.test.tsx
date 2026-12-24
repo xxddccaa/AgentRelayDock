@@ -10,8 +10,16 @@ import {
 } from "@multica/core/autopilots/stores";
 import type { Autopilot } from "@multica/core/types";
 import { NavigationProvider } from "../../navigation";
+import enAutopilots from "../../locales/en/autopilots.json";
 import { renderWithI18n } from "../../test/i18n";
 import { AutopilotsPage } from "./autopilots-page";
+
+const lastDialogProps = vi.hoisted(() => ({
+  current: null as null | {
+    initial?: { title?: string; description?: string };
+    initialSchedule?: unknown;
+  },
+}));
 
 vi.mock("@multica/core/api", () => ({ api: { listAutopilots: vi.fn() } }));
 vi.mock("@multica/core/hooks", () => ({ useWorkspaceId: () => "ws" }));
@@ -33,9 +41,16 @@ vi.mock("./workspace-wakeups", () => ({
   WorkspaceWakeups: () => <div>Wakeup inventory</div>,
 }));
 vi.mock("./autopilot-dialog", () => ({
-  AutopilotDialog: ({ initial }: { initial?: { title: string } }) => (
-    <div role="dialog">{initial?.title ?? "Blank autopilot"}</div>
-  ),
+  AutopilotDialog: ({
+    initial,
+    initialSchedule,
+  }: {
+    initial?: { title?: string; description?: string };
+    initialSchedule?: unknown;
+  }) => {
+    lastDialogProps.current = { initial, initialSchedule };
+    return <div role="dialog">{initial?.title ?? "Blank autopilot"}</div>;
+  },
 }));
 // jsdom has no layout, so the virtualizer would otherwise render no rows.
 vi.mock("@tanstack/react-virtual", () => ({
@@ -105,6 +120,7 @@ function mount(initialPath = "/ws/autopilots") {
 }
 
 beforeEach(() => {
+  lastDialogProps.current = null;
   useAutopilotsViewStore.setState({ scope: "all", filters: EMPTY_AUTOPILOT_FILTERS });
   vi.mocked(api.listAutopilots).mockReset().mockResolvedValue({
     autopilots: [
@@ -197,5 +213,62 @@ describe("AutopilotsPage", () => {
 
     expect(await screen.findByText("Autopilots unavailable")).toBeVisible();
     expect(screen.getByRole("button", { name: "New autopilot" })).toBeVisible();
+  });
+
+  it("prefills AutopilotDialog when using a patrol preset from the empty state", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.listAutopilots).mockResolvedValue({ autopilots: [], total: 0 });
+    mount();
+
+    const preset = enAutopilots.patrol_presets.items.daily_dependency_security;
+    const card = await screen.findByRole("listitem", { name: preset.title });
+    await user.click(within(card).getByRole("button", { name: "Use template" }));
+
+    expect(await screen.findByRole("dialog")).toHaveTextContent(preset.title);
+    expect(lastDialogProps.current).toMatchObject({
+      initial: {
+        title: preset.title,
+      },
+      initialSchedule: {
+        time: { kind: "at", time: "09:00" },
+        days: { kind: "weekly", daysOfWeek: [1, 2, 3, 4, 5] },
+      },
+    });
+    expect(lastDialogProps.current?.initial?.description).toContain(preset.safety_boundary);
+    expect(lastDialogProps.current?.initial?.description).toContain("git push");
+  });
+
+  it("expands the collapsible patrol presets bar on the populated list and prefills AutopilotDialog", async () => {
+    const user = userEvent.setup();
+    mount();
+    await screen.findByText("Daily sync");
+
+    const toggle = screen.getByRole("button", { name: "Show presets" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(toggle).toHaveTextContent("Hide presets");
+    // Base UI binds aria-controls while the panel is mounted in the DOM.
+    const controlsId = toggle.getAttribute("aria-controls");
+    expect(controlsId).toBeTruthy();
+    expect(document.getElementById(controlsId!)).not.toBeNull();
+
+    const preset = enAutopilots.patrol_presets.items.board_stale_b2_reminder;
+    const card = await screen.findByRole("listitem", { name: preset.title });
+    await user.click(within(card).getByRole("button", { name: "Use template" }));
+
+    expect(await screen.findByRole("dialog")).toHaveTextContent(preset.title);
+    expect(lastDialogProps.current).toMatchObject({
+      initial: {
+        title: preset.title,
+      },
+      initialSchedule: {
+        time: { kind: "every", unit: "hours", interval: 4, minute: 0, window: null },
+        days: { kind: "every" },
+      },
+    });
+    expect(lastDialogProps.current?.initial?.description).toContain(preset.safety_boundary);
+    expect(lastDialogProps.current?.initial?.description).toContain("B2");
   });
 });

@@ -24,6 +24,11 @@ import { useWorkspacePaths } from "@multica/core/paths";
 import { useActorName } from "@multica/core/workspace/hooks";
 import type { Autopilot } from "@multica/core/types";
 import { Button } from "@multica/ui/components/ui/button";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@multica/ui/components/ui/collapsible";
 import { WorkspaceWakeups } from "./workspace-wakeups";
 import { useNavigation } from "../../navigation";
 import { ActorAvatar } from "../../common/actor-avatar";
@@ -585,36 +590,39 @@ function AutopilotList() {
             aria-label={t(($) => $.patrol_presets.heading)}
             className="shrink-0 border-t border-border bg-background px-4 py-2"
           >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2">
-                <ShieldCheck
-                  aria-hidden="true"
-                  className="size-3.5 shrink-0 text-muted-foreground"
-                />
-                <span className="truncate text-caption font-medium">
-                  {t(($) => $.patrol_presets.heading)}
-                </span>
+            <Collapsible
+              open={patrolPresetsOpen}
+              onOpenChange={setPatrolPresetsOpen}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <ShieldCheck
+                    aria-hidden="true"
+                    className="size-3.5 shrink-0 text-muted-foreground"
+                  />
+                  <span className="truncate text-caption font-medium">
+                    {t(($) => $.patrol_presets.heading)}
+                  </span>
+                </div>
+                <CollapsibleTrigger
+                  render={
+                    <Button type="button" variant="ghost" size="xs" />
+                  }
+                >
+                  {patrolPresetsOpen
+                    ? t(($) => $.patrol_presets.hide_presets)
+                    : t(($) => $.patrol_presets.show_presets)}
+                </CollapsibleTrigger>
               </div>
-              <Button
-                type="button"
-                variant="ghost"
-                size="xs"
-                aria-expanded={patrolPresetsOpen}
-                onClick={() => setPatrolPresetsOpen((prev) => !prev)}
-              >
-                {patrolPresetsOpen
-                  ? t(($) => $.patrol_presets.hide_presets)
-                  : t(($) => $.patrol_presets.show_presets)}
-              </Button>
-            </div>
-            {patrolPresetsOpen && (
-              <div className="mt-3 max-h-72 overflow-y-auto pb-2">
-                <AutopilotPatrolPresets
-                  showHeading={false}
-                  onUsePreset={openCreateFromPatrol}
-                />
-              </div>
-            )}
+              <CollapsibleContent>
+                <div className="mt-3 max-h-72 overflow-y-auto pb-2">
+                  <AutopilotPatrolPresets
+                    showHeading={false}
+                    onUsePreset={openCreateFromPatrol}
+                  />
+                </div>
+              </CollapsibleContent>
+            </Collapsible>
           </section>
         </>
       )}
