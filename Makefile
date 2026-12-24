@@ -1,4 +1,4 @@
-.PHONY: help makehelp dev server daemon cli multica build test migrate-up migrate-down sqlc seed clean setup start stop check worktree-env setup-main start-main stop-main check-main setup-worktree start-worktree stop-worktree check-worktree remove-worktree db-up db-down db-drop db-reset selfhost selfhost-start selfhost-build selfhost-build-start selfhost-stop up down status list destroy gc env-exec web-prod api-dev web-dev web-build web-start collab-dev desktop-dev dock-build dock-promote dock-rollback dock-start dock-stop dock-install dock-status sandbox-create sandbox-up sandbox-down sandbox-status sandbox-test sandbox-destroy sandbox-merge
+.PHONY: help makehelp dev server daemon cli multica build test migrate-up migrate-down sqlc seed clean setup start stop check worktree-env setup-main start-main stop-main check-main setup-worktree start-worktree stop-worktree check-worktree remove-worktree db-up db-down db-drop db-reset selfhost selfhost-start selfhost-build selfhost-build-start selfhost-stop up down status list destroy gc env-exec web-prod api-dev web-dev web-build web-start collab-dev desktop-dev dock-build dock-promote dock-rollback dock-start dock-stop dock-install dock-status dock-ship sandbox-create sandbox-up sandbox-down sandbox-status sandbox-test sandbox-destroy sandbox-merge
 
 MAIN_ENV_FILE ?= .env
 WORKTREE_ENV_FILE ?= .env.worktree
@@ -235,6 +235,10 @@ dock-install: ## Idempotently check, bootstrap, build, promote and recover the l
 
 dock-status: ## Show current/previous release, live component identities and drift
 	@bash scripts/dock-engine.sh release status $(ARGS)
+
+dock-ship: ## Rebase/merge clean sandboxes into main, optionally promote and clean up (SLUGS="a b", ARGS='--yes --cleanup')
+	$(if $(strip $(SLUGS)),,$(error dock-ship needs SLUGS="<slug1> [<slug2> ...]"))
+	@bash scripts/dock-engine.sh selfdev ship $(SLUGS) $(ARGS)
 
 sandbox-create: ## Create a candidate worktree with its own slot, database and deps (SLUG=name, ARGS='--base REF')
 	$(if $(SLUG),,$(error sandbox-create needs SLUG=<name>))

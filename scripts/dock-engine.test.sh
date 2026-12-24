@@ -1255,6 +1255,210 @@ require_contains "$out" "Offline dependency install failed"
 git -C "$sandbox_repo" show-ref --verify --quiet refs/heads/selfdev/broken && fail "a failed create left its branch"
 echo "✓ sandboxes get their own worktree, database, ports and profile, and cannot reach the stable ones"
 
+# --------------------------------------------------------------- selfdev ship ---
+
+# Basic argument & preflight guards.
+status=0
+engine selfdev ship > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "selfdev ship succeeded without slugs"
+require_contains "$out" "at least one sandbox slug"
+
+status=0
+engine selfdev ship dup dup --yes --no-promote > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "selfdev ship accepted duplicate slugs"
+require_contains "$out" "Duplicate sandbox slug"
+
+status=0
+engine selfdev ship nonexistent --yes --no-promote > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "selfdev ship accepted a missing sandbox"
+require_contains "$out" "does not exist"
+
+status=0
+engine selfdev ship ship-bad --drain-timeout abc --yes --no-promote > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "selfdev ship accepted non-numeric --drain-timeout"
+require_contains "$out" "number of seconds"
+
+status=0
+engine selfdev ship ship-bad --bogus > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "selfdev ship accepted unknown flag"
+require_contains "$out" "Unknown flag"
+
+# 1. Single sandbox fast-forward pass-through (ignoring untracked runtime skill dir) + cleanup.
+engine sandbox create ship-one --no-install > "$out" 2>&1 || fail "sandbox create ship-one failed"
+ship_one_wt="$runtime/selfdev/worktrees/ship-one"
+echo "one" > "$ship_one_wt/ship-one.txt"
+git -C "$ship_one_wt" add ship-one.txt
+git -C "$ship_one_wt" commit -q -m "ship one"
+ship_one_sha="$(git -C "$ship_one_wt" rev-parse HEAD)"
+# Runtime-injected untracked .agents/skills/multica-platform must be ignored.
+mkdir -p "$ship_one_wt/.agents/skills/multica-platform"
+echo "# skill" > "$ship_one_wt/.agents/skills/multica-platform/SKILL.md"
+
+# Without --yes on non-interactive stdin, refuse before modifying main.
+main_before_ship="$(git -C "$sandbox_repo" rev-parse main)"
+status=0
+engine selfdev ship ship-one --no-promote < /dev/null > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "selfdev ship proceeded without --yes on non-interactive stdin"
+require_contains "$out" "pass --yes"
+[ "$(git -C "$sandbox_repo" rev-parse main)" = "$main_before_ship" ] || fail "refused ship moved main"
+
+# Unrelated untracked file must still be rejected.
+echo "stray" > "$ship_one_wt/stray.txt"
+status=0
+engine selfdev ship ship-one --yes --no-promote > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "selfdev ship accepted stray untracked file"
+require_contains "$out" "uncommitted changes"
+rm -f "$ship_one_wt/stray.txt"
+
+# Dirty main checkout must be rejected.
+echo "dirty" > "$sandbox_repo/main-dirty.txt"
+status=0
+engine selfdev ship ship-one --yes --no-promote > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "selfdev ship accepted dirty main checkout"
+require_contains "$out" "uncommitted changes"
+rm -f "$sandbox_repo/main-dirty.txt"
+
+engine selfdev ship ship-one --yes --no-promote --cleanup > "$out" 2>&1 \
+  || { sed 's/^/  /' "$out" >&2; fail "single sandbox ship failed"; }
+require_contains "$out" "(not pushed)"
+[ "$(git -C "$sandbox_repo" rev-parse main)" = "$ship_one_sha" ] || fail "main did not advance to ship-one"
+[ -f "$sandbox_repo/ship-one.txt" ] || fail "ship-one.txt missing from main checkout"
+[ ! -e "$ship_one_wt" ] || fail "cleanup left ship-one worktree"
+git -C "$sandbox_repo" show-ref --verify --quiet refs/heads/selfdev/ship-one && fail "cleanup left selfdev/ship-one branch"
+
+# Tracked modification inside .agents/skills/multica-platform/ must NOT be ignored.
+engine sandbox create ship-skill-dirty --no-install > "$out" 2>&1 || fail "sandbox create ship-skill-dirty failed"
+ship_skill_wt="$runtime/selfdev/worktrees/ship-skill-dirty"
+mkdir -p "$ship_skill_wt/.agents/skills/multica-platform"
+echo "v1" > "$ship_skill_wt/.agents/skills/multica-platform/SKILL.md"
+git -C "$ship_skill_wt" add .agents/skills/multica-platform/SKILL.md
+git -C "$ship_skill_wt" commit -q -m "track skill file"
+echo "v2" > "$ship_skill_wt/.agents/skills/multica-platform/SKILL.md"
+status=0
+engine selfdev ship ship-skill-dirty --yes --no-promote > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "selfdev ship ignored tracked modification inside multica-platform skill dir"
+require_contains "$out" "uncommitted changes"
+[ "$(git -C "$sandbox_repo" rev-parse main)" = "$ship_one_sha" ] || fail "tracked dirty skill check moved main"
+engine sandbox destroy ship-skill-dirty --force --drop-branch > "$out" 2>&1 || fail "destroy ship-skill-dirty failed"
+
+# 2. Multi-sandbox serial queue with automatic rebase onto main + cleanup.
+# Also test deleting merged branches when DOCK_SANDBOX_REPO is not on main.
+side_wt="$tmp_dir/side-wt"
+git -C "$sandbox_repo" worktree add -q -b side-branch "$side_wt" main
+engine sandbox create ship-a --no-install > "$out" 2>&1 || fail "sandbox create ship-a failed"
+engine sandbox create ship-b --no-install > "$out" 2>&1 || fail "sandbox create ship-b failed"
+ship_a_wt="$runtime/selfdev/worktrees/ship-a"
+ship_b_wt="$runtime/selfdev/worktrees/ship-b"
+echo "a" > "$ship_a_wt/a.txt"
+git -C "$ship_a_wt" add a.txt
+git -C "$ship_a_wt" commit -q -m "add a"
+echo "b" > "$ship_b_wt/b.txt"
+git -C "$ship_b_wt" add b.txt
+git -C "$ship_b_wt" commit -q -m "add b"
+mkdir -p "$ship_b_wt/.agents/skills/multica-platform"
+echo "# skill" > "$ship_b_wt/.agents/skills/multica-platform/SKILL.md"
+
+DOCK_SANDBOX_REPO="$side_wt" engine selfdev ship ship-a ship-b --yes --no-promote --cleanup > "$out" 2>&1 \
+  || { sed 's/^/  /' "$out" >&2; fail "multi-sandbox ship failed"; }
+git -C "$sandbox_repo" worktree remove --force "$side_wt"
+git -C "$sandbox_repo" branch -D side-branch >/dev/null
+require_contains "$out" "rebasing ship-b (selfdev/ship-b) onto main"
+[ -f "$sandbox_repo/a.txt" ] && [ -f "$sandbox_repo/b.txt" ] || fail "multi-sandbox ship did not merge both commits"
+[ -z "$(git -C "$sandbox_repo" rev-list --merges "$ship_one_sha..main")" ] || fail "multi-sandbox ship created a merge commit"
+[ ! -e "$ship_a_wt" ] && [ ! -e "$ship_b_wt" ] || fail "cleanup left multi-sandbox worktrees"
+git -C "$sandbox_repo" show-ref --verify --quiet refs/heads/selfdev/ship-a && fail "cleanup left selfdev/ship-a branch"
+git -C "$sandbox_repo" show-ref --verify --quiet refs/heads/selfdev/ship-b && fail "cleanup left selfdev/ship-b branch"
+
+# 3. Conflict during rebase auto-aborts and keeps main unpolluted (no cleanup).
+echo "base" > "$sandbox_repo/shared.txt"
+git -C "$sandbox_repo" add shared.txt
+git -C "$sandbox_repo" commit -q -m "add shared base"
+shared_base_sha="$(git -C "$sandbox_repo" rev-parse main)"
+
+engine sandbox create ship-ok --no-install > "$out" 2>&1 || fail "sandbox create ship-ok failed"
+engine sandbox create ship-conflict --no-install > "$out" 2>&1 || fail "sandbox create ship-conflict failed"
+ship_ok_wt="$runtime/selfdev/worktrees/ship-ok"
+ship_cf_wt="$runtime/selfdev/worktrees/ship-conflict"
+echo "from ok" > "$ship_ok_wt/shared.txt"
+git -C "$ship_ok_wt" add shared.txt
+git -C "$ship_ok_wt" commit -q -m "ok edits shared"
+ship_ok_sha="$(git -C "$ship_ok_wt" rev-parse HEAD)"
+echo "from conflict" > "$ship_cf_wt/shared.txt"
+git -C "$ship_cf_wt" add shared.txt
+git -C "$ship_cf_wt" commit -q -m "conflict edits shared"
+ship_cf_sha="$(git -C "$ship_cf_wt" rev-parse HEAD)"
+
+status=0
+engine selfdev ship ship-ok ship-conflict --yes --no-promote --cleanup > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "selfdev ship succeeded despite rebase conflict"
+require_contains "$out" "Rebase conflict in sandbox 'ship-conflict'"
+require_contains "$out" "aborted rebase"
+[ "$(git -C "$sandbox_repo" rev-parse main)" = "$ship_ok_sha" ] || fail "conflict polluted main (expected $ship_ok_sha)"
+[ "$(cat "$sandbox_repo/shared.txt")" = "from ok" ] || fail "conflict corrupted shared.txt on main"
+[ -z "$(git -C "$sandbox_repo" status --porcelain)" ] || fail "conflict dirtied main checkout"
+[ "$(git -C "$ship_cf_wt" rev-parse HEAD)" = "$ship_cf_sha" ] || fail "conflict changed ship-conflict HEAD"
+[ -z "$(git -C "$ship_cf_wt" status --porcelain)" ] || fail "conflict left ship-conflict dirty or mid-rebase"
+[ -d "$ship_cf_wt" ] && [ -d "$ship_ok_wt" ] || fail "conflict prematurely ran cleanup"
+
+# Single conflicting sandbox against an already-advanced main leaves main SHA untouched.
+main_before_single_cf="$(git -C "$sandbox_repo" rev-parse main)"
+status=0
+engine selfdev ship ship-conflict --yes --no-promote --cleanup > "$out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail "single conflicting sandbox unexpectedly shipped"
+require_contains "$out" "Rebase conflict in sandbox 'ship-conflict'"
+[ "$(git -C "$sandbox_repo" rev-parse main)" = "$main_before_single_cf" ] || fail "single conflict moved main"
+[ "$(git -C "$ship_cf_wt" rev-parse HEAD)" = "$ship_cf_sha" ] || fail "single conflict altered ship-conflict HEAD"
+engine sandbox destroy ship-ok --force --drop-branch > "$out" 2>&1 || fail "destroy ship-ok failed"
+engine sandbox destroy ship-conflict --force --drop-branch > "$out" 2>&1 || fail "destroy ship-conflict failed"
+
+# 4. End-to-end release build -> promote -> status + cleanup gated on promote success.
+old_sandbox_repo="$DOCK_SANDBOX_REPO"
+ship_rel_repo="$tmp_dir/ship-rel-repo"
+cp -a "$src" "$ship_rel_repo"
+cp "$root_dir/scripts/init-worktree-env.sh" "$ship_rel_repo/scripts/"
+printf '.env*\n' > "$ship_rel_repo/.gitignore"
+git -C "$ship_rel_repo" add scripts/init-worktree-env.sh .gitignore
+git -C "$ship_rel_repo" commit -q -m "ship test harness"
+export DOCK_SANDBOX_REPO="$ship_rel_repo"
+engine sandbox create ship-rel --no-install > "$out" 2>&1 || fail "sandbox create ship-rel failed"
+ship_rel_wt="$runtime/selfdev/worktrees/ship-rel"
+printf 'SHIPREL\n' > "$ship_rel_wt/marker"
+git -C "$ship_rel_wt" add marker
+git -C "$ship_rel_wt" commit -q -m "release SHIPREL"
+ship_rel_sha="$(git -C "$ship_rel_wt" rev-parse HEAD)"
+ship_rel_short="$(git -C "$ship_rel_wt" rev-parse --short HEAD)"
+
+engine selfdev ship ship-rel --yes --cleanup > "$out" 2>&1 \
+  || { sed 's/^/  /' "$out" >&2; fail "selfdev ship with promote failed"; }
+require_contains "$out" "3/4 Release build, promote, status"
+require_contains "$out" "is the current release"
+require_contains "$out" "drift     none"
+assert_no_secret "selfdev ship promote"
+[ "$(git -C "$ship_rel_repo" rev-parse main)" = "$ship_rel_sha" ] || fail "selfdev ship promote did not advance main"
+[ "$(api_commit_now)" = "$ship_rel_short" ] || fail "api reports $(api_commit_now), want $ship_rel_short"
+[ ! -e "$ship_rel_wt" ] || fail "selfdev ship --cleanup left ship-rel worktree"
+git -C "$ship_rel_repo" show-ref --verify --quiet refs/heads/selfdev/ship-rel && fail "selfdev ship --cleanup left selfdev/ship-rel branch"
+
+# Failed promote rolls back and preserves the sandbox even when --cleanup is passed.
+engine sandbox create ship-rel-fail --no-install > "$out" 2>&1 || fail "sandbox create ship-rel-fail failed"
+ship_rel_fail_wt="$runtime/selfdev/worktrees/ship-rel-fail"
+printf 'SHIPFAIL\n' > "$ship_rel_fail_wt/marker"
+git -C "$ship_rel_fail_wt" add marker
+git -C "$ship_rel_fail_wt" commit -q -m "release SHIPFAIL"
+echo 503 > "$STUB_STATE/web_status_SHIPFAIL"
+status=0
+engine selfdev ship ship-rel-fail --yes --cleanup > "$out" 2>&1 || status=$?
+rm -f "$STUB_STATE/web_status_SHIPFAIL"
+[ "$status" -ne 0 ] || fail "selfdev ship succeeded despite failing promote gate"
+require_contains "$out" "failed and was rolled back"
+require_contains "$out" "sandboxes were kept"
+[ "$(api_commit_now)" = "$ship_rel_short" ] || fail "failed ship promote did not roll back api"
+[ -d "$ship_rel_fail_wt" ] || fail "failed ship promote deleted ship-rel-fail worktree"
+git -C "$ship_rel_repo" show-ref --verify --quiet refs/heads/selfdev/ship-rel-fail || fail "failed ship promote deleted selfdev/ship-rel-fail branch"
+engine sandbox destroy ship-rel-fail --force --drop-branch > "$out" 2>&1 || fail "destroy ship-rel-fail failed"
+export DOCK_SANDBOX_REPO="$old_sandbox_repo"
+echo "✓ selfdev ship handles single/multi-sandbox rebase queues, conflict abort, promote gates and guarded cleanup"
+
 # ------------------------------------------------- non-/proc (macOS/BSD) helpers ---
 
 (

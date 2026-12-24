@@ -9,6 +9,7 @@
 #   dock-engine.sh release stop
 #   dock-engine.sh release status   [--json]
 #   dock-engine.sh sandbox create|up|down|status|test|destroy|merge SLUG ...
+#   dock-engine.sh selfdev ship SLUG [SLUG...] [--yes] [--cleanup] [--no-promote] [--drain-timeout SEC]
 #
 # Why this exists next to dev-env.sh: dev-env.sh runs an environment from its
 # checkout, so editing the checkout changes what "stable" means and a web build
@@ -1782,6 +1783,169 @@ cmd_sandbox_merge() {
   info "The running stable environment is unchanged; build and promote a release to deploy it."
 }
 
+# ------------------------------------------------------------------- selfdev ---
+
+# Lists porcelain status lines except untracked runtime-injected skill files.
+# Tracked changes (even inside that dir) and all other untracked files remain visible.
+sandbox_dirty_lines() {
+  local wt=$1
+  git -C "$wt" -c core.quotepath=false status --porcelain --untracked-files=all | awk '
+    $0 == "" { next }
+    $0 ~ /^\?\? \.agents\/skills\/multica-platform(\/|$)/ { next }
+    { print }
+  '
+}
+
+sandbox_rebase_in_progress() {
+  local wt=$1 merge_dir apply_dir
+  merge_dir="$(git -C "$wt" rev-parse --git-path rebase-merge 2>/dev/null || true)"
+  apply_dir="$(git -C "$wt" rev-parse --git-path rebase-apply 2>/dev/null || true)"
+  case "$merge_dir" in /*) ;; "") ;; *) merge_dir="$wt/$merge_dir" ;; esac
+  case "$apply_dir" in /*) ;; "") ;; *) apply_dir="$wt/$apply_dir" ;; esac
+  { [ -n "$merge_dir" ] && [ -e "$merge_dir" ]; } || { [ -n "$apply_dir" ] && [ -e "$apply_dir" ]; }
+}
+
+cmd_selfdev_ship() {
+  local -a slugs=() merged_slugs=() promote_args=()
+  local assume_yes=0 cleanup=0 promote=1 drain_timeout=""
+  local seen=" " slug main_wt reply dirty head_branch
+  local old_short new_short build_log build_rc release_dir release_id
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --yes|-y) assume_yes=1; shift ;;
+      --cleanup) cleanup=1; shift ;;
+      --no-promote) promote=0; shift ;;
+      --drain-timeout)
+        drain_timeout="${2:-}"
+        [ -n "$drain_timeout" ] || die "--drain-timeout needs a number of seconds."
+        case "$drain_timeout" in *[!0-9]*) die "--drain-timeout needs a number of seconds." ;; esac
+        shift 2
+        ;;
+      -*) die "Unknown flag for selfdev ship: $1" ;;
+      *) slugs+=("$1"); shift ;;
+    esac
+  done
+  [ "${#slugs[@]}" -gt 0 ] || die "selfdev ship needs at least one sandbox slug."
+  need_tool git; need_tool node
+
+  for slug in "${slugs[@]}"; do
+    valid_slug "$slug" || die "Invalid sandbox name '$slug'. Use 1-40 lowercase letters, numbers or '-'."
+    case "$seen" in
+      *" $slug "*) die "Duplicate sandbox slug '$slug' in ship queue." ;;
+    esac
+    seen="$seen$slug "
+  done
+
+  step "1/4 Preflight"
+  git -C "$SANDBOX_REPO" rev-parse --verify --quiet "refs/heads/$MAIN_BRANCH^{commit}" >/dev/null \
+    || die "Branch '$MAIN_BRANCH' does not exist in $SANDBOX_REPO."
+  main_wt="$(git -C "$SANDBOX_REPO" worktree list --porcelain \
+    | awk -v ref="refs/heads/$MAIN_BRANCH" '$1 == "worktree" { path = substr($0, 10) } $1 == "branch" && $2 == ref { print path; exit }')"
+  if [ -n "$main_wt" ]; then
+    [ -z "$(git -C "$main_wt" status --porcelain)" ] \
+      || die "The $MAIN_BRANCH checkout $main_wt has uncommitted changes."
+  elif [ "$promote" = 1 ]; then
+    die "Cannot build a release without a checkout of $MAIN_BRANCH; pass --no-promote or check out $MAIN_BRANCH."
+  fi
+
+  for slug in "${slugs[@]}"; do
+    require_sandbox "$slug"
+    head_branch="$(git -C "$SANDBOX_WT" rev-parse --abbrev-ref HEAD)"
+    [ "$head_branch" = "$SANDBOX_BRANCH" ] \
+      || die "Sandbox '$slug' is on branch '$head_branch', expected '$SANDBOX_BRANCH'."
+    if sandbox_rebase_in_progress "$SANDBOX_WT"; then
+      die "Sandbox '$slug' already has a rebase in progress."
+    fi
+    dirty="$(sandbox_dirty_lines "$SANDBOX_WT")"
+    [ -z "$dirty" ] \
+      || die "Sandbox '$slug' has uncommitted changes; commit them first."
+    ok "sandbox $slug is clean on $SANDBOX_BRANCH"
+  done
+
+  if [ -n "$main_wt" ] && [ "$assume_yes" != 1 ]; then
+    if [ -t 0 ]; then
+      printf "Ship %s sandbox(es) (%s) into %s in %s? [y/N] " "${#slugs[@]}" "${slugs[*]}" "$MAIN_BRANCH" "$main_wt"
+      read -r reply || reply=n
+      case "$reply" in y|Y|yes|YES) ;; *) die "Cancelled." ;; esac
+    else
+      die "$MAIN_BRANCH is checked out at $main_wt; pass --yes to ship into it."
+    fi
+  fi
+
+  step "2/4 Merge queue (${#slugs[@]} sandbox(es))"
+  for slug in "${slugs[@]}"; do
+    require_sandbox "$slug"
+    if ! git -C "$SANDBOX_REPO" merge-base --is-ancestor "refs/heads/$MAIN_BRANCH" "refs/heads/$SANDBOX_BRANCH"; then
+      info "rebasing $slug ($SANDBOX_BRANCH) onto $MAIN_BRANCH"
+      if ! git -C "$SANDBOX_WT" rebase "refs/heads/$MAIN_BRANCH"; then
+        git -C "$SANDBOX_WT" rebase --abort >/dev/null 2>&1 || true
+        die "Rebase conflict in sandbox '$slug' ($SANDBOX_BRANCH) onto $MAIN_BRANCH; aborted rebase. $MAIN_BRANCH stays at $(git -C "$SANDBOX_REPO" rev-parse --short "refs/heads/$MAIN_BRANCH")${merged_slugs[*]:+ (already merged: ${merged_slugs[*]})}. Resolve conflicts in $SANDBOX_WT and retry."
+      fi
+      git -C "$SANDBOX_REPO" merge-base --is-ancestor "refs/heads/$MAIN_BRANCH" "refs/heads/$SANDBOX_BRANCH" \
+        || die "Sandbox '$slug' is still not a fast-forward of $MAIN_BRANCH after rebase."
+    fi
+
+    old_short="$(git -C "$SANDBOX_REPO" rev-parse --short "refs/heads/$MAIN_BRANCH")"
+    new_short="$(git -C "$SANDBOX_WT" rev-parse --short HEAD)"
+    if [ "$old_short" = "$new_short" ] \
+      && [ "$(git -C "$SANDBOX_REPO" rev-parse "refs/heads/$MAIN_BRANCH")" = "$(git -C "$SANDBOX_WT" rev-parse HEAD)" ]; then
+      ok "$slug ($SANDBOX_BRANCH) is already in $MAIN_BRANCH at $new_short"
+    elif [ -n "$main_wt" ]; then
+      git -C "$main_wt" merge --ff-only -q "$SANDBOX_BRANCH" \
+        || die "Fast-forwarding $MAIN_BRANCH in $main_wt failed for sandbox '$slug'."
+      ok "merged $slug ($old_short -> $new_short) into $MAIN_BRANCH in $main_wt (not pushed)"
+    else
+      git -C "$SANDBOX_REPO" update-ref "refs/heads/$MAIN_BRANCH" "$SANDBOX_BRANCH" \
+        "$(git -C "$SANDBOX_REPO" rev-parse "refs/heads/$MAIN_BRANCH")" \
+        || die "Updating $MAIN_BRANCH failed for sandbox '$slug'."
+      ok "merged $slug ($old_short -> $new_short) into $MAIN_BRANCH (not pushed)"
+    fi
+    merged_slugs+=("$slug")
+  done
+
+  if [ "$promote" = 1 ]; then
+    step "3/4 Release build, promote, status"
+    mkdir -p "$ENGINE_LOG_DIR"
+    build_log="$ENGINE_LOG_DIR/selfdev-ship-build-$$.log"
+    build_rc=0
+    cmd_release_build --source "$main_wt" | tee "$build_log" || build_rc=$?
+    if [ "$build_rc" -ne 0 ]; then
+      rm -f "$build_log"
+      die "Release build failed; $MAIN_BRANCH is at $(git -C "$SANDBOX_REPO" rev-parse --short "refs/heads/$MAIN_BRANCH") (sandboxes were kept)."
+    fi
+    release_dir="$(tail -1 "$build_log")"
+    rm -f "$build_log"
+    [ -n "$release_dir" ] || die "Release build did not report a release directory."
+    release_id="$(basename "$release_dir")"
+    promote_args=("$release_id")
+    [ -z "$drain_timeout" ] || promote_args+=(--drain-timeout "$drain_timeout")
+    (cmd_release_promote "${promote_args[@]}") \
+      || die "Release promote of $release_id failed; sandboxes were kept."
+    cmd_release_status
+  else
+    step "3/4 Release skipped (--no-promote)"
+    info "$MAIN_BRANCH is at $(git -C "$SANDBOX_REPO" rev-parse --short "refs/heads/$MAIN_BRANCH") (not pushed)"
+  fi
+
+  if [ "$cleanup" = 1 ]; then
+    step "4/4 Cleanup (${#merged_slugs[@]} sandbox(es))"
+    for slug in "${merged_slugs[@]}"; do
+      require_sandbox "$slug"
+      [ -z "$(sandbox_dirty_lines "$SANDBOX_WT")" ] \
+        || die "Refusing to destroy sandbox '$slug': uncommitted changes appeared."
+      cmd_sandbox_destroy "$slug" --force
+      if git -C "$SANDBOX_REPO" show-ref --verify --quiet "refs/heads/$SANDBOX_BRANCH" \
+        && git -C "$SANDBOX_REPO" merge-base --is-ancestor "refs/heads/$SANDBOX_BRANCH" "refs/heads/$MAIN_BRANCH"; then
+        git -C "$SANDBOX_REPO" branch -D "$SANDBOX_BRANCH" >/dev/null
+        ok "deleted merged branch $SANDBOX_BRANCH"
+      fi
+    done
+  else
+    step "4/4 Cleanup skipped (pass --cleanup to destroy merged sandboxes)"
+  fi
+}
+
 # --------------------------------------------------------------------- main ---
 
 usage() {
@@ -1801,6 +1965,8 @@ Release slots and candidate sandboxes for AgentRelayDock.
   dock-engine.sh sandbox test    SLUG [-- COMMAND...]
   dock-engine.sh sandbox destroy SLUG [--force] [--drop-branch]
   dock-engine.sh sandbox merge   SLUG [--yes]
+
+  dock-engine.sh selfdev ship    SLUG [SLUG...] [--yes] [--cleanup] [--no-promote] [--drain-timeout SEC]
 
 Paths: DOCK_RUNTIME_HOME (default $AGENTRELAYDOCK_RUNTIME_HOME or
 ~/.local/share/agentrelaydock), DOCK_STABLE_ENV, DOCK_STABLE_DIR.
@@ -1827,6 +1993,7 @@ main() {
     sandbox:test) cmd_sandbox_test "$@" ;;
     sandbox:destroy) cmd_sandbox_destroy "$@" ;;
     sandbox:merge) cmd_sandbox_merge "$@" ;;
+    selfdev:ship) cmd_selfdev_ship "$@" ;;
     :*|-h:*|--help:*|help:*) usage ;;
     *) usage >&2; exit 2 ;;
   esac
