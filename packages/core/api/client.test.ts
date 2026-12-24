@@ -5,7 +5,7 @@ import { configStore } from "../config";
 import type { StorageAdapter, User } from "../types";
 import { ApiClient, ApiError, CHAT_DRAFT_RESTORE_CAPABILITY, WORKSPACE_GUESTS_CAPABILITY, clientErrorMessage } from "./client";
 import { setApiRequestObserver } from "./request-observer";
-import { EMPTY_PLUGIN_PACKAGE_LIST, EMPTY_PLUGIN_PREVIEW, EMPTY_PLUGIN_SURFACE_LAUNCH } from "./schemas";
+import { EMPTY_PLUGIN_PACKAGE_LIST, EMPTY_PLUGIN_PREVIEW, EMPTY_PLUGIN_SURFACE_LAUNCH, EMPTY_WORKSPACE_RELAY_ANALYTICS } from "./schemas";
 
 afterEach(() => {
   configStore.getState().setAgentConversationStartersSupported(false);
@@ -4107,5 +4107,111 @@ describe("ApiClient 8+2 relay", () => {
         pending_b2_decisions: 0,
       },
     });
+  });
+
+  it("fetches workspace relay analytics and defaults optional fields", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({
+        first_pass_rate: 0.75,
+        avg_rounds_approved: 1.5,
+        multi_round_runs: 2,
+        failed_runs: 1,
+        b2_blocked_runs: 1,
+        revision_breakdown: {
+          item_a_count: 4,
+          b1_count: 2,
+        },
+        rework_hotspots: [
+          {
+            issue_id: "issue-1",
+            identifier: "AGEN-32",
+            title: "Quality analytics",
+            stage: "failed",
+            round: 4,
+            b1_count: 2,
+            b2_count: 1,
+          },
+          { issue_id: "issue-2" },
+        ],
+        daily_trend: [
+          {
+            date: "2026-12-25",
+            approved_count: 3,
+            first_pass_count: 2,
+            failed_count: 1,
+          },
+          { date: "2026-12-24" },
+        ],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    ));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ApiClient("https://api.example.test");
+    const analytics = await client.getWorkspaceRelayAnalytics("ws-1");
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.example.test/api/workspaces/ws-1/relays/analytics");
+    expect(analytics).toEqual({
+      first_pass_rate: 0.75,
+      avg_rounds_approved: 1.5,
+      multi_round_runs: 2,
+      failed_runs: 1,
+      b2_blocked_runs: 1,
+      revision_breakdown: {
+        item_a_count: 4,
+        b1_count: 2,
+        b2_count: 0,
+        full_test_fail_count: 0,
+      },
+      rework_hotspots: [
+        {
+          issue_id: "issue-1",
+          identifier: "AGEN-32",
+          title: "Quality analytics",
+          stage: "failed",
+          round: 4,
+          b1_count: 2,
+          b2_count: 1,
+        },
+        {
+          issue_id: "issue-2",
+          identifier: "",
+          title: "",
+          stage: "coding",
+          round: 1,
+          b1_count: 0,
+          b2_count: 0,
+        },
+      ],
+      daily_trend: [
+        {
+          date: "2026-12-25",
+          approved_count: 3,
+          first_pass_count: 2,
+          failed_count: 1,
+        },
+        {
+          date: "2026-12-24",
+          approved_count: 0,
+          first_pass_count: 0,
+          failed_count: 0,
+        },
+      ],
+    });
+  });
+
+  it("falls back to EMPTY_WORKSPACE_RELAY_ANALYTICS on a malformed response", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({
+        first_pass_rate: "bad",
+        revision_breakdown: 42,
+        rework_hotspots: "nope",
+        daily_trend: {},
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    )));
+    const client = new ApiClient("https://api.example.test");
+    await expect(client.getWorkspaceRelayAnalytics("ws-1")).resolves.toEqual(
+      EMPTY_WORKSPACE_RELAY_ANALYTICS,
+    );
   });
 });
