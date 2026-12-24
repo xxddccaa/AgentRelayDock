@@ -239,4 +239,62 @@ describe("buildRelayReleaseNotes", () => {
     expect(fixesSection).toContain("AGEN-50");
     expect(md).toContain("无提交");
   });
+
+  it("checks full untruncated test_summary and distinguishes 0 errors from error failures", () => {
+    const longPrefix = `PASS ${"suite-step ".repeat(14)}`;
+    expect(longPrefix.length).toBeGreaterThan(120);
+
+    const md = buildRelayReleaseNotes(
+      [
+        makeRelay({
+          id: "r-long-env-blocked",
+          issue_identifier: "AGEN-60",
+          issue_title: "Long summary with trailing ENV_BLOCKED",
+          delivery: makeDelivery({
+            test_summary: `${longPrefix}FULL_TEST: ENV_BLOCKED`,
+          }),
+        }),
+        makeRelay({
+          id: "r-long-failed",
+          issue_identifier: "AGEN-61",
+          issue_title: "Long summary with trailing failed count",
+          delivery: makeDelivery({
+            test_summary: `${longPrefix}2 failed`,
+          }),
+        }),
+        makeRelay({
+          id: "r-zero-errors",
+          issue_identifier: "AGEN-62",
+          issue_title: "Clean run with zero errors",
+          delivery: makeDelivery({
+            test_summary: "PASS (18 tests, 0 failed, 0 errors)",
+          }),
+        }),
+        makeRelay({
+          id: "r-one-error",
+          issue_identifier: "AGEN-63",
+          issue_title: "Run with one error",
+          delivery: makeDelivery({
+            test_summary: "PASS (12 tests, 1 error)",
+          }),
+        }),
+        makeRelay({
+          id: "r-error-prefix",
+          issue_identifier: "AGEN-64",
+          issue_title: "Run with ERROR prefix",
+          delivery: makeDelivery({
+            test_summary: "ERROR: suite crashed",
+          }),
+        }),
+      ],
+      { format: "pr", locale: "en", windowLabel: "Last 24h" },
+    );
+
+    expect(md).toContain("- [ ] **AGEN-60** — PASS suite-step");
+    expect(md).toContain("…");
+    expect(md).toContain("- [ ] **AGEN-61** — PASS suite-step");
+    expect(md).toContain("- [x] **AGEN-62** — PASS (18 tests, 0 failed, 0 errors)");
+    expect(md).toContain("- [ ] **AGEN-63** — PASS (12 tests, 1 error)");
+    expect(md).toContain("- [ ] **AGEN-64** — ERROR: suite crashed");
+  });
 });

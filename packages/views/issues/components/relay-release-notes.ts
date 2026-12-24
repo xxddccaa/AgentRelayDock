@@ -32,7 +32,7 @@ const FEAT_BRANCH_RE = /(^|\/)(feat|feature)[/-]/i;
 const OTHER_PREFIX_RE = /^(docs|chore|refactor|test|perf|ci|style|build)(\([^)]*\))?!?:/i;
 const DIFF_STAT_SUMMARY_RE = /\d+\s+files?\s+changed/i;
 const ZERO_FAILURE_RE = /\b0\s+(?:fail(?:ed|ures?|s)?|errors?)\b/gi;
-const FAILURE_MARKER_RE = /\b(?:fail|failed|failure|env_blocked)\b|失败|未通过/i;
+const FAILURE_MARKER_RE = /\b(?:fail|failed|failure|errors?|env_blocked)\b|失败|未通过/i;
 const MAX_TEST_SUMMARY_LENGTH = 120;
 
 function shortCommitSha(sha: string | null | undefined): string {
@@ -303,16 +303,17 @@ function buildPrDescriptionMarkdown(
 
   lines.push("", isZh ? "## 验证清单" : "## Verification", "");
   for (const relay of approved) {
-    const testSummary = summarizeTestResult(relay.delivery?.test_summary);
+    const fullTestSummary = collapseWhitespace(relay.delivery?.test_summary ?? "");
+    const testSummary = summarizeTestResult(fullTestSummary);
     const dirtyCount = relay.delivery?.dirty_files?.length ?? 0;
 
-    if (!testSummary) {
+    if (!fullTestSummary) {
       lines.push(
         isZh
           ? `- [ ] **${relay.issue_identifier}** — 未记录测试摘要`
           : `- [ ] **${relay.issue_identifier}** — No test summary recorded`,
       );
-    } else if (isPassingTestSummary(testSummary)) {
+    } else if (isPassingTestSummary(fullTestSummary)) {
       lines.push(`- [x] **${relay.issue_identifier}** — ${testSummary}`);
     } else {
       lines.push(`- [ ] **${relay.issue_identifier}** — ${testSummary}`);
