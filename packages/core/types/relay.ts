@@ -33,6 +33,8 @@ export interface RelayDelivery {
   commit_sha: string;
   branch: string;
   diff_stat: string;
+  /** Optional unified diff preview (capped at 16 KiB server-side; omitted for private projects). */
+  diff_preview?: string;
   /** Files still uncommitted after the reported commit. */
   dirty_files: string[];
   test_summary: string;

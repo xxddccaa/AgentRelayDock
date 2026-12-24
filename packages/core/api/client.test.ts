@@ -3872,6 +3872,7 @@ describe("ApiClient 8+2 relay", () => {
       commit_sha: "",
       branch: "",
       diff_stat: "",
+      diff_preview: "",
       dirty_files: [],
       test_summary: "",
       note: null,

@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/multica-ai/multica/server/internal/issuerelay"
+	"github.com/multica-ai/multica/server/internal/projectaccess"
+	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
@@ -321,5 +324,81 @@ func TestIssueRelayDeliveryApprovalWithoutFullTestSubmissionKeepsTheEmptyCard(t 
 	}
 	if !card.IsZero() {
 		t.Fatalf("an approval with no full-test metadata invented a card: %+v", card)
+	}
+}
+
+func TestIssueRelayDeliveryDiffPreviewRoundTripAndRedaction(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+
+	// Public issue preserves diff_preview (capped at 16 KiB on a newline boundary).
+	pub := newRelayFixture(t)
+	longLine := "+" + strings.Repeat("x", 99) + "\n"
+	oversized := "diff --git a/a.go b/a.go\n" + strings.Repeat(longLine, 200)
+	pubRun := approveRelayWithDelivery(t, pub, map[string]any{
+		"commit_sha":   "def5678",
+		"branch":       "selfdev/wave4-relay",
+		"diff_preview": oversized,
+	})
+	pubView := relayView(t, pub.issueID)
+	if pubView.Delivery == nil || pubView.Delivery.DiffPreview == "" {
+		t.Fatalf("public relay delivery missing diff_preview: %+v", pubView.Delivery)
+	}
+	if len(pubView.Delivery.DiffPreview) > issuerelay.MaxDiffPreviewBytes {
+		t.Fatalf("diff_preview exceeded 16 KiB: %d", len(pubView.Delivery.DiffPreview))
+	}
+	if !strings.HasPrefix(pubView.Delivery.DiffPreview, "diff --git a/a.go b/a.go\n") {
+		t.Fatalf("diff_preview lost header: %q", pubView.Delivery.DiffPreview[:32])
+	}
+	pubBoard := relaySummaryByRunID(t, decodeWorkspaceRelays(t, listWorkspaceRelays(t, testUserID, testWorkspaceID, "")), uuidToString(pubRun.ID))
+	if pubBoard.Delivery == nil || pubBoard.Delivery.DiffPreview != pubView.Delivery.DiffPreview {
+		t.Fatalf("board delivery diff_preview mismatch: %+v", pubBoard.Delivery)
+	}
+
+	// Private project issue strictly omits diff_preview from both detail and board reads.
+	privProject := dbfx.Project(t, "relay diff secret project", testutil.Cols{
+		"visibility": projectaccess.VisibilityPrivate,
+	})
+	dbfx.InsertNoID(t, "project_member", testutil.Cols{
+		"workspace_id": testWorkspaceID,
+		"project_id":   privProject,
+		"user_id":      testUserID,
+	}, "project_id = $1 AND user_id = $2", privProject, testUserID)
+	privIssue := dbfx.Issue(t, "relay diff secret issue", testutil.Cols{
+		"project_id": privProject,
+	})
+	priv := newRelayFixture(t)
+	priv.issueID = privIssue
+	privRun := approveRelayWithDelivery(t, priv, map[string]any{
+		"commit_sha":   "sec1234",
+		"branch":       "selfdev/secret",
+		"diff_stat":    "1 file changed, 1 insertion(+)",
+		"diff_preview": "diff --git a/secret.go b/secret.go\n+const secret = \"token\"",
+	})
+
+	w := httptest.NewRecorder()
+	testHandler.GetIssueRelay(w, relayURLParam("GET", nil, map[string]string{"id": priv.issueID}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("get private relay: %d %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "diff_preview") || strings.Contains(w.Body.String(), "const secret") {
+		t.Fatalf("private relay detail leaked diff_preview: %s", w.Body.String())
+	}
+	var privDetail relayCallResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &privDetail); err != nil {
+		t.Fatalf("decode private relay detail: %v", err)
+	}
+	if privDetail.Run.Delivery == nil || privDetail.Run.Delivery.DiffStat != "1 file changed, 1 insertion(+)" {
+		t.Fatalf("private relay lost non-diff delivery fields: %+v", privDetail.Run.Delivery)
+	}
+
+	boardResp := listWorkspaceRelays(t, testUserID, testWorkspaceID, "")
+	privBoard := relaySummaryByRunID(t, decodeWorkspaceRelays(t, boardResp), uuidToString(privRun.ID))
+	if privBoard.Delivery == nil || privBoard.Delivery.DiffPreview != "" {
+		t.Fatalf("private relay board leaked diff_preview: %+v", privBoard.Delivery)
+	}
+	if strings.Contains(boardResp.Body.String(), "const secret") {
+		t.Fatalf("private relay board body leaked source snippet: %s", boardResp.Body.String())
 	}
 }

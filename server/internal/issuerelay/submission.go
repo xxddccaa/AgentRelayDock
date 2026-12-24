@@ -191,6 +191,7 @@ type FullTestSubmission struct {
 	CommitSHA   string   `json:"commit_sha,omitempty"`
 	Branch      string   `json:"branch,omitempty"`
 	DiffStat    string   `json:"diff_stat,omitempty"`
+	DiffPreview string   `json:"diff_preview,omitempty"`
 	DirtyFiles  []string `json:"dirty_files,omitempty"`
 	TestSummary string   `json:"test_summary,omitempty"`
 }
@@ -203,6 +204,7 @@ func (s FullTestSubmission) Normalize() (FullTestSubmission, error) {
 		CommitSHA:   strings.TrimSpace(s.CommitSHA),
 		Branch:      strings.TrimSpace(s.Branch),
 		DiffStat:    strings.TrimSpace(s.DiffStat),
+		DiffPreview: clipDiffPreview(s.DiffPreview, MaxDiffPreviewBytes),
 		TestSummary: strings.TrimSpace(s.TestSummary),
 	}
 	for _, file := range s.DirtyFiles {
@@ -225,6 +227,7 @@ func (s FullTestSubmission) Delivery() Delivery {
 		CommitSHA:   s.CommitSHA,
 		Branch:      s.Branch,
 		DiffStat:    s.DiffStat,
+		DiffPreview: s.DiffPreview,
 		DirtyFiles:  s.DirtyFiles,
 		TestSummary: s.TestSummary,
 	})

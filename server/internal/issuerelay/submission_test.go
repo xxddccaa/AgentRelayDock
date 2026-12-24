@@ -134,6 +134,56 @@ func TestFullTestSubmissionKeepsOptionalDeliveryMetadata(t *testing.T) {
 	}
 }
 
+func TestClipDiffPreviewBoundsAndPreservesNewlineBoundary(t *testing.T) {
+	// Empty or whitespace-only diff becomes empty string.
+	if got := clipDiffPreview("  \n\r\n  ", MaxDiffPreviewBytes); got != "" {
+		t.Fatalf("whitespace diff = %q, want empty", got)
+	}
+
+	// Leading spaces on context lines are preserved.
+	sample := " context line\n+added\n-removed\n"
+	if got := clipDiffPreview(sample, MaxDiffPreviewBytes); got != " context line\n+added\n-removed" {
+		t.Fatalf("sample diff = %q", got)
+	}
+
+	// Exact boundary ending at newline keeps the full line before the newline.
+	exact := "aaa\nbbb\nccc"
+	if got := clipDiffPreview(exact, 7); got != "aaa\nbbb" {
+		t.Fatalf("exact newline boundary = %q, want %q", got, "aaa\\nbbb")
+	}
+
+	// Overlong diff cuts cleanly at the previous newline boundary and stays <= MaxDiffPreviewBytes.
+	line := "+" + strings.Repeat("a", 99) + "\n" // 101 bytes per line
+	oversized := strings.Repeat(line, 200)
+	got := clipDiffPreview(oversized, MaxDiffPreviewBytes)
+	if len(got) == 0 || len(got) > MaxDiffPreviewBytes {
+		t.Fatalf("len(clipped) = %d, want (0, %d]", len(got), MaxDiffPreviewBytes)
+	}
+	if !strings.HasSuffix(got, strings.Repeat("a", 99)) {
+		t.Fatalf("clipped diff split mid-line; tail = %q", got[len(got)-10:])
+	}
+
+	// Single line exceeding limit stays valid UTF-8 and within maxBytes.
+	utf8Line := "你好世界你好世界" // 24 bytes
+	gotUTF8 := clipDiffPreview(utf8Line, 10)
+	if len(gotUTF8) > 10 || gotUTF8 != "你好世" {
+		t.Fatalf("utf8 clip = %q (len=%d), want %q", gotUTF8, len(gotUTF8), "你好世")
+	}
+
+	// FullTestSubmission normalizes DiffPreview and preserves IsZero behavior.
+	sub, err := (FullTestSubmission{Status: "pass", DiffPreview: oversized}).Normalize()
+	if err != nil {
+		t.Fatalf("normalize diff preview: %v", err)
+	}
+	if len(sub.DiffPreview) != len(got) || sub.Delivery().DiffPreview != got {
+		t.Fatalf("submission/delivery diff_preview mismatch: len(sub)=%d len(del)=%d want=%d",
+			len(sub.DiffPreview), len(sub.Delivery().DiffPreview), len(got))
+	}
+	if (Delivery{DiffPreview: "+line"}).IsZero() {
+		t.Fatal("delivery with only diff_preview reported IsZero() == true")
+	}
+}
+
 // Only a PASS approval carries the reported card; an empty one is dropped so
 // the handler can tell "no metadata" from a real handoff.
 func TestFullTestPassCarriesDeliveryIntoTheApprovalPlan(t *testing.T) {

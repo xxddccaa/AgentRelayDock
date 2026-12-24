@@ -262,6 +262,69 @@ func TestRelaySubmitFullTestSupportsDirtyFilesAndDiffStatFile(t *testing.T) {
 	}
 }
 
+func TestRelaySubmitFullTestSupportsDiffPreviewAndFile(t *testing.T) {
+	var gotArgs map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Params struct {
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		gotArgs = body.Params.Arguments
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result": map[string]any{
+				"content": []map[string]string{{"type": "text", "text": "Stored full-test submission."}},
+				"isError": false,
+			},
+		})
+	}))
+	defer srv.Close()
+	setupRelayTestEnv(t, srv.URL, "mat_diff_preview_token")
+
+	diff := " context\n+added\n-removed"
+	if _, err := runRelayTestCmd(t,
+		"submit-full-test",
+		"--status", "PASS",
+		"--diff-preview", diff,
+	); err != nil {
+		t.Fatalf("submit-full-test --diff-preview failed: %v", err)
+	}
+	if gotArgs["diff_preview"] != diff {
+		t.Fatalf("diff_preview = %q, want %q", gotArgs["diff_preview"], diff)
+	}
+
+	previewFile := filepath.Join(t.TempDir(), "change.diff")
+	fileDiff := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-old\n+new\n"
+	if err := os.WriteFile(previewFile, []byte(fileDiff), 0o600); err != nil {
+		t.Fatalf("write diff preview file: %v", err)
+	}
+	if _, err := runRelayTestCmd(t,
+		"submit-full-test",
+		"--status", "PASS",
+		"--diff-preview-file", previewFile,
+	); err != nil {
+		t.Fatalf("submit-full-test --diff-preview-file failed: %v", err)
+	}
+	if gotArgs["diff_preview"] != strings.TrimRight(fileDiff, "\r\n") {
+		t.Fatalf("diff_preview from file = %q, want %q", gotArgs["diff_preview"], strings.TrimRight(fileDiff, "\r\n"))
+	}
+
+	if _, err := runRelayTestCmd(t,
+		"submit-full-test",
+		"--status", "PASS",
+		"--diff-preview", "+inline",
+		"--diff-preview-file", previewFile,
+	); err == nil {
+		t.Fatal("expected error when both --diff-preview and --diff-preview-file are set")
+	}
+}
+
 func TestRelaySubmitErrorsDoNotLeakToken(t *testing.T) {
 	const secret = "mat_super_secret_do_not_leak"
 

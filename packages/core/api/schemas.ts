@@ -5466,6 +5466,7 @@ export const RelayDeliverySchema = z.object({
   commit_sha: z.string().default(""),
   branch: z.string().default(""),
   diff_stat: z.string().default(""),
+  diff_preview: z.string().default(""),
   dirty_files: z.array(z.string()).default([]),
   test_summary: z.string().default(""),
   note: z.string().nullable().default(null),

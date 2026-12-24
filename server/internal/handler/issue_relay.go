@@ -23,6 +23,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/issuerelay"
 	obsmetrics "github.com/multica-ai/multica/server/internal/metrics"
 	"github.com/multica-ai/multica/server/internal/service"
+	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
 	"github.com/multica-ai/multica/server/pkg/protocol"
@@ -109,6 +110,7 @@ type RelayDeliveryResponse struct {
 	CommitSHA         string   `json:"commit_sha"`
 	Branch            string   `json:"branch"`
 	DiffStat          string   `json:"diff_stat"`
+	DiffPreview       string   `json:"diff_preview,omitempty"`
 	DirtyFiles        []string `json:"dirty_files"`
 	TestSummary       string   `json:"test_summary"`
 	Note              *string  `json:"note"`
@@ -235,6 +237,7 @@ func relayDeliveryResponse(run db.IssueRelayRun) *RelayDeliveryResponse {
 			out.CommitSHA = payload.CommitSHA
 			out.Branch = payload.Branch
 			out.DiffStat = payload.DiffStat
+			out.DiffPreview = payload.DiffPreview
 			out.TestSummary = payload.TestSummary
 			if len(payload.DirtyFiles) > 0 {
 				out.DirtyFiles = payload.DirtyFiles
@@ -242,6 +245,68 @@ func relayDeliveryResponse(run db.IssueRelayRun) *RelayDeliveryResponse {
 		}
 	}
 	return out
+}
+
+// redactPrivateDeliveryDiffPreviews omits delivery.diff_preview whenever the
+// issue belongs to a private project so source snippets never leave the DB on
+// restricted project relays. Failures to resolve privacy fail closed.
+func (h *Handler) redactPrivateDeliveryDiffPreviews(ctx context.Context, workspaceID pgtype.UUID, targets []RelayRunResponse) {
+	var issueIDs []pgtype.UUID
+	for i := range targets {
+		if targets[i].Delivery != nil && targets[i].Delivery.DiffPreview != "" {
+			if id, err := util.ParseUUID(targets[i].IssueID); err == nil {
+				issueIDs = append(issueIDs, id)
+			} else {
+				targets[i].Delivery.DiffPreview = ""
+			}
+		}
+	}
+	if len(issueIDs) == 0 {
+		return
+	}
+	clearAll := func() {
+		for i := range targets {
+			if targets[i].Delivery != nil {
+				targets[i].Delivery.DiffPreview = ""
+			}
+		}
+	}
+	privateIDs, err := h.Queries.ListPrivateProjectIDs(ctx, workspaceID)
+	if err != nil {
+		slog.Warn("relay delivery: list private projects failed; redacting diff previews", "workspace_id", uuidToString(workspaceID), "error", err)
+		clearAll()
+		return
+	}
+	if len(privateIDs) == 0 {
+		return
+	}
+	privateSet := make(map[pgtype.UUID]struct{}, len(privateIDs))
+	for _, id := range privateIDs {
+		privateSet[id] = struct{}{}
+	}
+	rows, err := h.Queries.ListIssueProjectIDs(ctx, issueIDs)
+	if err != nil {
+		slog.Warn("relay delivery: load issue projects failed; redacting diff previews", "workspace_id", uuidToString(workspaceID), "error", err)
+		clearAll()
+		return
+	}
+	projectByIssue := make(map[string]pgtype.UUID, len(rows))
+	for _, row := range rows {
+		projectByIssue[uuidToString(row.ID)] = row.ProjectID
+	}
+	for i := range targets {
+		if targets[i].Delivery == nil || targets[i].Delivery.DiffPreview == "" {
+			continue
+		}
+		projectID, found := projectByIssue[targets[i].IssueID]
+		if !found {
+			targets[i].Delivery.DiffPreview = ""
+			continue
+		}
+		if _, isPrivate := privateSet[projectID]; isPrivate {
+			targets[i].Delivery.DiffPreview = ""
+		}
+	}
 }
 
 func relayDecisionResponse(d db.IssueRelayDecision) RelayDecisionResponse {
@@ -401,6 +466,13 @@ func (h *Handler) ListWorkspaceRelays(w http.ResponseWriter, r *http.Request) {
 			summaries[i].CanResume = false
 		}
 	}
+	if len(summaries) > 0 {
+		targets := make([]RelayRunResponse, len(summaries))
+		for i := range summaries {
+			targets[i] = summaries[i].RelayRunResponse
+		}
+		h.redactPrivateDeliveryDiffPreviews(r.Context(), wsUUID, targets)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"relays": summaries})
 }
 
@@ -478,6 +550,7 @@ func (h *Handler) respondRelay(r *http.Request, w http.ResponseWriter, status in
 	if relayShowsWaiting(run) {
 		resp.WaitingOnBlockers = h.waitingBlockerResponsesForRequest(r, run)
 	}
+	h.redactPrivateDeliveryDiffPreviews(r.Context(), run.WorkspaceID, []RelayRunResponse{resp})
 	writeJSON(w, status, map[string]any{"run": resp, "decisions": resp.Decisions})
 }
 

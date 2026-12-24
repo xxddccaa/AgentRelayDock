@@ -96,14 +96,16 @@ func newRelaySubmitLeadCmd() *cobra.Command {
 
 func newRelaySubmitFullTestCmd() *cobra.Command {
 	var (
-		status       string
-		summary      string
-		commitSHA    string
-		branch       string
-		diffStat     string
-		diffStatFile string
-		dirtyFiles   []string
-		testSummary  string
+		status          string
+		summary         string
+		commitSHA       string
+		branch          string
+		diffStat        string
+		diffStatFile    string
+		diffPreview     string
+		diffPreviewFile string
+		dirtyFiles      []string
+		testSummary     string
 	)
 	cmd := &cobra.Command{
 		Use:   "submit-full-test",
@@ -120,12 +122,23 @@ func newRelaySubmitFullTestCmd() *cobra.Command {
 				}
 				diffStat = string(data)
 			}
+			if cmd.Flags().Changed("diff-preview") && cmd.Flags().Changed("diff-preview-file") {
+				return errors.New("--diff-preview and --diff-preview-file cannot be used together")
+			}
+			if cmd.Flags().Changed("diff-preview-file") {
+				data, err := os.ReadFile(diffPreviewFile)
+				if err != nil {
+					return fmt.Errorf("read --diff-preview-file: %w", err)
+				}
+				diffPreview = string(data)
+			}
 			submission, err := (issuerelay.FullTestSubmission{
 				Status:      status,
 				Summary:     summary,
 				CommitSHA:   commitSHA,
 				Branch:      branch,
 				DiffStat:    diffStat,
+				DiffPreview: diffPreview,
 				DirtyFiles:  dirtyFiles,
 				TestSummary: testSummary,
 			}).Normalize()
@@ -141,6 +154,8 @@ func newRelaySubmitFullTestCmd() *cobra.Command {
 	cmd.Flags().StringVar(&branch, "branch", "", "Local branch name for delivery card")
 	cmd.Flags().StringVar(&diffStat, "diff-stat", "", "Git diff stat text for delivery card")
 	cmd.Flags().StringVar(&diffStatFile, "diff-stat-file", "", "Read git diff stat text from file")
+	cmd.Flags().StringVar(&diffPreview, "diff-preview", "", "Unified git diff preview for delivery card (truncated to 16 KiB)")
+	cmd.Flags().StringVar(&diffPreviewFile, "diff-preview-file", "", "Read unified git diff preview from file")
 	cmd.Flags().StringSliceVar(&dirtyFiles, "dirty-files", nil, "Uncommitted files (comma-separated or repeated flag)")
 	cmd.Flags().StringVar(&testSummary, "test-summary", "", "Summary of executed tests")
 	_ = cmd.MarkFlagRequired("status")

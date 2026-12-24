@@ -250,6 +250,9 @@ function DeliveryCard({ issueId, delivery }: { issueId: string; delivery: RelayD
           </dd>
         </div>
       </dl>
+      {delivery.diff_preview?.trim() && (
+        <DeliveryDiffPreview diffPreview={delivery.diff_preview} />
+      )}
       {delivery.dirty_files.length > 0 && (
         <div data-relay-delivery-dirty
           className="flex min-w-0 items-start gap-1.5 rounded-md border border-warning/40 bg-warning/10 px-2.5 py-2 text-caption text-warning">
@@ -402,6 +405,101 @@ function DeliveryDiffStat({ diffStat }: { diffStat: string }) {
           {parsed.summary && (
             <p className="px-1 font-mono text-caption text-muted-foreground">{parsed.summary}</p>
           )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+type UnifiedDiffLineKind = "header" | "hunk" | "add" | "del" | "context";
+
+function classifyUnifiedDiffLine(line: string): UnifiedDiffLineKind {
+  if (
+    line.startsWith("diff --git ") ||
+    line.startsWith("index ") ||
+    line.startsWith("--- ") ||
+    line.startsWith("+++ ") ||
+    line.startsWith("new file mode ") ||
+    line.startsWith("deleted file mode ") ||
+    line.startsWith("rename from ") ||
+    line.startsWith("rename to ") ||
+    line.startsWith("similarity index ") ||
+    line.startsWith("Binary files ")
+  ) {
+    return "header";
+  }
+  if (line.startsWith("@@")) return "hunk";
+  if (line.startsWith("+")) return "add";
+  if (line.startsWith("-")) return "del";
+  return "context";
+}
+
+function DeliveryDiffPreview({ diffPreview }: { diffPreview: string }) {
+  const { t } = useT("issues");
+  const [open, setOpen] = useState(false);
+  const lines = useMemo(() => {
+    const rawLines = diffPreview.replace(/\r\n/g, "\n").split("\n");
+    return rawLines.map((raw) => {
+      const kind = classifyUnifiedDiffLine(raw);
+      // Only scrub file headers so source code paths like /api/v1/items stay intact.
+      const text = kind === "header" ? sanitizeDisplayText(raw) : raw;
+      return { kind, text };
+    });
+  }, [diffPreview]);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(lines.map((line) => line.text).join("\n"));
+      toast.success(t(($) => $.relay.delivery.diff_preview_copied));
+    } catch (error) {
+      console.error("copy code diff failed", error);
+      toast.error(t(($) => $.relay.delivery.diff_preview_copy_failed));
+    }
+  };
+
+  return (
+    <div className="min-w-0 space-y-1.5 rounded-md border bg-muted/20 px-2 py-1.5" data-relay-diff-preview>
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+        <Button type="button" size="xs" variant="ghost" data-relay-diff-preview-toggle
+          aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+          {open ? <ChevronDown /> : <ChevronRight />}
+          <span className="font-medium">{t(($) => $.relay.delivery.diff_preview_toggle)}</span>
+        </Button>
+        {open && (
+          <div className="ml-auto flex shrink-0 items-center gap-1">
+            <Button type="button" size="xs" variant="ghost" data-relay-diff-preview-copy
+              onClick={() => void copy()}>
+              <Copy />{t(($) => $.relay.delivery.diff_preview_copy)}
+            </Button>
+            <Button type="button" size="xs" variant="ghost" data-relay-diff-preview-collapse
+              onClick={() => setOpen(false)}>
+              {t(($) => $.relay.delivery.diff_preview_collapse)}
+            </Button>
+          </div>
+        )}
+      </div>
+
+      {open && (
+        <div
+          data-testid="relay-delivery-diff-preview"
+          className="max-h-96 min-w-0 overflow-auto rounded-sm border bg-background/80 py-1 font-mono text-caption"
+        >
+          {lines.map((line, index) => (
+            <div
+              key={index}
+              data-diff-line={line.kind}
+              className={cn(
+                "min-h-[1.25em] whitespace-pre px-2",
+                line.kind === "header" && "bg-muted/40 font-semibold text-foreground",
+                line.kind === "hunk" && "bg-info/10 text-info",
+                line.kind === "add" && "bg-success/10 text-success",
+                line.kind === "del" && "bg-destructive/10 text-destructive",
+                line.kind === "context" && "text-foreground/90",
+              )}
+            >
+              {line.text || " "}
+            </div>
+          ))}
         </div>
       )}
     </div>

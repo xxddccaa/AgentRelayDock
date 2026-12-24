@@ -86,6 +86,7 @@ var relayMCPTools = []relayMCPTool{
 				"commit_sha":   map[string]any{"type": "string"},
 				"branch":       map[string]any{"type": "string"},
 				"diff_stat":    map[string]any{"type": "string"},
+				"diff_preview": map[string]any{"type": "string"},
 				"dirty_files":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"test_summary": map[string]any{"type": "string"},
 			},

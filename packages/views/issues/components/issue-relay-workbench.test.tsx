@@ -1538,6 +1538,100 @@ describe("relay delivery card", () => {
     ].join("\n"));
     await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Diff stat copied"));
   });
+
+  it("hides the code diff browser when diff_preview is empty or absent", async () => {
+    setup([], {
+      relay: {
+        run: relayRun({
+          stage: "approved",
+          delivery: { ...baseDelivery, diff_preview: "" },
+        }),
+        decisions: [],
+      },
+    });
+    const card = await screen.findByTestId("relay-delivery-card");
+    expect(card.querySelector("[data-relay-diff-preview]")).toBeNull();
+  });
+
+  it("expands a collapsible unified diff preview with semantic line styling, copy and collapse", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const diffPreview = [
+      "diff --git a/server/a.go b/server/a.go",
+      "--- a/server/a.go",
+      "+++ b/server/a.go",
+      "@@ -1,3 +1,3 @@",
+      " package main",
+      "-const url = \"/api/v1/old\"",
+      "+const url = \"/api/v1/new\"",
+    ].join("\n");
+    setup([], {
+      relay: {
+        run: relayRun({
+          stage: "approved",
+          delivery: { ...baseDelivery, diff_preview: diffPreview },
+        }),
+        decisions: [],
+      },
+    });
+
+    const card = await screen.findByTestId("relay-delivery-card");
+    const toggle = within(card).getByRole("button", { name: "Code Diff" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(within(card).queryByTestId("relay-delivery-diff-preview")).not.toBeInTheDocument();
+
+    await userEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    const viewer = within(card).getByTestId("relay-delivery-diff-preview");
+    const lineEls = [...viewer.querySelectorAll("[data-diff-line]")];
+    expect(lineEls.map((el) => el.getAttribute("data-diff-line"))).toEqual([
+      "header",
+      "header",
+      "header",
+      "hunk",
+      "context",
+      "del",
+      "add",
+    ]);
+    expect(lineEls[0]).toHaveClass("font-semibold");
+    expect(lineEls[3]).toHaveClass("text-info");
+    expect(lineEls[5]).toHaveClass("text-destructive");
+    expect(lineEls[6]).toHaveClass("text-success");
+    // Code paths stay intact (not collapsed to basename).
+    expect(lineEls[5]).toHaveTextContent("/api/v1/old");
+    expect(lineEls[6]).toHaveTextContent("/api/v1/new");
+
+    const previewContainer = card.querySelector("[data-relay-diff-preview]") as HTMLElement;
+    await userEvent.click(within(previewContainer).getByRole("button", { name: "Copy" }));
+    expect(writeText).toHaveBeenCalledWith(diffPreview);
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Code diff copied"));
+
+    await userEvent.click(within(previewContainer).getByRole("button", { name: "Collapse" }));
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(within(card).queryByTestId("relay-delivery-diff-preview")).not.toBeInTheDocument();
+  });
+
+  it("reports a failed code diff copy without throwing", async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error("denied"));
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    setup([], {
+      relay: {
+        run: relayRun({
+          stage: "approved",
+          delivery: { ...baseDelivery, diff_preview: "+added line" },
+        }),
+        decisions: [],
+      },
+    });
+
+    const card = await screen.findByTestId("relay-delivery-card");
+    await userEvent.click(within(card).getByRole("button", { name: "Code Diff" }));
+    const previewContainer = card.querySelector("[data-relay-diff-preview]") as HTMLElement;
+    await userEvent.click(within(previewContainer).getByRole("button", { name: "Copy" }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Could not copy the code diff"));
+    log.mockRestore();
+  });
 });
 
 describe("queued dependency relay", () => {
