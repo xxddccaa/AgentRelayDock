@@ -1217,7 +1217,7 @@
       "tasks_decided": "{{completed}} ok · {{failed}} failed",
       "tasks_total_one": "{{count}} task",
       "tasks_total_other": "{{count}} tasks",
-      "first_pass_count": "{{firstPass}} / {{runs}} runs",
+      "first_pass_count": "{{firstPass}} first-pass · {{runs}} total",
       "coder_runs_one": "{{count}} coder run",
       "coder_runs_other": "{{count}} coder runs",
       "reviewer_runs_one": "{{count}} review",

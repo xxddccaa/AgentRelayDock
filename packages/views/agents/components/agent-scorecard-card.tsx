@@ -63,7 +63,7 @@ function MetricCell({ label, value, sub }: MetricCellProps) {
   return (
     <div className="min-w-0 rounded-md bg-muted/40 px-3 py-2.5">
       <div className="truncate text-caption text-muted-foreground">{label}</div>
-      <div className="mt-0.5 text-subtitle font-medium tabular-nums text-foreground">
+      <div className="mt-0.5 text-title-sm font-medium tabular-nums text-foreground">
         {value}
       </div>
       {sub ? (

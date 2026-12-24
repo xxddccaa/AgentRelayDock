@@ -1,10 +1,20 @@
 package handler
 
 import (
+	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
+
+	"github.com/multica-ai/multica/server/internal/issuerelay"
+)
+
+var exhaustedDecisionTitlePattern = fmt.Sprintf(
+	"^%s$",
+	strings.ReplaceAll(regexp.QuoteMeta(issuerelay.ExhaustedTitleFmt), "%d", "[0-9]+"),
 )
 
 // AgentScorecard is returned by GET /api/agents/{id}/scorecard.
@@ -81,7 +91,7 @@ visible_runs AS (
 run_decision_counts AS (
     SELECT
         d.relay_run_id,
-        COUNT(*)::bigint AS total_decisions,
+        COUNT(*) FILTER (WHERE d.title <> $4 AND d.title !~ $5)::bigint AS reviewer_decisions,
         COUNT(*) FILTER (WHERE LOWER(d.category) = 'b1')::bigint AS b1_decisions,
         COUNT(*) FILTER (WHERE LOWER(d.category) = 'b1' AND d.status = 'overridden')::bigint AS b1_overridden
     FROM issue_relay_decision d
@@ -96,7 +106,7 @@ relay_stats AS (
         COALESCE(AVG(r.round) FILTER (WHERE r.coder_agent_id = $2 AND r.stage = 'approved'), 0)::double precision AS avg_approved_rounds,
         COUNT(*) FILTER (WHERE r.reviewer_agent_id = $2)::bigint AS relay_reviewer_runs,
         COALESCE(
-            SUM(GREATEST(r.round - 1, COALESCE(rdc.total_decisions, 0)))
+            SUM(GREATEST(r.round - 1, COALESCE(rdc.reviewer_decisions, 0)))
             FILTER (WHERE r.reviewer_agent_id = $2),
             0
         )::bigint AS reviewer_revisions_caught,
@@ -163,7 +173,15 @@ func (h *Handler) GetAgentScorecard(w http.ResponseWriter, r *http.Request) {
 		approvedCoderRuns int64
 		resp              AgentScorecard
 	)
-	err := h.DB.QueryRow(r.Context(), agentScorecardSQL, agent.WorkspaceID, agent.ID, hidden.Param()).Scan(
+	err := h.DB.QueryRow(
+		r.Context(),
+		agentScorecardSQL,
+		agent.WorkspaceID,
+		agent.ID,
+		hidden.Param(),
+		issuerelay.EnvBlockedTitle,
+		exhaustedDecisionTitlePattern,
+	).Scan(
 		&resp.TotalTasks,
 		&resp.CompletedTasks,
 		&resp.FailedTasks,

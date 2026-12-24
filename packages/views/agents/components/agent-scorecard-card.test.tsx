@@ -146,7 +146,7 @@ describe("AgentScorecardCard", () => {
     });
     expect(screen.getByText("16 ok · 4 failed")).toBeTruthy();
     expect(screen.getByText("75%")).toBeTruthy();
-    expect(screen.getByText("6 / 8 runs")).toBeTruthy();
+    expect(screen.getByText("6 first-pass · 8 total")).toBeTruthy();
     expect(screen.getByText("1.5")).toBeTruthy();
     expect(screen.getByText("7")).toBeTruthy();
     expect(screen.getByText("25%")).toBeTruthy();
@@ -156,6 +156,28 @@ describe("AgentScorecardCard", () => {
     expect(screen.getByText("42.5k")).toBeTruthy();
     expect(screen.getByText("8.2k")).toBeTruthy();
     expect(screen.getByText("1.2M")).toBeTruthy();
+  });
+
+  it("does not imply total coder runs is the denominator when unapproved runs exist", async () => {
+    getAgentScorecardMock.mockResolvedValue({
+      ...ZERO_SCORECARD,
+      total_tasks: 4,
+      completed_tasks: 2,
+      failed_tasks: 1,
+      success_rate: 2 / 3,
+      relay_coder_runs: 4,
+      relay_first_pass_runs: 1,
+      relay_first_pass_rate: 0.5,
+      avg_approved_rounds: 2.0,
+    });
+
+    renderCard("en");
+
+    await waitFor(() => {
+      expect(screen.getByText("50%")).toBeTruthy();
+    });
+    expect(screen.getByText("1 first-pass · 4 total")).toBeTruthy();
+    expect(screen.queryByText("1 / 4 runs")).toBeNull();
   });
 
   it("renders dashes instead of misleading 0% when coder runs are not yet approved", async () => {
@@ -168,7 +190,7 @@ describe("AgentScorecardCard", () => {
     renderCard("zh-Hans");
 
     await waitFor(() => {
-      expect(screen.getByText("0 / 1 次")).toBeTruthy();
+      expect(screen.getByText("0 次直过 · 共 1 次")).toBeTruthy();
     });
     expect(screen.getByText("工程战绩画像")).toBeTruthy();
     expect(screen.getByText("暂无 B1 决策")).toBeTruthy();

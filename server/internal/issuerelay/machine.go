@@ -43,8 +43,8 @@ const (
 	StatusPending      = "pending"
 	StatusResolved     = "resolved"
 	StatusOverridden   = "overridden"
-	exhaustedTitleFmt  = "Limit reached: %d rounds completed"
-	envBlockedTitle    = "Full test blocked by environment"
+	ExhaustedTitleFmt  = "Limit reached: %d rounds completed"
+	EnvBlockedTitle    = "Full test blocked by environment"
 	summaryMaxRunes    = 600
 	handoffOutputRunes = 1500
 )
@@ -280,7 +280,7 @@ func nextAfterLead(in Input) Plan {
 		// read like a blocked test, and there these answers would approve or
 		// re-test code the reviewer asked to revise. They end on a person like
 		// any answer the question does not offer.
-		if in.B1Title != envBlockedTitle || len(in.B1Options) != 0 {
+		if in.B1Title != EnvBlockedTitle || len(in.B1Options) != 0 {
 			p := blocked(in, fmt.Sprintf("Lead agent answered %s to a reviewer's B1; only A, B or ESCALATE_B2 settle it", lead.Decision), in.B1Title, in.B1Context)
 			p.NewDecision.Options = in.B1Options
 			p.ResolveB1 = &B1Resolution{Chosen: lead.Decision, Rationale: lead.Rationale, Escalated: true}
@@ -362,7 +362,7 @@ func nextAfterFullTest(in Input) Plan {
 			// The coder cannot install the missing toolchain by editing the
 			// issue's code, so a person decides instead of the run looping back
 			// to coding.
-			p := blocked(in, envBlockedTitle, envBlockedTitle, result.Summary)
+			p := blocked(in, EnvBlockedTitle, EnvBlockedTitle, result.Summary)
 			p.Summary = summary
 			return p
 		}
@@ -373,12 +373,12 @@ func nextAfterFullTest(in Input) Plan {
 			Stage:    StageB1Pending,
 			Round:    in.Round,
 			Dispatch: RoleLead,
-			Handoff: LeadNote(in.Round, in.MaxTotalRounds, envBlockedTitle,
+			Handoff: LeadNote(in.Round, in.MaxTotalRounds, EnvBlockedTitle,
 				fmt.Sprintf("Current full_test_cmd: %s\n\n%s", in.FullTestCmd, result.Summary)),
 			Summary: summary,
 			NewDecision: &DecisionPlan{
 				Category: DecisionB1,
-				Title:    envBlockedTitle,
+				Title:    EnvBlockedTitle,
 				Context:  result.Summary,
 			},
 		}
@@ -399,7 +399,7 @@ func nextCoding(in Input, note, summary string) Plan {
 }
 
 func exhausted(in Input, summary string) Plan {
-	title := fmt.Sprintf(exhaustedTitleFmt, in.MaxTotalRounds)
+	title := fmt.Sprintf(ExhaustedTitleFmt, in.MaxTotalRounds)
 	p := blocked(in, title, title, summary)
 	p.Summary = clip(summary, summaryMaxRunes)
 	return p

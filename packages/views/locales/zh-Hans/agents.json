@@ -1186,7 +1186,7 @@
       "tasks_decided": "{{completed}} 成功 · {{failed}} 失败",
       "tasks_total_one": "{{count}} 次任务",
       "tasks_total_other": "{{count}} 次任务",
-      "first_pass_count": "{{firstPass}} / {{runs}} 次",
+      "first_pass_count": "{{firstPass}} 次直过 · 共 {{runs}} 次",
       "coder_runs_one": "{{count}} 次开发接力",
       "coder_runs_other": "{{count}} 次开发接力",
       "reviewer_runs_one": "{{count}} 次评审",

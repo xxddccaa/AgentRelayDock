@@ -124,7 +124,7 @@ Use VERDICT: APPROVE only when there is no [A], [B1] or [B2] item.
 // full test the host could not run with the two test-command decisions.
 // nextAfterLead accepts each only on its own question.
 func LeadNote(round, maxTotalRounds int, title, context string) string {
-	if title == envBlockedTitle {
+	if title == EnvBlockedTitle {
 		return envBlockedLeadNote(round, maxTotalRounds, context)
 	}
 	var b strings.Builder
@@ -149,7 +149,7 @@ Reserve ESCALATE_B2 strictly for irreversible external or destructive actions, o
 func envBlockedLeadNote(round, maxTotalRounds int, context string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Relay round %d/%d — B1 decision\n", round, maxTotalRounds)
-	fmt.Fprintf(&b, "\nDecide this trade-off using the project specs: %s\n", envBlockedTitle)
+	fmt.Fprintf(&b, "\nDecide this trade-off using the project specs: %s\n", EnvBlockedTitle)
 	if context != "" {
 		fmt.Fprintf(&b, "\n%s\n", clip(context, 3000))
 	}

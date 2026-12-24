@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -267,5 +268,38 @@ func TestGetAgentScorecardHidesPrivateProjectsAndEnforcesPrivateAgent(t *testing
 	}
 	if w := getAgentScorecard(t, testUserID, f.workspaceID, privateAgent); w.Code != http.StatusOK {
 		t.Fatalf("private agent scorecard for owner = %d %s, want 200", w.Code, w.Body.String())
+	}
+}
+
+func TestGetAgentScorecardExcludesSystemDecisionsFromReviewerCaught(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	envBlockedIssue := dbfx.Issue(t, "scorecard env blocked r1", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	exhaustedIssue := dbfx.Issue(t, "scorecard exhausted r1", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	reviewerIssue := dbfx.Issue(t, "scorecard real reviewer b1", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+
+	envRun := insertAnalyticsRelayRun(t, f, envBlockedIssue, issuerelay.StageB1Pending, 1, now)
+	exhaustedRun := insertAnalyticsRelayRun(t, f, exhaustedIssue, issuerelay.StageB2Blocked, 1, now)
+	reviewerRun := insertAnalyticsRelayRun(t, f, reviewerIssue, issuerelay.StageB1Pending, 1, now)
+
+	// System-generated decisions must not inflate reviewer_revisions_caught.
+	insertWorkspaceRelayDecision(t, f, envBlockedIssue, envRun, issuerelay.DecisionB1, issuerelay.StatusPending, issuerelay.EnvBlockedTitle, now)
+	insertWorkspaceRelayDecision(t, f, exhaustedIssue, exhaustedRun, issuerelay.DecisionB2, issuerelay.StatusPending, fmt.Sprintf(issuerelay.ExhaustedTitleFmt, 10), now)
+	// A genuine reviewer-triggered B1 finding still counts.
+	insertWorkspaceRelayDecision(t, f, reviewerIssue, reviewerRun, issuerelay.DecisionB1, issuerelay.StatusPending, "real reviewer finding", now)
+
+	reviewerGot := decodeAgentScorecard(t, getAgentScorecard(t, testUserID, f.workspaceID, f.reviewerID))
+	if reviewerGot.RelayReviewerRuns != 3 || reviewerGot.ReviewerRevisionsCaught != 1 {
+		t.Fatalf("reviewer scorecard = %+v, want runs=3 caught=1 (system decisions excluded)", reviewerGot)
+	}
+
+	// Lead still sees both B1 decisions (including the env-blocked one it must settle).
+	leadGot := decodeAgentScorecard(t, getAgentScorecard(t, testUserID, f.workspaceID, f.leadID))
+	if leadGot.LeadB1Decisions != 2 {
+		t.Fatalf("lead b1 decisions = %d, want 2", leadGot.LeadB1Decisions)
 	}
 }
