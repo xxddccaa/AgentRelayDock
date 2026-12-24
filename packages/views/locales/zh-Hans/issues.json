@@ -2155,7 +2155,16 @@
         "holder_label": "占用",
         "no_holder": "空闲",
         "queue_label": "排队"
-      }
+      },
+      "batch_deliver_button": "全部确认交付并标为 Done ({{count}})",
+      "batch_deliver_confirm_title": "确认交付并归档 {{count}} 个接力？",
+      "batch_deliver_confirm_description": "将依次对以下已通过且待确认交付的接力执行确认交付，并将对应任务标为 Done：{{identifiers}}。",
+      "batch_deliver_confirm_cancel": "取消",
+      "batch_deliver_confirm_action": "全部确认 ({{count}})",
+      "batch_deliver_success": "成功 {{count}} 条 / 失败 0 条",
+      "batch_deliver_partial": "成功 {{succeeded}} 条 / 失败 {{failed}} 条",
+      "batch_deliver_failed": "成功 0 条 / 失败 {{failed}} 条",
+      "batch_deliver_error": "批量确认交付失败"
     },
     "start_button": "启动 8+2 接力",
     "configure_title": "配置 8+2 接力",

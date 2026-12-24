@@ -2250,7 +2250,16 @@
         "holder_label": "Holder",
         "no_holder": "Idle",
         "queue_label": "Waiting"
-      }
+      },
+      "batch_deliver_button": "Confirm delivery & mark Done ({{count}})",
+      "batch_deliver_confirm_title": "Confirm delivery for {{count}} relays?",
+      "batch_deliver_confirm_description": "Each approved relay with pending delivery will be marked delivered and its issue moved to Done: {{identifiers}}.",
+      "batch_deliver_confirm_cancel": "Cancel",
+      "batch_deliver_confirm_action": "Confirm all ({{count}})",
+      "batch_deliver_success": "Confirmed delivery: {{count}} succeeded / 0 failed",
+      "batch_deliver_partial": "Confirmed delivery: {{succeeded}} succeeded / {{failed}} failed",
+      "batch_deliver_failed": "Confirmed delivery: 0 succeeded / {{failed}} failed",
+      "batch_deliver_error": "Could not confirm deliveries"
     },
     "start_button": "Start 8+2 Relay",
     "configure_title": "Configure 8+2 Relay",

@@ -1434,3 +1434,52 @@ export function useUpdateIssueRelayCommands(issueId: string) {
 export function useUpdateIssueRelayDelivery(issueId: string) {
   return useIssueRelayWrite(issueId, (input: UpdateIssueRelayDeliveryInput) => api.updateIssueRelayDelivery(issueId, input));
 }
+
+export interface BatchMarkRelaysDeliveredResult {
+  succeeded: string[];
+  failed: { issueId: string; error: unknown }[];
+}
+
+/**
+ * Sequentially confirms human-only Git delivery (`mark_delivered`) and marks
+ * each issue Done. One failure does not abort the remaining items, and no
+ * optimistic removals are applied before the server responds.
+ */
+export function useBatchMarkRelaysDelivered() {
+  const qc = useQueryClient();
+  const wsId = useWorkspaceId();
+  return useMutation({
+    mutationKey: issueWriteMutationKey(wsId),
+    mutationFn: async (issueIds: string[]): Promise<BatchMarkRelaysDeliveredResult> => {
+      const uniqueIds = Array.from(new Set(issueIds));
+      const succeeded: string[] = [];
+      const failed: { issueId: string; error: unknown }[] = [];
+      for (const issueId of uniqueIds) {
+        try {
+          const state = await api.updateIssueRelayDelivery(issueId, { action: "mark_delivered" });
+          qc.setQueryData(issueKeys.relay(issueId), state);
+          await api.updateIssue(issueId, { status: "done" });
+          succeeded.push(issueId);
+        } catch (error) {
+          failed.push({ issueId, error });
+        }
+      }
+      return { succeeded, failed };
+    },
+    onSettled: (_data, _err, issueIds) => {
+      for (const issueId of new Set(issueIds)) {
+        void qc.invalidateQueries({ queryKey: issueKeys.relay(issueId) });
+        void qc.invalidateQueries({ queryKey: issueKeys.detail(wsId, issueId) });
+      }
+      void qc.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
+      void qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetrics(wsId) });
+      void qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayHealth(wsId) });
+      void qc.invalidateQueries({ queryKey: issueKeys.list(wsId) });
+      void qc.invalidateQueries({ queryKey: issueKeys.myAll(wsId) });
+      void qc.invalidateQueries({ queryKey: issueKeys.flatAll(wsId) });
+      void qc.invalidateQueries({ queryKey: issueKeys.tableAll(wsId) });
+      invalidateIssueDerivatives(qc, wsId, { statusOrProjectChanged: true });
+      flushIssueProjectionRefresh(qc, wsId);
+    },
+  });
+}

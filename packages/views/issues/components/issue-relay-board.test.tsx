@@ -1,9 +1,16 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
+import { setApiInstance } from "@multica/core/api";
+import type { ApiClient } from "@multica/core/api/client";
+import { issueKeys } from "@multica/core/issues/queries";
 import type {
   Issue,
+  IssueRelayState,
   RelayDecision,
+  RelayDelivery,
   WorkspaceRelayHealth,
   WorkspaceRelayMetrics,
   WorkspaceRelaySummary,
@@ -138,7 +145,37 @@ vi.mock("@multica/core/paths", () => ({
   useWorkspacePaths: () => ({ issueDetail: (id: string) => `/acme/issues/${id}` }),
 }));
 
-vi.mock("@multica/core/issues/mutations", () => ({
+const apiMocks = vi.hoisted(() => ({
+  updateIssueRelayDelivery: vi.fn(),
+  updateIssue: vi.fn(),
+}));
+
+let queryClient: QueryClient;
+
+function delivery(overrides: Partial<RelayDelivery> = {}): RelayDelivery {
+  return {
+    status: "pending_review",
+    branch: "selfdev/wave3-ui",
+    commit_sha: "abc1234",
+    diff_stat: "1 file changed",
+    dirty_files: [],
+    test_summary: "PASS",
+    note: null,
+    delivered_by_user_id: null,
+    delivered_at: null,
+    ...overrides,
+  };
+}
+
+function relayStateFor(issueId: string, status: RelayDelivery["status"]): IssueRelayState {
+  return {
+    run: relay({ issue_id: issueId, stage: "approved", delivery: delivery({ status }) }),
+    decisions: [],
+  };
+}
+
+vi.mock("@multica/core/issues/mutations", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@multica/core/issues/mutations")>()),
   useResolveIssueRelayDecision: () => resolveMutation,
 }));
 
@@ -194,11 +231,36 @@ vi.mock("../hooks/use-workspace-relays", () => ({
   }),
 }));
 
-vi.mock("../../i18n", () => ({
-  useLocale: () => "en",
-  useT: () => ({ t: () => "Translated" }),
-  useTimeAgo: () => () => "now",
-}));
+vi.mock("../../i18n", async () => {
+  const { default: enIssues } = await import("../../locales/en/issues.json");
+  const makeProxy = (node: unknown): unknown =>
+    new Proxy(
+      {},
+      {
+        get: (_target, prop) => {
+          if (typeof prop !== "string") return undefined;
+          const next =
+            node && typeof node === "object"
+              ? (node as Record<string, unknown>)[prop]
+              : undefined;
+          return typeof next === "string" ? next : makeProxy(next);
+        },
+      },
+    );
+  const root = makeProxy(enIssues);
+  return {
+    useLocale: () => "en",
+    useT: () => ({
+      t: (selector: (r: unknown) => string, params?: Record<string, string | number>) => {
+        const template = selector(root);
+        if (typeof template !== "string") return "Translated";
+        if (!params) return template;
+        return template.replace(/\{\{(\w+)\}\}/g, (_match, key) => String(params[key] ?? ""));
+      },
+    }),
+    useTimeAgo: () => () => "now",
+  };
+});
 
 vi.mock("../../navigation", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../navigation")>()),
@@ -220,7 +282,9 @@ vi.mock("./custom-status-chip", () => ({
   useIsCustomStatus: () => false,
 }));
 
-vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
+vi.mock("sonner", () => ({
+  toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() },
+}));
 
 const navigation: NavigationAdapter = {
   push: vi.fn(),
@@ -255,13 +319,18 @@ function issueFor(id: string, identifier: string): Issue {
 
 function wrap(children: ReactNode) {
   return (
-    <NavigationProvider value={navigation}>
-      <IssueSurfaceActionsProvider actions={actions}>{children}</IssueSurfaceActionsProvider>
-    </NavigationProvider>
+    <QueryClientProvider client={queryClient}>
+      <NavigationProvider value={navigation}>
+        <IssueSurfaceActionsProvider actions={actions}>{children}</IssueSurfaceActionsProvider>
+      </NavigationProvider>
+    </QueryClientProvider>
   );
 }
 
 beforeEach(() => {
+  queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
   relayState.relays = [];
   relayState.metrics = null;
   relayState.health = null;
@@ -269,6 +338,12 @@ beforeEach(() => {
   relayState.toggleB2BlockedFilter.mockClear();
   resolveMutation.isPending = false;
   resolveMutation.mutateAsync.mockReset().mockResolvedValue(undefined);
+  apiMocks.updateIssueRelayDelivery.mockReset();
+  apiMocks.updateIssue.mockReset();
+  setApiInstance(apiMocks as unknown as ApiClient);
+  vi.mocked(toast.success).mockClear();
+  vi.mocked(toast.warning).mockClear();
+  vi.mocked(toast.error).mockClear();
 });
 
 describe("relay badges", () => {
@@ -646,5 +721,252 @@ describe("relay overview dialog", () => {
     relayState.relays = [relay({})];
     render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
     expect(screen.queryByTestId("relay-health-panel")).toBeNull();
+  });
+
+  it("hides the batch deliver button when no relay is approved with pending_review delivery", () => {
+    relayState.relays = [
+      relay({
+        id: "r1",
+        issue_id: "i1",
+        stage: "approved",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        delivery: delivery({ status: "delivered" }),
+      }),
+      relay({
+        id: "r2",
+        issue_id: "i2",
+        stage: "approved",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        delivery: delivery({ status: "dismissed" }),
+      }),
+      relay({
+        id: "r3",
+        issue_id: "i3",
+        stage: "approved",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        delivery: null,
+      }),
+      relay({
+        id: "r4",
+        issue_id: "i4",
+        stage: "coding",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        delivery: delivery({ status: "pending_review" }),
+      }),
+    ];
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+    expect(screen.queryByTestId("relay-batch-deliver-btn")).toBeNull();
+  });
+
+  it("confirms and executes batch delivery only for approved pending_review relays", async () => {
+    const callOrder: string[] = [];
+    apiMocks.updateIssueRelayDelivery.mockImplementation(async (id: string) => {
+      callOrder.push(`deliver:${id}`);
+      return relayStateFor(id, "delivered");
+    });
+    apiMocks.updateIssue.mockImplementation(async (id: string) => {
+      callOrder.push(`done:${id}`);
+      return issueFor(id, id.toUpperCase());
+    });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    relayState.relays = [
+      relay({
+        id: "r1",
+        issue_id: "i1",
+        issue_identifier: "AGEN-1",
+        stage: "approved",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        delivery: delivery({ status: "pending_review" }),
+      }),
+      relay({
+        id: "r2",
+        issue_id: "i2",
+        issue_identifier: "AGEN-2",
+        stage: "approved",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        delivery: delivery({ status: "pending_review" }),
+      }),
+      relay({
+        id: "r3",
+        issue_id: "i3",
+        issue_identifier: "AGEN-3",
+        stage: "coding",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        delivery: delivery({ status: "pending_review" }),
+      }),
+      relay({
+        id: "r4",
+        issue_id: "i4",
+        issue_identifier: "AGEN-4",
+        stage: "approved",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        delivery: delivery({ status: "delivered" }),
+      }),
+    ];
+
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+    const trigger = screen.getByTestId("relay-batch-deliver-btn");
+    expect(trigger).toHaveTextContent("2");
+
+    // Opening and cancelling sends no requests.
+    fireEvent.click(trigger);
+    expect(screen.getByTestId("relay-batch-deliver-dialog")).toHaveTextContent("AGEN-1, AGEN-2");
+    fireEvent.click(screen.getByTestId("relay-batch-deliver-cancel"));
+    expect(apiMocks.updateIssueRelayDelivery).not.toHaveBeenCalled();
+    expect(apiMocks.updateIssue).not.toHaveBeenCalled();
+
+    // Confirming submits each eligible relay sequentially.
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByTestId("relay-batch-deliver-confirm"));
+
+    await waitFor(() => {
+      expect(toast.success).toHaveBeenCalledWith("Confirmed delivery: 2 succeeded / 0 failed");
+    });
+    expect(callOrder).toEqual(["deliver:i1", "done:i1", "deliver:i2", "done:i2"]);
+    expect(apiMocks.updateIssueRelayDelivery).toHaveBeenCalledWith("i1", {
+      action: "mark_delivered",
+    });
+    expect(apiMocks.updateIssue).toHaveBeenCalledWith("i1", { status: "done" });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.workspaceRelaysAll() });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.list("ws-1") });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.relay("i1") });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.detail("ws-1", "i2") });
+  });
+
+  it("continues after per-item failures and reports exact succeeded/failed counts", async () => {
+    apiMocks.updateIssueRelayDelivery.mockImplementation(async (id: string) => {
+      if (id === "i1") throw new Error("delivery failed");
+      return relayStateFor(id, "delivered");
+    });
+    apiMocks.updateIssue.mockImplementation(async (id: string) => {
+      if (id === "i2") throw new Error("status update failed");
+      return issueFor(id, id.toUpperCase());
+    });
+
+    relayState.relays = [
+      relay({
+        id: "r1",
+        issue_id: "i1",
+        issue_identifier: "AGEN-1",
+        stage: "approved",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        delivery: delivery({ status: "pending_review" }),
+      }),
+      relay({
+        id: "r2",
+        issue_id: "i2",
+        issue_identifier: "AGEN-2",
+        stage: "approved",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        delivery: delivery({ status: "pending_review" }),
+      }),
+      relay({
+        id: "r3",
+        issue_id: "i3",
+        issue_identifier: "AGEN-3",
+        stage: "approved",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        delivery: delivery({ status: "pending_review" }),
+      }),
+    ];
+
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+    fireEvent.click(screen.getByTestId("relay-batch-deliver-btn"));
+    fireEvent.click(screen.getByTestId("relay-batch-deliver-confirm"));
+
+    await waitFor(() => {
+      expect(toast.warning).toHaveBeenCalledWith("Confirmed delivery: 1 succeeded / 2 failed");
+    });
+    // Delivery failure on i1 must not mark i1 done.
+    expect(apiMocks.updateIssue).not.toHaveBeenCalledWith("i1", expect.anything());
+    // Failures on i1 and i2 must not stop i3.
+    expect(apiMocks.updateIssueRelayDelivery).toHaveBeenCalledWith("i3", {
+      action: "mark_delivered",
+    });
+    expect(apiMocks.updateIssue).toHaveBeenCalledWith("i3", { status: "done" });
+  });
+
+  it("reports toast.error when every item fails", async () => {
+    apiMocks.updateIssueRelayDelivery.mockRejectedValue(new Error("boom"));
+
+    relayState.relays = [
+      relay({
+        id: "r1",
+        issue_id: "i1",
+        issue_identifier: "AGEN-1",
+        stage: "approved",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        delivery: delivery({ status: "pending_review" }),
+      }),
+    ];
+
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+    fireEvent.click(screen.getByTestId("relay-batch-deliver-btn"));
+    fireEvent.click(screen.getByTestId("relay-batch-deliver-confirm"));
+
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith("Confirmed delivery: 0 succeeded / 1 failed");
+    });
+    expect(apiMocks.updateIssue).not.toHaveBeenCalled();
+  });
+
+  it("still delivers toast and invalidates caches if the dialog unmounts mid-flight", async () => {
+    let resolveDelivery!: (value: IssueRelayState) => void;
+    apiMocks.updateIssueRelayDelivery.mockImplementation(
+      () =>
+        new Promise<IssueRelayState>((resolve) => {
+          resolveDelivery = resolve;
+        }),
+    );
+    apiMocks.updateIssue.mockResolvedValue(issueFor("i1", "AGEN-1"));
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    relayState.relays = [
+      relay({
+        id: "r1",
+        issue_id: "i1",
+        issue_identifier: "AGEN-1",
+        stage: "approved",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        delivery: delivery({ status: "pending_review" }),
+      }),
+    ];
+
+    const { unmount } = render(
+      wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />),
+    );
+    fireEvent.click(screen.getByTestId("relay-batch-deliver-btn"));
+    fireEvent.click(screen.getByTestId("relay-batch-deliver-confirm"));
+
+    await waitFor(() => {
+      expect(apiMocks.updateIssueRelayDelivery).toHaveBeenCalledTimes(1);
+    });
+    unmount();
+
+    await act(async () => {
+      resolveDelivery(relayStateFor("i1", "delivered"));
+    });
+
+    await waitFor(() => {
+      expect(toast.success).toHaveBeenCalledWith("Confirmed delivery: 1 succeeded / 0 failed");
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.workspaceRelaysAll() });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.relay("i1") });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.detail("ws-1", "i1") });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.list("ws-1") });
   });
 });

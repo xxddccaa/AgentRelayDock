@@ -4,7 +4,10 @@ import { Children, useMemo, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { useWorkspaceId } from "@multica/core/hooks";
 import { issueRouteRef, useWorkspacePaths } from "@multica/core/paths";
-import { useResolveIssueRelayDecision } from "@multica/core/issues/mutations";
+import {
+  useBatchMarkRelaysDelivered,
+  useResolveIssueRelayDecision,
+} from "@multica/core/issues/mutations";
 import { useViewStore } from "@multica/core/issues/stores/view-store-context";
 import type {
   RelayDecision,
@@ -15,6 +18,16 @@ import type {
 import { Button } from "@multica/ui/components/ui/button";
 import { Input } from "@multica/ui/components/ui/input";
 import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@multica/ui/components/ui/alert-dialog";
+import {
   Dialog,
   DialogContent,
   DialogDescription,
@@ -24,6 +37,7 @@ import {
 import {
   AlertTriangle,
   Check,
+  CheckCheck,
   List,
   ListChecks,
   Loader2,
@@ -498,6 +512,148 @@ function OverviewSection({
   );
 }
 
+function isPendingApprovedDelivery(relay: WorkspaceRelaySummary): boolean {
+  return relay.stage === "approved" && relay.delivery?.status === "pending_review";
+}
+
+/** Human-only bulk sign-off for approved relays still awaiting delivery confirmation. */
+function RelayBatchDeliverControl({ relays }: { relays: readonly WorkspaceRelaySummary[] }) {
+  const { t } = useT("issues");
+  const batchDeliver = useBatchMarkRelaysDelivered();
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [snapshotRelays, setSnapshotRelays] = useState<WorkspaceRelaySummary[]>([]);
+
+  const pendingDeliveryRelays = useMemo(
+    () => relays.filter(isPendingApprovedDelivery),
+    [relays],
+  );
+
+  const effectiveTargets = useMemo(() => {
+    if (batchDeliver.isPending) return snapshotRelays;
+    if (snapshotRelays.length === 0) return pendingDeliveryRelays;
+    const idSet = new Set(snapshotRelays.map((relay) => relay.issue_id));
+    return pendingDeliveryRelays.filter((relay) => idSet.has(relay.issue_id));
+  }, [batchDeliver.isPending, pendingDeliveryRelays, snapshotRelays]);
+
+  if (pendingDeliveryRelays.length === 0 && !confirmOpen) return null;
+
+  const openConfirm = () => {
+    if (pendingDeliveryRelays.length === 0 || batchDeliver.isPending) return;
+    setSnapshotRelays(pendingDeliveryRelays);
+    setConfirmOpen(true);
+  };
+
+  const handleConfirm = () => {
+    if (batchDeliver.isPending || effectiveTargets.length === 0) return;
+    const issueIds = effectiveTargets.map((relay) => relay.issue_id);
+    setSnapshotRelays(effectiveTargets);
+    // Attach toast + dialog close to the returned promise so closing or
+    // unmounting the overview dialog mid-flight does not swallow the summary.
+    batchDeliver.mutateAsync(issueIds).then(
+      ({ succeeded, failed }) => {
+        setConfirmOpen(false);
+        setSnapshotRelays([]);
+        if (failed.length === 0) {
+          toast.success(
+            t(($) => $.relay.overview.batch_deliver_success, {
+              count: succeeded.length,
+            }),
+          );
+        } else if (succeeded.length === 0) {
+          toast.error(
+            t(($) => $.relay.overview.batch_deliver_failed, {
+              failed: failed.length,
+            }),
+          );
+        } else {
+          toast.warning(
+            t(($) => $.relay.overview.batch_deliver_partial, {
+              succeeded: succeeded.length,
+              failed: failed.length,
+            }),
+          );
+        }
+      },
+      () => {
+        toast.error(t(($) => $.relay.overview.batch_deliver_error));
+      },
+    );
+  };
+
+  const targetIdentifiers = effectiveTargets
+    .map((relay) => relay.issue_identifier)
+    .join(", ");
+
+  return (
+    <>
+      {pendingDeliveryRelays.length > 0 && (
+        <div className="flex min-w-0 shrink-0 items-center justify-end">
+          <Button
+            type="button"
+            size="sm"
+            variant="default"
+            data-testid="relay-batch-deliver-btn"
+            disabled={batchDeliver.isPending}
+            onClick={openConfirm}
+          >
+            <CheckCheck className="size-3.5" />
+            {t(($) => $.relay.overview.batch_deliver_button, {
+              count: pendingDeliveryRelays.length,
+            })}
+          </Button>
+        </div>
+      )}
+      <AlertDialog
+        open={confirmOpen}
+        onOpenChange={(next) => {
+          if (batchDeliver.isPending) return;
+          setConfirmOpen(next);
+          if (!next) setSnapshotRelays([]);
+        }}
+      >
+        <AlertDialogContent data-testid="relay-batch-deliver-dialog">
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {t(($) => $.relay.overview.batch_deliver_confirm_title, {
+                count: effectiveTargets.length,
+              })}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {t(($) => $.relay.overview.batch_deliver_confirm_description, {
+                identifiers: targetIdentifiers,
+              })}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel
+              disabled={batchDeliver.isPending}
+              data-testid="relay-batch-deliver-cancel"
+            >
+              {t(($) => $.relay.overview.batch_deliver_confirm_cancel)}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              variant="default"
+              disabled={batchDeliver.isPending || effectiveTargets.length === 0}
+              aria-busy={batchDeliver.isPending}
+              data-testid="relay-batch-deliver-confirm"
+              onClick={handleConfirm}
+            >
+              {batchDeliver.isPending ? (
+                <Loader2 className="animate-spin motion-reduce:animate-none" />
+              ) : (
+                <CheckCheck />
+              )}
+              {t(($) => $.relay.overview.batch_deliver_confirm_action, {
+                count: effectiveTargets.length,
+              })}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
+  );
+}
+
 /** Header entry points: the B2 quick filter and the overview panel trigger. */
 export function RelayHeaderControls() {
   const wsId = useWorkspaceId();
@@ -631,6 +787,7 @@ export function RelayOverviewDialog({
               </Button>
             </div>
           </div>
+          <RelayBatchDeliverControl relays={relays} />
         </DialogHeader>
         <div className="min-h-0 flex-1 space-y-5 overflow-y-auto pr-1">
           {viewMode === "pipeline" ? (
