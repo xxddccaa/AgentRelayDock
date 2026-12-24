@@ -2278,3 +2278,225 @@ func TestIssueRelayBudgetDurationThresholdAndZeroDisabled(t *testing.T) {
 		}
 	})
 }
+
+func failRelayTaskWithError(t *testing.T, taskID, errMsg, failureReason string) {
+	t.Helper()
+	markRelayTaskRunning(t, taskID)
+	w := httptest.NewRecorder()
+	req := newOwnerDaemonRequest("POST", "/api/daemon/tasks/"+taskID+"/fail",
+		map[string]any{"error": errMsg, "failure_reason": failureReason},
+	)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("taskId", taskID)
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+	testHandler.FailTask(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("fail task %s: %d %s", taskID, w.Code, w.Body.String())
+	}
+}
+
+func (f relayFixture) relaySystemComments(t *testing.T) []string {
+	t.Helper()
+	rows, err := testPool.Query(context.Background(),
+		`SELECT content FROM comment WHERE issue_id = $1 AND author_type = 'system' ORDER BY created_at ASC, id ASC`, f.issueID)
+	if err != nil {
+		t.Fatalf("list system comments: %v", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var content string
+		if err := rows.Scan(&content); err != nil {
+			t.Fatalf("scan system comment: %v", err)
+		}
+		out = append(out, content)
+	}
+	return out
+}
+
+func TestIssueRelayTransientErrorRetriesUpToThreeTimesThenBlocks(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	t.Cleanup(func() { dbfx.Exec(t, `DELETE FROM comment WHERE issue_id = $1`, f.issueID) })
+
+	started := f.start(t, false, "")
+	firstTaskID := *started.Run.ActiveTaskID
+	firstTask, err := testHandler.Queries.GetAgentTask(context.Background(), parseUUID(firstTaskID))
+	if err != nil {
+		t.Fatalf("load first task: %v", err)
+	}
+	staleRun := f.run(t)
+
+	transientErrors := []string{
+		"HTTP 429 Too Many Requests",
+		"read tcp 10.0.0.1:443: connection reset by peer",
+		"Post \"https://api.example.com\": unexpected EOF",
+	}
+	prevTaskID := firstTaskID
+	for i, errMsg := range transientErrors {
+		failRelayTaskWithError(t, prevTaskID, errMsg, "agent_error")
+		run := f.run(t)
+		if run.Stage != issuerelay.StageCoding || run.Round != 1 || !run.ActiveTaskID.Valid {
+			t.Fatalf("attempt %d: expected coding round 1 with active task, got %+v", i+1, run)
+		}
+		nextTaskID := uuidToString(run.ActiveTaskID)
+		if nextTaskID == prevTaskID {
+			t.Fatalf("attempt %d: active_task_id was not replaced", i+1)
+		}
+		if got := f.taskCountFor(t, f.coderID); got != i+2 {
+			t.Fatalf("attempt %d: coder task count = %d, want %d", i+1, got, i+2)
+		}
+		if f.liveTasks(t) != 1 || f.relayInboxCount(t) != 0 {
+			t.Fatalf("attempt %d: live = %d inbox = %d", i+1, f.liveTasks(t), f.relayInboxCount(t))
+		}
+		comments := f.relaySystemComments(t)
+		if len(comments) != i+1 {
+			t.Fatalf("attempt %d: system comments = %d, want %d (%v)", i+1, len(comments), i+1, comments)
+		}
+		wantMsg := "检测到瞬时网络/限流抖动，已自动重试第 " + string(rune('1'+i)) + "/3 次，未消耗评审轮次"
+		if !strings.Contains(comments[i], wantMsg) {
+			t.Fatalf("attempt %d: comment = %q, want substring %q", i+1, comments[i], wantMsg)
+		}
+		if i == 0 {
+			// Replaying a stale terminal callback must be a no-op under revision CAS and last_processed_task_id.
+			testHandler.advanceRelayFrom(context.Background(), firstTask, staleRun, false, transientErrors[0], "agent_error")
+			if got := f.taskCountFor(t, f.coderID); got != 2 {
+				t.Fatalf("replayed transient callback dispatched extra task: count=%d", got)
+			}
+			if got := len(f.relaySystemComments(t)); got != 1 {
+				t.Fatalf("replayed transient callback posted extra comment: count=%d", got)
+			}
+		}
+		prevTaskID = nextTaskID
+	}
+
+	// Fourth consecutive transient failure exceeds the 3-retry cap and escalates normally.
+	failRelayTaskWithError(t, prevTaskID, "503 Service Unavailable", "agent_error")
+	blocked := f.run(t)
+	if blocked.Stage != issuerelay.StageB2Blocked || blocked.Round != 1 || blocked.ActiveTaskID.Valid {
+		t.Fatalf("4th failure: expected b2_blocked at round 1, got %+v", blocked)
+	}
+	if f.relayInboxCount(t) != 1 || f.liveTasks(t) != 0 {
+		t.Fatalf("4th failure: inbox = %d live = %d", f.relayInboxCount(t), f.liveTasks(t))
+	}
+	if got := len(f.relaySystemComments(t)); got != 3 {
+		t.Fatalf("4th failure must not add a 4th retry comment, got %d", got)
+	}
+}
+
+func TestIssueRelayTransientNonTransientErrorBlocksImmediately(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	t.Cleanup(func() { dbfx.Exec(t, `DELETE FROM comment WHERE issue_id = $1`, f.issueID) })
+
+	started := f.start(t, false, "")
+	failRelayTaskWithError(t, *started.Run.ActiveTaskID, "bash: syntax error: unexpected EOF", "agent_error")
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageB2Blocked || run.ActiveTaskID.Valid {
+		t.Fatalf("expected immediate b2_blocked, got %+v", run)
+	}
+	if f.taskCountFor(t, f.coderID) != 1 || f.relayInboxCount(t) != 1 {
+		t.Fatalf("tasks = %d inbox = %d, want 1 / 1", f.taskCountFor(t, f.coderID), f.relayInboxCount(t))
+	}
+	if got := len(f.relaySystemComments(t)); got != 0 {
+		t.Fatalf("expected 0 retry comments, got %d", got)
+	}
+}
+
+func TestIssueRelayTransientRetryIgnoredForNonWorkingStages(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	t.Run("paused", func(t *testing.T) {
+		f := newRelayFixture(t)
+		t.Cleanup(func() { dbfx.Exec(t, `DELETE FROM comment WHERE issue_id = $1`, f.issueID) })
+		started := f.start(t, false, "")
+		w := httptest.NewRecorder()
+		testHandler.PauseIssueRelay(w, relayURLParam("POST", nil, map[string]string{"id": f.issueID}))
+		if w.Code != http.StatusOK {
+			t.Fatalf("pause relay: %d %s", w.Code, w.Body.String())
+		}
+		failRelayTaskWithError(t, *started.Run.ActiveTaskID, "HTTP 429 Too Many Requests", "agent_error")
+		run := f.run(t)
+		if run.Stage != issuerelay.StagePaused {
+			t.Fatalf("stage = %s, want paused", run.Stage)
+		}
+		if f.taskCountFor(t, f.coderID) != 1 || len(f.relaySystemComments(t)) != 0 {
+			t.Fatalf("paused relay must not retry: tasks=%d comments=%d", f.taskCountFor(t, f.coderID), len(f.relaySystemComments(t)))
+		}
+	})
+
+	t.Run("b2_blocked", func(t *testing.T) {
+		f := newRelayFixture(t)
+		t.Cleanup(func() { dbfx.Exec(t, `DELETE FROM comment WHERE issue_id = $1`, f.issueID) })
+		started := f.start(t, false, "")
+		failRelayTaskWithError(t, *started.Run.ActiveTaskID, "agent crashed", "agent_error")
+		blocked := f.run(t)
+		if blocked.Stage != issuerelay.StageB2Blocked {
+			t.Fatalf("stage = %s, want b2_blocked", blocked.Stage)
+		}
+		task, _ := testHandler.Queries.GetAgentTask(context.Background(), parseUUID(*started.Run.ActiveTaskID))
+		testHandler.advanceRelayFrom(context.Background(), task, blocked, false, "HTTP 429 Too Many Requests", "agent_error")
+		if f.run(t).Stage != issuerelay.StageB2Blocked || f.taskCountFor(t, f.coderID) != 1 || len(f.relaySystemComments(t)) != 0 {
+			t.Fatalf("b2_blocked relay must not retry")
+		}
+	})
+
+	t.Run("approved", func(t *testing.T) {
+		f := newRelayFixture(t)
+		t.Cleanup(func() { dbfx.Exec(t, `DELETE FROM comment WHERE issue_id = $1`, f.issueID) })
+		f.start(t, false, "")
+		completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "implemented")
+		reviewTask := f.latestTaskFor(t, f.reviewerID)
+		completeRelayTask(t, uuidToString(reviewTask.ID), "VERDICT: APPROVE")
+		approved := f.run(t)
+		if approved.Stage != issuerelay.StageApproved {
+			t.Fatalf("stage = %s, want approved", approved.Stage)
+		}
+		testHandler.advanceRelayFrom(context.Background(), reviewTask, approved, false, "502 Bad Gateway", "agent_error")
+		if f.run(t).Stage != issuerelay.StageApproved || f.taskCountFor(t, f.reviewerID) != 1 || len(f.relaySystemComments(t)) != 0 {
+			t.Fatalf("approved relay must not retry")
+		}
+	})
+}
+
+func TestIssueRelayTransientRetryPreservesReviewStageAndFreshSession(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	t.Cleanup(func() { dbfx.Exec(t, `DELETE FROM comment WHERE issue_id = $1`, f.issueID) })
+
+	f.start(t, false, "")
+	run := f.run(t)
+	dbfx.Exec(t, `UPDATE issue_relay_run SET round = 9 WHERE id = $1`, uuidToString(run.ID))
+	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.coderID).ID), "round 9 changes")
+
+	reviewTask := f.latestTaskFor(t, f.reviewerID)
+	failRelayTaskWithError(t, uuidToString(reviewTask.ID), "The stream was interrupted. Please continue the task you were working on.", "agent_error")
+
+	retriedRun := f.run(t)
+	if retriedRun.Stage != issuerelay.StageReviewing || retriedRun.Round != 9 || !retriedRun.ActiveTaskID.Valid {
+		t.Fatalf("expected reviewing round 9 with active task, got %+v", retriedRun)
+	}
+	retriedTask := f.latestTaskFor(t, f.reviewerID)
+	if sameUUID(retriedTask.ID, reviewTask.ID) {
+		t.Fatalf("expected new reviewer task after transient retry")
+	}
+	if !retriedTask.ForceFreshSession {
+		t.Fatalf("round 9 review retry must preserve force_fresh_session=true")
+	}
+	comments := f.relaySystemComments(t)
+	if len(comments) != 1 || !strings.Contains(comments[0], "第 1/3 次") {
+		t.Fatalf("unexpected retry comments: %v", comments)
+	}
+	completeRelayTask(t, uuidToString(retriedTask.ID), "VERDICT: APPROVE")
+	if final := f.run(t); final.Stage != issuerelay.StageApproved || final.Round != 9 {
+		t.Fatalf("expected approved round 9 after retry succeeded, got %+v", final)
+	}
+}

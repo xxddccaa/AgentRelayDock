@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -1927,6 +1928,9 @@ func (h *Handler) advanceRelayFrom(ctx context.Context, task db.AgentTaskQueue, 
 				return
 			}
 		}
+		if h.tryRetryTransientRelayTask(ctx, task, run, rawOutput, failureReason) {
+			return
+		}
 	}
 	issue, err := h.Queries.GetIssue(ctx, task.IssueID)
 	if err != nil {
@@ -2473,6 +2477,227 @@ func (h *Handler) relayRetryChild(ctx context.Context, task db.AgentTaskQueue) (
 		return pgtype.UUID{}, false
 	}
 	return child, true
+}
+
+// tryRetryTransientRelayTask retries a failed working-stage task in place
+// (same stage, same round, no review-round consumed) when the error looks like
+// transient network, gateway, or rate-limit jitter and consecutive retries for
+// this stage have not exceeded issuerelay.MaxTransientRelayRetries.
+//
+// It returns true when the callback has been handled (dispatched a retry,
+// recorded a dispatch failure, or observed a concurrent transition that already
+// claimed/moved the run) and false when the caller should run the normal
+// terminal failure handling.
+func (h *Handler) tryRetryTransientRelayTask(ctx context.Context, task db.AgentTaskQueue, run db.IssueRelayRun, rawOutput, failureReason string) bool {
+	if !relayStageWorking(run.Stage) {
+		return false
+	}
+	errText := relayTaskErrorText(task, rawOutput, failureReason)
+	if !issuerelay.IsTransientRelayTaskError(errText) {
+		return false
+	}
+	role, fresh := issuerelay.ResumeStage(run.Stage, int(run.Round), int(run.MaxContextRounds))
+	if role == issuerelay.RoleNone {
+		return false
+	}
+	attempt, ok := h.countTransientRelayAttempt(ctx, task, run)
+	if !ok || attempt > issuerelay.MaxTransientRelayRetries {
+		return false
+	}
+
+	note := h.relayTransientRetryNote(ctx, task, run, role)
+	summary := fmt.Sprintf("检测到瞬时网络/限流抖动，已自动重试第 %d/%d 次，未消耗评审轮次", attempt, issuerelay.MaxTransientRelayRetries)
+	claimed, err := h.Queries.AdvanceIssueRelayRunWithRevision(ctx, db.AdvanceIssueRelayRunWithRevisionParams{
+		ID:                  run.ID,
+		Revision:            run.Revision,
+		Stage:               run.Stage,
+		Round:               run.Round,
+		LastProcessedTaskID: task.ID,
+		PendingHandoffNote:  textOrNull(note),
+		LastSummary:         textOrNull(summary),
+		SetDelivery:         false,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		reloaded, found, loadErr := h.loadIssueRelayRun(ctx, task.IssueID)
+		if loadErr != nil || !found || !relayShouldProcess(reloaded, task) || !relayStageWorking(reloaded.Stage) {
+			return true
+		}
+		role, fresh = issuerelay.ResumeStage(reloaded.Stage, int(reloaded.Round), int(reloaded.MaxContextRounds))
+		if role == issuerelay.RoleNone {
+			return true
+		}
+		note = h.relayTransientRetryNote(ctx, task, reloaded, role)
+		claimed, err = h.Queries.AdvanceIssueRelayRunWithRevision(ctx, db.AdvanceIssueRelayRunWithRevisionParams{
+			ID:                  reloaded.ID,
+			Revision:            reloaded.Revision,
+			Stage:               reloaded.Stage,
+			Round:               reloaded.Round,
+			LastProcessedTaskID: task.ID,
+			PendingHandoffNote:  textOrNull(note),
+			LastSummary:         textOrNull(summary),
+			SetDelivery:         false,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return true
+		}
+	}
+	if err != nil {
+		slog.Warn("relay transient retry: claim run failed", "relay_run_id", uuidToString(run.ID), "task_id", uuidToString(task.ID), "error", err)
+		return false
+	}
+
+	issue, err := h.Queries.GetIssue(ctx, task.IssueID)
+	if err != nil {
+		slog.Warn("relay transient retry: load issue failed", "task_id", uuidToString(task.ID), "error", err)
+		if errors.Is(err, pgx.ErrNoRows) {
+			_, _ = h.failRelayDispatch(ctx, claimed, err)
+		}
+		return true
+	}
+	dispatched, err := h.dispatchRelayStage(ctx, issue, claimed, role, fresh, note, claimed.CreatedByUserID)
+	if err != nil {
+		slog.Warn("relay transient retry: dispatch failed", "relay_run_id", uuidToString(claimed.ID), "stage", claimed.Stage, "attempt", attempt, "error", err)
+		if errors.Is(err, errRelayRunMoved) {
+			h.publishRelayUpdated(ctx, issue, claimed)
+			return true
+		}
+		failed, failErr := h.failRelayDispatch(ctx, claimed, err)
+		if failErr != nil {
+			h.publishRelayUpdated(ctx, issue, claimed)
+			return true
+		}
+		h.publishRelayUpdated(ctx, issue, failed)
+		return true
+	}
+
+	commentBody := summary + "。"
+	if snippet := clipText(relayFirstLine(errText), 240); snippet != "" {
+		commentBody += "\n错误摘要：" + snippet
+	}
+	h.postRelaySystemComment(ctx, issue, commentBody)
+	h.publishRelayUpdated(ctx, issue, dispatched)
+	return true
+}
+
+func (h *Handler) relayTransientRetryNote(ctx context.Context, task db.AgentTaskQueue, run db.IssueRelayRun, role string) string {
+	if run.Stage == issuerelay.StageFullTesting && strings.TrimSpace(run.FullTestCmd.String) != "" {
+		return issuerelay.FullTestNote(int(run.Round), int(run.MaxTotalRounds), run.FullTestCmd.String)
+	}
+	if note := strings.TrimSpace(task.HandoffNote.String); note != "" {
+		return task.HandoffNote.String
+	}
+	return h.relayStageResumeNote(ctx, run, role)
+}
+
+// countTransientRelayAttempt counts which consecutive transient retry number
+// the failing task represents for its current stage (1-based). A DB lookup
+// failure returns ok=false so callers escalate instead of looping.
+func (h *Handler) countTransientRelayAttempt(ctx context.Context, task db.AgentTaskQueue, run db.IssueRelayRun) (int, bool) {
+	tasks, err := h.Queries.ListTasksByIssue(ctx, run.IssueID)
+	if err != nil {
+		slog.Warn("relay transient retry: list issue tasks failed", "issue_id", uuidToString(run.IssueID), "error", err)
+		return 0, false
+	}
+	sort.SliceStable(tasks, func(i, j int) bool {
+		ti, tj := tasks[i].CreatedAt.Time, tasks[j].CreatedAt.Time
+		if !ti.Equal(tj) {
+			return ti.After(tj)
+		}
+		return uuidToString(tasks[i].ID) > uuidToString(tasks[j].ID)
+	})
+
+	start := 0
+	for i, t := range tasks {
+		if sameUUID(t.ID, task.ID) {
+			start = i + 1
+			break
+		}
+	}
+	prior := 0
+	for _, t := range tasks[start:] {
+		if !sameRelayTaskStage(t, task) {
+			break
+		}
+		if t.Status != "failed" {
+			break
+		}
+		if !issuerelay.IsTransientRelayTaskError(relayTaskErrorText(t, "", "")) {
+			break
+		}
+		prior++
+	}
+	return prior + 1, true
+}
+
+func sameRelayTaskStage(a, b db.AgentTaskQueue) bool {
+	if !sameUUID(a.AgentID, b.AgentID) {
+		return false
+	}
+	if relayNoteMentionsFullTest(a.HandoffNote.String) != relayNoteMentionsFullTest(b.HandoffNote.String) {
+		return false
+	}
+	ka, kb := relayTaskStageKey(a), relayTaskStageKey(b)
+	if strings.HasPrefix(ka, "Relay round ") && strings.HasPrefix(kb, "Relay round ") {
+		return ka == kb
+	}
+	return true
+}
+
+func relayTaskStageKey(task db.AgentTaskQueue) string {
+	return relayFirstLine(task.HandoffNote.String)
+}
+
+func relayTaskErrorText(task db.AgentTaskQueue, rawOutput, failureReason string) string {
+	var parts []string
+	if s := strings.TrimSpace(task.Error.String); s != "" {
+		parts = append(parts, s)
+	}
+	if s := strings.TrimSpace(rawOutput); s != "" && !strings.Contains(task.Error.String, s) {
+		parts = append(parts, s)
+	}
+	if s := strings.TrimSpace(failureReason); s != "" && !strings.Contains(task.Error.String, s) && !strings.Contains(rawOutput, s) {
+		parts = append(parts, s)
+	}
+	return strings.Join(parts, "\n")
+}
+
+func relayFirstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	return strings.TrimSpace(s)
+}
+
+func (h *Handler) postRelaySystemComment(ctx context.Context, issue db.Issue, content string) {
+	created, err := h.Queries.CreateComment(ctx, db.CreateCommentParams{
+		ID:          dbid.NewV7(),
+		IssueID:     issue.ID,
+		WorkspaceID: issue.WorkspaceID,
+		AuthorType:  "system",
+		AuthorID:    pgtype.UUID{Valid: true},
+		Content:     content,
+		Type:        "system",
+		ParentID:    pgtype.UUID{Valid: false},
+	})
+	if err != nil {
+		slog.Warn("relay transient retry: create system comment failed", "issue_id", uuidToString(issue.ID), "error", err)
+		return
+	}
+	comment := created.Comment()
+	h.publish(protocol.EventCommentCreated, uuidToString(issue.WorkspaceID), "system", "", map[string]any{
+		"comment": map[string]any{
+			"id":          uuidToString(comment.ID),
+			"issue_id":    uuidToString(comment.IssueID),
+			"author_type": comment.AuthorType,
+			"author_id":   uuidToString(comment.AuthorID),
+			"content":     comment.Content,
+			"type":        comment.Type,
+			"revision":    comment.Revision,
+		},
+		"issue_title":    issue.Title,
+		"issue_revision": created.IssueRevision,
+	})
 }
 
 // errRelayRevisionLost reports that the run's revision changed between reading
