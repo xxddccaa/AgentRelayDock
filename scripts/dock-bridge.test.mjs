@@ -1858,3 +1858,224 @@ describe("onboard", () => {
     });
   });
 });
+
+describe("release-notes", () => {
+  const isoAgo = (ms) => new Date(Date.now() - ms).toISOString();
+  const hour = 3_600_000;
+  const minute = 60_000;
+  const relaysPath = `/api/workspaces/${WS.id}/relays`;
+
+  function sampleRelays() {
+    return [
+      {
+        id: "rn-1",
+        issue_identifier: "AGEN-41",
+        issue_title: "Add release notes generator",
+        stage: "approved",
+        round: 1,
+        max_total_rounds: 10,
+        updated_at: isoAgo(30 * minute),
+        last_summary: "Implemented changelog and PR output.",
+        delivery: {
+          status: "delivered",
+          commit_sha: "abcdef1234567890abcdef1234567890abcdef12",
+          branch: "selfdev/wave6-rn",
+          diff_stat: "scripts/dock-bridge.mjs | 80 ++++\n1 file changed, 80 insertions(+)",
+          test_summary: "node --test scripts/dock-bridge.test.mjs passed",
+          dirty_files: [],
+        },
+      },
+      {
+        id: "rn-2",
+        issue_identifier: "AGEN-42",
+        issue_title: "Add Playwright visualization regressions",
+        stage: "approved",
+        round: 2,
+        max_total_rounds: 10,
+        updated_at: isoAgo(2 * hour),
+        last_summary: "Covered DAG, queue, digest, analytics, and delivery card.",
+        delivery: {
+          status: "pending_review",
+          commit_sha: "1234567890abcdef1234567890abcdef12345678",
+          branch: "selfdev/wave6-e2e",
+          diff_stat: "e2e/issue-relay-visualizations.spec.ts | 200 ++++++\n1 file changed, 200 insertions(+)",
+          test_summary: "playwright --list passed",
+          dirty_files: ["tmp/leftover.log"],
+        },
+      },
+      {
+        id: "rn-old",
+        issue_identifier: "AGEN-10",
+        issue_title: "Outside 12h window",
+        stage: "approved",
+        round: 1,
+        max_total_rounds: 10,
+        updated_at: isoAgo(20 * hour),
+        delivery: {
+          status: "delivered",
+          commit_sha: "old0000011112222",
+          branch: "main",
+          test_summary: "ok",
+          dirty_files: [],
+        },
+      },
+      {
+        id: "rn-coding",
+        issue_identifier: "AGEN-43",
+        issue_title: "Still coding, must be excluded",
+        stage: "coding",
+        round: 1,
+        max_total_rounds: 10,
+        updated_at: isoAgo(10 * minute),
+      },
+      {
+        id: "rn-no-delivery",
+        issue_identifier: "AGEN-44",
+        issue_title: "Approved without delivery metadata",
+        stage: "approved",
+        round: 1,
+        max_total_rounds: 10,
+        updated_at: isoAgo(45 * minute),
+        delivery: null,
+      },
+    ];
+  }
+
+  it("generates Chinese changelog by default with --since filtering", async () => {
+    await withMock(healthyRoutes({ [`GET ${relaysPath}`]: { relays: sampleRelays() } }), async (mock) => {
+      const result = await bridge(mock, "release-notes");
+      assert.equal(result.code, 0, result.all);
+      assert.match(result.stdout, /# Changelog（近 12h）/);
+      assert.match(result.stdout, /### 改动摘要（3 项）/);
+      assert.match(result.stdout, /AGEN-41/);
+      assert.match(result.stdout, /abcdef12/);
+      assert.match(result.stdout, /selfdev\/wave6-rn/);
+      assert.match(result.stdout, /已签收/);
+      assert.match(result.stdout, /AGEN-42/);
+      assert.match(result.stdout, /未提交文件（1）：tmp\/leftover\.log/);
+      assert.match(result.stdout, /AGEN-44/);
+      assert.match(result.stdout, /无提交/);
+      assert.match(result.stdout, /### 验证清单/);
+      assert.match(result.stdout, /- \[x\] \*\*AGEN-41\*\*/);
+      assert.match(result.stdout, /- \[ \] \*\*AGEN-42\*\*/);
+      assert.doesNotMatch(result.stdout, /AGEN-10|AGEN-43/);
+      assert.equal(mock.seen("GET", relaysPath).length, 1);
+    });
+  });
+
+  it("supports English changelog and PR formats for zh and en", async () => {
+    await withMock(healthyRoutes({ [`GET ${relaysPath}`]: { relays: sampleRelays() } }), async (mock) => {
+      const enChangelog = await bridge(mock, "release-notes", ["--since", "12h", "--lang", "en", "--format", "changelog"]);
+      assert.equal(enChangelog.code, 0, enChangelog.all);
+      assert.match(enChangelog.stdout, /# Changelog \(last 12h\)/);
+      assert.match(enChangelog.stdout, /### Changes \(3\)/);
+      assert.match(enChangelog.stdout, /### Verification Checklist/);
+      assert.match(enChangelog.stdout, /Summary: Implemented changelog and PR output\./);
+      assert.match(enChangelog.stdout, /Uncommitted files \(1\): tmp\/leftover\.log/);
+
+      const enPr = await bridge(mock, "release-notes", ["--since", "1h", "--lang", "en", "--format", "pr"]);
+      assert.equal(enPr.code, 0, enPr.all);
+      assert.match(enPr.stdout, /## Release Summary \(last 1h\)/);
+      assert.match(enPr.stdout, /### Changes \(2\)/);
+      assert.match(enPr.stdout, /### Commits & Branches/);
+      assert.match(enPr.stdout, /Clean working tree/);
+      assert.match(enPr.stdout, /Delivery signed off/);
+      assert.doesNotMatch(enPr.stdout, /AGEN-42/);
+
+      const zhPr = await bridge(mock, "release-notes", ["--since", "2d", "--lang", "zh", "--format", "pr"]);
+      assert.equal(zhPr.code, 0, zhPr.all);
+      assert.match(zhPr.stdout, /## 变更说明（近 2d）/);
+      assert.match(zhPr.stdout, /### 改动摘要（4 项）/);
+      assert.match(zhPr.stdout, /### 提交与分支/);
+      assert.match(zhPr.stdout, /AGEN-10/);
+      assert.doesNotMatch(zhPr.stdout, /AGEN-43/);
+    });
+  });
+
+  it("emits structured JSON including redacted markdown", async () => {
+    await withMock(healthyRoutes({ [`GET ${relaysPath}`]: { relays: sampleRelays() } }), async (mock) => {
+      const result = await bridge(mock, "release-notes", ["--since", "12h", "--lang", "en", "--format", "pr", "--json"]);
+      assert.equal(result.code, 0, result.all);
+      const parsed = JSON.parse(result.stdout);
+      assert.equal(parsed.since, "12h");
+      assert.equal(parsed.since_ms, 12 * hour);
+      assert.equal(parsed.lang, "en");
+      assert.equal(parsed.format, "pr");
+      assert.equal(parsed.count, 3);
+      assert.deepEqual(
+        parsed.items.map((item) => item.issue_identifier),
+        ["AGEN-41", "AGEN-44", "AGEN-42"],
+      );
+      assert.equal(parsed.items[0].short_sha, "abcdef12");
+      assert.equal(parsed.items[0].branch, "selfdev/wave6-rn");
+      assert.equal(parsed.items[0].has_delivery_card, true);
+      assert.equal(parsed.items[1].has_delivery_card, false);
+      assert.match(parsed.markdown, /## Release Summary \(last 12h\)/);
+    });
+  });
+
+  it("handles an empty approved list gracefully in text and JSON", async () => {
+    await withMock(healthyRoutes({ [`GET ${relaysPath}`]: { relays: [] } }), async (mock) => {
+      const zh = await bridge(mock, "release-notes", ["--lang", "zh"]);
+      assert.equal(zh.code, 0, zh.all);
+      assert.match(zh.stdout, /窗口内无已通过的接力交付/);
+
+      const en = await bridge(mock, "release-notes", ["--lang", "en", "--format", "pr"]);
+      assert.equal(en.code, 0, en.all);
+      assert.match(en.stdout, /No approved relay deliveries in this window/);
+
+      const json = await bridge(mock, "release-notes", ["--json"]);
+      assert.equal(json.code, 0, json.all);
+      const parsed = JSON.parse(json.stdout);
+      assert.equal(parsed.count, 0);
+      assert.deepEqual(parsed.items, []);
+    });
+  });
+
+  it("redacts tokens, Bearer headers, JSON secrets, and database URLs from text and JSON output", async () => {
+    const leakyRelays = [
+      {
+        id: "rn-secret",
+        issue_identifier: "AGEN-99",
+        issue_title: `Leaky title ${TOKEN}`,
+        stage: "approved",
+        round: 1,
+        max_total_rounds: 10,
+        updated_at: isoAgo(5 * minute),
+        last_summary: `Connected to ${DB_URL} with Bearer ${TOKEN}`,
+        delivery: {
+          status: "pending_review",
+          commit_sha: "deadbeef12345678",
+          branch: "feat/secret",
+          diff_stat: `{"api_key":"super_secret_val"}\n1 file changed, 1 insertion(+)`,
+          test_summary: `passed with ${DB_URL}`,
+          dirty_files: [`leak-${TOKEN}.env`],
+        },
+      },
+    ];
+    await withMock(healthyRoutes({ [`GET ${relaysPath}`]: { relays: leakyRelays } }), async (mock) => {
+      for (const args of [[], ["--lang", "en", "--format", "pr"], ["--json"]]) {
+        const result = await bridge(mock, "release-notes", args);
+        assert.equal(result.code, 0, result.all);
+        assert.doesNotMatch(result.all, new RegExp(TOKEN));
+        assert.doesNotMatch(result.all, /fixture_pw|fixture_user|super_secret_val/);
+        assert.match(result.all, /\[redacted\]/);
+      }
+    });
+  });
+
+  it("rejects invalid --since, --lang, and --format before any API request", async () => {
+    await withMock(healthyRoutes(), async (mock) => {
+      for (const args of [
+        ["--since", "0h"],
+        ["--since", "bad"],
+        ["--lang", "fr"],
+        ["--format", "html"],
+      ]) {
+        const result = await bridge(mock, "release-notes", args);
+        assert.equal(result.code, 2, args.join(" "));
+      }
+      assert.equal(mock.requests.length, 0);
+    });
+  });
+});

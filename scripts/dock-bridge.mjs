@@ -10,6 +10,7 @@
 //   node scripts/dock-bridge.mjs relays [--stage STAGE]
 //   node scripts/dock-bridge.mjs watch --issue REF [--issue REF2 ...] [--interval SEC] [--timeout SEC] [--orphan-grace SEC] [--notify-macos] [--webhook-url URL]
 //   node scripts/dock-bridge.mjs digest [--since 12h] [--json]
+//   node scripts/dock-bridge.mjs release-notes [--since 12h] [--lang zh|en] [--format changelog|pr] [--json]
 //   node scripts/dock-bridge.mjs metrics [--json]
 //   node scripts/dock-bridge.mjs resolve-b2 --issue REF --decision ID --choice OPTION \
 //        --confirm-human-approval
@@ -44,6 +45,8 @@ const DEFAULT_ORPHAN_GRACE_SECONDS = 45;
 const WEBHOOK_TIMEOUT_MS = 5_000;
 const MACOS_NOTIFY_TIMEOUT_MS = 5_000;
 const DEFAULT_DIGEST_SINCE = "12h";
+const RELEASE_NOTE_LANGS = new Set(["zh", "en"]);
+const RELEASE_NOTE_FORMATS = new Set(["changelog", "pr"]);
 const NO_RUN_GRACE_MS = 20_000;
 // "approve_as_is" is the value the server records for an accepted B2; both names are taken so a
 // copied relay record can be replayed as-is.
@@ -110,8 +113,9 @@ Commands:
   ask         Send a question or task to an agent, optionally waiting for its run
   relays      List 8+2 relay runs, with pending red-line (B2) decisions
   watch       Poll one or more relay issues until approved, blocked, failed, or orphaned
-  digest      Summarize recent relay activity, alerts, pending B2/deliveries and totals
-  metrics     Show workspace-wide 8+2 observability totals
+  digest        Summarize recent relay activity, alerts, pending B2/deliveries and totals
+  release-notes Generate redacted Changelog or GitHub PR notes from approved relay deliveries
+  metrics       Show workspace-wide 8+2 observability totals
   resolve-b2  Record a human decision on a pending B2 red line
 
 Options accepted by every command (give them after the command):
@@ -132,8 +136,9 @@ ask         --to AGENT (--body TEXT | --body-file PATH)
 relays      [--stage ${RELAY_STAGES.join("|")}]
 watch       --issue REF [--issue REF2 ...] [--interval SEC] [--timeout SEC]
             [--orphan-grace SEC] [--notify-macos] [--webhook-url URL] [--json]
-digest      [--since 12h] [--json]
-metrics     [--json]
+digest        [--since 12h] [--json]
+release-notes [--since 12h] [--lang zh|en] [--format changelog|pr] [--json]
+metrics       [--json]
 resolve-b2  --issue REF --decision ID --choice OPTION_ID|${ACCEPT_AS_IS_CHOICES[0]} [--instruction TEXT]
             --confirm-human-approval
 
@@ -188,6 +193,7 @@ const COMMAND_OPTIONS = {
     "webhook-url": STRING,
   },
   digest: { since: STRING },
+  "release-notes": { since: STRING, lang: STRING, format: STRING },
   metrics: {},
   "resolve-b2": {
     issue: STRING,
@@ -1985,6 +1991,229 @@ async function cmdDigest({ client, opts }) {
   );
 }
 
+// ---------------------------------------------------------- release-notes ---
+
+function parseReleaseNoteOption(raw, allowed, name, fallback) {
+  const value = (raw === undefined ? fallback : String(raw)).trim().toLowerCase();
+  if (!allowed.has(value)) {
+    throw new BridgeError(`--${name} must be one of ${[...allowed].join(", ")}`, EXIT_USAGE);
+  }
+  return value;
+}
+
+function normalizeReleaseNoteEntry(relay) {
+  const delivery = relay?.delivery && typeof relay.delivery === "object" ? relay.delivery : null;
+  const commitSha = typeof delivery?.commit_sha === "string" ? delivery.commit_sha.trim() : "";
+  const branch = typeof delivery?.branch === "string" ? delivery.branch.trim() : "";
+  const diffStat = typeof delivery?.diff_stat === "string" ? delivery.diff_stat.trim() : "";
+  const testSummary = typeof delivery?.test_summary === "string" ? delivery.test_summary.trim() : "";
+  const dirtyFiles = list(delivery?.dirty_files).map((file) => String(file));
+  const summary = String(relay?.last_summary || delivery?.note || "").trim();
+  const deliveryStatus = typeof delivery?.status === "string" ? delivery.status : null;
+  return redactValue({
+    issue_identifier: relay?.issue_identifier || shortId(relay?.issue_id || relay?.id),
+    issue_title: relay?.issue_title || "",
+    round: relay?.round ?? 0,
+    max_total_rounds: relay?.max_total_rounds ?? 0,
+    updated_at: relayTimestamp(relay),
+    delivery_status: deliveryStatus,
+    commit_sha: commitSha || null,
+    short_sha: commitSha ? shortId(commitSha) : null,
+    branch: branch || null,
+    summary: summary || null,
+    diff_stat: diffStat || null,
+    test_summary: testSummary || null,
+    dirty_files: dirtyFiles,
+    has_delivery_card: Boolean(delivery),
+  });
+}
+
+function diffStatSummaryLine(diffStat) {
+  if (!diffStat) return null;
+  const lines = diffStat
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return null;
+  return lines[lines.length - 1];
+}
+
+function deliveryStatusLabel(status, isZh) {
+  if (status === "delivered") return isZh ? "已签收" : "delivered";
+  if (status === "pending_review") return isZh ? "待签收" : "pending_review";
+  if (status === "dismissed") return isZh ? "已忽略" : "dismissed";
+  return isZh ? "无交付卡" : "no delivery card";
+}
+
+function renderReleaseNotes({ items, since, windowStart, windowEnd, lang = "zh", format = "changelog" }) {
+  const isZh = lang === "zh";
+  const isPr = format === "pr";
+  const lines = [];
+
+  if (isPr) {
+    lines.push(isZh ? `## 变更说明（近 ${since}）` : `## Release Summary (last ${since})`);
+  } else {
+    lines.push(isZh ? `# Changelog（近 ${since}）` : `# Changelog (last ${since})`);
+  }
+  lines.push(isZh ? `统计窗口：${windowStart} -> ${windowEnd}` : `Window: ${windowStart} -> ${windowEnd}`);
+  lines.push("");
+
+  if (items.length === 0) {
+    lines.push(isZh ? "### 改动摘要" : "### Changes");
+    lines.push(isZh ? "- 窗口内无已通过的接力交付。" : "- No approved relay deliveries in this window.");
+    lines.push("");
+    lines.push(isZh ? "### 验证清单" : "### Verification Checklist");
+    lines.push(isZh ? "- [ ] 无待验证交付项" : "- [ ] No deliveries to verify");
+    return redact(lines.join("\n"));
+  }
+
+  lines.push(isZh ? `### 改动摘要（${items.length} 项）` : `### Changes (${items.length})`);
+  for (const item of items) {
+    const shaText = item.short_sha
+      ? item.commit_sha && item.commit_sha !== item.short_sha
+        ? `\`${item.short_sha}\` (\`${item.commit_sha}\`)`
+        : `\`${item.short_sha}\``
+      : isZh
+        ? "无提交"
+        : "no commit";
+    const branchText = item.branch ? `\`${item.branch}\`` : "—";
+    const statusText = deliveryStatusLabel(item.delivery_status, isZh);
+    lines.push(
+      `- **${item.issue_identifier}** ${item.issue_title} (R${item.round}/${item.max_total_rounds}) · ${shaText} · ${branchText} · ${statusText}`,
+    );
+    if (item.summary) {
+      lines.push(isZh ? `  - 摘要：${item.summary}` : `  - Summary: ${item.summary}`);
+    }
+    const statLine = diffStatSummaryLine(item.diff_stat);
+    if (statLine) {
+      lines.push(isZh ? `  - 变更统计：${statLine}` : `  - Diff stat: ${statLine}`);
+    }
+    if (item.dirty_files.length > 0) {
+      lines.push(
+        isZh
+          ? `  - 未提交文件（${item.dirty_files.length}）：${item.dirty_files.join(", ")}`
+          : `  - Uncommitted files (${item.dirty_files.length}): ${item.dirty_files.join(", ")}`,
+      );
+    }
+  }
+
+  lines.push("");
+  lines.push(isZh ? "### 验证清单" : "### Verification Checklist");
+  for (const item of items) {
+    const testPassed = Boolean(item.test_summary);
+    const cleanTree = item.dirty_files.length === 0;
+    const signedOff = item.delivery_status === "delivered";
+    const testNote = item.test_summary
+      ? item.test_summary.replace(/\s+/g, " ").trim()
+      : isZh
+        ? "未上报测试摘要"
+        : "no test summary reported";
+    if (isPr) {
+      lines.push(`- [${testPassed ? "x" : " "}] **${item.issue_identifier}** ${isZh ? "测试" : "Tests"}: ${testNote}`);
+      lines.push(
+        `- [${cleanTree ? "x" : " "}] **${item.issue_identifier}** ${
+          cleanTree
+            ? isZh
+              ? "工作区干净（无未提交文件）"
+              : "Clean working tree (no uncommitted files)"
+            : isZh
+              ? `存在 ${item.dirty_files.length} 个未提交文件`
+              : `${item.dirty_files.length} uncommitted file(s)`
+        }`,
+      );
+      lines.push(
+        `- [${signedOff ? "x" : " "}] **${item.issue_identifier}** ${
+          signedOff
+            ? isZh
+              ? "交付卡已人工签收"
+              : "Delivery signed off"
+            : isZh
+              ? `交付状态：${deliveryStatusLabel(item.delivery_status, true)}`
+              : `Delivery status: ${deliveryStatusLabel(item.delivery_status, false)}`
+        }`,
+      );
+    } else {
+      const cleanLabel = cleanTree
+        ? isZh
+          ? "工作区干净"
+          : "clean tree"
+        : isZh
+          ? `${item.dirty_files.length} 个未提交文件`
+          : `${item.dirty_files.length} dirty`;
+      lines.push(`- [${testPassed && cleanTree ? "x" : " "}] **${item.issue_identifier}** ${testNote} (${cleanLabel})`);
+    }
+  }
+
+  if (isPr) {
+    const branches = [...new Set(items.map((item) => item.branch).filter(Boolean))];
+    const shas = [...new Set(items.map((item) => item.short_sha).filter(Boolean))];
+    lines.push("");
+    lines.push(isZh ? "### 提交与分支" : "### Commits & Branches");
+    lines.push(isZh ? `- 分支：${branches.length ? branches.map((b) => `\`${b}\``).join(", ") : "—"}` : `- Branches: ${branches.length ? branches.map((b) => `\`${b}\``).join(", ") : "—"}`);
+    lines.push(isZh ? `- 提交：${shas.length ? shas.map((s) => `\`${s}\``).join(", ") : "—"}` : `- Commits: ${shas.length ? shas.map((s) => `\`${s}\``).join(", ") : "—"}`);
+  }
+
+  return redact(lines.join("\n"));
+}
+
+async function cmdReleaseNotes({ client, opts }) {
+  const { spec: sinceSpec, ms: sinceMs } = parseSinceDuration(opts.since);
+  const lang = parseReleaseNoteOption(opts.lang, RELEASE_NOTE_LANGS, "lang", "zh");
+  const format = parseReleaseNoteOption(opts.format, RELEASE_NOTE_FORMATS, "format", "changelog");
+
+  const workspace = await ensureWorkspace(client);
+  const relaysPayload = await client.get(`/api/workspaces/${enc(workspace.id)}/relays`);
+  const allRelays = list(relaysPayload?.relays);
+
+  const nowMs = Date.now();
+  const cutoffMs = nowMs - sinceMs;
+  const approvedInWindow = allRelays
+    .filter((r) => {
+      if (r.stage !== "approved") return false;
+      const rawTs = relayTimestamp(r);
+      if (!rawTs) return false;
+      const ms = Date.parse(rawTs);
+      return Number.isFinite(ms) && ms >= cutoffMs;
+    })
+    .sort((a, b) => {
+      const tb = Date.parse(relayTimestamp(b) || "") || 0;
+      const ta = Date.parse(relayTimestamp(a) || "") || 0;
+      if (tb !== ta) return tb - ta;
+      return String(a.issue_identifier || "").localeCompare(String(b.issue_identifier || ""), undefined, {
+        numeric: true,
+        sensitivity: "base",
+      });
+    });
+
+  const items = approvedInWindow.map(normalizeReleaseNoteEntry);
+  const windowStart = new Date(cutoffMs).toISOString();
+  const windowEnd = new Date(nowMs).toISOString();
+  const markdown = renderReleaseNotes({
+    items,
+    since: sinceSpec,
+    windowStart,
+    windowEnd,
+    lang,
+    format,
+  });
+
+  if (opts.json) {
+    printJson({
+      since: sinceSpec,
+      since_ms: sinceMs,
+      lang,
+      format,
+      window_start: windowStart,
+      window_end: windowEnd,
+      count: items.length,
+      items,
+      markdown,
+    });
+    return;
+  }
+  print(markdown);
+}
+
 // ---------------------------------------------------------------- metrics ---
 
 const percent = (part, total) => (total > 0 ? `${Math.round((part / total) * 100)}%` : "—");
@@ -2063,6 +2292,7 @@ const HANDLERS = {
   relays: cmdRelays,
   watch: cmdWatch,
   digest: cmdDigest,
+  "release-notes": cmdReleaseNotes,
   metrics: cmdMetrics,
   "resolve-b2": cmdResolveB2,
 };
@@ -2097,4 +2327,4 @@ if (isDirectRun) {
   });
 }
 
-export { detectTechStack, recommendTestCommands, renderOnboardBrief };
+export { detectTechStack, normalizeReleaseNoteEntry, recommendTestCommands, renderOnboardBrief, renderReleaseNotes };
