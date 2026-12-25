@@ -325,4 +325,24 @@ describe("PitfallLearnDialog", () => {
     expect(preview).toHaveTextContent("## 核对清单");
     expect(preview).toHaveTextContent("- [ ] [B2] 禁止提交本地凭据。");
   });
+
+  it("overrides DialogFooter negative margins and constrains horizontal overflow", () => {
+    renderDialog();
+
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveClass("min-w-0", "overflow-hidden");
+
+    const scrollArea = dialog.querySelector(".overflow-y-auto");
+    expect(scrollArea).not.toBeNull();
+    expect(scrollArea).toHaveClass("min-w-0", "overflow-x-hidden");
+
+    const preview = screen.getByTestId("pitfall-skill-preview");
+    expect(preview).toHaveClass("min-w-0", "overflow-x-hidden", "break-words");
+
+    const footer = dialog.querySelector('[data-slot="dialog-footer"]');
+    expect(footer).not.toBeNull();
+    expect(footer).toHaveClass("mx-0", "mb-0");
+    expect(footer).not.toHaveClass("-mx-4");
+    expect(footer).not.toHaveClass("-mb-4");
+  });
 });

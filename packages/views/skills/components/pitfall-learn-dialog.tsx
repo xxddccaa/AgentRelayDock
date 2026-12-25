@@ -181,7 +181,7 @@ export function PitfallLearnDialog({
         onOpenChange(next);
       }}
     >
-      <DialogContent className="flex max-h-[85vh] w-full flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl">
+      <DialogContent className="flex max-h-[85vh] w-full min-w-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl">
         <DialogHeader className="shrink-0 border-b px-5 py-4">
           <DialogTitle className="flex items-center gap-2">
             <Sparkles className="size-4 text-muted-foreground" />
@@ -192,9 +192,9 @@ export function PitfallLearnDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="flex-1 min-h-0 space-y-4 overflow-y-auto px-5 py-4">
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="space-y-1.5">
+        <div className="min-h-0 min-w-0 flex-1 space-y-4 overflow-x-hidden overflow-y-auto px-5 py-4">
+          <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+            <div className="min-w-0 space-y-1.5">
               <Label htmlFor="pitfall-skill-name">
                 {t(($) => $.pitfall_learn.name_label)}
               </Label>
@@ -209,7 +209,7 @@ export function PitfallLearnDialog({
               />
             </div>
 
-            <div className="space-y-1.5">
+            <div className="min-w-0 space-y-1.5">
               <Label htmlFor="pitfall-skill-description">
                 {t(($) => $.pitfall_learn.description_label)}
               </Label>
@@ -315,7 +315,7 @@ export function PitfallLearnDialog({
             </span>
             <pre
               data-testid="pitfall-skill-preview"
-              className="max-h-48 overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-caption text-foreground whitespace-pre-wrap"
+              className="max-h-48 min-w-0 overflow-x-hidden overflow-y-auto rounded-md border bg-muted/40 p-3 font-mono text-caption text-foreground break-words whitespace-pre-wrap"
             >
               <code>{previewMarkdown}</code>
             </pre>
@@ -337,7 +337,7 @@ export function PitfallLearnDialog({
           )}
         </div>
 
-        <DialogFooter className="shrink-0 border-t bg-muted/30 px-5 py-3">
+        <DialogFooter className="mx-0 mb-0 shrink-0 border-t bg-muted/30 px-5 py-3">
           <Button
             type="button"
             variant="outline"

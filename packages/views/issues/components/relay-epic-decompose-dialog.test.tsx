@@ -493,6 +493,32 @@ describe("RelayEpicDecomposeDialog", () => {
     invokeToastAction(vi.mocked(toast.success).mock.calls[0]?.[1]);
     expect(navigation.push).toHaveBeenCalledWith("/acme/issues/AGEN-77");
   });
+
+  it("overrides DialogFooter negative margins and constrains horizontal overflow", async () => {
+    render(
+      wrap(<RelayEpicDecomposeDialog open onOpenChange={() => {}} wsId="ws-1" />),
+    );
+
+    const dialog = await screen.findByTestId("relay-epic-decompose-dialog");
+    expect(dialog).toHaveClass("min-w-0", "overflow-hidden");
+
+    const form = dialog.querySelector("form");
+    expect(form).not.toBeNull();
+    expect(form).toHaveClass("min-w-0");
+
+    const scrollArea = form?.querySelector(".overflow-y-auto");
+    expect(scrollArea).not.toBeNull();
+    expect(scrollArea).toHaveClass("min-w-0", "overflow-x-hidden");
+
+    const projectSelect = screen.getByTestId("relay-epic-project-select");
+    expect(projectSelect).toHaveClass("min-w-0");
+
+    const footer = dialog.querySelector('[data-slot="dialog-footer"]');
+    expect(footer).not.toBeNull();
+    expect(footer).toHaveClass("mx-0", "mb-0");
+    expect(footer).not.toHaveClass("-mx-4");
+    expect(footer).not.toHaveClass("-mb-4");
+  });
 });
 
 describe("RelayQueuePanel Epic decompose trigger", () => {

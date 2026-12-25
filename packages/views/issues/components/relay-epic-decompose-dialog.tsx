@@ -338,7 +338,7 @@ export function RelayEpicDecomposeDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       {trigger && <DialogTrigger render={trigger} />}
       <DialogContent
-        className="flex max-h-[85vh] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl"
+        className="flex max-h-[85vh] min-w-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl"
         data-testid="relay-epic-decompose-dialog"
       >
         <DialogHeader className="border-b px-5 py-4">
@@ -351,8 +351,8 @@ export function RelayEpicDecomposeDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
-          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
+        <form onSubmit={handleSubmit} className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="min-h-0 min-w-0 flex-1 space-y-4 overflow-x-hidden overflow-y-auto px-5 py-4">
             {agentsLoading ? (
               <div
                 className="flex items-center gap-2 rounded-md border bg-muted/40 px-3 py-2 text-caption text-muted-foreground"
@@ -429,8 +429,8 @@ export function RelayEpicDecomposeDialog({
               />
             </div>
 
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-1.5">
+            <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+              <div className="min-w-0 space-y-1.5">
                 <Label htmlFor="relay-epic-project">
                   {t(($) => $.relay.overview.queue.epic_decompose.project_label)}
                 </Label>
@@ -445,7 +445,7 @@ export function RelayEpicDecomposeDialog({
                   <SelectTrigger
                     id="relay-epic-project"
                     data-testid="relay-epic-project-select"
-                    className="w-full"
+                    className="w-full min-w-0"
                   >
                     <SelectValue />
                   </SelectTrigger>
@@ -462,7 +462,7 @@ export function RelayEpicDecomposeDialog({
                 </Select>
               </div>
 
-              <div className="space-y-1.5">
+              <div className="min-w-0 space-y-1.5">
                 <Label htmlFor="relay-epic-max-sub-issues">
                   {t(($) => $.relay.overview.queue.epic_decompose.max_sub_issues_label)}
                 </Label>
@@ -492,7 +492,7 @@ export function RelayEpicDecomposeDialog({
                 {t(($) => $.relay.overview.queue.epic_decompose.execution_mode_label)}
               </Label>
               <div
-                className="grid gap-2 sm:grid-cols-2"
+                className="grid min-w-0 gap-2 sm:grid-cols-2"
                 role="group"
                 aria-label={t(
                   ($) => $.relay.overview.queue.epic_decompose.execution_mode_label,
@@ -503,7 +503,7 @@ export function RelayEpicDecomposeDialog({
                   variant={executionMode === "serial" ? "brand" : "outline"}
                   aria-pressed={executionMode === "serial"}
                   data-testid="relay-epic-mode-serial"
-                  className="h-auto flex-col items-start gap-0.5 py-2 text-left whitespace-normal"
+                  className="h-auto min-w-0 flex-col items-start gap-0.5 py-2 text-left whitespace-normal"
                   disabled={createIssue.isPending}
                   onClick={() => setExecutionMode("serial")}
                 >
@@ -519,7 +519,7 @@ export function RelayEpicDecomposeDialog({
                   variant={executionMode === "parallel" ? "brand" : "outline"}
                   aria-pressed={executionMode === "parallel"}
                   data-testid="relay-epic-mode-parallel"
-                  className="h-auto flex-col items-start gap-0.5 py-2 text-left whitespace-normal"
+                  className="h-auto min-w-0 flex-col items-start gap-0.5 py-2 text-left whitespace-normal"
                   disabled={createIssue.isPending}
                   onClick={() => setExecutionMode("parallel")}
                 >
@@ -572,7 +572,7 @@ export function RelayEpicDecomposeDialog({
             </div>
           </div>
 
-          <DialogFooter className="border-t px-5 py-3">
+          <DialogFooter className="mx-0 mb-0 border-t px-5 py-3">
             <DialogClose
               render={
                 <Button

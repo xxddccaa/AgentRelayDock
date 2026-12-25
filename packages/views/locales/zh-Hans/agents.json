@@ -1159,14 +1159,14 @@
     "model_aria": "{{role}} 的模型",
     "concurrency_aria": "将 {{role}} 并行任务数设为 {{value}}",
     "apply_action": "应用档位",
-    "applying": "切换中…",
+    "applying": "切换中...",
     "reset_action": "重置",
-    "confirm_title": "确认原子切换为「{{tier}}」档位？",
+    "confirm_title": "确认原子切换为 \"{{tier}}\" 档位？",
     "confirm_description": "所有角色将在同一事务内更新；任一角色校验失败将整事务回滚，不会留下半切换状态。",
     "confirm_summary": "{{runtime}} · {{model}} · ×{{concurrency}}",
     "confirm_cancel": "取消",
     "confirm_submit": "确认切换",
-    "success_toast": "已将 8+2 团队切换为「{{tier}}」（更新 {{count}} 个角色）。",
+    "success_toast": "已将 8+2 团队切换为 \"{{tier}}\"（更新 {{count}} 个角色）。",
     "error_toast": "切换团队档位失败。"
   },
   "scorecard": {
@@ -1184,12 +1184,9 @@
     },
     "sub": {
       "tasks_decided": "{{completed}} 成功 · {{failed}} 失败",
-      "tasks_total_one": "{{count}} 次任务",
       "tasks_total_other": "{{count}} 次任务",
       "first_pass_count": "{{firstPass}} 次直过 · 共 {{runs}} 次",
-      "coder_runs_one": "{{count}} 次开发接力",
       "coder_runs_other": "{{count}} 次开发接力",
-      "reviewer_runs_one": "{{count}} 次评审",
       "reviewer_runs_other": "{{count}} 次评审",
       "b1_count": "{{overridden}} / {{decisions}} 次推翻",
       "no_decisions": "暂无 B1 决策"

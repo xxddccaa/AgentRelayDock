@@ -385,9 +385,14 @@ describe("agent scorecard i18n parity across both locales", () => {
       loc,
     );
 
+  const hasOnePlural = (locale: string): boolean =>
+    new Intl.PluralRules(locale).resolvedOptions().pluralCategories.includes("one");
+
   it("ships every scorecard key non-empty in both locales", () => {
     for (const [name, loc] of Object.entries(LOCALES)) {
+      const checkOne = hasOnePlural(name);
       for (const key of REQUIRED_KEYS) {
+        if (key.endsWith("_one") && !checkOne) continue;
         const value = read(loc, key);
         expect(typeof value, `${name}: ${key} missing`).toBe("string");
         expect(String(value).length, `${name}: ${key} is empty`).toBeGreaterThan(0);
@@ -408,7 +413,9 @@ describe("agent scorecard i18n parity across both locales", () => {
       ["scorecard.sub.b1_count", ["{{overridden}}", "{{decisions}}"]],
     ];
     for (const [name, loc] of Object.entries(LOCALES)) {
+      const checkOne = hasOnePlural(name);
       for (const [key, tokens] of tokenExpectations) {
+        if (key.endsWith("_one") && !checkOne) continue;
         const phrase = String(read(loc, key));
         for (const token of tokens) {
           expect(phrase.includes(token), `${name}: ${key} lost ${token}`).toBe(true);

@@ -1190,7 +1190,7 @@
     "model_aria": "Model for {{role}}",
     "concurrency_aria": "Set {{role}} parallel tasks to {{value}}",
     "apply_action": "Apply tier",
-    "applying": "Applying…",
+    "applying": "Applying...",
     "reset_action": "Reset",
     "confirm_title": "Apply {{tier}} tier atomically?",
     "confirm_description": "All listed roles update in one transaction. If any role fails validation, no changes are saved.",
