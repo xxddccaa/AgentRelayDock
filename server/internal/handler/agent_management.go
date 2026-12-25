@@ -86,7 +86,7 @@ var managementTools = []managementTool{
 	newManagementTool("comment_post", "Post a comment as this agent. Existing issue mention and notification rules apply.", map[string]string{"issue_id": "string", "content": "string"}, "issue_id", "content"),
 	newManagementTool("agent_list", "List available agents and their runtime IDs.", nil),
 	newManagementTool("agent_create", "Create a workspace agent on an existing runtime UUID.", map[string]string{"name": "string", "description": "string", "instructions": "string", "runtime_id": "string"}, "name", "runtime_id"),
-	newManagementTool("agent_update", "Update an agent's name, description, instructions, runtime UUID, model, or thinking level. An empty model or thinking level clears it.", map[string]string{"agent_id": "string", "name": "string", "description": "string", "instructions": "string", "runtime_id": "string", "model": "string", "thinking_level": "string"}, "agent_id"),
+	newManagementTool("agent_update", "Update an agent's name, description, instructions, runtime UUID, model, thinking level, or max concurrent tasks (1-100). An empty model or thinking level clears it.", map[string]string{"agent_id": "string", "name": "string", "description": "string", "instructions": "string", "runtime_id": "string", "model": "string", "thinking_level": "string", "max_concurrent_tasks": "integer"}, "agent_id"),
 	newManagementTool("squad_list", "List squads in the current workspace and their UUIDs.", nil),
 	newManagementTool("squad_bind_roles", "Bind one agent to a role in an existing squad. Call separately for each agent.", map[string]string{"squad_id": "string", "agent_id": "string", "role": "string"}, "squad_id", "agent_id", "role"),
 	newManagementTool("run_trigger", "Start a run for the issue's current agent or squad assignee.", map[string]string{"issue_id": "string"}, "issue_id"),
@@ -95,6 +95,7 @@ var managementTools = []managementTool{
 	newManagementTool("task_list", "List the runs on an issue, newest first. Use limit and offset to page through them.", map[string]string{"issue_id": "string", "limit": "integer", "offset": "integer"}, "issue_id"),
 	newManagementTool("task_messages", "Read a run's transcript using the Run UUID, oldest first. Pass since to read only messages after that sequence number, and limit to cap how many are returned.", map[string]string{"run_id": "string", "since": "integer", "limit": "integer"}, "run_id"),
 	newManagementTool("runtime_list", "List workspace runtimes and their UUIDs.", nil),
+	newManagementTool("runtime_update", "Update a workspace runtime's max concurrent tasks (1-100). Pass 0 to clear the limit (unlimited).", map[string]string{"runtime_id": "string", "max_concurrent_tasks": "integer"}, "runtime_id"),
 	newManagementTool("runtime_model_pricing_list", "Read saved USD-per-million-token model estimates and their sources for a runtime.", map[string]string{"runtime_id": "string"}, "runtime_id"),
 	newManagementTool("runtime_model_pricing_set", "Save estimate rates for the exact model ID reported by a runtime. Use USD per million tokens. Verify rates for the actual gateway against the source before writing. Supply zero only when the source confirms no charge, or use the input rate for cache writes when the source bills them as input. This affects the runtime's usage estimates.", map[string]string{
 		"runtime_id": "string", "model": "string", "input": "number", "output": "number", "cache_read": "number", "cache_write": "number", "source_url": "string",
@@ -315,6 +316,12 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 			}
 		case "resource_id":
 			params.URLParams.Add("resourceId", managementString(args, key))
+		case "runtime_id":
+			if name == "runtime_update" {
+				params.URLParams.Add("runtimeId", managementString(args, key))
+			} else {
+				body[key] = value
+			}
 		case "run_id":
 			params.URLParams.Add("taskId", managementString(args, key))
 		default:
@@ -423,6 +430,19 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 		}
 		body["resource_ref"] = ref
 	}
+	if name == "runtime_update" {
+		rawLimit, hasLimit := body["max_concurrent_tasks"]
+		if !hasLimit {
+			return managementToolRefusal("runtime_update requires max_concurrent_tasks (1-100, or 0 to clear)")
+		}
+		var limit int32
+		if err := json.Unmarshal(rawLimit, &limit); err != nil {
+			return managementToolRefusal("max_concurrent_tasks must be an integer")
+		}
+		if limit == 0 {
+			body["max_concurrent_tasks"] = json.RawMessage("null")
+		}
+	}
 	request.URL.RawQuery = query.Encode()
 	payload, _ := json.Marshal(body)
 	resetManagementBody(request, payload)
@@ -482,6 +502,8 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 		windowManagementList(result, args, managementTaskMessagesDefaultLimit, managementTaskMessagesMaxLimit)
 	case "runtime_list":
 		h.ListAgentRuntimes(result, request)
+	case "runtime_update":
+		h.UpdateAgentRuntime(result, request)
 	case "runtime_model_pricing_list", "runtime_model_pricing_set", "runtime_model_pricing_remove":
 		h.manageRuntimeModelPricing(result, request, name, args)
 	case "relay_list":

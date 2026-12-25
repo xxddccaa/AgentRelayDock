@@ -293,7 +293,7 @@ func TestApplyRelayTeamTier_AuthAndValidation(t *testing.T) {
 		{"unknown role", map[string]any{"roles": map[string]any{"qa": map[string]any{"runtime_id": claudeRuntimeID}}}},
 		{"missing runtime_id", map[string]any{"roles": map[string]any{"coder": map[string]any{"model": "claude-opus-4-7"}}}},
 		{"concurrency below 1", map[string]any{"roles": map[string]any{"coder": map[string]any{"runtime_id": claudeRuntimeID, "max_concurrent_tasks": 0}}}},
-		{"concurrency above 4", map[string]any{"roles": map[string]any{"coder": map[string]any{"runtime_id": claudeRuntimeID, "max_concurrent_tasks": 5}}}},
+		{"concurrency above 100", map[string]any{"roles": map[string]any{"coder": map[string]any{"runtime_id": claudeRuntimeID, "max_concurrent_tasks": 101}}}},
 	}
 	for _, tc := range badCases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -69,8 +69,8 @@ func TestManagementRunPermissionsAndToolCalls(t *testing.T) {
 	testutil.Call(t, router.ServeHTTP, wrongWorkspace).Want(http.StatusForbidden)
 	var listed managementTestResponse
 	testutil.Call(t, router.ServeHTTP, request(managerToken, "tools/list", nil)).Want(http.StatusOK).JSON(&listed)
-	if len(listed.Result.Tools) != 42 {
-		t.Fatalf("got %d management tools, want 42", len(listed.Result.Tools))
+	if len(listed.Result.Tools) != 43 {
+		t.Fatalf("got %d management tools, want 43", len(listed.Result.Tools))
 	}
 	listedNames := make(map[string]bool, len(listed.Result.Tools))
 	for _, tool := range listed.Result.Tools {
@@ -78,7 +78,7 @@ func TestManagementRunPermissionsAndToolCalls(t *testing.T) {
 	}
 	for _, name := range []string{
 		"project_resources", "project_resource_add", "project_resource_remove", "issue_get", "issue_update",
-		"comment_list", "squad_list", "task_list", "task_messages", "relay_update_commands", "relay_metrics",
+		"comment_list", "squad_list", "task_list", "task_messages", "runtime_update", "relay_update_commands", "relay_metrics",
 		"relay_queue_list", "relay_queue_reorder", "relay_queue_skip",
 		"autopilot_list", "autopilot_get", "autopilot_create", "autopilot_update", "autopilot_trigger", "autopilot_runs",
 		"usage_summary",
@@ -2056,4 +2056,134 @@ func TestAgentManagementRelayQueueTools(t *testing.T) {
 	if dStatus != "pending" {
 		t.Fatalf("MCP skip mutated B2 decision status to %q", dStatus)
 	}
+}
+
+func TestAgentManagementAgentUpdateAndRuntimeUpdate(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+
+	manager := createHandlerTestAgent(t, "Concurrency manager", nil)
+	worker := createHandlerTestAgent(t, "Concurrency worker", nil)
+	issue := dbfx.Issue(t, "Concurrency management issue")
+	runtimeID := dbfx.Runtime(t, "Concurrency managed runtime", testutil.Cols{
+		"workspace_id": testWorkspaceID,
+		"owner_id":     testUserID,
+		"visibility":   "public",
+	})
+	foreignWS := dbfx.Workspace(t, "Concurrency foreign ws", "concurrency-foreign-ws")
+	foreignRT := dbfx.Runtime(t, "Concurrency foreign rt", testutil.Cols{
+		"workspace_id": foreignWS,
+		"owner_id":     testUserID,
+	})
+	plainMember := dbfx.User(t, "Concurrency plain member", "concurrency-plain@example.test")
+	dbfx.Member(t, testWorkspaceID, plainMember, "member")
+	plainIssue := dbfx.Issue(t, "Concurrency plain issue")
+
+	managerToken := managementTaskToken(t, manager, issue, testUserID)
+	plainToken := managementTaskToken(t, manager, plainIssue, plainMember)
+	grant := testutil.WithURLParams(newRequest(http.MethodPut, "/api/agents/"+manager+"/management", map[string]bool{"enabled": true}), "id", manager)
+	testutil.Call(t, testHandler.SetAgentManagement, grant).Want(http.StatusOK)
+
+	router := chi.NewRouter()
+	router.Use(middleware.Auth(testHandler.Queries, nil, nil))
+	router.Use(middleware.RequireWorkspaceRole(testHandler.Queries, "owner", "admin"))
+	router.HandleFunc("/api/management/mcp", testHandler.AgentManagementMCP)
+
+	call := func(token, tool string, args map[string]any) managementTestResponse {
+		t.Helper()
+		req := newRequest(http.MethodPost, "/api/management/mcp", map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": tool, "arguments": args},
+		})
+		req.Header.Set("Authorization", "Bearer "+token)
+		var out managementTestResponse
+		testutil.Call(t, router.ServeHTTP, req).Want(http.StatusOK).JSON(&out)
+		return out
+	}
+
+	// agent_update accepts 100 and persists it.
+	if resp := call(managerToken, "agent_update", map[string]any{"agent_id": worker, "max_concurrent_tasks": 100}); resp.Error != nil || resp.Result.IsError {
+		t.Fatalf("agent_update max=100 failed: %+v", resp)
+	}
+	var agentCap int32
+	dbfx.QueryRow(t, `SELECT max_concurrent_tasks FROM agent WHERE id = $1`, worker).Scan(&agentCap)
+	if agentCap != 100 {
+		t.Fatalf("agent max_concurrent_tasks = %d, want 100", agentCap)
+	}
+
+	// agent_update rejects 0 and 101 without overwriting stored value.
+	for _, bad := range []int{0, 101} {
+		resp := call(managerToken, "agent_update", map[string]any{"agent_id": worker, "max_concurrent_tasks": bad})
+		if resp.Error != nil || !resp.Result.IsError || !strings.Contains(resp.Result.Content[0].Text, "between 1 and 100") {
+			t.Fatalf("agent_update max=%d unexpected response: %+v", bad, resp)
+		}
+	}
+	dbfx.QueryRow(t, `SELECT max_concurrent_tasks FROM agent WHERE id = $1`, worker).Scan(&agentCap)
+	if agentCap != 100 {
+		t.Fatalf("rejected agent_update mutated max_concurrent_tasks to %d, want 100", agentCap)
+	}
+
+	// runtime_update requires max_concurrent_tasks.
+	if resp := call(managerToken, "runtime_update", map[string]any{"runtime_id": runtimeID}); resp.Error != nil || !resp.Result.IsError {
+		t.Fatalf("runtime_update missing limit should fail: %+v", resp)
+	}
+
+	// runtime_update sets max_concurrent_tasks=100.
+	setResp := call(managerToken, "runtime_update", map[string]any{"runtime_id": runtimeID, "max_concurrent_tasks": 100})
+	if setResp.Error != nil || setResp.Result.IsError {
+		t.Fatalf("runtime_update set=100 failed: %+v", setResp)
+	}
+	var rtCap pgtype.Int4
+	dbfx.QueryRow(t, `SELECT max_concurrent_tasks FROM agent_runtime WHERE id = $1`, runtimeID).Scan(&rtCap)
+	if !rtCap.Valid || rtCap.Int32 != 100 {
+		t.Fatalf("runtime max_concurrent_tasks = %+v, want 100", rtCap)
+	}
+
+	// runtime_update rejects 101 (handler 400) and -1 (schema -32602).
+	overResp := call(managerToken, "runtime_update", map[string]any{"runtime_id": runtimeID, "max_concurrent_tasks": 101})
+	if overResp.Error != nil || !overResp.Result.IsError || !strings.Contains(overResp.Result.Content[0].Text, "between 1 and 100") {
+		t.Fatalf("runtime_update max=101 unexpected response: %+v", overResp)
+	}
+	if negResp := call(managerToken, "runtime_update", map[string]any{"runtime_id": runtimeID, "max_concurrent_tasks": -1}); negResp.Error == nil {
+		t.Fatalf("runtime_update max=-1 must fail schema validation: %+v", negResp)
+	}
+	dbfx.QueryRow(t, `SELECT max_concurrent_tasks FROM agent_runtime WHERE id = $1`, runtimeID).Scan(&rtCap)
+	if !rtCap.Valid || rtCap.Int32 != 100 {
+		t.Fatalf("rejected runtime_update mutated max_concurrent_tasks to %+v, want 100", rtCap)
+	}
+
+	// runtime_update with 0 clears cap to NULL.
+	clearResp := call(managerToken, "runtime_update", map[string]any{"runtime_id": runtimeID, "max_concurrent_tasks": 0})
+	if clearResp.Error != nil || clearResp.Result.IsError {
+		t.Fatalf("runtime_update clear=0 failed: %+v", clearResp)
+	}
+	var cleared AgentRuntimeResponse
+	if err := json.Unmarshal([]byte(clearResp.Result.Content[0].Text), &cleared); err != nil {
+		t.Fatalf("decode cleared runtime response: %v", err)
+	}
+	if cleared.MaxConcurrentTasks != nil {
+		t.Fatalf("cleared runtime response max_concurrent_tasks = %v, want nil", cleared.MaxConcurrentTasks)
+	}
+	dbfx.QueryRow(t, `SELECT max_concurrent_tasks FROM agent_runtime WHERE id = $1`, runtimeID).Scan(&rtCap)
+	if rtCap.Valid {
+		t.Fatalf("runtime max_concurrent_tasks after clear = %+v, want NULL", rtCap)
+	}
+
+	// Cross-workspace runtime is refused with 404.
+	if foreignResp := call(managerToken, "runtime_update", map[string]any{"runtime_id": foreignRT, "max_concurrent_tasks": 10}); foreignResp.Error != nil || !foreignResp.Result.IsError {
+		t.Fatalf("runtime_update on foreign workspace runtime must fail: %+v", foreignResp)
+	}
+
+	// Plain member is forbidden from invoking runtime_update via MCP.
+	memberReq := newRequest(http.MethodPost, "/api/management/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "runtime_update", "arguments": map[string]any{"runtime_id": runtimeID, "max_concurrent_tasks": 10}},
+	})
+	memberReq.Header.Set("Authorization", "Bearer "+plainToken)
+	testutil.Call(t, router.ServeHTTP, memberReq).Want(http.StatusForbidden)
 }

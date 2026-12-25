@@ -5,7 +5,7 @@ import "fmt"
 const (
 	DefaultMaxConcurrentTasks int32 = 6
 	MinMaxConcurrentTasks     int32 = 1
-	MaxMaxConcurrentTasks     int32 = 50
+	MaxMaxConcurrentTasks     int32 = 100
 )
 
 func IsValidMaxConcurrentTasks(value int32) bool {

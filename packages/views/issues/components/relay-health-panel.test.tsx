@@ -502,4 +502,97 @@ describe("RelayHealthPanel", () => {
     const items = screen.getAllByTestId("relay-health-sandbox-item");
     expect(items.map((el) => el.textContent)).toEqual(["[redacted-path]", "w8-safe"]);
   });
+
+  it("renders runtime concurrency quota, daemon cap hint, and rate limit badges", () => {
+    const health = makeHealth({
+      runtimes: [
+        {
+          id: "rt-capped",
+          name: "Capped Studio",
+          provider: "claude",
+          status: "online",
+          cli_version: "0.5.3",
+          last_seen_at: "2026-12-25T01:00:00Z",
+          active_task_count: 3,
+          max_concurrent_tasks: 12,
+          daemon_max_concurrent_tasks: 24,
+          rate_limit_status: "warning",
+          rate_limit_used_percent: 88.6,
+          rate_limit_resets_at: "2026-12-26T02:00:00Z",
+        },
+        {
+          id: "rt-unlimited",
+          name: "Unlimited Node",
+          provider: "codex",
+          status: "online",
+          cli_version: "0.5.3",
+          last_seen_at: "2026-12-25T01:00:00Z",
+          active_task_count: 1,
+          max_concurrent_tasks: null,
+          daemon_max_concurrent_tasks: null,
+          rate_limit_status: "rejected",
+          rate_limit_used_percent: 100,
+          rate_limit_resets_at: "2026-12-26T03:00:00Z",
+        },
+        {
+          id: "rt-allowed",
+          name: "Healthy Node",
+          provider: "xdcode",
+          status: "online",
+          cli_version: "0.5.3",
+          last_seen_at: "2026-12-25T01:00:00Z",
+          active_task_count: 0,
+          rate_limit_status: "allowed",
+          rate_limit_used_percent: 15,
+        },
+      ],
+    });
+
+    const { rerender } = render(
+      wrap(<RelayHealthPanel health={health} defaultExpanded />),
+    );
+
+    expect(screen.getByTestId("relay-health-runtime-quota-rt-capped")).toHaveTextContent(
+      "3 / 12 active",
+    );
+    expect(screen.getByTestId("relay-health-daemon-cap-rt-capped")).toHaveTextContent(
+      "daemon cap 24",
+    );
+    const warnBadge = screen.getByTestId("relay-health-rate-limit-rt-capped");
+    expect(warnBadge).toHaveAttribute("data-rate-limit-status", "warning");
+    expect(warnBadge).toHaveTextContent("Near limit 89%");
+    expect(warnBadge.getAttribute("title")).toContain("2026-12-26T02:00:00Z");
+
+    expect(screen.getByTestId("relay-health-runtime-quota-rt-unlimited")).toHaveTextContent(
+      "1 active (no cap)",
+    );
+    expect(
+      screen.queryByTestId("relay-health-daemon-cap-rt-unlimited"),
+    ).not.toBeInTheDocument();
+    const rejectedBadge = screen.getByTestId("relay-health-rate-limit-rt-unlimited");
+    expect(rejectedBadge).toHaveAttribute("data-rate-limit-status", "rejected");
+    expect(rejectedBadge).toHaveTextContent("Rate limited 100%");
+
+    expect(
+      screen.queryByTestId("relay-health-rate-limit-rt-allowed"),
+    ).not.toBeInTheDocument();
+
+    i18nState.language = "zh-Hans";
+    rerender(wrap(<RelayHealthPanel health={health} defaultExpanded />));
+    expect(screen.getByTestId("relay-health-runtime-quota-rt-capped")).toHaveTextContent(
+      "3 / 12 活跃",
+    );
+    expect(screen.getByTestId("relay-health-daemon-cap-rt-capped")).toHaveTextContent(
+      "守护上限 24",
+    );
+    expect(screen.getByTestId("relay-health-rate-limit-rt-capped")).toHaveTextContent(
+      "接近限流 89%",
+    );
+    expect(screen.getByTestId("relay-health-runtime-quota-rt-unlimited")).toHaveTextContent(
+      "1 活跃 (无上限)",
+    );
+    expect(screen.getByTestId("relay-health-rate-limit-rt-unlimited")).toHaveTextContent(
+      "已限流 100%",
+    );
+  });
 });

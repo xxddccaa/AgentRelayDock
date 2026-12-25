@@ -67,9 +67,9 @@ describe("parseRuntimeConcurrencyDraft", () => {
     expect(parseRuntimeConcurrencyDraft("")).toBeNull();
     expect(parseRuntimeConcurrencyDraft("  ")).toBeNull();
     expect(parseRuntimeConcurrencyDraft("1")).toBe(1);
-    expect(parseRuntimeConcurrencyDraft("50")).toBe(50);
+    expect(parseRuntimeConcurrencyDraft("100")).toBe(100);
     expect(parseRuntimeConcurrencyDraft("0")).toBeUndefined();
-    expect(parseRuntimeConcurrencyDraft("51")).toBeUndefined();
+    expect(parseRuntimeConcurrencyDraft("101")).toBeUndefined();
     expect(parseRuntimeConcurrencyDraft("1.5")).toBeUndefined();
   });
 });
@@ -149,7 +149,7 @@ describe("RuntimeConcurrencyField", () => {
   it("reverts an out-of-range value without saving", () => {
     renderField(makeRuntime(3));
     const input = screen.getByLabelText("Concurrency") as HTMLInputElement;
-    fireEvent.change(input, { target: { value: "99" } });
+    fireEvent.change(input, { target: { value: "101" } });
     fireEvent.blur(input);
     expect(mockUpdateRuntime).not.toHaveBeenCalled();
     expect(input.value).toBe("3");

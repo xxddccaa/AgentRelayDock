@@ -23,18 +23,20 @@ import (
 
 // RelayHealthRuntime is one runtime row in the workspace Dock health summary.
 type RelayHealthRuntime struct {
-	ID                   string   `json:"id"`
-	Name                 string   `json:"name"`
-	Provider             string   `json:"provider"`
-	Status               string   `json:"status"`
-	CLIVersion           string   `json:"cli_version"`
-	CLIVersionOK         bool     `json:"cli_version_ok"`
-	CLIVersionState      string   `json:"cli_version_state"`
-	LastSeenAt           *string  `json:"last_seen_at"`
-	ActiveTaskCount      int      `json:"active_task_count"`
-	RateLimitStatus      string   `json:"rate_limit_status,omitempty"`
-	RateLimitUsedPercent *float64 `json:"rate_limit_used_percent,omitempty"`
-	RateLimitResetsAt    *string  `json:"rate_limit_resets_at,omitempty"`
+	ID                       string   `json:"id"`
+	Name                     string   `json:"name"`
+	Provider                 string   `json:"provider"`
+	Status                   string   `json:"status"`
+	CLIVersion               string   `json:"cli_version"`
+	CLIVersionOK             bool     `json:"cli_version_ok"`
+	CLIVersionState          string   `json:"cli_version_state"`
+	LastSeenAt               *string  `json:"last_seen_at"`
+	ActiveTaskCount          int      `json:"active_task_count"`
+	MaxConcurrentTasks       *int32   `json:"max_concurrent_tasks"`
+	DaemonMaxConcurrentTasks *int     `json:"daemon_max_concurrent_tasks,omitempty"`
+	RateLimitStatus          string   `json:"rate_limit_status,omitempty"`
+	RateLimitUsedPercent     *float64 `json:"rate_limit_used_percent,omitempty"`
+	RateLimitResetsAt        *string  `json:"rate_limit_resets_at,omitempty"`
 }
 
 // RelayHealthDirectoryLock describes active/queued tasks sharing a local
@@ -236,17 +238,19 @@ func (h *Handler) GetWorkspaceRelayHealth(w http.ResponseWriter, r *http.Request
 		cliVersionOK, cliVersionState := relayHealthCLIVersionState(cliVersion)
 		rl := rateLimits[rtID]
 		runtimeResp[i] = RelayHealthRuntime{
-			ID:                   rtID,
-			Name:                 name,
-			Provider:             rt.Provider,
-			Status:               rt.Status,
-			CLIVersion:           cliVersion,
-			CLIVersionOK:         cliVersionOK,
-			CLIVersionState:      cliVersionState,
-			LastSeenAt:           timestampToPtr(rt.LastSeenAt),
-			RateLimitStatus:      rl.Status,
-			RateLimitUsedPercent: rl.UsedPercent,
-			RateLimitResetsAt:    rl.resetsAtPtr(),
+			ID:                       rtID,
+			Name:                     name,
+			Provider:                 rt.Provider,
+			Status:                   rt.Status,
+			CLIVersion:               cliVersion,
+			CLIVersionOK:             cliVersionOK,
+			CLIVersionState:          cliVersionState,
+			LastSeenAt:               timestampToPtr(rt.LastSeenAt),
+			MaxConcurrentTasks:       int4ToPtr(rt.MaxConcurrentTasks),
+			DaemonMaxConcurrentTasks: readRuntimeDaemonMaxConcurrentTasks(rt.Metadata),
+			RateLimitStatus:          rl.Status,
+			RateLimitUsedPercent:     rl.UsedPercent,
+			RateLimitResetsAt:        rl.resetsAtPtr(),
 		}
 		runtimeIndexByID[rtID] = i
 		if rt.Status == "online" {
@@ -572,6 +576,25 @@ func probeLocalDockReleaseInfo(runtimeHome string) *RelayHealthReleaseInfo {
 	}
 
 	return info
+}
+
+func readRuntimeDaemonMaxConcurrentTasks(metadata []byte) *int {
+	if len(metadata) == 0 {
+		return nil
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(metadata, &m); err != nil {
+		return nil
+	}
+	raw, ok := m["daemon_max_concurrent_tasks"]
+	if !ok {
+		return nil
+	}
+	var v int
+	if err := json.Unmarshal(raw, &v); err != nil || v <= 0 {
+		return nil
+	}
+	return &v
 }
 
 func relayHealthCLIVersionState(version string) (bool, string) {

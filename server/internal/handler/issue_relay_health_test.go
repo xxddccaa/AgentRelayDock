@@ -947,3 +947,131 @@ func TestWorkspaceRelayHealthRateLimitFieldsAndOmitEmpty(t *testing.T) {
 		t.Fatalf("limited runtime %s missing from health response", limitedRT)
 	}
 }
+
+func TestGetWorkspaceRelayHealthConcurrencyAndDaemonCap(t *testing.T) {
+	if got := readRuntimeDaemonMaxConcurrentTasks(nil); got != nil {
+		t.Fatalf("nil metadata = %v, want nil", got)
+	}
+	for _, raw := range []string{`{}`, `{"daemon_max_concurrent_tasks":0}`, `{"daemon_max_concurrent_tasks":-3}`, `{"daemon_max_concurrent_tasks":"20"}`, `{"daemon_max_concurrent_tasks":1.5}`, `{"daemon_max_concurrent_tasks":null}`, `not-json`} {
+		if got := readRuntimeDaemonMaxConcurrentTasks([]byte(raw)); got != nil {
+			t.Fatalf("readRuntimeDaemonMaxConcurrentTasks(%s) = %v, want nil", raw, *got)
+		}
+	}
+	if got := readRuntimeDaemonMaxConcurrentTasks([]byte(`{"daemon_max_concurrent_tasks":24}`)); got == nil || *got != 24 {
+		t.Fatalf("readRuntimeDaemonMaxConcurrentTasks(24) = %v, want 24", got)
+	}
+
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	futureReset := now.Add(30 * time.Minute)
+
+	// f.runtimeID: no runtime cap, no daemon cap reported.
+	dbfx.Exec(t, `UPDATE agent_runtime SET owner_id = $2, visibility = 'public', status = 'online', max_concurrent_tasks = NULL, metadata = '{"cli_version":"0.5.3"}'::jsonb WHERE id = $1`, f.runtimeID, testUserID)
+
+	// cappedRT: register via DaemonRegister with daemon_max_concurrent_tasks=32 and set max_concurrent_tasks=100.
+	daemonID := "daemon-cap-" + uuid.NewString()
+	regReq := asUser(newRequest(http.MethodPost, "/api/daemon/register", map[string]any{
+		"workspace_id":                f.workspaceID,
+		"daemon_id":                   daemonID,
+		"device_name":                 "CapBox",
+		"cli_version":                 "0.5.3",
+		"daemon_max_concurrent_tasks": 32,
+		"runtimes": []map[string]any{
+			{"name": "claude-cap", "runtime_mode": "local", "type": "claude", "version": "1.0.0", "status": "online"},
+		},
+	}), testUserID)
+	regW := httptest.NewRecorder()
+	testHandler.DaemonRegister(regW, regReq)
+	if regW.Code != http.StatusOK {
+		t.Fatalf("DaemonRegister status = %d: %s", regW.Code, regW.Body.String())
+	}
+	var regResp struct {
+		Runtimes []AgentRuntimeResponse `json:"runtimes"`
+	}
+	if err := json.Unmarshal(regW.Body.Bytes(), &regResp); err != nil || len(regResp.Runtimes) != 1 {
+		t.Fatalf("decode DaemonRegister response: err=%v body=%s", err, regW.Body.String())
+	}
+	cappedRT := regResp.Runtimes[0].ID
+	dbfx.Cleanup(t, `DELETE FROM agent_runtime WHERE id = $1`, cappedRT)
+	dbfx.Exec(t, `UPDATE agent_runtime SET visibility = 'public', max_concurrent_tasks = 100 WHERE id = $1`, cappedRT)
+	seedRuntimeRateLimit(t, cappedRT, f.workspaceID, runtimeRateLimitSnapshot{
+		Status:     "warning",
+		ObservedAt: now,
+		Windows: []runtimeRateLimitWindow{
+			{Kind: "session", UsedPercent: floatPtr(88), ResetsAt: &futureReset, Status: "warning"},
+		},
+	})
+
+	// Legacy daemon registration omitting daemon_max_concurrent_tasks must not write the key.
+	legacyDaemonID := "daemon-legacy-" + uuid.NewString()
+	legacyReq := asUser(newRequest(http.MethodPost, "/api/daemon/register", map[string]any{
+		"workspace_id": f.workspaceID,
+		"daemon_id":    legacyDaemonID,
+		"device_name":  "LegacyBox",
+		"cli_version":  "0.5.3",
+		"runtimes": []map[string]any{
+			{"name": "claude-legacy", "runtime_mode": "local", "type": "claude", "version": "1.0.0", "status": "online"},
+		},
+	}), testUserID)
+	legacyW := httptest.NewRecorder()
+	testHandler.DaemonRegister(legacyW, legacyReq)
+	if legacyW.Code != http.StatusOK {
+		t.Fatalf("legacy DaemonRegister status = %d: %s", legacyW.Code, legacyW.Body.String())
+	}
+	var legacyResp struct {
+		Runtimes []AgentRuntimeResponse `json:"runtimes"`
+	}
+	if err := json.Unmarshal(legacyW.Body.Bytes(), &legacyResp); err != nil || len(legacyResp.Runtimes) != 1 {
+		t.Fatalf("decode legacy DaemonRegister response: err=%v body=%s", err, legacyW.Body.String())
+	}
+	legacyRT := legacyResp.Runtimes[0].ID
+	dbfx.Cleanup(t, `DELETE FROM agent_runtime WHERE id = $1`, legacyRT)
+	dbfx.Exec(t, `UPDATE agent_runtime SET visibility = 'public' WHERE id = $1`, legacyRT)
+
+	w := getWorkspaceRelayHealth(t, testUserID, f.workspaceID)
+	health := decodeWorkspaceRelayHealth(t, w)
+	var rawResp struct {
+		Runtimes []map[string]any `json:"runtimes"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &rawResp); err != nil {
+		t.Fatalf("decode raw health json: %v", err)
+	}
+	for _, rawRT := range rawResp.Runtimes {
+		if rawRT["id"] == legacyRT {
+			if _, exists := rawRT["daemon_max_concurrent_tasks"]; exists {
+				t.Fatalf("expected daemon_max_concurrent_tasks omitted for legacy daemon: %+v", rawRT)
+			}
+			if val, exists := rawRT["max_concurrent_tasks"]; !exists || val != nil {
+				t.Fatalf("expected max_concurrent_tasks null for uncapped runtime: %+v", rawRT)
+			}
+		}
+	}
+
+	var sawCapped, sawLegacy bool
+	for _, rt := range health.Runtimes {
+		switch rt.ID {
+		case cappedRT:
+			sawCapped = true
+			if rt.MaxConcurrentTasks == nil || *rt.MaxConcurrentTasks != 100 {
+				t.Fatalf("capped runtime MaxConcurrentTasks = %v, want 100", rt.MaxConcurrentTasks)
+			}
+			if rt.DaemonMaxConcurrentTasks == nil || *rt.DaemonMaxConcurrentTasks != 32 {
+				t.Fatalf("capped runtime DaemonMaxConcurrentTasks = %v, want 32", rt.DaemonMaxConcurrentTasks)
+			}
+			if rt.RateLimitStatus != "warning" || rt.RateLimitUsedPercent == nil || *rt.RateLimitUsedPercent != 88 || rt.RateLimitResetsAt == nil || *rt.RateLimitResetsAt != futureReset.Format(time.RFC3339) {
+				t.Fatalf("capped runtime rate limit = %+v", rt)
+			}
+		case legacyRT:
+			sawLegacy = true
+			if rt.MaxConcurrentTasks != nil || rt.DaemonMaxConcurrentTasks != nil {
+				t.Fatalf("legacy runtime caps = (%v, %v), want (nil, nil)", rt.MaxConcurrentTasks, rt.DaemonMaxConcurrentTasks)
+			}
+		}
+	}
+	if !sawCapped || !sawLegacy {
+		t.Fatalf("missing expected runtimes in health response: sawCapped=%v sawLegacy=%v", sawCapped, sawLegacy)
+	}
+}

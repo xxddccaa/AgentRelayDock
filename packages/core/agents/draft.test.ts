@@ -232,7 +232,7 @@ describe("agent draft execution overrides", () => {
     expect(request.thinking_level).toBe("high");
   });
 
-  it.each([0, -1, 51])(
+  it.each([0, -1, 101])(
     "omits an invalid historical duplicate concurrency of %i",
     (maxConcurrentTasks) => {
       const request = buildCreateAgentRequest({

@@ -299,6 +299,11 @@ export interface RelayHealthRuntime {
   cli_version: string;
   last_seen_at: string | null;
   active_task_count: number;
+  max_concurrent_tasks?: number | null;
+  daemon_max_concurrent_tasks?: number | null;
+  rate_limit_status?: string;
+  rate_limit_used_percent?: number | null;
+  rate_limit_resets_at?: string | null;
 }
 
 /** Active or queued local_directory lock entry with host paths redacted. */

@@ -58,7 +58,7 @@ func TestUpdateAgentRuntime_MaxConcurrentTasks(t *testing.T) {
 		t.Fatalf("cap after unrelated PATCH: got %v, want 1", resp.MaxConcurrentTasks)
 	}
 
-	for _, bad := range []any{0, 51, -1, 1.5, "2", true} {
+	for _, bad := range []any{0, 101, -1, 1.5, "2", true} {
 		w = patchRuntimeCustomName(runtimeOwnerID, runtimeID, map[string]any{"max_concurrent_tasks": bad})
 		if w.Code != http.StatusBadRequest {
 			t.Fatalf("cap=%v: expected 400, got %d: %s", bad, w.Code, w.Body.String())

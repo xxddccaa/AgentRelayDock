@@ -549,7 +549,7 @@ func TestRelayTeamBootstrap_SupportsRoleConcurrencyOverrides(t *testing.T) {
 		},
 		{
 			name: "coder above maximum",
-			body: map[string]any{"coder_runtime_id": host, "coder_concurrency": 5},
+			body: map[string]any{"coder_runtime_id": host, "coder_concurrency": 101},
 		},
 		{
 			name: "reviewer below minimum",
@@ -557,7 +557,7 @@ func TestRelayTeamBootstrap_SupportsRoleConcurrencyOverrides(t *testing.T) {
 		},
 		{
 			name: "reviewer above maximum",
-			body: map[string]any{"coder_runtime_id": host, "reviewer_concurrency": 5},
+			body: map[string]any{"coder_runtime_id": host, "reviewer_concurrency": 101},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -156,6 +156,19 @@ function getHealthCopy(isZh: boolean) {
         : `Upgrade daemon to at least v${min}`,
     cliMissingLabel: isZh ? "缺少版本·需升级" : "Missing · upgrade",
     cliTooOldLabel: isZh ? "需升级守护进程" : "Upgrade daemon",
+    runtimeQuota: (active: number, cap: number) =>
+      isZh ? `${active} / ${cap} 活跃` : `${active} / ${cap} active`,
+    runtimeUnlimited: isZh ? "无上限" : "no cap",
+    daemonCap: (cap: number) =>
+      isZh ? `守护上限 ${cap}` : `daemon cap ${cap}`,
+    daemonCapTitle: (cap: number) =>
+      isZh
+        ? `守护进程全局并发上限：${cap}`
+        : `Daemon global concurrency limit: ${cap}`,
+    rateLimitRejected: isZh ? "已限流" : "Rate limited",
+    rateLimitWarning: isZh ? "接近限流" : "Near limit",
+    rateLimitResetTitle: (resetsAt: string) =>
+      isZh ? `预计重置时间：${resetsAt}` : `Resets at: ${resetsAt}`,
     releaseSection: isZh ? "本地发行版与沙箱" : "Local Release & Sandboxes",
     releaseCurrent: isZh ? "当前版本" : "Current",
     releasePrevious: isZh ? "上一版本" : "Previous",
@@ -552,11 +565,68 @@ export function RelayHealthPanel({
                               : copy.cliTooOldLabel}
                           </span>
                         ))}
-                      <span className="ml-auto shrink-0 tabular-nums text-muted-foreground">
-                        {t(($) => $.relay.overview.health.active_tasks, {
-                          count: rt.active_task_count,
-                        })}
+                      {rt.rate_limit_status &&
+                        rt.rate_limit_status !== "allowed" &&
+                        (() => {
+                          const rejected = rt.rate_limit_status === "rejected";
+                          const warning = rt.rate_limit_status === "warning";
+                          const label = rejected
+                            ? copy.rateLimitRejected
+                            : warning
+                              ? copy.rateLimitWarning
+                              : rt.rate_limit_status;
+                          const pct =
+                            typeof rt.rate_limit_used_percent === "number" &&
+                            Number.isFinite(rt.rate_limit_used_percent)
+                              ? ` ${Math.round(rt.rate_limit_used_percent)}%`
+                              : "";
+                          const tone = rejected
+                            ? "bg-destructive/15 text-destructive"
+                            : warning
+                              ? "bg-warning/15 text-warning"
+                              : "bg-muted text-muted-foreground";
+                          return (
+                            <span
+                              className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 tabular-nums ${tone}`}
+                              data-testid={`relay-health-rate-limit-${rt.id}`}
+                              data-rate-limit-status={rt.rate_limit_status}
+                              title={
+                                rt.rate_limit_resets_at
+                                  ? copy.rateLimitResetTitle(rt.rate_limit_resets_at)
+                                  : undefined
+                              }
+                            >
+                              {rejected || warning ? (
+                                <AlertTriangle className="size-3" aria-hidden />
+                              ) : null}
+                              {`${label}${pct}`}
+                            </span>
+                          );
+                        })()}
+                      <span
+                        className="ml-auto shrink-0 tabular-nums text-muted-foreground"
+                        data-testid={`relay-health-runtime-quota-${rt.id}`}
+                      >
+                        {typeof rt.max_concurrent_tasks === "number" &&
+                        rt.max_concurrent_tasks > 0
+                          ? copy.runtimeQuota(
+                              rt.active_task_count,
+                              rt.max_concurrent_tasks,
+                            )
+                          : `${t(($) => $.relay.overview.health.active_tasks, {
+                              count: rt.active_task_count,
+                            })} (${copy.runtimeUnlimited})`}
                       </span>
+                      {typeof rt.daemon_max_concurrent_tasks === "number" &&
+                        rt.daemon_max_concurrent_tasks > 0 && (
+                          <span
+                            className="shrink-0 rounded bg-muted px-1.5 py-0.5 tabular-nums text-muted-foreground"
+                            data-testid={`relay-health-daemon-cap-${rt.id}`}
+                            title={copy.daemonCapTitle(rt.daemon_max_concurrent_tasks)}
+                          >
+                            {copy.daemonCap(rt.daemon_max_concurrent_tasks)}
+                          </span>
+                        )}
                       <span className="shrink-0 text-muted-foreground">
                         {rt.last_seen_at
                           ? timeAgo(rt.last_seen_at)

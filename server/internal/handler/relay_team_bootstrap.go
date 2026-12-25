@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/agentconfig"
 	"github.com/multica-ai/multica/server/internal/logger"
 	obsmetrics "github.com/multica-ai/multica/server/internal/metrics"
 	"github.com/multica-ai/multica/server/pkg/agent"
@@ -28,8 +29,8 @@ const (
 	relayTeamAgentPermissionMode = "private"
 	relayTeamAgentRuntimeMode    = "local"
 	relayTeamAgentMaxConcurrency = 1
-	relayTeamMinConcurrency      = 1
-	relayTeamMaxConcurrency      = 4
+	relayTeamMinConcurrency      = int(agentconfig.MinMaxConcurrentTasks)
+	relayTeamMaxConcurrency      = int(agentconfig.MaxMaxConcurrentTasks)
 )
 
 type relayTeamBootstrapRequest struct {
@@ -217,7 +218,7 @@ func (h *Handler) BootstrapRelayTeam(w http.ResponseWriter, r *http.Request) {
 }
 
 // resolveRelayTeamConcurrency validates an optional role concurrency override.
-// Zero (omitted) keeps the default concurrency of 1; values outside 1..4 are rejected.
+// Zero (omitted) keeps the default concurrency of 1; values outside 1..100 are rejected.
 func resolveRelayTeamConcurrency(field string, value int) (int32, error) {
 	if value == 0 {
 		return relayTeamAgentMaxConcurrency, nil

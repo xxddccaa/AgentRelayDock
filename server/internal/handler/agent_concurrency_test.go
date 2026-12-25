@@ -25,10 +25,10 @@ func TestCreateAgent_MaxConcurrentTasksBoundsAndDefault(t *testing.T) {
 		{name: "omitted defaults to six", provided: false, wantCode: http.StatusCreated, want: 6},
 		{name: "null defaults to six", value: nil, provided: true, wantCode: http.StatusCreated, want: 6},
 		{name: "minimum accepted", value: 1, provided: true, wantCode: http.StatusCreated, want: 1},
-		{name: "maximum accepted", value: 50, provided: true, wantCode: http.StatusCreated, want: 50},
+		{name: "maximum accepted", value: 100, provided: true, wantCode: http.StatusCreated, want: 100},
 		{name: "zero rejected", value: 0, provided: true, wantCode: http.StatusBadRequest},
 		{name: "negative rejected", value: -1, provided: true, wantCode: http.StatusBadRequest},
-		{name: "above maximum rejected", value: 51, provided: true, wantCode: http.StatusBadRequest},
+		{name: "above maximum rejected", value: 101, provided: true, wantCode: http.StatusBadRequest},
 	}
 
 	for i, tt := range tests {
@@ -49,8 +49,8 @@ func TestCreateAgent_MaxConcurrentTasksBoundsAndDefault(t *testing.T) {
 			}
 
 			if tt.wantCode == http.StatusBadRequest {
-				if !strings.Contains(w.Body.String(), "between 1 and 50") {
-					t.Fatalf("error should explain the 1-50 range: %s", w.Body.String())
+				if !strings.Contains(w.Body.String(), "between 1 and 100") {
+					t.Fatalf("error should explain the 1-100 range: %s", w.Body.String())
 				}
 				return
 			}
@@ -92,7 +92,7 @@ func TestUpdateAgent_MaxConcurrentTasksBoundsAndOmission(t *testing.T) {
 		return got
 	}
 
-	for _, value := range []int32{0, -1, 51} {
+	for _, value := range []int32{0, -1, 101} {
 		t.Run(fmt.Sprintf("rejects_%d", value), func(t *testing.T) {
 			w := httptest.NewRecorder()
 			req := withURLParam(newRequest(http.MethodPut, "/api/agents/"+agentID, map[string]any{
@@ -103,8 +103,8 @@ func TestUpdateAgent_MaxConcurrentTasksBoundsAndOmission(t *testing.T) {
 			if w.Code != http.StatusBadRequest {
 				t.Fatalf("status = %d, want 400: %s", w.Code, w.Body.String())
 			}
-			if !strings.Contains(w.Body.String(), "between 1 and 50") {
-				t.Fatalf("error should explain the 1-50 range: %s", w.Body.String())
+			if !strings.Contains(w.Body.String(), "between 1 and 100") {
+				t.Fatalf("error should explain the 1-100 range: %s", w.Body.String())
 			}
 			if got := readPersisted(); got != 17 {
 				t.Fatalf("rejected update persisted %d, want existing value 17", got)
@@ -112,7 +112,7 @@ func TestUpdateAgent_MaxConcurrentTasksBoundsAndOmission(t *testing.T) {
 		})
 	}
 
-	for _, value := range []int32{1, 50} {
+	for _, value := range []int32{1, 100} {
 		t.Run(fmt.Sprintf("accepts_%d", value), func(t *testing.T) {
 			w := httptest.NewRecorder()
 			req := withURLParam(newRequest(http.MethodPut, "/api/agents/"+agentID, map[string]any{
@@ -139,8 +139,8 @@ func TestUpdateAgent_MaxConcurrentTasksBoundsAndOmission(t *testing.T) {
 		if w.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
 		}
-		if got := readPersisted(); got != 50 {
-			t.Fatalf("omitted max_concurrent_tasks changed value to %d, want 50", got)
+		if got := readPersisted(); got != 100 {
+			t.Fatalf("omitted max_concurrent_tasks changed value to %d, want 100", got)
 		}
 	})
 
@@ -154,8 +154,8 @@ func TestUpdateAgent_MaxConcurrentTasksBoundsAndOmission(t *testing.T) {
 		if w.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200: %s", w.Code, w.Body.String())
 		}
-		if got := readPersisted(); got != 50 {
-			t.Fatalf("null max_concurrent_tasks changed value to %d, want 50", got)
+		if got := readPersisted(); got != 100 {
+			t.Fatalf("null max_concurrent_tasks changed value to %d, want 100", got)
 		}
 	})
 }

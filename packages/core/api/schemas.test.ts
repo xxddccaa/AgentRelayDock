@@ -3,6 +3,8 @@ import {
   AgentTaskSchema,
   AgentScorecardResponseSchema,
   EMPTY_AGENT_SCORECARD_RESPONSE,
+  WorkspaceRelayHealthSchema,
+  EMPTY_WORKSPACE_RELAY_HEALTH,
   IssueSchema,
   AppConfigSchema,
   WecomInstallationSchema,
@@ -2784,5 +2786,79 @@ describe("AgentScorecardResponseSchema", () => {
       { endpoint },
     );
     expect(parsed).toEqual(EMPTY_AGENT_SCORECARD_RESPONSE);
+  });
+});
+
+describe("RelayHealthRuntimeSchema", () => {
+  it("parses concurrency caps and rate limit metadata when present", () => {
+    const parsed = parseWithFallback(
+      {
+        runtimes: [
+          {
+            id: "rt-1",
+            name: "Mac Studio",
+            provider: "claude",
+            status: "online",
+            cli_version: "0.5.3",
+            last_seen_at: "2026-12-26T00:00:00Z",
+            active_task_count: 3,
+            max_concurrent_tasks: 100,
+            daemon_max_concurrent_tasks: 24,
+            rate_limit_status: "warning",
+            rate_limit_used_percent: 88.5,
+            rate_limit_resets_at: "2026-12-26T01:00:00Z",
+          },
+        ],
+      },
+      WorkspaceRelayHealthSchema,
+      EMPTY_WORKSPACE_RELAY_HEALTH,
+      { endpoint: "GET /api/workspaces/{id}/relays/health" },
+    );
+
+    expect(parsed.runtimes[0]).toMatchObject({
+      id: "rt-1",
+      max_concurrent_tasks: 100,
+      daemon_max_concurrent_tasks: 24,
+      rate_limit_status: "warning",
+      rate_limit_used_percent: 88.5,
+      rate_limit_resets_at: "2026-12-26T01:00:00Z",
+    });
+  });
+
+  it("defaults missing legacy fields and sanitizes malformed new fields", () => {
+    const parsed = parseWithFallback(
+      {
+        runtimes: [
+          {
+            id: "rt-legacy",
+            name: "Legacy",
+            provider: "claude",
+            status: "online",
+            cli_version: "0.5.0",
+            active_task_count: 1,
+          },
+          {
+            id: "rt-bad",
+            max_concurrent_tasks: 0,
+            daemon_max_concurrent_tasks: "bad",
+            rate_limit_status: 42,
+            rate_limit_used_percent: -5,
+            rate_limit_resets_at: 123,
+          },
+        ],
+      },
+      WorkspaceRelayHealthSchema,
+      EMPTY_WORKSPACE_RELAY_HEALTH,
+      { endpoint: "GET /api/workspaces/{id}/relays/health" },
+    );
+
+    expect(parsed.runtimes[0]?.max_concurrent_tasks).toBeNull();
+    expect(parsed.runtimes[0]?.daemon_max_concurrent_tasks).toBeNull();
+    expect(parsed.runtimes[0]?.rate_limit_status).toBeUndefined();
+    expect(parsed.runtimes[1]?.max_concurrent_tasks).toBeNull();
+    expect(parsed.runtimes[1]?.daemon_max_concurrent_tasks).toBeNull();
+    expect(parsed.runtimes[1]?.rate_limit_status).toBeUndefined();
+    expect(parsed.runtimes[1]?.rate_limit_used_percent).toBeNull();
+    expect(parsed.runtimes[1]?.rate_limit_resets_at).toBeNull();
   });
 });

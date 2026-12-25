@@ -340,8 +340,9 @@ type DaemonRegisterRequest struct {
 	// and tasks keep working without manual intervention.
 	LegacyDaemonIDs []string `json:"legacy_daemon_ids"`
 	DeviceName      string   `json:"device_name"`
-	CLIVersion      string   `json:"cli_version"` // multica CLI version
-	LaunchedBy      string   `json:"launched_by"` // "desktop" when spawned by the Electron app
+	CLIVersion               string `json:"cli_version"` // multica CLI version
+	LaunchedBy               string `json:"launched_by"` // "desktop" when spawned by the Electron app
+	DaemonMaxConcurrentTasks *int   `json:"daemon_max_concurrent_tasks,omitempty"`
 	Runtimes        []struct {
 		Name        string `json:"name"`
 		RuntimeMode string `json:"runtime_mode,omitempty"`
@@ -814,12 +815,16 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 		// live request — the resource-save gate and the UI — decide from the
 		// same signal the claim path uses, instead of re-deriving it from a
 		// version string (MUL-5707).
-		metadata, _ := json.Marshal(map[string]any{
+		meta := map[string]any{
 			"version":      runtime.Version,
 			"cli_version":  req.CLIVersion,
 			"launched_by":  req.LaunchedBy,
 			"capabilities": requestClientCapabilities(r),
-		})
+		}
+		if req.DaemonMaxConcurrentTasks != nil && *req.DaemonMaxConcurrentTasks > 0 {
+			meta["daemon_max_concurrent_tasks"] = *req.DaemonMaxConcurrentTasks
+		}
+		metadata, _ := json.Marshal(meta)
 
 		var registered db.AgentRuntime
 		var inserted bool
@@ -1062,7 +1067,7 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 				// worktree gates read the newest row. Omitting them made a failed
 				// profile look, for that window, like a daemon that advertises
 				// nothing (and now like a capability-blind server).
-				metadata, _ := json.Marshal(map[string]any{
+				meta := map[string]any{
 					"version":                            "",
 					"cli_version":                        req.CLIVersion,
 					"launched_by":                        req.LaunchedBy,
@@ -1070,7 +1075,11 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 					"runtime_profile_registration_error": true,
 					"runtime_profile_failure_reason":     reason,
 					"command_name":                       resolvedCommandName,
-				})
+				}
+				if req.DaemonMaxConcurrentTasks != nil && *req.DaemonMaxConcurrentTasks > 0 {
+					meta["daemon_max_concurrent_tasks"] = *req.DaemonMaxConcurrentTasks
+				}
+				metadata, _ := json.Marshal(meta)
 				return db.UpsertAgentRuntimeWithProfileParams{
 					WorkspaceID:     wsUUID,
 					DaemonID:        strToText(req.DaemonID),
@@ -6710,7 +6719,7 @@ func (h *Handler) CancelTask(w http.ResponseWriter, r *http.Request) {
 // of runs in flight at once (maintainer call, MUL-6846) — NOT a bound derived
 // from how much work can really be in flight. A family can legitimately exceed
 // it by a lot: a single agent may be configured up to
-// agentconfig.MaxMaxConcurrentTasks (50) on its own, this feature exists
+// agentconfig.MaxMaxConcurrentTasks (100) on its own, this feature exists
 // precisely for the case where SEVERAL agents work a family at once, and the
 // returned set includes queued / dispatched / waiting_local_directory rows,
 // which no execution-slot limit bounds at all — a parent that fans out 200

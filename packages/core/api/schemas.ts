@@ -5791,6 +5791,11 @@ export const RelayHealthRuntimeSchema = z.object({
   cli_version: z.string().default(""),
   last_seen_at: z.string().nullable().default(null),
   active_task_count: z.number().int().nonnegative().default(0),
+  max_concurrent_tasks: z.number().int().positive().nullable().optional().default(null).catch(null),
+  daemon_max_concurrent_tasks: z.number().int().positive().nullable().optional().default(null).catch(null),
+  rate_limit_status: z.string().optional().catch(undefined),
+  rate_limit_used_percent: z.number().finite().nonnegative().nullable().optional().catch(null),
+  rate_limit_resets_at: z.string().nullable().optional().catch(null),
 }).loose();
 
 export const RelayHealthDirectoryLockSchema = z.object({
