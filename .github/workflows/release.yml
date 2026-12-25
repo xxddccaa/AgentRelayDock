@@ -1,12 +1,7 @@
 name: Release
 
 on:
-  push:
-    tags:
-      # GitHub Actions uses glob patterns here, not regex. Match versioned
-      # tags broadly at the trigger layer, then enforce strict semver below.
-      - "v*.*.*"
-      - "!v*-dirty*"
+  workflow_dispatch:
 
 permissions:
   contents: write

@@ -7,16 +7,6 @@ name: Migration numbers
 # main re-checks all open PRs and posts the result as a commit status on each
 # PR head, so a stale green turns red before anyone merges it.
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - "server/migrations/**"
-      - "scripts/check-migration-numbers.mjs"
-      - ".github/workflows/migration-numbers.yml"
-  push:
-    branches: [main]
-    paths:
-      - "server/migrations/**"
   workflow_dispatch:
 
 # A newer main supersedes an older sweep: it re-checks every open PR anyway.

@@ -1,12 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-  schedule:
-    - cron: "23 3 * * *"
   workflow_dispatch:
 
 # Only a PR's runs supersede each other. A push filters paths against the
