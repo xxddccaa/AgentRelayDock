@@ -71,14 +71,19 @@ export function PitfallLearnDialog({
   open,
   onOpenChange,
   onCreated,
+  initialText,
+  wsId: wsIdProp,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onCreated?: (skill: Skill) => void;
+  initialText?: string;
+  wsId?: string;
 }) {
   const { t } = useT("skills");
   const locale = useLocale();
-  const wsId = useWorkspaceId();
+  const hookWsId = useWorkspaceId();
+  const wsId = wsIdProp ?? hookWsId;
 
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
@@ -87,6 +92,14 @@ export function PitfallLearnDialog({
     () => new Set(),
   );
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (open && initialText !== undefined) {
+      setRawText(initialText);
+      setDeselectedIds(new Set());
+      setError("");
+    }
+  }, [open, initialText]);
 
   const mountedRef = useRef(true);
   useEffect(() => {

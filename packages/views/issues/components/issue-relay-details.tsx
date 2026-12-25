@@ -11,6 +11,7 @@ import { Input } from "@multica/ui/components/ui/input";
 import { cn } from "@multica/ui/lib/utils";
 import { useT } from "../../i18n";
 import { formatTokens } from "../../runtimes/utils";
+import { PitfallLearnDialog } from "../../skills/components/pitfall-learn-dialog";
 import {
   buildRelayRoundBreakdown,
   formatRelayDuration,
@@ -213,8 +214,46 @@ function CommandField({ label, testId, children }: {
   );
 }
 
-function TestCommands({ run }: { run: RelayRun }) {
-  const { t } = useT("issues");
+const REVIEW_CRITIQUE_MARKER_RE = /(?:\[(?:A|B1|B2)\]|\b(?:REVISE|BLOCKED)\b)/i;
+
+function extractTaskResultText(result: unknown): string {
+  if (typeof result === "string") return result.trim();
+  if (!result || typeof result !== "object") return "";
+  const record = result as Record<string, unknown>;
+  for (const key of ["comment", "output", "summary", "text", "message"] as const) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+
+function extractTaskPitfallText(task: AgentTask, role: RelayRole | null): string | null {
+  const err = task.error?.trim() || "";
+  const resultText = extractTaskResultText(task.result);
+  if (err) return [resultText, err].filter(Boolean).join("\n").trim();
+  const isReviewTask =
+    role === "reviewer" ||
+    role === "lead" ||
+    (task.workflow_step?.toLowerCase().includes("review") ?? false);
+  if (isReviewTask && resultText && REVIEW_CRITIQUE_MARKER_RE.test(resultText)) {
+    return resultText;
+  }
+  return null;
+}
+
+function TestCommands({
+  run,
+  onOpenPitfall,
+}: {
+  run: RelayRun;
+  onOpenPitfall: (text: string) => void;
+}) {
+  const { t, i18n } = useT("issues");
+  const isZh = (i18n?.language ?? "en").toLowerCase().startsWith("zh");
+  const savePitfallLabel = isZh ? "沉淀为 Skill" : "Save as Skill";
+  const savePitfallTitle = isZh
+    ? "从此评审意见中提取规则并沉淀为可复用 Skill"
+    : "Extract rules from this feedback into a reusable Skill";
   const update = useUpdateIssueRelayCommands(run.issue_id);
   const [editing, setEditing] = useState(false);
   const [focusedDraft, setFocusedDraft] = useState("");
@@ -222,6 +261,8 @@ function TestCommands({ run }: { run: RelayRun }) {
   const [focusedSnapshot, setFocusedSnapshot] = useState("");
   const [fullSnapshot, setFullSnapshot] = useState("");
   const note = run.pending_handoff_note?.trim();
+  const lastSummary = run.last_summary?.trim() || "";
+  const critiqueNote = note || (REVIEW_CRITIQUE_MARKER_RE.test(lastSummary) ? lastSummary : "");
   // A paused run's full-test task can still be live, which the client cannot
   // see; the backend refuses that swap and its message is what gets surfaced.
   const fullLocked = run.stage === "full_testing";
@@ -327,6 +368,19 @@ function TestCommands({ run }: { run: RelayRun }) {
           {note && (
             <Button type="button" size="xs" variant="outline" data-relay-handoff-copy onClick={() => void copy()}>
               <Copy />{t(($) => $.relay.details.handoff_copy)}
+            </Button>
+          )}
+          {critiqueNote && (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              data-testid="relay-save-pitfall-skill"
+              title={savePitfallTitle}
+              onClick={() => onOpenPitfall(critiqueNote)}
+            >
+              <Sparkles />
+              {savePitfallLabel}
             </Button>
           )}
         </div>
@@ -445,13 +499,20 @@ function RolePrompts({ run, agents, runtimes }: {
   );
 }
 
-function HistoryRow({ task, index, run, agents, runtimes }: {
+function HistoryRow({ task, index, run, agents, runtimes, onOpenPitfall }: {
   task: AgentTask;
   index: number;
   run: RelayRun;
   agents: readonly Agent[];
   runtimes: readonly AgentRuntime[];
+  onOpenPitfall: (text: string) => void;
 }) {
+  const { i18n } = useT("issues");
+  const isZh = (i18n?.language ?? "en").toLowerCase().startsWith("zh");
+  const savePitfallLabel = isZh ? "沉淀为 Skill" : "Save as Skill";
+  const savePitfallTitle = isZh
+    ? "从此任务意见中提取规则并沉淀为可复用 Skill"
+    : "Extract rules from this task feedback into a reusable Skill";
   const { getActorName } = useActorName();
   const roleLabel = useRoleLabel();
   const statusLabel = useStatusLabel(task.status);
@@ -460,6 +521,7 @@ function HistoryRow({ task, index, run, agents, runtimes }: {
   const duration = task.started_at && task.completed_at
     ? formatRelayDuration(task.started_at, task.completed_at)
     : null;
+  const pitfallText = extractTaskPitfallText(task, role);
   return (
     <li data-relay-history-row={task.id}
       className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-md border bg-background/60 px-2 py-1 text-caption">
@@ -475,7 +537,24 @@ function HistoryRow({ task, index, run, agents, runtimes }: {
       {task.workflow_step && (
         <span className="shrink-0 rounded-full border px-1.5 py-0.5 text-muted-foreground">{task.workflow_step}</span>
       )}
-      {duration && <span className="ml-auto shrink-0 font-mono text-muted-foreground">{duration}</span>}
+      {(duration || pitfallText) && (
+        <span className="ml-auto flex shrink-0 items-center gap-1.5">
+          {duration && <span className="font-mono text-muted-foreground">{duration}</span>}
+          {pitfallText && (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              data-testid="relay-history-save-pitfall-skill"
+              title={savePitfallTitle}
+              onClick={() => onOpenPitfall(pitfallText)}
+            >
+              <Sparkles />
+              {savePitfallLabel}
+            </Button>
+          )}
+        </span>
+      )}
     </li>
   );
 }
@@ -649,11 +728,12 @@ function RelaySwimlaneRow({ item, maxDuration }: {
   );
 }
 
-function RelayHistory({ run, tasks, agents, runtimes }: {
+function RelayHistory({ run, tasks, agents, runtimes, onOpenPitfall }: {
   run: RelayRun;
   tasks: readonly AgentTask[];
   agents: readonly Agent[];
   runtimes: readonly AgentRuntime[];
+  onOpenPitfall: (text: string) => void;
 }) {
   const { t } = useT("issues");
   const history = useMemo(() => relayHistoryTasks(tasks, run), [tasks, run]);
@@ -667,7 +747,7 @@ function RelayHistory({ run, tasks, agents, runtimes }: {
           <ol className="min-w-0 space-y-1">
             {history.map((task, index) => (
               <HistoryRow key={task.id} task={task} index={index + 1} run={run}
-                agents={agents} runtimes={runtimes} />
+                agents={agents} runtimes={runtimes} onOpenPitfall={onOpenPitfall} />
             ))}
           </ol>
         </>
@@ -1046,13 +1126,25 @@ export function IssueRelayDetails({ run, agents, runtimes, tasks }: {
   runtimes: readonly AgentRuntime[];
   tasks: readonly AgentTask[];
 }) {
+  // Mount PitfallLearnDialog lazily so callers and tests without skills i18n
+  // or QueryClient context only pay for it after clicking Save as Skill.
+  const [pitfallText, setPitfallText] = useState<string | null>(null);
   return (
     <div className="min-w-0 space-y-3">
       <StatePipeline run={run} />
       {run.delivery && <DeliverySummary run={run} delivery={run.delivery} />}
-      <TestCommands run={run} />
+      <TestCommands run={run} onOpenPitfall={setPitfallText} />
       <RolePrompts run={run} agents={agents} runtimes={runtimes} />
-      <RelayHistory run={run} tasks={tasks} agents={agents} runtimes={runtimes} />
+      <RelayHistory run={run} tasks={tasks} agents={agents} runtimes={runtimes} onOpenPitfall={setPitfallText} />
+      {pitfallText !== null && (
+        <PitfallLearnDialog
+          open
+          initialText={pitfallText}
+          onOpenChange={(open) => {
+            if (!open) setPitfallText(null);
+          }}
+        />
+      )}
     </div>
   );
 }
