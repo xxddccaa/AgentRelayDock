@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { SupportedLocale } from "@multica/core/i18n";
 import { I18nProvider } from "@multica/core/i18n/react";
 import type { Workspace } from "@multica/core/types";
 import enCommon from "../../locales/en/common.json";
@@ -49,7 +50,7 @@ const TEST_RESOURCES = {
   "zh-Hans": { common: zhCommon, settings: zhSettings },
 };
 
-function makeWrapper(locale = "en") {
+function makeWrapper(locale: SupportedLocale = "en") {
   return function Wrapper({ children }: { children: ReactNode }) {
     return (
       <I18nProvider locale={locale} resources={TEST_RESOURCES}>
