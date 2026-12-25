@@ -41,3 +41,53 @@ func TestIssueRelayOrphanSweepJobSpecAndHandler(t *testing.T) {
 		t.Fatalf("handler err = %v, want %v", err, sweeper.err)
 	}
 }
+
+type stubRelayOrphanAndStuckSweeper struct {
+	order       []string
+	orphanErr   error
+	watchdogErr error
+}
+
+func (s *stubRelayOrphanAndStuckSweeper) SweepOrphanedIssueRelays(context.Context) error {
+	s.order = append(s.order, "orphan")
+	return s.orphanErr
+}
+
+func (s *stubRelayOrphanAndStuckSweeper) SweepStuckRelayTasks(context.Context) error {
+	s.order = append(s.order, "watchdog")
+	return s.watchdogErr
+}
+
+func TestIssueRelayOrphanSweepJobRunsWatchdogAndJoinsErrors(t *testing.T) {
+	t.Run("runs both and propagates watchdog error", func(t *testing.T) {
+		watchdogErr := errors.New("watchdog boom")
+		sweeper := &stubRelayOrphanAndStuckSweeper{watchdogErr: watchdogErr}
+		spec := IssueRelayOrphanSweepJob(sweeper)
+
+		_, err := spec.Handler(context.Background(), HandlerInput{})
+		if len(sweeper.order) != 2 || sweeper.order[0] != "orphan" || sweeper.order[1] != "watchdog" {
+			t.Fatalf("call order = %v, want [orphan watchdog]", sweeper.order)
+		}
+		if !errors.Is(err, watchdogErr) {
+			t.Fatalf("handler err = %v, want %v", err, watchdogErr)
+		}
+	})
+
+	t.Run("orphan error does not skip watchdog", func(t *testing.T) {
+		orphanErr := errors.New("orphan boom")
+		watchdogErr := errors.New("watchdog boom")
+		sweeper := &stubRelayOrphanAndStuckSweeper{
+			orphanErr:   orphanErr,
+			watchdogErr: watchdogErr,
+		}
+		spec := IssueRelayOrphanSweepJob(sweeper)
+
+		_, err := spec.Handler(context.Background(), HandlerInput{})
+		if len(sweeper.order) != 2 || sweeper.order[0] != "orphan" || sweeper.order[1] != "watchdog" {
+			t.Fatalf("call order = %v, want [orphan watchdog]", sweeper.order)
+		}
+		if !errors.Is(err, orphanErr) || !errors.Is(err, watchdogErr) {
+			t.Fatalf("handler err = %v, want both %v and %v", err, orphanErr, watchdogErr)
+		}
+	})
+}
