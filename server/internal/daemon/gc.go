@@ -80,6 +80,7 @@ type gcStats struct {
 	repoCachesReclaimed           int            // bare repo caches under .repos evicted past their TTL
 	taskTempDirsReclaimed         int            // per-task temp dirs under the temp base reclaimed after their owning execution ended
 	taskRootIndexEntriesReclaimed int            // abandoned stable-root records and unpublished entries reclaimed past the orphan TTL
+	worktreeTrashReclaimed        int            // detached .worktree-trash-* directories reclaimed after async cleanup left them behind
 	bytesReclaimed                int64          // total bytes freed in this cycle
 	byPattern                     map[string]int // configured basename or managed path label -> reclaim count
 }
@@ -177,7 +178,7 @@ func (d *Daemon) runGC(ctx context.Context) {
 		}
 	}
 
-	if stats.cleaned > 0 || stats.orphaned > 0 || stats.localDirectoriesRetained > 0 || stats.codexHomesReclaimed > 0 || stats.artifactDirs > 0 || stats.storesReclaimed > 0 || stats.hermesMemoryStoresReclaimed > 0 || stats.hermesSessionStoresReclaimed > 0 || stats.repoCachesReclaimed > 0 || stats.taskTempDirsReclaimed > 0 || stats.taskRootIndexEntriesReclaimed > 0 {
+	if stats.cleaned > 0 || stats.orphaned > 0 || stats.localDirectoriesRetained > 0 || stats.codexHomesReclaimed > 0 || stats.artifactDirs > 0 || stats.storesReclaimed > 0 || stats.hermesMemoryStoresReclaimed > 0 || stats.hermesSessionStoresReclaimed > 0 || stats.repoCachesReclaimed > 0 || stats.taskTempDirsReclaimed > 0 || stats.taskRootIndexEntriesReclaimed > 0 || stats.worktreeTrashReclaimed > 0 {
 		d.logger.Info("gc: cycle complete",
 			"cleaned", stats.cleaned,
 			"orphaned", stats.orphaned,
@@ -192,6 +193,7 @@ func (d *Daemon) runGC(ctx context.Context) {
 			"repo_caches_reclaimed", stats.repoCachesReclaimed,
 			"task_temp_dirs_reclaimed", stats.taskTempDirsReclaimed,
 			"task_root_index_entries_reclaimed", stats.taskRootIndexEntriesReclaimed,
+			"worktree_trash_reclaimed", stats.worktreeTrashReclaimed,
 			"bytes_reclaimed", stats.bytesReclaimed,
 			"by_pattern", stats.byPattern,
 		)
@@ -206,6 +208,7 @@ func (d *Daemon) gcWorkspace(ctx context.Context, wsDir string, stats *gcStats) 
 		return
 	}
 
+	now := time.Now()
 	cleanedHere := 0
 	issueCandidatesByWorkspace := make(map[string][]issueGCCandidate)
 	for _, entry := range taskEntries {
@@ -216,6 +219,15 @@ func (d *Daemon) gcWorkspace(ctx context.Context, wsDir string, stats *gcStats) 
 			continue
 		}
 		taskDir := filepath.Join(wsDir, entry.Name())
+		if strings.HasPrefix(entry.Name(), execenv.WorktreeTrashPrefix) {
+			if d.sweepWorktreeTrashEntry(ctx, taskDir, now, stats) {
+				cleanedHere++
+			}
+			continue
+		}
+		// Reclaim expired detached worktree trash even when the task directory
+		// is active or retained by LocalDirectory / gcActionSkip policies.
+		d.pruneWorktreeTrashInDir(ctx, taskDir, now, stats)
 		if d.isActiveEnvRoot(taskDir) || d.environments.servesFrom(taskDir) {
 			stats.skipped++
 			continue
@@ -252,6 +264,65 @@ func (d *Daemon) gcWorkspace(ctx context.Context, wsDir string, stats *gcStats) 
 			os.Remove(wsDir)
 		}
 	}
+}
+
+// worktreeTrashGracePeriod gives async trash cleanup goroutines time to finish
+// before GC sweeps leftover detached worktree directories. A var only so tests
+// can shrink it; nothing at runtime writes it.
+var worktreeTrashGracePeriod = time.Minute
+
+// worktreeTrashRemoveAll removes one detached worktree trash directory.
+// A var only so tests can inject transient errors; nothing at runtime writes it.
+var worktreeTrashRemoveAll = os.RemoveAll
+
+func (d *Daemon) pruneWorktreeTrashInDir(ctx context.Context, parentDir string, now time.Time, stats *gcStats) {
+	info, err := os.Lstat(parentDir)
+	if err != nil || info.Mode()&linkedDirModes != 0 || !info.IsDir() {
+		return
+	}
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return
+		}
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), execenv.WorktreeTrashPrefix) {
+			continue
+		}
+		d.sweepWorktreeTrashEntry(ctx, filepath.Join(parentDir, entry.Name()), now, stats)
+	}
+}
+
+func (d *Daemon) sweepWorktreeTrashEntry(ctx context.Context, targetPath string, now time.Time, stats *gcStats) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	info, err := os.Lstat(targetPath)
+	if err != nil || info.Mode()&linkedDirModes != 0 || !info.IsDir() {
+		return false
+	}
+	age := now.Sub(info.ModTime())
+	if ts, ok := execenv.ParseWorktreeTrashTimestamp(filepath.Base(targetPath)); ok {
+		age = now.Sub(ts)
+	}
+	if worktreeTrashGracePeriod > 0 && age <= worktreeTrashGracePeriod {
+		return false
+	}
+	size, sizeErr := dirSizeContext(ctx, targetPath)
+	if sizeErr != nil || ctx.Err() != nil {
+		return false
+	}
+	if err := worktreeTrashRemoveAll(targetPath); err != nil {
+		d.logger.Warn("gc: remove worktree trash dir failed; will retry next cycle",
+			"path", targetPath, "error", err)
+		return false
+	}
+	stats.worktreeTrashReclaimed++
+	stats.bytesReclaimed += size
+	d.logger.Info("gc: worktree trash removed", "path", targetPath, "bytes", size)
+	return true
 }
 
 const issueGCBatchSize = 500

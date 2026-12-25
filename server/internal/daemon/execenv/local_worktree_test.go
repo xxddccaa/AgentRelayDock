@@ -1,6 +1,7 @@
 package execenv
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,8 +10,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -2426,4 +2429,336 @@ func TestIsolatedPrepareKeepsTheReadOnlyBranchDrop(t *testing.T) {
 	if _, err := gitTry(t, repo, "rev-parse", "--verify", "agent/j/mul-6881"); err == nil {
 		t.Error("a turn that changed nothing left its branch behind")
 	}
+}
+
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func setWorktreeTrashTestHooks(t *testing.T, renameFn func(string, string) error, removeAllFn func(string) error, backoffBase time.Duration, maxAttempts int) {
+	t.Helper()
+	worktreeTrashHooksMu.Lock()
+	origRename := worktreeTrashRename
+	origRemoveAll := worktreeTrashRemoveAll
+	origBackoff := worktreeTrashBackoffBase
+	origMax := worktreeTrashMaxAttempts
+	if renameFn != nil {
+		worktreeTrashRename = renameFn
+	}
+	if removeAllFn != nil {
+		worktreeTrashRemoveAll = removeAllFn
+	}
+	if backoffBase > 0 {
+		worktreeTrashBackoffBase = backoffBase
+	}
+	if maxAttempts > 0 {
+		worktreeTrashMaxAttempts = maxAttempts
+	}
+	worktreeTrashHooksMu.Unlock()
+
+	t.Cleanup(func() {
+		worktreeTrashHooksMu.Lock()
+		worktreeTrashRename = origRename
+		worktreeTrashRemoveAll = origRemoveAll
+		worktreeTrashBackoffBase = origBackoff
+		worktreeTrashMaxAttempts = origMax
+		worktreeTrashHooksMu.Unlock()
+	})
+	// LIFO cleanup ensures in-flight goroutines finish before restoring hooks or deleting TempDir.
+	t.Cleanup(waitWorktreeTrashCleanup)
+}
+
+func findWorktreeTrashDirs(t *testing.T, parent string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", parent, err)
+	}
+	var dirs []string
+	for _, entry := range entries {
+		if entry.IsDir() && strings.HasPrefix(entry.Name(), WorktreeTrashPrefix) {
+			dirs = append(dirs, filepath.Join(parent, entry.Name()))
+		}
+	}
+	return dirs
+}
+
+func TestFinalizeUnloadsAtomicallyAndReleasesLockBeforeAsyncCleanup(t *testing.T) {
+	repo := newTestRepo(t)
+	wt := prepareForTest(t, repo)
+	writeFile(t, filepath.Join(wt.Path, "deliverable.txt"), "atomic unload ok\n")
+
+	cleanupStarted := make(chan string, 1)
+	releaseCleanup := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-releaseCleanup:
+		default:
+			close(releaseCleanup)
+		}
+	})
+	setWorktreeTrashTestHooks(t, nil, func(path string) error {
+		select {
+		case cleanupStarted <- path:
+		default:
+		}
+		<-releaseCleanup
+		return os.RemoveAll(path)
+	}, time.Millisecond, 3)
+
+	outcome, err := wt.Finalize(worktreeTestLogger())
+	if err != nil {
+		t.Fatalf("Finalize returned error: %v", err)
+	}
+	if outcome.Branch != wt.Branch || outcome.PreservedPath != "" {
+		t.Fatalf("unexpected Finalize outcome: %+v", outcome)
+	}
+
+	var trashPath string
+	select {
+	case trashPath = <-cleanupStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("async trash cleanup did not start")
+	}
+
+	if _, statErr := os.Lstat(wt.Path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("worktree path still exists immediately after Finalize: %v", statErr)
+	}
+	if list := gitRun(t, repo, "worktree", "list"); strings.Contains(list, wt.Path) || strings.Contains(list, wt.Branch) {
+		t.Fatalf("worktree or branch still registered after Finalize:\n%s", list)
+	}
+	if got := gitRun(t, repo, "show", wt.Branch+":deliverable.txt"); got != "atomic unload ok" {
+		t.Fatalf("committed branch missing deliverable: %q", got)
+	}
+
+	// Verify multica-worktree.lock is already free while async removal is blocked.
+	lockPath, err := gitRootLockPath(repo)
+	if err != nil {
+		t.Fatalf("gitRootLockPath: %v", err)
+	}
+	probe, err := openLockFile(lockPath)
+	if err != nil {
+		t.Fatalf("openLockFile: %v", err)
+	}
+	ok, err := lockFileExclusiveNonBlocking(probe)
+	if err != nil || !ok {
+		probe.Close()
+		t.Fatalf("multica-worktree.lock still held while async cleanup is blocked: ok=%v err=%v", ok, err)
+	}
+	_ = unlockFile(probe)
+	probe.Close()
+
+	if filepath.Dir(trashPath) != filepath.Dir(wt.Path) || !strings.HasPrefix(filepath.Base(trashPath), WorktreeTrashPrefix) {
+		t.Fatalf("trashPath = %q, want sibling under %q with prefix %q", trashPath, filepath.Dir(wt.Path), WorktreeTrashPrefix)
+	}
+	if _, statErr := os.Lstat(trashPath); statErr != nil {
+		t.Fatalf("trashPath should still exist while blocked: %v", statErr)
+	}
+
+	close(releaseCleanup)
+	waitWorktreeTrashCleanup()
+	if _, statErr := os.Lstat(trashPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("trashPath still exists after async cleanup completed: %v", statErr)
+	}
+}
+
+func TestFinalizeSucceedsWhenAsyncTrashCleanupHitsEBUSY(t *testing.T) {
+	repo := newTestRepo(t)
+	wt := prepareForTest(t, repo)
+	writeFile(t, filepath.Join(wt.Path, "deliverable.txt"), "safe despite ebusy\n")
+
+	var mu sync.Mutex
+	attempts := 0
+	setWorktreeTrashTestHooks(t, nil, func(path string) error {
+		mu.Lock()
+		attempts++
+		mu.Unlock()
+		return &os.PathError{Op: "unlinkat", Path: path, Err: syscall.EBUSY}
+	}, time.Millisecond, 3)
+
+	var logs lockedLogBuffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+
+	outcome, err := wt.Finalize(logger)
+	if err != nil {
+		t.Fatalf("Finalize failed when async cleanup hit EBUSY: %v", err)
+	}
+	if outcome.Branch != wt.Branch || outcome.PreservedPath != "" {
+		t.Fatalf("unexpected Finalize outcome: %+v", outcome)
+	}
+	waitWorktreeTrashCleanup()
+
+	mu.Lock()
+	gotAttempts := attempts
+	mu.Unlock()
+	if gotAttempts != 3 {
+		t.Fatalf("async cleanup attempts = %d, want 3", gotAttempts)
+	}
+	if got := gitRun(t, repo, "show", wt.Branch+":deliverable.txt"); got != "safe despite ebusy" {
+		t.Fatalf("committed branch missing deliverable: %q", got)
+	}
+	trashDirs := findWorktreeTrashDirs(t, filepath.Dir(wt.Path))
+	if len(trashDirs) != 1 {
+		t.Fatalf("expected 1 leftover trash dir for GC, got %v", trashDirs)
+	}
+	if !strings.Contains(logs.String(), "leaving for GC") {
+		t.Fatalf("expected warning log for incomplete async cleanup, got:\n%s", logs.String())
+	}
+}
+
+func TestFinalizeFallsBackWhenRenameFails(t *testing.T) {
+	repo := newTestRepo(t)
+	wt := prepareForTest(t, repo)
+	writeFile(t, filepath.Join(wt.Path, "fallback.txt"), "renamed failed fallback\n")
+
+	renameCalled := false
+	setWorktreeTrashTestHooks(t, func(oldPath, newPath string) error {
+		renameCalled = true
+		return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: syscall.EXDEV}
+	}, nil, time.Millisecond, 3)
+
+	outcome, err := wt.Finalize(worktreeTestLogger())
+	if err != nil {
+		t.Fatalf("Finalize fallback failed: %v", err)
+	}
+	if !renameCalled {
+		t.Fatal("expected rename hook to be called")
+	}
+	if outcome.Branch != wt.Branch || outcome.PreservedPath != "" {
+		t.Fatalf("unexpected Finalize outcome: %+v", outcome)
+	}
+	if _, statErr := os.Lstat(wt.Path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("worktree path still exists after fallback removal: %v", statErr)
+	}
+	if list := gitRun(t, repo, "worktree", "list"); strings.Contains(list, wt.Path) {
+		t.Fatalf("worktree still registered after fallback removal:\n%s", list)
+	}
+	if got := gitRun(t, repo, "show", wt.Branch+":fallback.txt"); got != "renamed failed fallback" {
+		t.Fatalf("committed branch missing fallback file: %q", got)
+	}
+	if trashDirs := findWorktreeTrashDirs(t, filepath.Dir(wt.Path)); len(trashDirs) != 0 {
+		t.Fatalf("expected no trash dir on fallback removal, got %v", trashDirs)
+	}
+}
+
+func TestWorktreeTrashRetryClassifiesTransientBusyErrors(t *testing.T) {
+	attempts := 0
+	err := removeWorktreeTrashDir("/fake/trash", func(_ string) error {
+		attempts++
+		if attempts < 3 {
+			return &os.PathError{Op: "unlinkat", Path: "/fake/trash", Err: syscall.EBUSY}
+		}
+		return nil
+	}, time.Millisecond, 5, worktreeTestLogger())
+	if err != nil || attempts != 3 {
+		t.Fatalf("removeWorktreeTrashDir(EBUSY) = (attempts=%d, err=%v), want (3, nil)", attempts, err)
+	}
+
+	if !isTransientBusyError(syscall.ENOTEMPTY) {
+		t.Fatal("expected ENOTEMPTY to be treated as transient busy")
+	}
+	if !isTransientBusyError(errors.New("unlinkat foo: device or resource busy")) {
+		t.Fatal("expected wrapped 'device or resource busy' to be treated as transient busy")
+	}
+
+	if runtime.GOOS != "windows" {
+		permAttempts := 0
+		permErr := removeWorktreeTrashDir("/fake/trash", func(_ string) error {
+			permAttempts++
+			return os.ErrPermission
+		}, time.Millisecond, 5, worktreeTestLogger())
+		if !errors.Is(permErr, os.ErrPermission) || permAttempts != 1 {
+			t.Fatalf("removeWorktreeTrashDir(permission) = (attempts=%d, err=%v), want (1, permission)", permAttempts, permErr)
+		}
+	}
+}
+
+func TestParseWorktreeTrashTimestamp(t *testing.T) {
+	t.Parallel()
+	trashPath, err := makeWorktreeTrashPath(filepath.Join(t.TempDir(), "my-worktree"))
+	if err != nil {
+		t.Fatalf("makeWorktreeTrashPath: %v", err)
+	}
+	ts, ok := ParseWorktreeTrashTimestamp(filepath.Base(trashPath))
+	if !ok {
+		t.Fatalf("ParseWorktreeTrashTimestamp(%q) returned ok=false", filepath.Base(trashPath))
+	}
+	if delta := time.Since(ts); delta < 0 || delta > time.Minute {
+		t.Fatalf("parsed timestamp delta = %s, want within [0, 1m]", delta)
+	}
+	if _, ok := ParseWorktreeTrashTimestamp(".worktree-trash-legacy"); ok {
+		t.Fatal("legacy name without timestamp should return ok=false")
+	}
+}
+
+func TestDiscardUnloadsAtomicallyAndReleasesLockBeforeAsyncCleanup(t *testing.T) {
+	repo := newTestRepo(t)
+	wt := prepareForTest(t, repo)
+
+	cleanupStarted := make(chan struct{}, 1)
+	releaseCleanup := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-releaseCleanup:
+		default:
+			close(releaseCleanup)
+		}
+	})
+	setWorktreeTrashTestHooks(t, nil, func(path string) error {
+		select {
+		case cleanupStarted <- struct{}{}:
+		default:
+		}
+		<-releaseCleanup
+		return os.RemoveAll(path)
+	}, time.Millisecond, 3)
+
+	wt.Discard(worktreeTestLogger())
+
+	select {
+	case <-cleanupStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Discard did not trigger async trash cleanup")
+	}
+	if _, statErr := os.Lstat(wt.Path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("worktree path still exists after Discard: %v", statErr)
+	}
+	if list := gitRun(t, repo, "worktree", "list"); strings.Contains(list, wt.Path) {
+		t.Fatalf("worktree still registered after Discard:\n%s", list)
+	}
+	if _, err := gitTry(t, repo, "rev-parse", "--verify", wt.Branch); err == nil {
+		t.Fatal("branch survived Discard")
+	}
+
+	lockPath, err := gitRootLockPath(repo)
+	if err != nil {
+		t.Fatalf("gitRootLockPath: %v", err)
+	}
+	probe, err := openLockFile(lockPath)
+	if err != nil {
+		t.Fatalf("openLockFile: %v", err)
+	}
+	ok, err := lockFileExclusiveNonBlocking(probe)
+	if err != nil || !ok {
+		probe.Close()
+		t.Fatalf("multica-worktree.lock still held after Discard while async cleanup is blocked: ok=%v err=%v", ok, err)
+	}
+	_ = unlockFile(probe)
+	probe.Close()
+
+	close(releaseCleanup)
+	waitWorktreeTrashCleanup()
 }

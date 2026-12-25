@@ -1,8 +1,10 @@
 package execenv
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -329,6 +331,75 @@ func TestConcurrentIsolatedPreparesOnOneRepo(t *testing.T) {
 		}
 		if content := readFile(t, filepath.Join(wt.Path, "untracked.txt")); content != "new file\n" {
 			t.Fatalf("worktree %s missing the user's untracked file: %q", wt.Path, content)
+		}
+	}
+}
+
+func TestLockGitRootForStageWarnsOnSlowHold(t *testing.T) {
+	repo := newTestRepo(t)
+	orig := gitRootLockSlowThreshold
+	gitRootLockSlowThreshold = 20 * time.Millisecond
+	t.Cleanup(func() { gitRootLockSlowThreshold = orig })
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+
+	unlock, err := lockGitRootForStage(repo, "finalize", logger)
+	if err != nil {
+		t.Fatalf("lockGitRootForStage: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	unlock()
+
+	out := logs.String()
+	for _, want := range []string{"level=WARN", "stage=finalize", "git_root=", "wait=", "hold="} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("slow hold log missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestLockGitRootForStageWarnsOnSlowWait(t *testing.T) {
+	repo := newTestRepo(t)
+	orig := gitRootLockSlowThreshold
+	gitRootLockSlowThreshold = 20 * time.Millisecond
+	t.Cleanup(func() { gitRootLockSlowThreshold = orig })
+
+	path, err := gitRootLockPath(repo)
+	if err != nil {
+		t.Fatalf("gitRootLockPath: %v", err)
+	}
+	holder, err := openLockFile(path)
+	if err != nil {
+		t.Fatalf("openLockFile: %v", err)
+	}
+	defer holder.Close()
+	if ok, err := lockFileExclusiveNonBlocking(holder); !ok || err != nil {
+		t.Fatalf("hold lock: ok=%v err=%v", ok, err)
+	}
+
+	var logs lockedLogBuffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+
+	done := make(chan error, 1)
+	go func() {
+		unlock, err := lockGitRootForStage(repo, "prepare", logger)
+		if unlock != nil {
+			unlock()
+		}
+		done <- err
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	_ = unlockFile(holder)
+
+	if err := <-done; err != nil {
+		t.Fatalf("lockGitRootForStage after wait: %v", err)
+	}
+	out := logs.String()
+	for _, want := range []string{"level=WARN", "stage=prepare", "git_root=", "wait=", "hold="} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("slow wait log missing %q:\n%s", want, out)
 		}
 	}
 }

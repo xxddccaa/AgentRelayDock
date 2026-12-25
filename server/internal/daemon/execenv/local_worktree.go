@@ -2,6 +2,7 @@ package execenv
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +16,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 )
 
@@ -46,6 +49,11 @@ const (
 	// worktree. Kept short: on Windows the worktree path plus the deepest
 	// repo path must stay under MAX_PATH for tools that predate long paths.
 	localWorktreeDirName = "worktree"
+
+	// WorktreeTrashPrefix names detached worktree directories renamed aside in
+	// the same parent directory so git can prune and release the repo lock
+	// immediately while recursive removal runs out-of-lock (and GC sweeps leftovers).
+	WorktreeTrashPrefix = ".worktree-trash-"
 
 	// gitTimeout bounds every git invocation this file makes. These are all
 	// local-only operations (no network), so a slow one means a wedged index
@@ -402,17 +410,29 @@ func PrepareLocalWorktree(params LocalWorktreeParams, logger *slog.Logger) (*Loc
 	// add`, and the branch decision, which has to see a branch that another task
 	// is creating at the same moment. The lock is cross-process because every
 	// prepare runs in its own helper process (#7434).
-	unlock, err := lockGitRoot(gitRoot, logger)
+	var trashPaths []string
+	defer func() {
+		cleanupWorktreeTrashAsync(trashPaths, logger)
+	}()
+
+	unlock, err := lockGitRootForStage(gitRoot, "prepare", logger)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
 
-	if _, statErr := os.Stat(worktreePath); statErr == nil {
+	if _, statErr := os.Lstat(worktreePath); statErr == nil {
 		// Prepare wipes and recreates envRoot, so an existing worktree path
-		// means a stale registration in the user's repo pointing here. Remove
-		// both rather than failing the task.
-		removeLocalWorktreeDir(gitRoot, worktreePath, logger)
+		// means a stale registration in the user's repo pointing here. Rename
+		// it aside and prune now; recursive removal runs after unlocking.
+		if trashPath, detachErr := detachLocalWorktreeDir(gitRoot, worktreePath, logger); detachErr != nil {
+			if logger != nil {
+				logger.Warn("execenv: remove stale local worktree failed (non-fatal)",
+					"git_root", gitRoot, "path", worktreePath, "error", detachErr)
+			}
+		} else if trashPath != "" {
+			trashPaths = append(trashPaths, trashPath)
+		}
 	}
 
 	// Self-heal registrations orphaned by a crashed daemon: their env roots are
@@ -484,7 +504,14 @@ func PrepareLocalWorktree(params LocalWorktreeParams, logger *slog.Logger) (*Loc
 	// it because THIS turn could not start would destroy the very thing the
 	// task was meant to build on.
 	rollback := func() {
-		removeLocalWorktreeDir(gitRoot, worktreePath, logger)
+		if trashPath, detachErr := detachLocalWorktreeDir(gitRoot, worktreePath, logger); detachErr != nil {
+			if logger != nil {
+				logger.Warn("execenv: rollback local worktree failed (non-fatal)",
+					"git_root", gitRoot, "path", worktreePath, "error", detachErr)
+			}
+		} else if trashPath != "" {
+			trashPaths = append(trashPaths, trashPath)
+		}
 		if createdBranch {
 			dropBranch(gitRoot, actualBranch, logger)
 		}
@@ -620,7 +647,7 @@ func (w *LocalWorktree) Finalize(logger *slog.Logger) (LocalWorktreeOutcome, err
 			err, w.Path, w.GitRoot)
 	}
 
-	unlock, err := lockGitRoot(w.GitRoot, logger)
+	unlock, err := lockGitRootForStage(w.GitRoot, "finalize", logger)
 	if err != nil {
 		// Nothing has been committed or removed yet, so the agent's work is
 		// still sitting in the worktree. Report it as preserved rather than
@@ -630,7 +657,8 @@ func (w *LocalWorktree) Finalize(logger *slog.Logger) (LocalWorktreeOutcome, err
 		return outcome, fmt.Errorf("could not lock %q to finalize branch %s: %w; "+
 			"the work is preserved in the worktree at %s", w.GitRoot, w.Branch, err, w.Path)
 	}
-	defer unlock()
+	releaseLock := sync.OnceFunc(unlock)
+	defer releaseLock()
 
 	// Something before the commit went wrong in a way that would make the
 	// delivered branch misleading. Commit nothing and keep the worktree: the
@@ -806,7 +834,8 @@ func (w *LocalWorktree) Finalize(logger *slog.Logger) (LocalWorktreeOutcome, err
 		}
 	}
 
-	if removeErr := removeLocalWorktreeDir(w.GitRoot, w.Path, logger); removeErr != nil {
+	trashPath, removeErr := detachLocalWorktreeDir(w.GitRoot, w.Path, logger)
+	if removeErr != nil {
 		outcome.PreservedPath = w.Path
 		return outcome, fmt.Errorf(
 			"could not remove finalized worktree for branch %s: %w; the task worktree remains at %s",
@@ -816,6 +845,13 @@ func (w *LocalWorktree) Finalize(logger *slog.Logger) (LocalWorktreeOutcome, err
 	if dropped {
 		dropBranch(w.GitRoot, w.Branch, logger)
 		outcome.Branch = ""
+	}
+
+	// Release the shared repository lock before starting recursive deletion of
+	// the detached directory so slow CPFS/NFS unlinks never block sibling tasks.
+	releaseLock()
+	if trashPath != "" {
+		cleanupWorktreeTrashAsync([]string{trashPath}, logger)
 	}
 
 	if logger != nil {
@@ -847,7 +883,7 @@ func (w *LocalWorktree) Discard(logger *slog.Logger) {
 		}
 		return
 	}
-	unlock, err := lockGitRoot(w.GitRoot, logger)
+	unlock, err := lockGitRootForStage(w.GitRoot, "discard", logger)
 	if err != nil {
 		// Best-effort by contract: every step below only logs on failure. The
 		// registration this leaves behind is pruned by the next prepare on
@@ -858,12 +894,21 @@ func (w *LocalWorktree) Discard(logger *slog.Logger) {
 		}
 		return
 	}
-	defer unlock()
-	removeLocalWorktreeDir(w.GitRoot, w.Path, logger)
+	releaseLock := sync.OnceFunc(unlock)
+	defer releaseLock()
+	trashPath, detachErr := detachLocalWorktreeDir(w.GitRoot, w.Path, logger)
+	if detachErr != nil && logger != nil {
+		logger.Warn("execenv: discard worktree failed (non-fatal)",
+			"git_root", w.GitRoot, "path", w.Path, "error", detachErr)
+	}
 	// Same rule as every other teardown: a branch this prepare did not create
 	// belongs to the turns before it and outlives this task.
 	if w.createdBranch {
 		dropBranch(w.GitRoot, w.Branch, logger)
+	}
+	releaseLock()
+	if trashPath != "" {
+		cleanupWorktreeTrashAsync([]string{trashPath}, logger)
 	}
 	if logger != nil {
 		logger.Info("execenv: local worktree discarded before the agent ran",
@@ -1130,6 +1175,164 @@ func worktreeIsDirty(worktreePath string) (bool, error) {
 	return strings.TrimSpace(out) != "", nil
 }
 
+var (
+	worktreeTrashWG          sync.WaitGroup
+	worktreeTrashHooksMu     sync.RWMutex
+	worktreeTrashRename      = os.Rename
+	worktreeTrashRemoveAll   = os.RemoveAll
+	worktreeTrashBackoffBase = 250 * time.Millisecond
+	worktreeTrashMaxAttempts = worktreeRemoveMaxAttempts
+	worktreeTrashDispatch    = func(fn func()) { go fn() }
+)
+
+func waitWorktreeTrashCleanup() {
+	worktreeTrashWG.Wait()
+}
+
+func makeWorktreeTrashPath(worktreePath string) (string, error) {
+	clean := filepath.Clean(worktreePath)
+	parent := filepath.Dir(clean)
+	base := filepath.Base(clean)
+	var randBytes [4]byte
+	if _, err := rand.Read(randBytes[:]); err != nil {
+		return "", err
+	}
+	name := fmt.Sprintf("%s%s-%d-%s", WorktreeTrashPrefix, base, time.Now().UnixNano(), hex.EncodeToString(randBytes[:]))
+	return filepath.Join(parent, name), nil
+}
+
+// ParseWorktreeTrashTimestamp returns the detach timestamp encoded in a trash
+// directory name created by makeWorktreeTrashPath. Returning ok=false lets GC
+// fall back to directory mtime because os.Rename does not update mtime on POSIX.
+func ParseWorktreeTrashTimestamp(name string) (time.Time, bool) {
+	rest, ok := strings.CutPrefix(name, WorktreeTrashPrefix)
+	if !ok {
+		return time.Time{}, false
+	}
+	lastDash := strings.LastIndexByte(rest, '-')
+	if lastDash <= 0 || lastDash >= len(rest)-1 {
+		return time.Time{}, false
+	}
+	beforeRand := rest[:lastDash]
+	tsDash := strings.LastIndexByte(beforeRand, '-')
+	if tsDash <= 0 {
+		return time.Time{}, false
+	}
+	ns, err := strconv.ParseInt(beforeRand[tsDash+1:], 10, 64)
+	if err != nil || ns <= 1e18 {
+		return time.Time{}, false
+	}
+	return time.Unix(0, ns), true
+}
+
+// detachLocalWorktreeDir unloads worktreePath with a same-filesystem O(1)
+// rename plus `git worktree prune` so the caller can release multica-worktree.lock
+// before recursive deletion runs. On rename failure (e.g. EXDEV), it falls back
+// to synchronous removeLocalWorktreeDir.
+func detachLocalWorktreeDir(gitRoot, worktreePath string, logger *slog.Logger) (string, error) {
+	trashPath, err := makeWorktreeTrashPath(worktreePath)
+	if err != nil {
+		if logger != nil {
+			logger.Warn("execenv: build worktree trash path failed; falling back to synchronous removal",
+				"path", worktreePath, "error", err)
+		}
+		return "", removeLocalWorktreeDir(gitRoot, worktreePath, logger)
+	}
+
+	worktreeTrashHooksMu.RLock()
+	renameFn := worktreeTrashRename
+	worktreeTrashHooksMu.RUnlock()
+
+	if renameErr := renameFn(worktreePath, trashPath); renameErr != nil {
+		if errors.Is(renameErr, os.ErrNotExist) {
+			if out, pruneErr := runGit(gitRoot, "worktree", "prune"); pruneErr != nil && logger != nil {
+				logger.Warn("execenv: git worktree prune failed (non-fatal)",
+					"git_root", gitRoot, "path", worktreePath, "output", out, "error", pruneErr)
+			}
+			return "", nil
+		}
+		if logger != nil {
+			logger.Warn("execenv: atomic rename worktree unload failed; falling back to synchronous removal",
+				"git_root", gitRoot, "path", worktreePath, "trash_path", trashPath, "error", renameErr)
+		}
+		return "", removeLocalWorktreeDir(gitRoot, worktreePath, logger)
+	}
+
+	if out, pruneErr := runGit(gitRoot, "worktree", "prune"); pruneErr != nil && logger != nil {
+		logger.Warn("execenv: git worktree prune failed after rename (non-fatal)",
+			"git_root", gitRoot, "path", worktreePath, "trash_path", trashPath, "output", out, "error", pruneErr)
+	}
+	return trashPath, nil
+}
+
+func cleanupWorktreeTrashAsync(paths []string, logger *slog.Logger) {
+	var valid []string
+	for _, p := range paths {
+		if p != "" {
+			valid = append(valid, p)
+		}
+	}
+	if len(valid) == 0 {
+		return
+	}
+	worktreeTrashHooksMu.RLock()
+	removeFn := worktreeTrashRemoveAll
+	backoffBase := worktreeTrashBackoffBase
+	maxAttempts := worktreeTrashMaxAttempts
+	dispatchFn := worktreeTrashDispatch
+	worktreeTrashHooksMu.RUnlock()
+
+	for _, p := range valid {
+		trashPath := p
+		worktreeTrashWG.Add(1)
+		dispatchFn(func() {
+			defer worktreeTrashWG.Done()
+			if err := removeWorktreeTrashDir(trashPath, removeFn, backoffBase, maxAttempts, logger); err != nil && logger != nil {
+				logger.Warn("execenv: async worktree trash cleanup incomplete; leaving for GC",
+					"path", trashPath, "error", err)
+			}
+		})
+	}
+}
+
+func removeWorktreeTrashDir(trashPath string, removeFn func(string) error, backoffBase time.Duration, maxAttempts int, logger *slog.Logger) error {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	for attempt := 0; ; attempt++ {
+		err := removeFn(trashPath)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if !shouldRetryWorktreeRemove(err) || attempt >= maxAttempts-1 {
+			return err
+		}
+		backoff := backoffBase * time.Duration(1<<attempt)
+		if logger != nil {
+			logger.Info("execenv: async worktree trash cleanup blocked (transient lock?); retrying",
+				"path", trashPath, "attempt", attempt+1, "backoff", backoff.String(), "error", err)
+		}
+		time.Sleep(backoff)
+	}
+}
+
+func isTransientBusyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.ENOTEMPTY) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "device or resource busy") ||
+		strings.Contains(lower, "resource busy") ||
+		strings.Contains(lower, "directory not empty")
+}
+
+func shouldRetryWorktreeRemove(err error) bool {
+	return runtime.GOOS == "windows" || isTransientBusyError(err)
+}
+
 // removeLocalWorktreeDir unregisters the worktree from the user's repo and
 // deletes its directory. The branch is deliberately left alone — it is the
 // task's deliverable.
@@ -1138,18 +1341,22 @@ func worktreeIsDirty(worktreePath string) (bool, error) {
 // that is any process's working directory cannot be deleted, and the handles
 // that pin it — the provider's own shell children finishing late, an antivirus
 // or indexer scan of the tree — close asynchronously after the processes are
-// already gone. Failing the whole task the moment the first unlink hits a
-// sharing violation misreports a delivery that is already committed (the
-// caller fails the task precisely because removal could not be confirmed), so
-// the retry buys the platform's lag, not unlimited patience: the budget stays
-// small enough that a genuinely leaked process still fails the task.
+// already gone. On POSIX network filesystems (CPFS/NFS), silly-rename entries
+// (.efc_* / .nfs*) likewise cause transient EBUSY / ENOTEMPTY errors while
+// unlinking recently closed files. Failing the whole task on the first busy
+// unlink misreports a delivery that is already committed, so the retry buys
+// the platform's lag, not unlimited patience.
 func removeLocalWorktreeDir(gitRoot, worktreePath string, logger *slog.Logger) error {
+	worktreeTrashHooksMu.RLock()
+	backoffBase := worktreeTrashBackoffBase
+	worktreeTrashHooksMu.RUnlock()
+
 	for attempt := 0; ; attempt++ {
 		removeErr := removeLocalWorktreeDirOnce(gitRoot, worktreePath, logger)
-		if removeErr == nil || runtime.GOOS != "windows" || attempt >= worktreeRemoveMaxAttempts-1 {
+		if removeErr == nil || !shouldRetryWorktreeRemove(removeErr) || attempt >= worktreeRemoveMaxAttempts-1 {
 			return removeErr
 		}
-		backoff := time.Duration(250*(1<<attempt)) * time.Millisecond
+		backoff := backoffBase * time.Duration(1<<attempt)
 		if logger != nil {
 			logger.Info("execenv: worktree removal blocked (transient lock?); retrying",
 				"path", worktreePath, "attempt", attempt+1, "backoff", backoff.String(), "error", removeErr)

@@ -68,6 +68,10 @@ var errGitRootLockBusy = errors.New("execenv: git repository lock is held by ano
 // A var only so tests can shrink it; nothing at runtime writes it.
 var gitRootLockWait = 3 * time.Minute
 
+// gitRootLockSlowThreshold warns when waiting for or holding the repository
+// lock exceeds this duration. A var only so tests can shrink it.
+var gitRootLockSlowThreshold = 2 * time.Second
+
 // gitRootLocks serialises git admin operations per repository within one
 // process. Concurrent `git worktree add` / `remove` / `prune` on one repo race
 // on the same lockfiles (worktrees/, packed-refs.lock, config.lock), and
@@ -205,6 +209,10 @@ func acquireGitRootFileLock(gitRoot string, logger *slog.Logger) (*os.File, erro
 // retry out of. A BUSY lock is different: the exclusion worked, we waited, and
 // proceeding anyway would defeat it, so that one is returned to the caller.
 func lockGitRoot(gitRoot string, logger *slog.Logger) (func(), error) {
+	return lockGitRootForStage(gitRoot, "default", logger)
+}
+
+func lockGitRootForStage(gitRoot, stage string, logger *slog.Logger) (func(), error) {
 	// The file lock comes FIRST, before the mutex. Waiting on it while holding
 	// the mutex would serialise the waits themselves: three queued goroutines
 	// would each start their own gitRootLockWait only after the one ahead gave
@@ -215,29 +223,62 @@ func lockGitRoot(gitRoot string, logger *slog.Logger) (func(), error) {
 	// Both platforms' primitives already exclude within a process — flock
 	// treats separate open file descriptions independently, and so does
 	// LockFileEx with separate handles — so this ordering loses nothing.
+	waitStart := time.Now()
 	f, err := acquireGitRootFileLock(gitRoot, logger)
 	if err != nil {
 		if errors.Is(err, errGitRootLockBusy) {
+			warnIfGitRootLockSlow(logger, stage, gitRoot, time.Since(waitStart), 0)
 			return nil, err
 		}
 		if logger != nil {
 			logger.Warn("execenv: cross-process git lock unavailable; falling back to the in-process lock",
 				"git_root", gitRoot, "error", err)
 		}
-		return lockGitRootInProcess(gitRoot), nil
+		unlockLocal := lockGitRootInProcess(gitRoot)
+		wait := time.Since(waitStart)
+		holdStart := time.Now()
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				unlockLocal()
+				warnIfGitRootLockSlow(logger, stage, gitRoot, wait, time.Since(holdStart))
+			})
+		}, nil
 	}
 
 	// The mutex is redundant while the file lock holds and is what protects
 	// this repo if the file lock ever falls back mid-flight. Uncontended in
 	// the normal case, since no sibling goroutine can be past the file lock.
 	unlockLocal := lockGitRootInProcess(gitRoot)
+	wait := time.Since(waitStart)
+	holdStart := time.Now()
+	var once sync.Once
 	return func() {
-		unlockLocal()
-		if unlockErr := unlockFile(f); unlockErr != nil && logger != nil {
-			logger.Warn("execenv: release git repository lock failed", "git_root", gitRoot, "error", unlockErr)
-		}
-		f.Close()
+		once.Do(func() {
+			unlockLocal()
+			if unlockErr := unlockFile(f); unlockErr != nil && logger != nil {
+				logger.Warn("execenv: release git repository lock failed", "git_root", gitRoot, "error", unlockErr)
+			}
+			f.Close()
+			warnIfGitRootLockSlow(logger, stage, gitRoot, wait, time.Since(holdStart))
+		})
 	}, nil
+}
+
+func warnIfGitRootLockSlow(logger *slog.Logger, stage, gitRoot string, wait, hold time.Duration) {
+	if logger == nil {
+		return
+	}
+	threshold := gitRootLockSlowThreshold
+	if threshold <= 0 || (wait <= threshold && hold <= threshold) {
+		return
+	}
+	logger.Warn("execenv: git repository lock wait or hold exceeded threshold",
+		"stage", stage,
+		"git_root", gitRoot,
+		"wait", wait,
+		"hold", hold,
+	)
 }
 
 // lockGitRootInProcess takes the per-repo mutex and returns its release func.

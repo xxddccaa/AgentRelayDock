@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -2744,3 +2747,110 @@ func TestShouldCleanTaskDir_LocalDirectoryFalsePreservesNormalClean(t *testing.T
 		t.Fatalf("expected gcActionClean for normal task, got %d", got)
 	}
 }
+
+func TestRunGC_ReclaimsExpiredWorktreeTrashAndContinuesOnError(t *testing.T) {
+	origGrace := worktreeTrashGracePeriod
+	origRemoveAll := worktreeTrashRemoveAll
+	worktreeTrashGracePeriod = 30 * time.Second
+	t.Cleanup(func() {
+		worktreeTrashGracePeriod = origGrace
+		worktreeTrashRemoveAll = origRemoveAll
+	})
+
+	d := newGCTestDaemon(t, http.NewServeMux())
+	var logBuf struct {
+		mu  sync.Mutex
+		buf bytes.Buffer
+	}
+	writeLog := func(p []byte) (int, error) {
+		logBuf.mu.Lock()
+		defer logBuf.mu.Unlock()
+		return logBuf.buf.Write(p)
+	}
+	d.logger = slog.New(slog.NewTextHandler(gcLogWriterFunc(writeLog), nil))
+
+	wsDir := filepath.Join(d.cfg.WorkspacesRoot, "ws-trash")
+	taskDir := createTaskDir(t, d.cfg.WorkspacesRoot, "ws-trash", "local-task", &execenv.GCMeta{
+		Kind:           execenv.GCKindIssue,
+		IssueID:        "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa9",
+		WorkspaceID:    "ws-trash",
+		LocalDirectory: true,
+	})
+	logFile := filepath.Join(taskDir, "logs", "task.log")
+	if err := os.MkdirAll(filepath.Dir(logFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logFile, []byte("keep me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	oldNS := time.Now().Add(-2 * time.Minute).UnixNano()
+	freshNS := time.Now().UnixNano()
+	makeTrash := func(parent, name string) string {
+		p := filepath.Join(parent, name)
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(p, "file.txt"), []byte(strings.Repeat("x", 64)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	expiredTaskTrash := makeTrash(taskDir, fmt.Sprintf("%sworktree-%d-aaaa1111", execenv.WorktreeTrashPrefix, oldNS))
+	freshTaskTrash := makeTrash(taskDir, fmt.Sprintf("%sworktree-%d-bbbb2222", execenv.WorktreeTrashPrefix, freshNS))
+	blockedTaskTrash := makeTrash(taskDir, fmt.Sprintf("%sworktree-%d-dddd4444", execenv.WorktreeTrashPrefix, oldNS))
+	legacyTaskTrash := makeTrash(taskDir, execenv.WorktreeTrashPrefix+"legacy")
+	oldTime := time.Now().Add(-2 * time.Minute)
+	if err := os.Chtimes(legacyTaskTrash, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	expiredWSTrash := makeTrash(wsDir, fmt.Sprintf("%sworktree-%d-eeee5555", execenv.WorktreeTrashPrefix, oldNS))
+
+	externalTarget := t.TempDir()
+	externalMarker := filepath.Join(externalTarget, "keep.txt")
+	if err := os.WriteFile(externalMarker, []byte("outside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symlinkTrash := filepath.Join(taskDir, fmt.Sprintf("%sworktree-%d-cccc3333", execenv.WorktreeTrashPrefix, oldNS))
+	if err := os.Symlink(externalTarget, symlinkTrash); err != nil {
+		t.Fatalf("symlink trash: %v", err)
+	}
+
+	worktreeTrashRemoveAll = func(path string) error {
+		if path == blockedTaskTrash {
+			return &os.PathError{Op: "unlinkat", Path: path, Err: syscall.EBUSY}
+		}
+		return os.RemoveAll(path)
+	}
+
+	d.runGC(context.Background())
+
+	for _, removed := range []string{expiredTaskTrash, legacyTaskTrash, expiredWSTrash} {
+		if _, err := os.Lstat(removed); !os.IsNotExist(err) {
+			t.Errorf("expected expired trash %s to be removed, err=%v", removed, err)
+		}
+	}
+	for _, kept := range []string{freshTaskTrash, blockedTaskTrash, symlinkTrash, logFile} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Errorf("expected %s to be preserved, err=%v", kept, err)
+		}
+	}
+	if body, err := os.ReadFile(externalMarker); err != nil || string(body) != "outside" {
+		t.Errorf("symlink target was modified: body=%q err=%v", body, err)
+	}
+
+	logBuf.mu.Lock()
+	logs := logBuf.buf.String()
+	logBuf.mu.Unlock()
+	if !strings.Contains(logs, "worktree_trash_reclaimed=3") {
+		t.Errorf("expected worktree_trash_reclaimed=3 in GC summary log:\n%s", logs)
+	}
+	if !strings.Contains(logs, "will retry next cycle") {
+		t.Errorf("expected retry warning for blocked trash dir in logs:\n%s", logs)
+	}
+}
+
+type gcLogWriterFunc func([]byte) (int, error)
+
+func (f gcLogWriterFunc) Write(p []byte) (int, error) { return f(p) }
