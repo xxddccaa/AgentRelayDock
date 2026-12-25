@@ -501,7 +501,8 @@ function runtimeDisplayLabel(runtime) {
 
 async function cmdDoctor({ client, opts }) {
   const checks = [];
-  const add = (name, status, detail) => checks.push({ name, status, detail });
+  const add = (name, status, detail, extra) =>
+    checks.push(extra ? { name, status, detail, ...extra } : { name, status, detail });
   const failed = () => checks.some((c) => c.status === "fail");
 
   try {
@@ -534,7 +535,14 @@ async function cmdDoctor({ client, opts }) {
     await softCheck(add, "runtimes", async () => {
       const runtimes = list(await client.get("/api/runtimes"));
       const online = runtimes.filter((r) => r.status === "online");
-      if (!online.length) return ["warn", `none of ${runtimes.length} runtimes is online; start the daemon`];
+      if (!online.length) return ["warn", `none of ${runtimes.length} runtimes is online; start the daemon`, { cli_versions: [] }];
+      const cliVersions = [
+        ...new Set(
+          online
+            .map((r) => (typeof r.metadata?.cli_version === "string" ? r.metadata.cli_version.trim() : ""))
+            .filter(Boolean),
+        ),
+      ];
       const issues = [];
       for (const rt of online) {
         const isLocal = !rt.runtime_mode || rt.runtime_mode === "local";
@@ -556,9 +564,11 @@ async function cmdDoctor({ client, opts }) {
         return [
           "warn",
           `${online.length} of ${runtimes.length} online; incompatible CLI version: ${issues.join("; ")}. Rebuild daemon with git tags or upgrade multica CLI to >= 0.2.21 so Quick Create is not blocked`,
+          { cli_versions: cliVersions },
         ];
       }
-      return ["ok", `${online.length} of ${runtimes.length} online`];
+      const cliSuffix = cliVersions.length ? ` (cli ${cliVersions.join(", ")})` : "";
+      return ["ok", `${online.length} of ${runtimes.length} online${cliSuffix}`, { cli_versions: cliVersions }];
     });
 
     await softCheck(add, "relay team", async () => {
@@ -599,8 +609,8 @@ async function cmdDoctor({ client, opts }) {
 // environment, not a reason to hide the checks that did pass.
 async function softCheck(add, name, run) {
   try {
-    const [status, detail] = await run();
-    add(name, status, detail);
+    const [status, detail, extra] = await run();
+    add(name, status, detail, extra);
   } catch (error) {
     add(name, "warn", error.message);
   }
@@ -1956,6 +1966,9 @@ async function cmdDigest({ client, opts }) {
     paused_count: alerts.filter((a) => a.stage === "paused").length,
   };
 
+  const avgCostUsdTicks =
+    summary.approved_count > 0 ? (metrics.total_cost_usd_ticks ?? 0) / summary.approved_count : null;
+
   const windowStart = new Date(cutoffMs).toISOString();
   const windowEnd = new Date(nowMs).toISOString();
 
@@ -1966,6 +1979,7 @@ async function cmdDigest({ client, opts }) {
       window_start: windowStart,
       window_end: windowEnd,
       summary,
+      avg_cost_usd_ticks: avgCostUsdTicks,
       approved,
       pending_b2: pendingB2,
       pending_deliveries: pendingDeliveries,
@@ -2031,6 +2045,7 @@ async function cmdDigest({ client, opts }) {
   print("");
   print("## Workspace Totals (cost & tokens)");
   print(`- Cost: ${formatCost(metrics.total_cost_usd_ticks)} · Duration: ${describeDuration(metrics.total_duration_seconds ?? 0)}`);
+  print(`- Avg cost/approved run: ${avgCostUsdTicks !== null ? formatCost(avgCostUsdTicks) : "—"}`);
   print(
     `- Tokens: in ${metrics.total_input_tokens ?? 0} / out ${metrics.total_output_tokens ?? 0} · cache read ${metrics.total_cache_read_tokens ?? 0} / write ${metrics.total_cache_write_tokens ?? 0}`,
   );

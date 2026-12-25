@@ -209,6 +209,7 @@ describe("doctor", () => {
       assert.equal(status["relay team"], "warn");
       assert.equal(status.project, "warn");
       assert.equal(status.runtimes, "warn");
+      assert.deepEqual(report.checks.find((c) => c.name === "runtimes").cli_versions, []);
     });
   });
 
@@ -223,9 +224,34 @@ describe("doctor", () => {
         const report = JSON.parse(result.stdout);
         const rtCheck = report.checks.find((c) => c.name === "runtimes");
         assert.equal(rtCheck.status, "ok", version);
-        assert.equal(rtCheck.detail, "1 of 1 online", version);
+        assert.equal(rtCheck.detail, `1 of 1 online (cli ${version})`, version);
+        assert.deepEqual(rtCheck.cli_versions, [version], version);
       });
     }
+  });
+
+  it("deduplicates trimmed cli_version values across online runtimes in text and json output", async () => {
+    const routes = healthyRoutes({
+      "GET /api/runtimes": [
+        { ...RUNTIME, id: "bbbbbbbb-0000-4000-8000-000000000011", name: "rt-1", metadata: { cli_version: "v0.5.0-87-g1b8842c" } },
+        { ...RUNTIME, id: "bbbbbbbb-0000-4000-8000-000000000012", name: "rt-2", metadata: { cli_version: " v0.5.0-87-g1b8842c " } },
+        { ...RUNTIME, id: "bbbbbbbb-0000-4000-8000-000000000013", name: "rt-3", metadata: { cli_version: "0.3.0" } },
+        { ...RUNTIME, id: "bbbbbbbb-0000-4000-8000-000000000014", name: "rt-offline", status: "offline", metadata: { cli_version: "0.9.9" } },
+      ],
+    });
+    await withMock(routes, async (mock) => {
+      const jsonResult = await bridge(mock, "doctor", ["--json"]);
+      assert.equal(jsonResult.code, 0, jsonResult.all);
+      const report = JSON.parse(jsonResult.stdout);
+      const rtCheck = report.checks.find((c) => c.name === "runtimes");
+      assert.equal(rtCheck.status, "ok");
+      assert.equal(rtCheck.detail, "3 of 4 online (cli v0.5.0-87-g1b8842c, 0.3.0)");
+      assert.deepEqual(rtCheck.cli_versions, ["v0.5.0-87-g1b8842c", "0.3.0"]);
+
+      const textResult = await bridge(mock, "doctor");
+      assert.equal(textResult.code, 0, textResult.all);
+      assert.match(textResult.stdout, /\[ok\s*\] runtimes\s+3 of 4 online \(cli v0\.5\.0-87-g1b8842c, 0\.3\.0\)/);
+    });
   });
 
   it("warns without blocking later checks when an online local runtime reports a bare commit SHA", async () => {
@@ -239,6 +265,7 @@ describe("doctor", () => {
       assert.equal(report.ok, true);
       const byName = Object.fromEntries(report.checks.map((c) => [c.name, c]));
       assert.equal(byName.runtimes.status, "warn");
+      assert.deepEqual(byName.runtimes.cli_versions, ["474e42c"]);
       assert.match(byName.runtimes.detail, /mac-local/);
       assert.match(byName.runtimes.detail, /474e42c/);
       assert.match(byName.runtimes.detail, /bare commit SHA/i);
@@ -297,6 +324,7 @@ describe("doctor", () => {
       const rtCheck = report.checks.find((c) => c.name === "runtimes");
       assert.equal(rtCheck.status, "ok");
       assert.equal(rtCheck.detail, "2 of 2 online");
+      assert.deepEqual(rtCheck.cli_versions, []);
     });
   });
 
@@ -1534,6 +1562,7 @@ describe("digest", () => {
       assert.deepEqual(parsed.pending_deliveries.map((x) => x.issue_identifier), ["AGEN-31"]);
       assert.deepEqual(parsed.pending_b2.map((x) => x.issue_identifier), ["AGEN-33"]);
       assert.deepEqual(parsed.alerts.map((x) => x.issue_identifier), ["AGEN-34"]);
+      assert.equal(parsed.avg_cost_usd_ticks, 2_500_000_000);
       assert.equal(parsed.metrics.total_cost_usd_ticks, 2_500_000_000);
     });
   });
@@ -1548,11 +1577,17 @@ describe("digest", () => {
       assert.equal(short.code, 0, short.all);
       assert.deepEqual(JSON.parse(short.stdout).pending_b2.map((x) => x.issue_identifier), ["AGEN-33"]);
       assert.equal(JSON.parse(short.stdout).summary.total_in_window, 1);
+      assert.equal(JSON.parse(short.stdout).avg_cost_usd_ticks, null);
 
       const twoDays = await bridge(mock, "digest", ["--since", "2d", "--json"]);
       assert.equal(twoDays.code, 0, twoDays.all);
       assert.equal(JSON.parse(twoDays.stdout).summary.total_in_window, 5);
       assert.equal(JSON.parse(twoDays.stdout).summary.paused_count, 1);
+      assert.equal(JSON.parse(twoDays.stdout).avg_cost_usd_ticks, 1_250_000_000);
+
+      const shortText = await bridge(mock, "digest", ["--since", "30m"]);
+      assert.equal(shortText.code, 0, shortText.all);
+      assert.match(shortText.stdout, /- Avg cost\/approved run: —/);
 
       const text = await bridge(mock, "digest", ["--since", "12h"]);
       assert.equal(text.code, 0, text.all);
@@ -1565,6 +1600,7 @@ describe("digest", () => {
       assert.match(text.stdout, /AGEN-31.*commit abc12345/);
       assert.match(text.stdout, /## Approved \(1\)/);
       assert.match(text.stdout, /Cost: \$0\.25/);
+      assert.match(text.stdout, /- Avg cost\/approved run: \$0\.25/);
       assert.match(text.stdout, /Tokens: in 4200 \/ out 1300/);
       assert.doesNotMatch(text.stdout, /AGEN-32|AGEN-35/);
     });
