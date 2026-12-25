@@ -147,6 +147,15 @@ func (h *Handler) refreshTaskUsageHourlyAfterPricingBackfill(
 	}
 	defer tx.Rollback(rollupCtx)
 
+	// Share one snapshot across rollup_task_usage_hourly_window's WITH read
+	// and subsequent DELETE FROM task_usage_hourly_dirty so concurrent dirty
+	// rows committed in between cannot be deleted without recomputation.
+	if _, err := tx.Exec(rollupCtx, `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`); err != nil {
+		slog.Warn("runtime model pricing: set rollup isolation level failed",
+			"runtime_id", uuidToString(runtimeID), "model", model, "backfilled_rows", backfilledRows, "error", err)
+		return false
+	}
+
 	var locked bool
 	if err := tx.QueryRow(rollupCtx, `SELECT pg_try_advisory_xact_lock($1)`, taskUsageHourlyRollupAdvisoryLock).Scan(&locked); err != nil {
 		slog.Warn("runtime model pricing: acquire rollup advisory lock failed",
@@ -162,8 +171,9 @@ func (h *Handler) refreshTaskUsageHourlyAfterPricingBackfill(
 	windowFrom := backfillAt.Add(-time.Second)
 	var rolledUp int64
 	if err := tx.QueryRow(rollupCtx,
-		`SELECT rollup_task_usage_hourly_window($1::timestamptz, now() + interval '1 millisecond')`,
+		`SELECT rollup_task_usage_hourly_window($1::timestamptz, GREATEST(now(), $2::timestamptz) + interval '1 millisecond')`,
 		windowFrom,
+		backfillAt,
 	).Scan(&rolledUp); err != nil {
 		slog.Warn("runtime model pricing: refresh hourly rollup failed",
 			"runtime_id", uuidToString(runtimeID), "model", model, "backfilled_rows", backfilledRows, "error", err)

@@ -239,5 +239,67 @@ func floatPtr(v float64) *float64 {
 	return &v
 }
 
+func TestIssueRelayTransientClaudeUnifiedWindowsRetriesAndWakesRuntime(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	t.Cleanup(func() { dbfx.Exec(t, `DELETE FROM comment WHERE issue_id = $1`, f.issueID) })
+
+	recorder := &terminalWakeupRecorder{}
+	previous := testHandler.TaskService.Wakeup
+	testHandler.TaskService.Wakeup = recorder
+	t.Cleanup(func() { testHandler.TaskService.Wakeup = previous })
+
+	now := time.Now().UTC()
+	sessionReset := now.Add(10 * time.Minute)
+	weeklyReset := now.Add(5 * 24 * time.Hour)
+	seedRuntimeRateLimit(t, f.runtimeID, testWorkspaceID, runtimeRateLimitSnapshot{
+		Status:     "rejected",
+		ObservedAt: now,
+		Windows: []runtimeRateLimitWindow{
+			{Kind: "session", UsedPercent: floatPtr(100), ResetsAt: &sessionReset, Status: "rejected"},
+			{Kind: "weekly", UsedPercent: floatPtr(35), ResetsAt: &weeklyReset, Status: ""},
+		},
+	})
+
+	started := f.start(t, false, "")
+	recorder.calls = nil
+	before := time.Now().UTC()
+	failRelayTaskWithError(t, *started.Run.ActiveTaskID, "HTTP 429 Too Many Requests", "agent_error")
+
+	run := f.run(t)
+	if run.Stage != issuerelay.StageCoding || !run.ActiveTaskID.Valid {
+		t.Fatalf("expected deferred retry aligned to 10m session reset (not b2_blocked from 5d weekly window), got %+v", run)
+	}
+	retryTask, err := testHandler.Queries.GetAgentTask(context.Background(), run.ActiveTaskID)
+	if err != nil {
+		t.Fatalf("load retry task: %v", err)
+	}
+	if retryTask.Status != "deferred" || !retryTask.FireAt.Valid {
+		t.Fatalf("expected deferred retry task, got status=%s fire_at=%+v", retryTask.Status, retryTask.FireAt)
+	}
+	delta := retryTask.FireAt.Time.Sub(before)
+	if delta < 9*time.Minute+50*time.Second || delta > 10*time.Minute+15*time.Second {
+		t.Fatalf("fire_at delta = %v, want ~10m3s aligned to session window", delta)
+	}
+
+	retryID := uuidToString(retryTask.ID)
+	emptyWakeups := 0
+	for _, call := range recorder.calls {
+		if call.runtimeID == f.runtimeID && call.taskID == retryID {
+			t.Fatalf("deferred relay retry must not send its task ID in wakeup: %+v", recorder.calls)
+		}
+		if call.runtimeID == f.runtimeID && call.taskID == "" {
+			emptyWakeups++
+		}
+	}
+	// FailTask sends one empty-taskID wakeup before advanceIssueRelayOnTaskTerminal;
+	// EnqueueRelayTaskDeferred must send a second one after the deferred row commits.
+	if emptyWakeups < 2 {
+		t.Fatalf("expected at least 2 empty-taskID runtime wakeups (FailTask + EnqueueRelayTaskDeferred), got %d: %+v", emptyWakeups, recorder.calls)
+	}
+}
+
 // Keep testutil import referenced cleanly if fixture edits move helpers later.
 var _ = testutil.Cols{}

@@ -156,3 +156,107 @@ func TestRuntimeRateLimits_DeletedWithRuntime(t *testing.T) {
 		t.Fatalf("rate-limit rows after runtime delete = %d, want 0", n)
 	}
 }
+
+func TestRuntimeRateLimits_UnifiedWindowsStatusSemantics(t *testing.T) {
+	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+	soon := now.Add(10 * time.Minute)
+	past := now.Add(-5 * time.Minute)
+	fiveDays := now.Add(5 * 24 * time.Hour)
+
+	t.Run("active session rejected with empty-status weekly window picks session reset", func(t *testing.T) {
+		snap := runtimeRateLimitSnapshot{
+			Status:     "rejected",
+			ObservedAt: now,
+			Windows: []runtimeRateLimitWindow{
+				{Kind: "session", UsedPercent: floatPtr(100), ResetsAt: &soon, Status: "rejected"},
+				{Kind: "weekly", UsedPercent: floatPtr(35), ResetsAt: &fiveDays, Status: ""},
+			},
+		}
+		if got := activeRateLimitResetAt(snap, now); !got.Equal(soon) {
+			t.Fatalf("activeRateLimitResetAt = %v, want %v", got, soon)
+		}
+		sum := summarizeRuntimeRateLimit(snap, now)
+		if !sum.RateLimited || sum.Status != "rejected" || sum.ResetsAt == nil || !sum.ResetsAt.Equal(soon) {
+			t.Fatalf("summarizeRuntimeRateLimit = %+v, want rejected resetting at %v", sum, soon)
+		}
+	})
+
+	t.Run("expired session rejected with empty-status weekly window clears rejected state", func(t *testing.T) {
+		snap := runtimeRateLimitSnapshot{
+			Status:     "rejected",
+			ObservedAt: past.Add(-time.Minute),
+			Windows: []runtimeRateLimitWindow{
+				{Kind: "session", UsedPercent: floatPtr(100), ResetsAt: &past, Status: "rejected"},
+				{Kind: "weekly", UsedPercent: floatPtr(35), ResetsAt: &fiveDays, Status: ""},
+			},
+		}
+		if got := activeRateLimitResetAt(snap, now); !got.IsZero() {
+			t.Fatalf("activeRateLimitResetAt = %v, want zero", got)
+		}
+		sum := summarizeRuntimeRateLimit(snap, now)
+		if sum.RateLimited || sum.HighUsage || sum.Status != "" || sum.ResetsAt != nil {
+			t.Fatalf("summarizeRuntimeRateLimit = %+v, want cleared non-rejected state", sum)
+		}
+	})
+
+	t.Run("expired explicit rejected prevents inheriting onto empty-status nil-percent window", func(t *testing.T) {
+		snap := runtimeRateLimitSnapshot{
+			Status:     "rejected",
+			ObservedAt: past.Add(-time.Minute),
+			Windows: []runtimeRateLimitWindow{
+				{Kind: "session", UsedPercent: floatPtr(100), ResetsAt: &past, Status: "rejected"},
+				{Kind: "weekly", ResetsAt: &fiveDays, Status: ""},
+			},
+		}
+		if got := activeRateLimitResetAt(snap, now); !got.IsZero() {
+			t.Fatalf("activeRateLimitResetAt = %v, want zero", got)
+		}
+		sum := summarizeRuntimeRateLimit(snap, now)
+		if sum.RateLimited || sum.Status != "" || sum.ResetsAt != nil {
+			t.Fatalf("summarizeRuntimeRateLimit = %+v, want non-rejected state", sum)
+		}
+	})
+
+	t.Run("no explicit rejected does not inherit onto under-100 empty-status window", func(t *testing.T) {
+		snap := runtimeRateLimitSnapshot{
+			Status:     "rejected",
+			ObservedAt: now,
+			Windows: []runtimeRateLimitWindow{
+				{Kind: "weekly", UsedPercent: floatPtr(35), ResetsAt: &fiveDays, Status: ""},
+			},
+		}
+		if got := activeRateLimitResetAt(snap, now); !got.IsZero() {
+			t.Fatalf("activeRateLimitResetAt = %v, want zero", got)
+		}
+		sum := summarizeRuntimeRateLimit(snap, now)
+		if sum.RateLimited || sum.Status != "" || sum.ResetsAt != nil {
+			t.Fatalf("summarizeRuntimeRateLimit = %+v, want non-rejected state", sum)
+		}
+	})
+
+	t.Run("no explicit rejected still treats 100-percent empty-status window as limiting", func(t *testing.T) {
+		snap := runtimeRateLimitSnapshot{
+			Status:     "rejected",
+			ObservedAt: now,
+			Windows: []runtimeRateLimitWindow{
+				{Kind: "session", UsedPercent: floatPtr(100), ResetsAt: &soon, Status: ""},
+				{Kind: "weekly", UsedPercent: floatPtr(35), ResetsAt: &fiveDays, Status: ""},
+			},
+		}
+		if got := activeRateLimitResetAt(snap, now); !got.Equal(soon) {
+			t.Fatalf("activeRateLimitResetAt = %v, want %v", got, soon)
+		}
+		sum := summarizeRuntimeRateLimit(snap, now)
+		if !sum.RateLimited || sum.Status != "rejected" || sum.ResetsAt == nil || !sum.ResetsAt.Equal(soon) {
+			t.Fatalf("summarizeRuntimeRateLimit = %+v, want rejected resetting at %v", sum, soon)
+		}
+	})
+
+	t.Run("empty windows with rejected snapshot stays rejected", func(t *testing.T) {
+		snap := runtimeRateLimitSnapshot{Status: "rejected", ObservedAt: now}
+		sum := summarizeRuntimeRateLimit(snap, now)
+		if !sum.RateLimited || sum.Status != "rejected" {
+			t.Fatalf("summarizeRuntimeRateLimit = %+v, want rejected", sum)
+		}
+	})
+}

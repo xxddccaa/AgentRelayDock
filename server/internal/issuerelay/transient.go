@@ -49,9 +49,9 @@ var (
 	permanentStatusCodeRe = regexp.MustCompile(`\b(?:400|401|402|403)\b`)
 	eofWordRe             = regexp.MustCompile(`\beof\b`)
 
-	resetsInRe     = regexp.MustCompile(`(?i)\b(?:resets?|retry)\s+in\s+((?:\d+(?:\.\d+)?\s*(?:hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\s*)+)`)
-	retryAfterRe   = regexp.MustCompile(`(?i)\bretry[-_\s]?after\s*[:=]\s*(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)?\b`)
-	durationPartRe = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)`)
+	resetsInRe     = regexp.MustCompile(`(?i)\b(?:resets?|retry)\s+in\s+((?:\d+(?:\.\d+)?\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\s*)+)`)
+	retryAfterRe   = regexp.MustCompile(`(?i)\bretry[-_\s]?after\s*[:=]\s*(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)?\b`)
+	durationPartRe = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)`)
 )
 
 // permanentErrorMarkers identify code, test, syntax, permission, auth,
@@ -323,6 +323,8 @@ func parseCompoundDuration(raw string) time.Duration {
 func scaledDuration(val float64, unit string) time.Duration {
 	var mult float64
 	switch {
+	case strings.HasPrefix(unit, "d"):
+		mult = float64(24 * time.Hour)
 	case strings.HasPrefix(unit, "h"):
 		mult = float64(time.Hour)
 	case strings.HasPrefix(unit, "m"):

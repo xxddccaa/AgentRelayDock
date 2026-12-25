@@ -1696,8 +1696,11 @@ func (s *TaskService) enqueueMentionTaskWithCommentPlanAt(ctx context.Context, i
 	s.RecordHumanDelegation(ctx, attr)
 	if fireAt.Valid {
 		// Deferred tasks stay inert until PromoteDueDeferredTasksForRuntimes
-		// promotes them after fire_at, which broadcasts EventTaskQueued and
-		// notifies the daemon.
+		// promotes them after fire_at (which broadcasts EventTaskQueued).
+		// Wake once without a task ID so a WS daemon whose post-FailTask poll
+		// raced ahead of this commit refreshes next_deferred_task_after_ms
+		// instead of sleeping up to DefaultWSClaimPollInterval.
+		s.notifyRuntimeMayHaveWork(task.RuntimeID, "")
 		return task, nil
 	}
 	if workflowHandoff {

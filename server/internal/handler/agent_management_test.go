@@ -1335,6 +1335,10 @@ func TestManagementRuntimeModelPricingBackfillsZeroAndNullCosts(t *testing.T) {
 	worker := createHandlerTestAgent(t, "Pricing backfill worker", nil)
 	issue := dbfx.Issue(t, "Pricing backfill issue")
 	runtime := dbfx.Runtime(t, "Pricing backfill runtime")
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM task_usage_hourly WHERE runtime_id = $1`, runtime)
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM task_usage_hourly_dirty WHERE runtime_id = $1`, runtime)
+	})
 	otherRuntime := dbfx.Runtime(t, "Pricing backfill other runtime")
 	managerToken := managementTaskToken(t, manager, issue, testUserID)
 	grant := testutil.WithURLParams(newRequest(http.MethodPut, "/api/agents/"+manager+"/management", map[string]bool{"enabled": true}), "id", manager)
@@ -1455,6 +1459,10 @@ func TestManagementRuntimeModelPricingRefreshesDashboardUsageImmediately(t *test
 	worker := createHandlerTestAgent(t, "Pricing rollup worker", nil)
 	issue := dbfx.Issue(t, "Pricing rollup issue")
 	runtime := dbfx.Runtime(t, "Pricing rollup runtime")
+	t.Cleanup(func() {
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM task_usage_hourly WHERE runtime_id = $1`, runtime)
+		_, _ = testPool.Exec(context.Background(), `DELETE FROM task_usage_hourly_dirty WHERE runtime_id = $1`, runtime)
+	})
 	managerToken := managementTaskToken(t, manager, issue, testUserID)
 	grant := testutil.WithURLParams(newRequest(http.MethodPut, "/api/agents/"+manager+"/management", map[string]bool{"enabled": true}), "id", manager)
 	testutil.Call(t, testHandler.SetAgentManagement, grant).Want(http.StatusOK)

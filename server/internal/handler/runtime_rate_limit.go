@@ -215,21 +215,43 @@ func (s runtimeRateLimitSummary) resetsAtPtr() *string {
 	return &formatted
 }
 
+// hasExplicitRejectedWindow reports whether any window in the snapshot
+// (including already-expired ones) carries an explicit status="rejected".
+// When present, snapshot-level "rejected" belongs to those windows and must
+// not be inherited onto sibling empty-status windows such as Claude Code's
+// unifiedWindows weekly entry.
+func hasExplicitRejectedWindow(windows []runtimeRateLimitWindow) bool {
+	for _, w := range windows {
+		if w.Status == "rejected" {
+			return true
+		}
+	}
+	return false
+}
+
+func windowInheritsRejected(snapStatus string, hasExplicitRejected bool, w runtimeRateLimitWindow) bool {
+	if snapStatus != "rejected" || hasExplicitRejected || w.Status != "" {
+		return false
+	}
+	return w.UsedPercent == nil || *w.UsedPercent >= 100
+}
+
 // summarizeRuntimeRateLimit reduces a runtime's latest snapshot at now into
 // health/failover flags. Windows whose resets_at is in the past are ignored so
 // recovered runtimes stop appearing rejected or near-exhausted.
 func summarizeRuntimeRateLimit(snap runtimeRateLimitSnapshot, now time.Time) runtimeRateLimitSummary {
+	hasExplicitRejected := hasExplicitRejectedWindow(snap.Windows)
 	var (
-		hasWindowWithExpiry bool
-		hasUnexpiredWindow  bool
-		hasUnexpiredNonWarn bool
-		maxUsedPct          *float64
-		latestRejectedReset *time.Time
-		highUsageReset      *time.Time
-		highUsagePct        float64
-		anyReset            *time.Time
-		windowRejected      bool
-		windowHighUsage     bool
+		hasWindowWithExpiry             bool
+		hasUnexpiredWindow              bool
+		hasUnexpiredInheritableRejected bool
+		maxUsedPct                      *float64
+		latestRejectedReset             *time.Time
+		highUsageReset                  *time.Time
+		highUsagePct                    float64
+		anyReset                        *time.Time
+		windowRejected                  bool
+		windowHighUsage                 bool
 	)
 
 	for _, w := range snap.Windows {
@@ -258,7 +280,7 @@ func summarizeRuntimeRateLimit(snap runtimeRateLimitSnapshot, now time.Time) run
 			}
 			if v >= runtimeRateLimitHighWatermarkPct {
 				windowHighUsage = true
-				if highUsageReset == nil || v > highUsagePct || (v == highUsagePct && resetCopy != nil && (highUsageReset == nil || resetCopy.After(*highUsageReset))) {
+				if highUsageReset == nil || v > highUsagePct || (v == highUsagePct && resetCopy != nil && resetCopy.After(*highUsageReset)) {
 					if resetCopy != nil {
 						highUsageReset = resetCopy
 					}
@@ -269,16 +291,18 @@ func summarizeRuntimeRateLimit(snap runtimeRateLimitSnapshot, now time.Time) run
 
 		if w.Status == "rejected" {
 			windowRejected = true
-			hasUnexpiredNonWarn = true
 			if resetCopy != nil && (latestRejectedReset == nil || resetCopy.After(*latestRejectedReset)) {
 				latestRejectedReset = resetCopy
 			}
-		} else if w.Status == "" {
-			hasUnexpiredNonWarn = true
+		} else if windowInheritsRejected(snap.Status, hasExplicitRejected, w) {
+			hasUnexpiredInheritableRejected = true
+			if resetCopy != nil && (latestRejectedReset == nil || resetCopy.After(*latestRejectedReset)) {
+				latestRejectedReset = resetCopy
+			}
 		}
 	}
 
-	rateLimited := windowRejected || (snap.Status == "rejected" && (!hasWindowWithExpiry || (hasUnexpiredWindow && hasUnexpiredNonWarn)))
+	rateLimited := windowRejected || (snap.Status == "rejected" && (len(snap.Windows) == 0 || hasUnexpiredInheritableRejected))
 
 	summary := runtimeRateLimitSummary{
 		UsedPercent: maxUsedPct,
@@ -301,7 +325,7 @@ func summarizeRuntimeRateLimit(snap runtimeRateLimitSnapshot, now time.Time) run
 		} else {
 			summary.ResetsAt = anyReset
 		}
-	case !hasWindowWithExpiry || hasUnexpiredWindow:
+	case snap.Status != "rejected" && (!hasWindowWithExpiry || hasUnexpiredWindow):
 		summary.Status = snap.Status
 		summary.ResetsAt = anyReset
 	}
@@ -313,13 +337,14 @@ func summarizeRuntimeRateLimit(snap runtimeRateLimitSnapshot, now time.Time) run
 // that are currently rejected or exhausted (used_percent >= 100), ignoring
 // healthy background windows such as a partially used weekly quota.
 func activeRateLimitResetAt(snap runtimeRateLimitSnapshot, now time.Time) time.Time {
+	hasExplicitRejected := hasExplicitRejectedWindow(snap.Windows)
 	var latest time.Time
 	for _, w := range snap.Windows {
 		if w.ResetsAt == nil || !w.ResetsAt.After(now) {
 			continue
 		}
 		exhausted := w.UsedPercent != nil && *w.UsedPercent >= 100
-		rejected := w.Status == "rejected" || (snap.Status == "rejected" && w.Status == "")
+		rejected := w.Status == "rejected" || windowInheritsRejected(snap.Status, hasExplicitRejected, w)
 		if !rejected && !exhausted {
 			continue
 		}

@@ -117,6 +117,12 @@ func TestClassifyTransientError(t *testing.T) {
 			wantAfter: time.Hour + 2*time.Minute + 3*time.Second,
 		},
 		{
+			name:      "resets in 2d 3h",
+			msg:       "quota reached; Resets in 2d 3h",
+			wantKind:  TransientErrorRateLimit,
+			wantAfter: 51 * time.Hour,
+		},
+		{
 			name:      "retry-after 45",
 			msg:       "HTTP 429 Too Many Requests; Retry-After: 45",
 			wantKind:  TransientErrorRateLimit,
