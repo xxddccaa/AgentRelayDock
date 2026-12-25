@@ -15,6 +15,7 @@ import {
   ChevronRight,
   CircleUser,
   FolderKanban,
+  LayoutTemplate,
   Maximize2,
   Minimize2,
   MoreHorizontal,
@@ -104,6 +105,11 @@ import { useT } from "../i18n";
 import { StorageLimitNotice, storageLimitRefusal, type StorageLimitRefusal } from "../billing/storage-limit-notice";
 import { SourceContextPreviewCard, useSourceContextFailureMessage } from "./source-context-preview";
 import { CopyParentFields } from "./copy-parent-fields";
+import {
+  RELAY_BRIEF_TEMPLATES,
+  getRelayBriefTemplate,
+  type RelayBriefTemplateId,
+} from "./relay-brief-templates";
 
 // ManualCreatePanel — manual-mode body of the create-issue dialog. Renders
 // DialogContent + everything inside; the surrounding `<Dialog>` is owned by
@@ -263,10 +269,15 @@ export function ManualCreatePanel({
   isExpanded: boolean;
   setIsExpanded: (v: boolean) => void;
 }) {
-  const { t } = useT("modals");
+  const { t, i18n } = useT("modals");
   const { t: tIssues } = useT("issues");
   const { t: tEditor } = useT("editor");
   const { t: tProjects } = useT("projects");
+  const isZh = (i18n?.language ?? "en").toLowerCase().startsWith("zh");
+  const templateTriggerLabel = isZh ? "6 段模板" : "Brief Template";
+  const templateTriggerAriaLabel = isZh
+    ? "插入 6 段研发简报模板"
+    : "Insert 6-section brief template";
   const router = useNavigation();
   const p = useWorkspacePaths();
   const workspaceName = useCurrentWorkspace()?.name;
@@ -471,6 +482,21 @@ export function ManualCreatePanel({
   const updateStartDate = (v: string | null) => { setStartDate(v); setManual({ startDate: v }); };
   const updateDueDate = (v: string | null) => { setDueDate(v); setShared({ dueDate: v }); };
   const updateLabelIds = (ids: string[]) => { setLabelIds(ids); setManual({ labelIds: ids }); };
+  const handleInsertTemplate = (id: RelayBriefTemplateId) => {
+    const body = getRelayBriefTemplate(id, i18n?.language).body;
+    const flushed = descEditorRef.current?.flushPendingUpdate?.();
+    const current =
+      descEditorRef.current?.getMarkdown() ??
+      flushed ??
+      useIssueDraftStore.getState().draft.manual.description ??
+      "";
+    const hasContent = current.trim().length > 0;
+    const markdownToInsert = hasContent ? `\n\n${body}` : body;
+    const next = hasContent ? `${current.trimEnd()}\n\n${body}` : body;
+    descEditorRef.current?.insertMarkdownAtEnd(markdownToInsert);
+    setManual({ description: next });
+    descEditorRef.current?.focus?.("end");
+  };
   const updatePropertyValue = (propertyId: string, value: IssuePropertyValue | undefined) => {
     const next = { ...propertyValues };
     if (value === undefined) delete next[propertyId];
@@ -1388,6 +1414,38 @@ export function ManualCreatePanel({
                   </TooltipHint>
                 </div>
               ))}
+
+              {/* Brief template picker — inserts a 6-section Relay brief
+                  skeleton without overwriting existing description content. */}
+              <DropdownMenu>
+                <TooltipHint label={templateTriggerAriaLabel}>
+                  <DropdownMenuTrigger
+                    render={
+                      <PillButton
+                        data-testid="create-issue-template-trigger"
+                        aria-label={templateTriggerAriaLabel}
+                      >
+                        <LayoutTemplate className="size-3.5 shrink-0" />
+                        <span className="truncate">{templateTriggerLabel}</span>
+                      </PillButton>
+                    }
+                  />
+                </TooltipHint>
+                <DropdownMenuContent align="start" className="w-56">
+                  {RELAY_BRIEF_TEMPLATES.map((template) => {
+                    const localized = getRelayBriefTemplate(template.id, i18n?.language);
+                    return (
+                      <DropdownMenuItem
+                        key={template.id}
+                        onClick={() => handleInsertTemplate(template.id)}
+                      >
+                        <LayoutTemplate className="size-3.5 shrink-0" />
+                        <span className="truncate">{localized.label}</span>
+                      </DropdownMenuItem>
+                    );
+                  })}
+                </DropdownMenuContent>
+              </DropdownMenu>
 
               {/* Overflow — always the last child so DOM order keeps it at the
                   end of the wrap flow, no matter how many chips are present. */}
