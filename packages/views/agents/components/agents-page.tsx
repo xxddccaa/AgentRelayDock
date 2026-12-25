@@ -4,9 +4,12 @@ import { useCallback, useMemo, useState } from "react";
 import {
   AlertCircle,
   Bot,
+  ChevronDown,
+  ChevronRight,
+  Layers,
   Lock,
 } from "@multica/ui/icons";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
   Agent,
   AgentRuntime,
@@ -32,10 +35,11 @@ import {
 } from "@multica/core/agents/stores";
 import { useAuthStore } from "@multica/core/auth";
 import { useWorkspaceId } from "@multica/core/hooks";
-import { useWorkspacePaths } from "@multica/core/paths";
+import { useWorkspacePaths, useWorkspaceSlug } from "@multica/core/paths";
 import {
   agentListOptions,
   memberListOptions,
+  workspaceKeys,
 } from "@multica/core/workspace/queries";
 import { runtimeDisplayLabel, runtimeListOptions } from "@multica/core/runtimes";
 import { Button } from "@multica/ui/components/ui/button";
@@ -176,7 +180,16 @@ export function rowMatchesFilters(
 import { isAccessChangeReady } from "@multica/core/agents";
 import { AgentBatchToolbar } from "./agent-batch-toolbar";
 import { AgentsIntro } from "./agents-intro";
+import { RelayTeamTierCard } from "./relay-team-tier-card";
+import { PAGE_GUTTER } from "../../layout/page-header";
 export { isAccessChangeReady };
+
+const RELAY_TEAM_SYSTEM_KEYS = new Set([
+  "relay_manager",
+  "relay_lead",
+  "relay_coder",
+  "relay_reviewer",
+]);
 
 export interface AgentsPageProps {
   /** Desktop-only daemon wiring, currently unused by the list (kept for
@@ -372,9 +385,11 @@ function LastActiveCell({ row }: { row: AgentListRow }) {
 // Page
 
 export function AgentsPage(_props: AgentsPageProps = {}) {
-  const { t } = useT("agents");
+  const { t, i18n } = useT("agents");
   const locale = useLocale();
+  const queryClient = useQueryClient();
   const wsId = useWorkspaceId();
+  const workspaceSlug = useWorkspaceSlug();
   const paths = useWorkspacePaths();
   const navigation = useNavigation();
   const currentUser = useAuthStore((s) => s.user);
@@ -400,6 +415,7 @@ export function AgentsPage(_props: AgentsPageProps = {}) {
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(
     new Set(),
   );
+  const [tierOpen, setTierOpen] = useState(false);
   const rawScope = useAgentsViewStore((s) => s.scope);
   const scope = AGENT_SCOPES.includes(rawScope) ? rawScope : "mine";
   const setScope = useAgentsViewStore((s) => s.setScope);
@@ -440,6 +456,26 @@ export function AgentsPage(_props: AgentsPageProps = {}) {
     const me = members.find((m) => m.user_id === currentUser.id);
     return me?.role === "owner" || me?.role === "admin";
   }, [members, currentUser]);
+
+  const hasRelayTeam = useMemo(
+    () =>
+      agents.some(
+        (agent) =>
+          !agent.archived_at &&
+          typeof agent.system_key === "string" &&
+          RELAY_TEAM_SYSTEM_KEYS.has(agent.system_key),
+      ),
+    [agents],
+  );
+
+  const isZh = (i18n?.resolvedLanguage ?? i18n?.language ?? locale ?? "en")
+    .toLowerCase()
+    .startsWith("zh");
+  const relayTierLabel = isZh ? "8+2 团队档位" : "8+2 Team Tier";
+
+  const handleRelayTierApplied = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: workspaceKeys.agents(wsId) });
+  }, [queryClient, wsId]);
 
   // Scope counts come from the FULL set (filters never affect them).
   // Archived ignores the ownership lens (see the view store comment).
@@ -751,35 +787,71 @@ export function AgentsPage(_props: AgentsPageProps = {}) {
           }
         />
       ) : (
-        <CollectionList
-          label={scopeTitles[scope]}
-          columns={columns}
-          hiddenColumns={hiddenColumns}
-          rows={rows}
-          loading={isLoading || !listReady}
-          getRowId={(row) => row.agent.id}
-          getRowHref={(row) => paths.agentDetail(row.agent.id)}
-          getRowTitle={(row) => row.agent.name}
-          rowMenu={(row) => (
-            <AgentRowActions
-              agent={row.agent}
-              presence={row.presence}
-              canManage={row.canManage}
-              duplicateHref={duplicateHref(row.agent)}
-            />
-          )}
-          sort={sort}
-          selection={{ selectedIds, onChange: setSelectedIds }}
-          empty={
-            <CollectionNoMatches
-              title={t(($) => $.no_matches.title)}
-              description={noMatchText}
-              onReset={resetNarrowing}
-              hasFilters={countActiveFilterDimensions(filters) > 0}
-              hasSearch={search.trim() !== ""}
-            />
-          }
-        />
+        <>
+          {hasRelayTeam ? (
+            <div className={`shrink-0 border-b border-border py-2 ${PAGE_GUTTER}`}>
+              <div className="flex items-center">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  data-testid="agents-relay-tier-toggle"
+                  aria-expanded={tierOpen}
+                  onClick={() => setTierOpen((open) => !open)}
+                >
+                  {tierOpen ? (
+                    <ChevronDown className="size-3.5 shrink-0" />
+                  ) : (
+                    <ChevronRight className="size-3.5 shrink-0" />
+                  )}
+                  <Layers className="size-3.5 shrink-0" />
+                  <span>{relayTierLabel}</span>
+                </Button>
+              </div>
+              {tierOpen ? (
+                <div className="mt-2">
+                  <RelayTeamTierCard
+                    agents={agents}
+                    runtimes={runtimes}
+                    canManage={isWorkspaceAdmin}
+                    wsId={wsId}
+                    workspaceSlug={workspaceSlug ?? undefined}
+                    onApplied={handleRelayTierApplied}
+                  />
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+          <CollectionList
+            label={scopeTitles[scope]}
+            columns={columns}
+            hiddenColumns={hiddenColumns}
+            rows={rows}
+            loading={isLoading || !listReady}
+            getRowId={(row) => row.agent.id}
+            getRowHref={(row) => paths.agentDetail(row.agent.id)}
+            getRowTitle={(row) => row.agent.name}
+            rowMenu={(row) => (
+              <AgentRowActions
+                agent={row.agent}
+                presence={row.presence}
+                canManage={row.canManage}
+                duplicateHref={duplicateHref(row.agent)}
+              />
+            )}
+            sort={sort}
+            selection={{ selectedIds, onChange: setSelectedIds }}
+            empty={
+              <CollectionNoMatches
+                title={t(($) => $.no_matches.title)}
+                description={noMatchText}
+                onReset={resetNarrowing}
+                hasFilters={countActiveFilterDimensions(filters) > 0}
+                hasSearch={search.trim() !== ""}
+              />
+            }
+          />
+        </>
       )}
 
       <AgentBatchToolbar

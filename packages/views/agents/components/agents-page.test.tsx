@@ -20,6 +20,8 @@ import { AgentsPage } from "./agents-page";
 const mocks = vi.hoisted(() => ({
   agents: [] as Agent[],
   agentsLoading: false,
+  members: [] as Array<{ user_id: string; role: string }>,
+  invalidateQueries: vi.fn(),
   runCounts: [] as Array<{ agent_id: string; run_count: number }>,
   runCountsPending: false,
   activity: {
@@ -68,9 +70,12 @@ vi.mock("@tanstack/react-query", () => ({
     if (key === "agent-run-counts") {
       return { data: mocks.runCounts, isPending: mocks.runCountsPending };
     }
+    if (key === "members") {
+      return { data: mocks.members, isLoading: false, isPending: false, isSuccess: true };
+    }
     return { data: [], isLoading: false, isPending: false, isSuccess: true };
   },
-  useQueryClient: () => ({ invalidateQueries: vi.fn() }),
+  useQueryClient: () => ({ invalidateQueries: mocks.invalidateQueries }),
   queryOptions: <T,>(options: T) => options,
 }));
 
@@ -129,6 +134,7 @@ vi.mock("@multica/core/hooks", () => ({
 }));
 
 vi.mock("@multica/core/paths", () => ({
+  useWorkspaceSlug: () => "test-workspace",
   useWorkspacePaths: () => ({
     newAgent: () => "/test-workspace/agents/new",
     newAgentManual: () => "/test-workspace/agents/new/manual",
@@ -152,6 +158,34 @@ vi.mock("@multica/core/runtimes", () => ({
 // tooltip portals.
 vi.mock("../../common/actor-avatar", () => ({ ActorAvatar: () => null }));
 vi.mock("./agent-row-actions", () => ({ AgentRowActions: () => null }));
+vi.mock("./relay-team-tier-card", () => ({
+  RelayTeamTierCard: ({
+    wsId,
+    workspaceSlug,
+    canManage,
+    onApplied,
+  }: {
+    wsId?: string;
+    workspaceSlug?: string;
+    canManage: boolean;
+    onApplied?: (response: { tier_name: string; updated_agents: Agent[] }) => void;
+  }) => (
+    <div
+      data-testid="relay-team-tier-card"
+      data-ws-id={wsId ?? ""}
+      data-workspace-slug={workspaceSlug ?? ""}
+      data-can-manage={String(canManage)}
+    >
+      <button
+        type="button"
+        data-testid="relay-team-tier-apply"
+        onClick={() => onApplied?.({ tier_name: "balanced", updated_agents: [] })}
+      >
+        Apply
+      </button>
+    </div>
+  ),
+}));
 vi.mock("./agent-list-toolbar", () => ({
   AgentListFilterMenu: () => <div data-testid="agent-list-filter" />,
   countActiveFilterDimensions: (filters: Record<string, unknown[]>) =>
@@ -250,6 +284,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.agents = [ALPHA, BETA];
   mocks.agentsLoading = false;
+  mocks.members = [];
   mocks.runCounts = [];
   mocks.runCountsPending = false;
   mocks.activity = { byAgent: new Map(), loading: false };
@@ -482,5 +517,106 @@ describe("AgentsPage model column (GitHub #9500)", () => {
 
     expect(screen.getByText("Model")).toBeInTheDocument();
     expect(screen.getAllByText("claude").length).toBeGreaterThan(0);
+  });
+});
+
+describe("AgentsPage RelayTeamTierCard switcher", () => {
+  it("does not render the toggle or card when no relay team agents exist", () => {
+    mocks.viewState.sortField = "name";
+    mocks.agents = [ALPHA, BETA];
+
+    renderPage();
+
+    expect(screen.queryByTestId("agents-relay-tier-toggle")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("relay-team-tier-card")).not.toBeInTheDocument();
+  });
+
+  it("does not render the toggle or card when only archived relay team agents exist", () => {
+    mocks.viewState.sortField = "name";
+    mocks.agents = [
+      ALPHA,
+      makeAgent({
+        id: "a-relay-archived",
+        name: "Archived Relay Coder",
+        system_key: "relay_coder",
+        archived_at: "2026-06-02T00:00:00Z",
+      }),
+    ];
+
+    renderPage();
+
+    expect(screen.queryByTestId("agents-relay-tier-toggle")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("relay-team-tier-card")).not.toBeInTheDocument();
+  });
+
+  it("renders collapsed by default when an unarchived relay team agent exists and toggles open/closed", () => {
+    mocks.viewState.sortField = "name";
+    mocks.members = [{ user_id: "user-1", role: "admin" }];
+    mocks.agents = [
+      ALPHA,
+      makeAgent({
+        id: "a-relay-coder",
+        name: "Relay Coder",
+        system_key: "relay_coder",
+      }),
+    ];
+
+    renderPage();
+
+    const toggle = screen.getByTestId("agents-relay-tier-toggle");
+    expect(toggle).toHaveAttribute("type", "button");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveTextContent("8+2 Team Tier");
+    expect(screen.queryByTestId("relay-team-tier-card")).not.toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    const card = screen.getByTestId("relay-team-tier-card");
+    expect(card).toHaveAttribute("data-ws-id", "workspace-1");
+    expect(card).toHaveAttribute("data-workspace-slug", "test-workspace");
+    expect(card).toHaveAttribute("data-can-manage", "true");
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("relay-team-tier-card")).not.toBeInTheDocument();
+  });
+
+  it("invalidates the agents query cache when RelayTeamTierCard calls onApplied", () => {
+    mocks.viewState.sortField = "name";
+    mocks.agents = [
+      makeAgent({
+        id: "a-relay-lead",
+        name: "Relay Lead",
+        system_key: "relay_lead",
+      }),
+    ];
+
+    renderPage();
+
+    fireEvent.click(screen.getByTestId("agents-relay-tier-toggle"));
+    const card = screen.getByTestId("relay-team-tier-card");
+    expect(card).toHaveAttribute("data-can-manage", "false");
+
+    fireEvent.click(screen.getByTestId("relay-team-tier-apply"));
+    expect(mocks.invalidateQueries).toHaveBeenCalledWith({
+      queryKey: ["agents", "workspace-1"],
+    });
+  });
+
+  it("shows localized Chinese label under zh-Hans locale", () => {
+    mocks.viewState.sortField = "name";
+    mocks.agents = [
+      makeAgent({
+        id: "a-relay-manager",
+        name: "Relay Manager",
+        system_key: "relay_manager",
+      }),
+    ];
+
+    renderPage("zh-Hans");
+
+    expect(screen.getByTestId("agents-relay-tier-toggle")).toHaveTextContent(
+      "8+2 团队档位",
+    );
   });
 });
