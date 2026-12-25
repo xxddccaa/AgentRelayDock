@@ -588,4 +588,70 @@ describe("RelayPromptAbCard", () => {
     const cached = queryClient.getQueryData<Workspace[]>(workspaceKeys.list());
     expect(cached?.[0]?.settings.relay_ab_milestones).toHaveLength(1);
   });
+
+  it("blocks adding a checkpoint while a delete request is in flight", async () => {
+    mockListWorkspaces.mockResolvedValue([
+      makeWorkspace({
+        settings: {
+          relay_guardrails: { max_cost_usd: 5 },
+          relay_ab_milestones: [
+            {
+              id: "existing-1",
+              label: "Existing checkpoint",
+              note: "",
+              kind: "prompt",
+              timestamp: "2026-12-10T00:00:00Z",
+            },
+          ],
+        },
+      }),
+    ]);
+
+    let resolveDelete!: (ws: Workspace) => void;
+    mockUpdateWorkspace.mockImplementationOnce(
+      () =>
+        new Promise<Workspace>((resolve) => {
+          resolveDelete = resolve;
+        }),
+    );
+
+    const { Wrapper } = createWrapper();
+    render(<RelayPromptAbCard wsId="ws-1" />, { wrapper: Wrapper });
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("relay-ab-milestone-existing-1"),
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByTestId("relay-ab-input-label"), {
+      target: { value: "Queued checkpoint" },
+    });
+    const submitBtn = screen.getByTestId("relay-ab-submit");
+    expect(submitBtn).toBeEnabled();
+
+    fireEvent.click(screen.getByTestId("relay-ab-delete-existing-1"));
+    expect(mockUpdateWorkspace).toHaveBeenCalledTimes(1);
+    expect(submitBtn).toBeDisabled();
+
+    // Direct form submit must also be ignored while delete is still pending
+    fireEvent.submit(screen.getByTestId("relay-ab-form"));
+    expect(mockUpdateWorkspace).toHaveBeenCalledTimes(1);
+
+    resolveDelete(
+      makeWorkspace({
+        settings: {
+          relay_guardrails: { max_cost_usd: 5 },
+          relay_ab_milestones: [],
+        },
+      }),
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("relay-ab-milestone-existing-1"),
+      ).not.toBeInTheDocument();
+    });
+    expect(submitBtn).toBeEnabled();
+  });
 });

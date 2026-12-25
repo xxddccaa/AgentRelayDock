@@ -589,7 +589,7 @@ export function RelayPromptAbCard({ wsId }: { wsId: string }) {
 
   const handleAddMilestone = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (saving) return;
+    if (saving || deletingId) return;
     const trimmedLabel = labelDraft.trim();
     if (!trimmedLabel) {
       toast.error(copy.toastLabelRequired);
@@ -692,7 +692,8 @@ export function RelayPromptAbCard({ wsId }: { wsId: string }) {
     ? buildPercentDelta(comparison.multiRoundReworkRateDelta, false)
     : null;
 
-  const isSubmitDisabled = saving || !labelDraft.trim() || !currentWorkspace;
+  const isSubmitDisabled =
+    saving || Boolean(deletingId) || !labelDraft.trim() || !currentWorkspace;
 
   return (
     <section
@@ -749,10 +750,10 @@ export function RelayPromptAbCard({ wsId }: { wsId: string }) {
                   <span className="max-w-[160px] truncate font-medium">
                     {item.label}
                   </span>
-                  <span className="shrink-0 rounded-sm bg-background/70 px-1 py-0.5 text-[10px] text-muted-foreground">
+                  <span className="shrink-0 rounded-sm bg-background/70 px-1 py-0.5 text-caption text-muted-foreground">
                     {sourceText}
                   </span>
-                  <span className="hidden shrink-0 font-mono text-[10px] tabular-nums sm:inline">
+                  <span className="hidden shrink-0 font-mono text-caption tabular-nums sm:inline">
                     {timeLabel}
                   </span>
                 </button>
