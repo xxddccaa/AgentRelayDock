@@ -196,7 +196,7 @@ describe("IssueRelayPanel dual review trigger", () => {
         makeAgent({ id: "agent-coder", name: "Coder" }),
         makeAgent({ id: "agent-reviewer", name: "Primary Reviewer" }),
         makeAgent({ id: "agent-archived", name: "Archived Bot", archived_at: "2026-12-20T00:00:00Z" }),
-        makeAgent({ id: "agent-no-rt", name: "Unbound Bot", runtime_id: null }),
+        makeAgent({ id: "agent-no-rt", name: "Unbound Bot", runtime_id: "" }),
       ],
     });
     expect(screen.queryByTestId("relay-dual-review-trigger")).not.toBeInTheDocument();
@@ -214,7 +214,7 @@ describe("IssueRelayPanel dual review trigger", () => {
         makeAgent({ id: "agent-coder", name: "Coder" }),
         makeAgent({ id: "agent-reviewer", name: "Primary Reviewer" }),
         makeAgent({ id: "agent-archived", name: "Archived Bot", archived_at: "2026-12-20T00:00:00Z" }),
-        makeAgent({ id: "agent-no-rt", name: "Unbound Bot", runtime_id: null }),
+        makeAgent({ id: "agent-no-rt", name: "Unbound Bot", runtime_id: "" }),
         makeAgent({ id: "agent-lead", name: "Lead Reviewer", runtime_id: "runtime-2", model: "opus" }),
         makeAgent({ id: "agent-alt", name: "Alt Auditor", runtime_id: "runtime-1", model: "sonnet" }),
       ],
