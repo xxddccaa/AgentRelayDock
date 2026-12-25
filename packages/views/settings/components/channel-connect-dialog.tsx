@@ -17,7 +17,7 @@ import {
 import { Input } from "@multica/ui/components/ui/input";
 import { Label } from "@multica/ui/components/ui/label";
 import { useT } from "../../i18n";
-import { docsLocalePrefix } from "../../common/docs-locale";
+import { docsUrl } from "../../layout/help-links";
 import { openExternal } from "../../platform";
 import { IntegrationChannelIcon } from "./integration-channel-icon";
 import {
@@ -108,7 +108,9 @@ function ChannelConnectSteps({
   };
   const openGuide = () =>
     openExternal(
-      `https://multica.ai/docs${docsLocalePrefix(i18n.language)}/${channel}-bot-integration`,
+      channel === "wecom"
+        ? docsUrl(i18n.language)
+        : docsUrl(i18n.language, `${channel}-bot-integration`),
     );
   const scanWecom =
     channel === "wecom" &&

@@ -15,6 +15,7 @@ import {
 } from "@multica/ui/components/ui/select";
 import type { WebhookEventFilter } from "@multica/core/types";
 import { useT } from "../../i18n";
+import { docsUrl } from "../../layout/help-links";
 import { useConfigStore } from "@multica/core/config";
 import {
   CONDITION_OPS,
@@ -59,8 +60,8 @@ export function WebhookEventFilterSection({
   const payloadSupported = useConfigStore((state) => state.webhookPayloadConditionsSupported);
   const { errors } = resolveEventFilterDrafts(drafts);
   const docsHref = i18n.language?.toLowerCase().startsWith("zh")
-    ? `https://multica.ai/docs/zh/autopilots#${encodeURIComponent("事件过滤")}`
-    : "https://multica.ai/docs/autopilots#event-filters";
+    ? `${docsUrl(i18n.language, "autopilots")}#${encodeURIComponent("事件过滤")}`
+    : `${docsUrl(i18n.language, "autopilots")}#event-filters`;
 
   // A blocked save lands the user on the first field that blocked it.
   useEffect(() => {

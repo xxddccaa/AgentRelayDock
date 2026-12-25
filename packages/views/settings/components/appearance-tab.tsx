@@ -89,7 +89,7 @@ import { storeThemeState, storeThemesOptions } from "@multica/core/appearance/th
 import { useConfigStore } from "@multica/core/config";
 import { useLocale, useT } from "../../i18n";
 import { SegmentedToggle } from "../../common/segmented-toggle";
-import { docsLocalePrefix } from "../../common/docs-locale";
+import { docsUrl } from "../../layout/help-links";
 import { openExternal } from "../../platform/open-external";
 import { themeFolderAPI } from "../../platform/theme-folder";
 import { useThemeInstallDialog } from "../../common/theme-install-dialog";
@@ -349,7 +349,7 @@ function useThemeImport(): ThemeImport {
 }
 
 function themeGuideUrl(language: string): string {
-  return `https://multica.ai/docs${docsLocalePrefix(language)}/developers/themes`;
+  return docsUrl(language, "developers/themes");
 }
 
 function downloadFile(data: Uint8Array<ArrayBuffer>, name: string, type: string) {

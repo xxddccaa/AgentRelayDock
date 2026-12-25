@@ -1,7 +1,7 @@
-import { docsLocalePrefix } from "../../common/docs-locale";
+import { docsUrl } from "../../layout/help-links";
 
 export function daemonRuntimesDocsHref(language?: string): string {
-  return `https://multica.ai/docs${docsLocalePrefix(language)}/daemon-runtimes`;
+  return docsUrl(language, "daemon-runtimes");
 }
 
 export function customRuntimeDocsHref(language?: string): string {

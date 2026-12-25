@@ -199,7 +199,7 @@ describe("What's new release history", () => {
     expect(release("0.2.0")).not.toHaveTextContent("New");
     expect(screen.getByRole("link", { name: /v0.2.0 release notes/ })).toHaveAttribute(
       "href",
-      "https://multica.ai/changelog#release-0-2-0",
+      "https://github.com/xxddccaa/AgentRelayDock/commits/main#release-0-2-0",
     );
   });
 

@@ -184,11 +184,11 @@ describe("WebhookEventFilterSection", () => {
   it.each([
     [
       "en",
-      "https://multica.ai/docs/autopilots#event-filters",
+      "https://github.com/xxddccaa/AgentRelayDock/blob/main/apps/docs/content/docs/autopilots.mdx#event-filters",
     ],
     [
       "zh-Hans",
-      `https://multica.ai/docs/zh/autopilots#${encodeURIComponent("事件过滤")}`,
+      `https://github.com/xxddccaa/AgentRelayDock/blob/main/apps/docs/content/docs/autopilots.zh.mdx#${encodeURIComponent("事件过滤")}`,
     ],
   ] as const)("links the %s event filter docs section", (locale, href) => {
     renderEditor({}, locale);

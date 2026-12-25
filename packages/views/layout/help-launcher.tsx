@@ -24,12 +24,9 @@ import { TooltipHint } from "@multica/ui/components/common/tooltip-hint";
 import { useModalStore } from "@multica/core/modals";
 import { useConfigStore } from "@multica/core/config";
 
-import { DISCORD_URL, DiscordIcon } from "./discord";
-
 import { useT } from "../i18n";
-import { docsLocalePrefix } from "../common/docs-locale";
 import { RAIL_ICON_BUTTON_CLASS } from "./rail-styles";
-import { CHANGELOG_URL, DOCS_URL } from "./help-links";
+import { CHANGELOG_URL, docsUrl } from "./help-links";
 
 export function HelpLauncher() {
   const { t, i18n } = useT("layout");
@@ -55,7 +52,7 @@ export function HelpLauncher() {
           <DropdownMenuItem
             render={
               <a
-                href={`${DOCS_URL}${docsLocalePrefix(i18n.language)}`}
+                href={docsUrl(i18n.language)}
                 target="_blank"
                 rel="noopener noreferrer"
               />
@@ -77,15 +74,6 @@ export function HelpLauncher() {
           >
             <History className="h-3.5 w-3.5" />
             {t(($) => $.help.changelog)}
-            <ArrowUpRight className="size-3 translate-y-px text-faint-foreground" />
-          </DropdownMenuItem>
-          <DropdownMenuItem
-            render={
-              <a href={DISCORD_URL} target="_blank" rel="noopener noreferrer" />
-            }
-          >
-            <DiscordIcon className="h-3.5 w-3.5" />
-            {t(($) => $.help.discord)}
             <ArrowUpRight className="size-3 translate-y-px text-faint-foreground" />
           </DropdownMenuItem>
 

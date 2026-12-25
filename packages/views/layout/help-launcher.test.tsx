@@ -5,6 +5,7 @@ import { configStore } from "@multica/core/config";
 
 import enLayout from "../locales/en/layout.json";
 
+import { docsUrl } from "./help-links";
 import { HelpLauncher } from "./help-launcher";
 
 
@@ -103,8 +104,8 @@ describe("HelpLauncher", () => {
   });
 
   it.each([
-    ["en", "https://multica.ai/docs"],
-    ["zh-Hans", "https://multica.ai/docs/zh"],
+    ["en", docsUrl("en")],
+    ["zh-Hans", docsUrl("zh-Hans")],
   ])("links Docs to the %s docs", (language, href) => {
     i18nState.language = language;
     render(<HelpLauncher />);

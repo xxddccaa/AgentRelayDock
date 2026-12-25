@@ -168,7 +168,7 @@ describe("agent messaging channels", () => {
         await screen.findByRole("menuitem", { name: "Troubleshooting" }),
       );
       expect(state.open).toHaveBeenCalledWith(
-        "https://multica.ai/docs/lark-bot-integration",
+        "https://github.com/xxddccaa/AgentRelayDock/blob/main/apps/docs/content/docs/lark-bot-integration.mdx",
       );
     },
   );
@@ -437,7 +437,7 @@ describe("shared connection dialog", () => {
     ).toBeTruthy();
     fireEvent.click(guide);
     expect(state.open).toHaveBeenCalledWith(
-      "https://multica.ai/docs/weixin-bot-integration",
+      "https://github.com/xxddccaa/AgentRelayDock/blob/main/apps/docs/content/docs/weixin-bot-integration.mdx",
     );
     // The footer's Close; the header's icon button shares the name.
     fireEvent.click(screen.getAllByRole("button", { name: "Close" })[0]!);
