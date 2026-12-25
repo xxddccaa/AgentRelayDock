@@ -4,12 +4,14 @@ import { useMemo } from "react";
 import { toast } from "sonner";
 import {
   Archive,
+  BarChart3,
   CheckCheck,
   FolderPlus,
   ListChecks,
   ListOrdered,
   MessageCircleQuestion,
   MessageSquare,
+  Monitor,
   Newspaper,
   Palette,
   Shield,
@@ -41,6 +43,8 @@ const MEMBER_ONLY_COMMAND_IDS = new Set([
   "relay-morning-digest",
   "relay-queue",
   "relay-pipeline-dag",
+  "relay-mission-control",
+  "relay-analytics",
 ]);
 
 /**
@@ -68,7 +72,7 @@ export function useGlobalCommands(contexts: readonly CommandBarContext[]): Palet
 
   return useMemo<PaletteCommand[]>(() => {
     const chatPath = p.chat();
-    const issuesPath = p.issues();
+    const relayPath = p.relay();
     const commands: PaletteCommand[] = [
       {
         id: "new-issue",
@@ -168,35 +172,49 @@ export function useGlobalCommands(contexts: readonly CommandBarContext[]): Palet
         label: t(($) => $.commands.relay_overview),
         icon: ListChecks,
         keywords: ["relay", "8+2", "overview", "dock", "board", "接力", "总览", "面板"],
-        run: () => navigation.push(`${issuesPath}?relay=overview`),
+        run: () => navigation.push(relayPath),
       },
       {
         id: "relay-b2-decisions",
         label: t(($) => $.commands.relay_b2_decisions),
         icon: Shield,
         keywords: ["relay", "8+2", "b2", "decision", "decisions", "approval", "redline", "blocked", "接力", "红线", "审批", "待决", "决策"],
-        run: () => navigation.push(`${issuesPath}?relay=b2`),
+        run: () => navigation.push(`${relayPath}?view=list`),
       },
       {
         id: "relay-morning-digest",
         label: t(($) => $.commands.relay_morning_digest),
         icon: Newspaper,
         keywords: ["relay", "8+2", "digest", "morning", "daily", "summary", "report", "接力", "晨报", "日报", "简报", "汇总"],
-        run: () => navigation.push(`${issuesPath}?relay=digest`),
+        run: () => navigation.push(`${relayPath}?view=digest`),
       },
       {
         id: "relay-queue",
         label: t(($) => $.commands.relay_queue),
         icon: ListOrdered,
         keywords: ["relay", "8+2", "queue", "ordered", "backlog", "dev", "接力", "队列", "研发", "有序", "排队"],
-        run: () => navigation.push(`${issuesPath}?relay=queue`),
+        run: () => navigation.push(`${relayPath}?view=queue`),
       },
       {
         id: "relay-pipeline-dag",
         label: t(($) => $.commands.relay_pipeline_dag),
         icon: Workflow,
         keywords: ["relay", "8+2", "dag", "pipeline", "dependency", "dependencies", "graph", "flow", "接力", "流水线", "依赖", "拓扑", "流程图"],
-        run: () => navigation.push(`${issuesPath}?relay=pipeline`),
+        run: () => navigation.push(`${relayPath}?view=pipeline`),
+      },
+      {
+        id: "relay-mission-control",
+        label: t(($) => $.commands.relay_mission_control),
+        icon: Monitor,
+        keywords: ["relay", "8+2", "mission", "wall", "live", "control", "接力", "作战墙", "监控", "实时"],
+        run: () => navigation.push(`${relayPath}?view=mission`),
+      },
+      {
+        id: "relay-analytics",
+        label: t(($) => $.commands.relay_analytics),
+        icon: BarChart3,
+        keywords: ["relay", "8+2", "analytics", "failure", "rework", "quality", "接力", "质量", "复盘", "归因"],
+        run: () => navigation.push(`${relayPath}?view=analytics`),
       },
     ];
     return guest ? commands.filter((command) => !MEMBER_ONLY_COMMAND_IDS.has(command.id)) : commands;

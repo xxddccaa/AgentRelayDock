@@ -51,7 +51,9 @@
     "relay_b2_decisions": "View Pending B2 Decisions",
     "relay_morning_digest": "Open Morning Digest",
     "relay_queue": "Open Ordered Relay Queue",
-    "relay_pipeline_dag": "Open Relay Pipeline DAG"
+    "relay_pipeline_dag": "Open Relay Pipeline DAG",
+    "relay_mission_control": "Open Relay Mission Control Wall",
+    "relay_analytics": "Open Relay Quality Analytics"
   },
   "issue": {
     "change_status": "Change status...",

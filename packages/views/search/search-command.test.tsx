@@ -546,7 +546,7 @@ describe("SearchCommand", () => {
       const user = userEvent.setup();
       renderSearch();
       await user.type(input(), "analytics");
-      await user.click(await screen.findByText("Analytics"));
+      await user.click(await rowText("Analytics"));
 
       expect(mockPush).toHaveBeenCalledWith("/ws-test/usage");
       expect(useSearchStore.getState().open).toBe(false);
@@ -1858,7 +1858,7 @@ describe("SearchCommand", () => {
         zhQuery: "总览",
         enLabel: "Open Relay Overview",
         zhLabel: "打开 8+2 接力总览",
-        href: "/ws-test/issues?relay=overview",
+        href: "/ws-test/relay",
       },
       {
         id: "command:relay-b2-decisions",
@@ -1866,7 +1866,7 @@ describe("SearchCommand", () => {
         zhQuery: "红线",
         enLabel: "View Pending B2 Decisions",
         zhLabel: "查看待决 B2 人类红线",
-        href: "/ws-test/issues?relay=b2",
+        href: "/ws-test/relay?view=list",
       },
       {
         id: "command:relay-morning-digest",
@@ -1874,7 +1874,7 @@ describe("SearchCommand", () => {
         zhQuery: "晨报",
         enLabel: "Open Morning Digest",
         zhLabel: "打开 8+2 晨报视图",
-        href: "/ws-test/issues?relay=digest",
+        href: "/ws-test/relay?view=digest",
       },
       {
         id: "command:relay-queue",
@@ -1882,7 +1882,7 @@ describe("SearchCommand", () => {
         zhQuery: "队列",
         enLabel: "Open Ordered Relay Queue",
         zhLabel: "打开有序研发队列",
-        href: "/ws-test/issues?relay=queue",
+        href: "/ws-test/relay?view=queue",
       },
       {
         id: "command:relay-pipeline-dag",
@@ -1890,7 +1890,23 @@ describe("SearchCommand", () => {
         zhQuery: "流水线",
         enLabel: "Open Relay Pipeline DAG",
         zhLabel: "打开依赖流水线图",
-        href: "/ws-test/issues?relay=pipeline",
+        href: "/ws-test/relay?view=pipeline",
+      },
+      {
+        id: "command:relay-mission-control",
+        query: "mission",
+        zhQuery: "作战墙",
+        enLabel: "Open Relay Mission Control Wall",
+        zhLabel: "打开接力实时作战墙",
+        href: "/ws-test/relay?view=mission",
+      },
+      {
+        id: "command:relay-analytics",
+        query: "analytics",
+        zhQuery: "复盘",
+        enLabel: "Open Relay Quality Analytics",
+        zhLabel: "打开接力质量复盘看板",
+        href: "/ws-test/relay?view=analytics",
       },
     ] as const;
 
@@ -1905,7 +1921,7 @@ describe("SearchCommand", () => {
       );
     }
 
-    it("surfaces all 5 relay commands when searching 'relay' and lists them under '>'", async () => {
+    it("surfaces all 7 relay commands when searching 'relay' and lists them under '>'", async () => {
       const user = userEvent.setup();
       renderSearch();
       await user.type(input(), "relay");
@@ -1936,7 +1952,7 @@ describe("SearchCommand", () => {
       },
     );
 
-    it("finds all 5 relay commands in Chinese and navigates on click", async () => {
+    it("finds all 7 relay commands in Chinese and navigates on click", async () => {
       const user = userEvent.setup();
       render(<SearchCommand />, { wrapper: FullChineseSearchWrapper });
       const zhInput = () =>
@@ -1951,7 +1967,7 @@ describe("SearchCommand", () => {
       await user.type(zhInput(), "流水线");
       await user.click(await rowText("打开依赖流水线图"));
 
-      expect(mockPush).toHaveBeenCalledWith("/ws-test/issues?relay=pipeline");
+      expect(mockPush).toHaveBeenCalledWith("/ws-test/relay?view=pipeline");
       expect(useSearchStore.getState().open).toBe(false);
     });
 
