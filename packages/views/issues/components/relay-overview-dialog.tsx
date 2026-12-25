@@ -953,6 +953,17 @@ export function RelayCommandCenterBody({
     [isZh, projectOptions],
   );
 
+  // Normalize stale selections when realtime updates or cleanup remove the
+  // last relay for the chosen project (or hide the Select altogether).
+  const effectiveProjectFilter = useMemo(
+    () =>
+      projectOptions.projects.length > 0 &&
+      projectSelectItems.some((item) => item.value === projectFilter)
+        ? projectFilter
+        : RELAY_PROJECT_FILTER_ALL,
+    [projectOptions.projects.length, projectSelectItems, projectFilter],
+  );
+
   const b2Relays = useMemo(
     () =>
       relays.filter(
@@ -974,11 +985,11 @@ export function RelayCommandCenterBody({
     const rest: WorkspaceRelaySummary[] = [];
     for (const relay of relays) {
       if (!matchesRelayStageFilter(relay, stageFilter)) continue;
-      if (projectFilter === RELAY_PROJECT_FILTER_NONE) {
+      if (effectiveProjectFilter === RELAY_PROJECT_FILTER_NONE) {
         if (relay.project_id) continue;
       } else if (
-        projectFilter !== RELAY_PROJECT_FILTER_ALL &&
-        relay.project_id !== projectFilter
+        effectiveProjectFilter !== RELAY_PROJECT_FILTER_ALL &&
+        relay.project_id !== effectiveProjectFilter
       ) {
         continue;
       }
@@ -996,7 +1007,7 @@ export function RelayCommandCenterBody({
       }
     }
     return { ordered: [...priority, ...rest], priorityCount: priority.length };
-  }, [relays, stageFilter, projectFilter, normalizedQuery]);
+  }, [relays, stageFilter, effectiveProjectFilter, normalizedQuery]);
 
   // Keep every active, B2-blocked, or pending-delivery relay visible regardless of page size.
   const effectiveLimit = Math.max(visibleCount, priorityCount);
@@ -1163,7 +1174,7 @@ export function RelayCommandCenterBody({
         {projectOptions.projects.length > 0 && (
           <Select
             items={projectSelectItems}
-            value={projectFilter}
+            value={effectiveProjectFilter}
             onValueChange={(value) => {
               if (typeof value === "string") {
                 setProjectFilter(value);
@@ -1174,7 +1185,7 @@ export function RelayCommandCenterBody({
             <SelectTrigger
               size="sm"
               className="h-7 w-full max-w-44"
-              aria-label={isZh ? "按项目筛选接力" : "Filter relays by project"}
+              aria-label={t(($) => $.relay.overview.project_filter_label)}
               data-testid="relay-list-project-filter"
             >
               <SelectValue />

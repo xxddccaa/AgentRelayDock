@@ -2195,6 +2195,7 @@
       "b2_section": "Blocked on Human (B2)",
       "b1_section": "Lead B1 Decisions & Audit",
       "all_section": "All 8+2 Relays",
+      "project_filter_label": "Filter relays by project",
       "empty_b2": "No B2 decision is waiting on you.",
       "empty_b1": "No Lead decision recorded yet.",
       "empty_all": "No relay in this workspace.",

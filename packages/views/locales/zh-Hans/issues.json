@@ -2101,6 +2101,7 @@
       "b2_section": "等待人类拍板 (B2)",
       "b1_section": "总控 B1 决策与审计",
       "all_section": "全部 8+2 接力",
+      "project_filter_label": "按项目筛选接力",
       "empty_b2": "暂无等待你拍板的 B2 决策。",
       "empty_b1": "暂无总控决策记录。",
       "empty_all": "此工作区暂无接力任务。",

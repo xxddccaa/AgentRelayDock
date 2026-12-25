@@ -1686,4 +1686,69 @@ describe("RelayOverviewDialog open full page and list filters", () => {
     fireEvent.change(screen.getByTestId("relay-list-search"), { target: { value: "alpha" } });
     expect(runIds()).toEqual([]);
   });
+
+  it("resets stale project filter to all when selected project disappears or select unmounts", async () => {
+    const user = userEvent.setup();
+    const alphaRelay = relay({
+      id: "r-stale-alpha",
+      issue_id: "i-stale-alpha",
+      issue_identifier: "AGEN-701",
+      issue_title: "Alpha relay",
+      stage: "coding",
+      project_id: "proj-alpha",
+      project_title: "Alpha",
+    });
+    const betaRelay = relay({
+      id: "r-stale-beta",
+      issue_id: "i-stale-beta",
+      issue_identifier: "AGEN-702",
+      issue_title: "Beta relay",
+      stage: "coding",
+      project_id: "proj-beta",
+      project_title: "Beta",
+    });
+    const unassignedRelay = relay({
+      id: "r-stale-none",
+      issue_id: "i-stale-none",
+      issue_identifier: "AGEN-703",
+      issue_title: "Unassigned relay",
+      stage: "coding",
+    });
+
+    relayState.relays = [alphaRelay, betaRelay, unassignedRelay];
+    const { rerender } = render(
+      wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />),
+    );
+    const allSection = () => screen.getByTestId("relay-overview-all-section");
+    const runIds = () =>
+      Array.from(allSection().querySelectorAll("[data-relay-overview-run]")).map((el) =>
+        el.getAttribute("data-relay-overview-run"),
+      );
+
+    const trigger = screen.getByTestId("relay-list-project-filter");
+    expect(trigger).toHaveAttribute("aria-label", "Filter relays by project");
+    await user.click(trigger);
+    await user.click(await screen.findByRole("option", { name: "Alpha" }));
+    await waitFor(() => {
+      expect(runIds()).toEqual(["r-stale-alpha"]);
+    });
+
+    // Removing Alpha's last relay while Beta remains resets the effective filter to All projects.
+    relayState.relays = [betaRelay, unassignedRelay];
+    rerender(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+    expect(screen.getByTestId("relay-list-project-filter")).toHaveTextContent("All projects");
+    expect(runIds()).toEqual(["r-stale-beta", "r-stale-none"]);
+
+    // Selecting Beta and then removing all project-scoped relays unmounts the Select without trapping the list.
+    await user.click(screen.getByTestId("relay-list-project-filter"));
+    await user.click(await screen.findByRole("option", { name: "Beta" }));
+    await waitFor(() => {
+      expect(runIds()).toEqual(["r-stale-beta"]);
+    });
+
+    relayState.relays = [unassignedRelay];
+    rerender(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+    expect(screen.queryByTestId("relay-list-project-filter")).not.toBeInTheDocument();
+    expect(runIds()).toEqual(["r-stale-none"]);
+  });
 });
