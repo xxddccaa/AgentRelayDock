@@ -1084,7 +1084,7 @@ describe("RelayQueuePanel in overview dialog", () => {
     expect(screen.getByTestId("relay-queue-down-q3")).toBeDisabled();
 
     // Move q3 to front of queue.
-    fireEvent.click(screen.getByTestId("relay-queue-top-q3"));
+    fireEvent.click(screen.getByTestId("relay-queue-move-top-q3"));
     await waitFor(() => {
       expect(apiMocks.reorderWorkspaceRelayQueue).toHaveBeenCalledWith("ws-1", [
         "q3",

@@ -70,7 +70,8 @@ export function RelayQueuePanel({
   wsId: string;
   projectId?: string;
 }) {
-  const { t } = useT("issues");
+  const { t, i18n } = useT("issues");
+  const isZh = (i18n?.language ?? "en").toLowerCase().startsWith("zh");
   const paths = useWorkspacePaths();
   const [decomposeOpen, setDecomposeOpen] = useState(false);
   const { items, isLoading, isError } = useWorkspaceRelayQueue(wsId, {
@@ -312,22 +313,25 @@ export function RelayQueuePanel({
                 <div className="flex shrink-0 items-center gap-1">
                   {item.can_reorder && (
                     <>
-                      <Button
-                        type="button"
-                        size="icon-xs"
-                        variant="ghost"
-                        disabled={busy || !canMoveUp}
-                        aria-label={t(($) => $.relay.overview.queue.move_to_top, {
-                          identifier: item.issue_identifier,
-                        })}
-                        title={t(($) => $.relay.overview.queue.move_to_top, {
-                          identifier: item.issue_identifier,
-                        })}
-                        data-testid={`relay-queue-top-${item.issue_id}`}
-                        onClick={() => handleReorder(moveItem(reorderableIds, rIdx, 0))}
-                      >
-                        <ArrowUpCircle className="size-3.5" aria-hidden />
-                      </Button>
+                      {canMoveUp && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          disabled={busy}
+                          aria-label={t(($) => $.relay.overview.queue.move_to_top, {
+                            identifier: item.issue_identifier,
+                          })}
+                          title={t(($) => $.relay.overview.queue.move_to_top, {
+                            identifier: item.issue_identifier,
+                          })}
+                          data-testid={`relay-queue-move-top-${item.issue_id}`}
+                          onClick={() => handleReorder(moveItem(reorderableIds, rIdx, 0))}
+                        >
+                          <ArrowUpCircle className="size-3.5" aria-hidden />
+                          <span>{isZh ? "置顶" : "Move to top"}</span>
+                        </Button>
+                      )}
                       <Button
                         type="button"
                         size="icon-xs"

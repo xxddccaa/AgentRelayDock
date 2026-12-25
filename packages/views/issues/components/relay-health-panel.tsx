@@ -1,13 +1,18 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
 import { issueRouteRef, useWorkspacePaths } from "@multica/core/paths";
+import { checkQuickCreateCliVersion } from "@multica/core/runtimes";
 import type { WorkspaceRelayHealth } from "@multica/core/types";
+import { Button } from "@multica/ui/components/ui/button";
 import {
   Activity,
   AlertTriangle,
+  Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   Lock,
   Server,
   Shield,
@@ -33,6 +38,97 @@ function healthDotClass(health: WorkspaceRelayHealth): string {
   return "bg-success";
 }
 
+function redactAbsolutePath(value: string): string {
+  return value
+    .replace(
+      /\/(?:Users|home|var|tmp|opt|etc|root|private|Volumes)\/[^\s]+/g,
+      "[redacted-path]",
+    )
+    .replace(/[A-Za-z]:\\[^\s]+/g, "[redacted-path]");
+}
+
+function sanitizeDiagText(value: string | null | undefined, fallback = "none"): string {
+  const trimmed = (value ?? "").trim();
+  if (!trimmed) return fallback;
+  return redactAbsolutePath(trimmed);
+}
+
+function buildHealthDiagnosticsSnapshot(health: WorkspaceRelayHealth): string {
+  const { summary, runtimes, directory_locks: locks } = health;
+  const lines: string[] = [
+    "Dock Relay Health Diagnostics",
+    `Summary: runtimes=${summary.online_runtimes}/${summary.total_runtimes} online, active_tasks=${summary.active_tasks}, waiting_directory_tasks=${summary.waiting_directory_tasks}, orphaned_relays=${summary.orphaned_relays}, pending_b2_decisions=${summary.pending_b2_decisions}`,
+    `Runtimes (${runtimes.length}):`,
+  ];
+
+  if (runtimes.length === 0) {
+    lines.push("  - none");
+  } else {
+    for (const rt of runtimes) {
+      const versionRaw = rt.cli_version.trim();
+      const version = versionRaw ? `v${versionRaw.replace(/^v/, "")}` : "missing";
+      const compat = checkQuickCreateCliVersion(rt.cli_version).state;
+      lines.push(
+        `  - ${sanitizeDiagText(rt.name, "unnamed")} | provider=${sanitizeDiagText(rt.provider, "unknown")} | status=${rt.status} | cli_version=${version} | compat=${compat} | active_tasks=${rt.active_task_count}`,
+      );
+    }
+  }
+
+  lines.push(`Directory Locks (${locks.length}):`);
+  if (locks.length === 0) {
+    lines.push("  - none");
+  } else {
+    for (const lock of locks) {
+      const holder = lock.restricted
+        ? "restricted"
+        : sanitizeDiagText(lock.holder_issue_identifier, "none");
+      const holderStatus = lock.restricted
+        ? "restricted"
+        : sanitizeDiagText(lock.holder_task_status, "none");
+      const waitingCount = Math.max(
+        lock.waiting_issue_identifiers.length,
+        lock.waiting_issue_ids.length,
+      );
+      const waitingList =
+        lock.waiting_issue_identifiers.length > 0
+          ? lock.waiting_issue_identifiers
+              .map((ident) => sanitizeDiagText(ident, "unknown"))
+              .join(", ")
+          : "none";
+      lines.push(
+        `  - ${sanitizeDiagText(lock.label, "unnamed")} | mode=${lock.execution_mode} | restricted=${lock.restricted ? "true" : "false"} | holder=${holder} | holder_status=${holderStatus} | waiting=${waitingCount} [${waitingList}]`,
+      );
+    }
+  }
+
+  return lines.join("\n");
+}
+
+function getHealthCopy(isZh: boolean) {
+  return {
+    copyDiag: isZh ? "复制健康诊断" : "Copy Diagnostics",
+    copied: isZh ? "已复制" : "Copied",
+    clipboardUnavailable: isZh
+      ? "当前环境不支持剪贴板复制"
+      : "Clipboard is unavailable in this environment",
+    copySuccess: isZh ? "已复制健康诊断快照" : "Health diagnostics copied",
+    copyFailed: (detail: string) =>
+      isZh
+        ? `复制健康诊断失败${detail}`
+        : `Failed to copy health diagnostics${detail}`,
+    cliCompatibleTitle: (min: string) =>
+      isZh
+        ? `CLI 版本兼容（最低 v${min}）`
+        : `CLI compatible (min v${min})`,
+    cliUpgradeTitle: (min: string) =>
+      isZh
+        ? `需升级守护进程至最低 v${min}`
+        : `Upgrade daemon to at least v${min}`,
+    cliMissingLabel: isZh ? "缺少版本·需升级" : "Missing · upgrade",
+    cliTooOldLabel: isZh ? "需升级守护进程" : "Upgrade daemon",
+  };
+}
+
 /**
  * Compact, collapsible Dock runtime & directory-lock health panel inside the
  * relay overview dialog. All paths and restricted holders arrive pre-redacted
@@ -45,84 +141,143 @@ export function RelayHealthPanel({
   health: WorkspaceRelayHealth;
   defaultExpanded?: boolean;
 }) {
-  const { t } = useT("issues");
+  const { t, i18n } = useT("issues");
+  const isZh = (i18n?.language ?? "en").toLowerCase().startsWith("zh");
+  const copy = getHealthCopy(isZh);
   const timeAgo = useTimeAgo();
   const paths = useWorkspacePaths();
   const [expanded, setExpanded] = useState(defaultExpanded);
+  const [copied, setCopied] = useState(false);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const { summary, runtimes, directory_locks: locks } = health;
   const dotClass = healthDotClass(health);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyDiagnostics = async () => {
+    const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+    if (!clipboard || typeof clipboard.writeText !== "function") {
+      toast.error(copy.clipboardUnavailable);
+      return;
+    }
+
+    try {
+      await clipboard.writeText(buildHealthDiagnosticsSnapshot(health));
+      setCopied(true);
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = setTimeout(() => {
+        setCopied(false);
+        copiedTimerRef.current = null;
+      }, 2000);
+      toast.success(copy.copySuccess);
+    } catch (error) {
+      const detail = error instanceof Error && error.message ? `: ${error.message}` : "";
+      toast.error(copy.copyFailed(detail));
+    }
+  };
 
   return (
     <section
       className="min-w-0 rounded-md border bg-background/60"
       data-testid="relay-health-panel"
     >
-      <button
-        type="button"
-        aria-expanded={expanded}
-        data-testid="relay-health-toggle"
-        className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left text-caption transition-colors hover:bg-muted/40"
-        onClick={() => setExpanded((value) => !value)}
-      >
-        <span className={`size-2 shrink-0 rounded-full ${dotClass}`} aria-hidden />
-        <Activity className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-        <span className="shrink-0 font-medium text-foreground">
-          {t(($) => $.relay.overview.health.title)}
-        </span>
-
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1 text-muted-foreground">
-          <span className="tabular-nums" data-testid="relay-health-runtime-ratio">
-            {t(($) => $.relay.overview.health.runtimes_ratio, {
-              online: summary.online_runtimes,
-              total: summary.total_runtimes,
-            })}
+      <div className="flex min-w-0 items-center gap-1 pr-2">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          data-testid="relay-health-toggle"
+          className="flex min-w-0 flex-1 items-center gap-2 px-3 py-2 text-left text-caption transition-colors hover:bg-muted/40"
+          onClick={() => setExpanded((value) => !value)}
+        >
+          <span className={`size-2 shrink-0 rounded-full ${dotClass}`} aria-hidden />
+          <Activity className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+          <span className="shrink-0 font-medium text-foreground">
+            {t(($) => $.relay.overview.health.title)}
           </span>
-          <span className="tabular-nums" data-testid="relay-health-active-tasks">
-            {t(($) => $.relay.overview.health.active_tasks, {
-              count: summary.active_tasks,
-            })}
-          </span>
-          {summary.waiting_directory_tasks > 0 && (
-            <span
-              className="inline-flex items-center gap-1 rounded-full bg-warning/15 px-1.5 py-0.5 text-warning tabular-nums"
-              data-testid="relay-health-waiting-count"
-            >
-              <Lock className="size-3" aria-hidden />
-              {t(($) => $.relay.overview.health.waiting_locks, {
-                count: summary.waiting_directory_tasks,
-              })}
-            </span>
-          )}
-          {summary.orphaned_relays > 0 && (
-            <span
-              className="inline-flex items-center gap-1 rounded-full bg-destructive/15 px-1.5 py-0.5 text-destructive tabular-nums"
-              data-testid="relay-health-orphan-count"
-            >
-              <AlertTriangle className="size-3" aria-hidden />
-              {t(($) => $.relay.overview.health.orphaned_count, {
-                count: summary.orphaned_relays,
-              })}
-            </span>
-          )}
-          {summary.pending_b2_decisions > 0 && (
-            <span
-              className="inline-flex items-center gap-1 rounded-full bg-warning/15 px-1.5 py-0.5 text-warning tabular-nums"
-              data-testid="relay-health-b2-count"
-            >
-              <Shield className="size-3" aria-hidden />
-              {t(($) => $.relay.overview.health.b2_count, {
-                count: summary.pending_b2_decisions,
-              })}
-            </span>
-          )}
-        </div>
 
-        {expanded ? (
-          <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-        ) : (
-          <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-        )}
-      </button>
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1 text-muted-foreground">
+            <span className="tabular-nums" data-testid="relay-health-runtime-ratio">
+              {t(($) => $.relay.overview.health.runtimes_ratio, {
+                online: summary.online_runtimes,
+                total: summary.total_runtimes,
+              })}
+            </span>
+            <span className="tabular-nums" data-testid="relay-health-active-tasks">
+              {t(($) => $.relay.overview.health.active_tasks, {
+                count: summary.active_tasks,
+              })}
+            </span>
+            {summary.waiting_directory_tasks > 0 && (
+              <span
+                className="inline-flex items-center gap-1 rounded-full bg-warning/15 px-1.5 py-0.5 text-warning tabular-nums"
+                data-testid="relay-health-waiting-count"
+              >
+                <Lock className="size-3" aria-hidden />
+                {t(($) => $.relay.overview.health.waiting_locks, {
+                  count: summary.waiting_directory_tasks,
+                })}
+              </span>
+            )}
+            {summary.orphaned_relays > 0 && (
+              <span
+                className="inline-flex items-center gap-1 rounded-full bg-destructive/15 px-1.5 py-0.5 text-destructive tabular-nums"
+                data-testid="relay-health-orphan-count"
+              >
+                <AlertTriangle className="size-3" aria-hidden />
+                {t(($) => $.relay.overview.health.orphaned_count, {
+                  count: summary.orphaned_relays,
+                })}
+              </span>
+            )}
+            {summary.pending_b2_decisions > 0 && (
+              <span
+                className="inline-flex items-center gap-1 rounded-full bg-warning/15 px-1.5 py-0.5 text-warning tabular-nums"
+                data-testid="relay-health-b2-count"
+              >
+                <Shield className="size-3" aria-hidden />
+                {t(($) => $.relay.overview.health.b2_count, {
+                  count: summary.pending_b2_decisions,
+                })}
+              </span>
+            )}
+          </div>
+
+          {expanded ? (
+            <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+          ) : (
+            <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+          )}
+        </button>
+
+        {/* Sibling to relay-health-toggle to avoid nested buttons and keep copy usable while collapsed. */}
+        <Button
+          type="button"
+          size="xs"
+          variant="ghost"
+          className="shrink-0"
+          data-testid="relay-health-copy-diag"
+          aria-label={copy.copyDiag}
+          title={copy.copyDiag}
+          onClick={() => {
+            void handleCopyDiagnostics();
+          }}
+        >
+          {copied ? (
+            <Check className="size-3 text-success" aria-hidden />
+          ) : (
+            <Copy className="size-3" aria-hidden />
+          )}
+          <span>{copied ? copy.copied : copy.copyDiag}</span>
+        </Button>
+      </div>
 
       {expanded && (
         <div
@@ -142,6 +297,9 @@ export function RelayHealthPanel({
               <div className="space-y-1">
                 {runtimes.map((rt) => {
                   const online = rt.status === "online";
+                  const cliCheck = online
+                    ? checkQuickCreateCliVersion(rt.cli_version)
+                    : null;
                   return (
                     <div
                       key={rt.id}
@@ -165,6 +323,30 @@ export function RelayHealthPanel({
                       <span className="shrink-0 font-mono text-muted-foreground">
                         {rt.cli_version ? `v${rt.cli_version.replace(/^v/, "")}` : "—"}
                       </span>
+                      {cliCheck &&
+                        (cliCheck.state === "ok" ? (
+                          <span
+                            className="inline-flex shrink-0 items-center gap-0.5 rounded bg-success/15 px-1.5 py-0.5 text-success"
+                            data-testid={`relay-health-cli-badge-${rt.id}`}
+                            data-cli-state="ok"
+                            title={copy.cliCompatibleTitle(cliCheck.min)}
+                          >
+                            <Check className="size-3" aria-hidden />
+                            <span className="sr-only">{"✓"}</span>
+                          </span>
+                        ) : (
+                          <span
+                            className="inline-flex shrink-0 items-center gap-1 rounded bg-warning/15 px-1.5 py-0.5 text-warning"
+                            data-testid={`relay-health-cli-badge-${rt.id}`}
+                            data-cli-state={cliCheck.state}
+                            title={copy.cliUpgradeTitle(cliCheck.min)}
+                          >
+                            <AlertTriangle className="size-3" aria-hidden />
+                            {cliCheck.state === "missing"
+                              ? copy.cliMissingLabel
+                              : copy.cliTooOldLabel}
+                          </span>
+                        ))}
                       <span className="ml-auto shrink-0 tabular-nums text-muted-foreground">
                         {t(($) => $.relay.overview.health.active_tasks, {
                           count: rt.active_task_count,
