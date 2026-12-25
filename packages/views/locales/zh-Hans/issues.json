@@ -2181,6 +2181,7 @@
         },
         "trend": {
           "title": "近 14 天直过趋势（UTC）",
+          "range_label": "趋势时间窗口",
           "first_pass": "首轮直过",
           "reworked_approved": "返工后通过",
           "failed": "失败",
@@ -2188,6 +2189,7 @@
         },
         "hotspots": {
           "title": "返工热点 Issue（Top 10）",
+          "filter_label": "按阶段筛选热点",
           "empty": "暂无多轮返工或失败的接力。",
           "round_label": "R{{round}}",
           "b1_label": "B1: {{count}}",
@@ -2456,7 +2458,11 @@
       "swimlane_cost": "{{cost}}",
       "swimlane_no_duration": "—",
       "runtime_online": "在线",
-      "runtime_offline": "离线"
+      "runtime_offline": "离线",
+      "delivery_title": "交付摘要",
+      "delivery_copied": "交付摘要已复制",
+      "delivery_copy_failed": "复制交付摘要失败",
+      "diff_jump_label": "跳转至 diff 文件"
     },
     "delivery": {
       "title": "Git 交付",

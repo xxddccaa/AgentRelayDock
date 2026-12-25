@@ -312,7 +312,7 @@ export function RelayAnalyticsPanel({ wsId }: { wsId: string }) {
               className="inline-flex items-center gap-1 rounded-md border bg-muted/40 p-0.5"
               data-testid="relay-analytics-trend-range"
               role="group"
-              aria-label={isZh ? "趋势时间窗口" : "Trend time window"}
+              aria-label={t(($) => $.relay.overview.analytics.trend.range_label)}
             >
               <Button
                 type="button"
@@ -425,7 +425,7 @@ export function RelayAnalyticsPanel({ wsId }: { wsId: string }) {
               className="inline-flex shrink-0 items-center gap-1 rounded-md border bg-muted/40 p-0.5"
               data-testid="relay-analytics-hotspot-filter"
               role="group"
-              aria-label={isZh ? "按阶段筛选热点" : "Filter hotspots by stage"}
+              aria-label={t(($) => $.relay.overview.analytics.hotspots.filter_label)}
             >
               {(
                 [

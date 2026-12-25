@@ -2275,6 +2275,7 @@
         },
         "trend": {
           "title": "14-Day Outcome Trend (UTC)",
+          "range_label": "Trend time window",
           "first_pass": "First-pass",
           "reworked_approved": "Reworked approved",
           "failed": "Failed",
@@ -2282,6 +2283,7 @@
         },
         "hotspots": {
           "title": "Rework Hotspots (Top 10)",
+          "filter_label": "Filter hotspots by stage",
           "empty": "No multi-round or failed relays.",
           "round_label": "R{{round}}",
           "b1_label": "B1: {{count}}",
@@ -2551,7 +2553,11 @@
       "swimlane_cost": "{{cost}}",
       "swimlane_no_duration": "—",
       "runtime_online": "Online",
-      "runtime_offline": "Offline"
+      "runtime_offline": "Offline",
+      "delivery_title": "Delivery",
+      "delivery_copied": "Delivery summary copied",
+      "delivery_copy_failed": "Could not copy the delivery summary",
+      "diff_jump_label": "Jump to diff file"
     },
     "delivery": {
       "title": "Git delivery",

@@ -846,7 +846,7 @@ function buildDeliverySummaryMarkdown(
 }
 
 function DeliverySummary({ run, delivery }: { run: RelayRun; delivery: RelayDelivery }) {
-  const { i18n } = useT("issues");
+  const { t, i18n } = useT("issues");
   const isZh = (i18n?.language ?? "en").toLowerCase().startsWith("zh");
   const stageLabel = useStageLabel();
   const [diffOpen, setDiffOpen] = useState(false);
@@ -875,10 +875,10 @@ function DeliverySummary({ run, delivery }: { run: RelayRun; delivery: RelayDeli
     const markdown = buildDeliverySummaryMarkdown(run, delivery, stageLabel(run.stage), isZh);
     try {
       await navigator.clipboard.writeText(markdown);
-      toast.success(isZh ? "交付摘要已复制" : "Delivery summary copied");
+      toast.success(t(($) => $.relay.details.delivery_copied));
     } catch (error) {
       console.error("copy delivery summary failed", error);
-      toast.error(isZh ? "复制交付摘要失败" : "Could not copy the delivery summary");
+      toast.error(t(($) => $.relay.details.delivery_copy_failed));
     }
   };
 
@@ -898,7 +898,7 @@ function DeliverySummary({ run, delivery }: { run: RelayRun; delivery: RelayDeli
       data-testid="relay-details-delivery"
     >
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-        <SectionTitle icon={<GitBranch />} title={isZh ? "交付摘要" : "Delivery"} />
+        <SectionTitle icon={<GitBranch />} title={t(($) => $.relay.details.delivery_title)} />
         <Button
           type="button"
           size="xs"
@@ -939,9 +939,9 @@ function DeliverySummary({ run, delivery }: { run: RelayRun; delivery: RelayDeli
             {isZh ? `未提交文件（${sanitizedDirtyFiles.length}）` : `Dirty files (${sanitizedDirtyFiles.length})`}
           </span>
           <div className="flex min-w-0 flex-wrap gap-1">
-            {sanitizedDirtyFiles.map((file) => (
+            {sanitizedDirtyFiles.map((file, idx) => (
               <span
-                key={file}
+                key={`${file}-${idx}`}
                 className="min-w-0 max-w-full truncate rounded-sm border border-warning/40 bg-warning/10 px-1.5 py-0.5 font-mono text-warning"
               >
                 {file}
@@ -958,7 +958,7 @@ function DeliverySummary({ run, delivery }: { run: RelayRun; delivery: RelayDeli
               className="flex min-w-0 flex-wrap items-center gap-1"
               data-testid="relay-diff-file-jump"
               role="group"
-              aria-label={isZh ? "跳转至 diff 文件" : "Jump to diff file"}
+              aria-label={t(($) => $.relay.details.diff_jump_label)}
             >
               {diffSections.map((section) => {
                 const isActive = activeFileId === section.id;
