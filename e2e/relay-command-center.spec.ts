@@ -283,7 +283,8 @@ test("workspace pages clean legacy links/placeholders, mount relay team tier car
 
     // /runtimes: wait for initial load to settle, then verify placeholders are gone.
     await page.goto(`/${workspace.slug}/runtimes`, { waitUntil: "domcontentloaded" });
-    await expect(page.getByRole("banner")).toBeVisible({ timeout: 30_000 });
+    // PageHeader renders <header data-mc="page-header"> inside <main>, so it has no banner role.
+    await expect(page.locator('[data-mc="page-header"]')).toBeVisible({ timeout: 30_000 });
     await expect(page.locator('[data-slot="skeleton"]')).toHaveCount(0, { timeout: 15_000 });
     const runtimesText = await page.evaluate(() => document.body.innerText);
     expect(runtimesText).not.toContain("Cursor Cloud Agents");
