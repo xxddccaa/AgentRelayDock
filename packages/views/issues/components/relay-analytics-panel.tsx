@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import { issueRouteRef, useWorkspacePaths } from "@multica/core/paths";
 import type { RelayStage, WorkspaceRelayAnalytics } from "@multica/core/types";
 import { Button } from "@multica/ui/components/ui/button";
@@ -7,6 +8,9 @@ import { AlertTriangle, BarChart3, Loader2 } from "@multica/ui/icons";
 import { AppLink } from "../../navigation";
 import { useT } from "../../i18n";
 import { useWorkspaceRelayAnalytics } from "../hooks/use-workspace-relays";
+
+type TrendRange = "7d" | "14d";
+type HotspotFilter = "all" | "open" | "approved";
 
 function formatPercent(ratio: number): string {
   if (!Number.isFinite(ratio) || ratio < 0) return "0%";
@@ -57,9 +61,12 @@ function hasAnyAnalyticsData(analytics: WorkspaceRelayAnalytics): boolean {
  * 14-day UTC outcome trend, and clickable Top 10 rework hotspot issues.
  */
 export function RelayAnalyticsPanel({ wsId }: { wsId: string }) {
-  const { t } = useT("issues");
+  const { t, i18n } = useT("issues");
+  const isZh = (i18n?.language ?? "en").toLowerCase().startsWith("zh");
   const paths = useWorkspacePaths();
   const { analytics, isLoading, isError, refetch } = useWorkspaceRelayAnalytics(wsId);
+  const [trendRange, setTrendRange] = useState<TrendRange>("14d");
+  const [hotspotFilter, setHotspotFilter] = useState<HotspotFilter>("all");
 
   const stageLabel = (stage: RelayStage | string): string => {
     switch (stage) {
@@ -165,12 +172,23 @@ export function RelayAnalyticsPanel({ wsId }: { wsId: string }) {
   ];
   const breakdownTotal = breakdownItems.reduce((sum, item) => sum + item.count, 0);
 
+  const visibleTrend =
+    trendRange === "7d" ? analytics.daily_trend.slice(-7) : analytics.daily_trend.slice(-14);
   const trendMax = Math.max(
     1,
-    ...analytics.daily_trend.map((point) => point.approved_count + point.failed_count),
+    ...visibleTrend.map((point) => point.approved_count + point.failed_count),
   );
-  const trendFirstDate = analytics.daily_trend[0]?.date;
-  const trendLastDate = analytics.daily_trend[analytics.daily_trend.length - 1]?.date;
+  const trendApprovedTotal = visibleTrend.reduce((sum, point) => sum + point.approved_count, 0);
+  const trendFailedTotal = visibleTrend.reduce((sum, point) => sum + point.failed_count, 0);
+  const trendFirstDate = visibleTrend[0]?.date;
+  const trendLastDate = visibleTrend[visibleTrend.length - 1]?.date;
+
+  const visibleHotspots =
+    hotspotFilter === "all"
+      ? analytics.rework_hotspots
+      : hotspotFilter === "approved"
+        ? analytics.rework_hotspots.filter((item) => item.stage === "approved")
+        : analytics.rework_hotspots.filter((item) => item.stage !== "approved");
 
   const summaryTiles = [
     {
@@ -276,10 +294,45 @@ export function RelayAnalyticsPanel({ wsId }: { wsId: string }) {
         data-testid="relay-analytics-trend"
       >
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-          <h3 className="text-label font-medium">
-            {t(($) => $.relay.overview.analytics.trend.title)}
-          </h3>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <h3 className="text-label font-medium">
+              {t(($) => $.relay.overview.analytics.trend.title)}
+            </h3>
+            <span
+              className="shrink-0 font-mono text-caption text-muted-foreground tabular-nums"
+              data-testid="relay-analytics-trend-totals"
+            >
+              {isZh
+                ? `通过 ${trendApprovedTotal} · 失败 ${trendFailedTotal}`
+                : `Approved ${trendApprovedTotal} · Failed ${trendFailedTotal}`}
+            </span>
+          </div>
           <div className="flex shrink-0 flex-wrap items-center gap-3 text-caption text-muted-foreground">
+            <div
+              className="inline-flex items-center gap-1 rounded-md border bg-muted/40 p-0.5"
+              data-testid="relay-analytics-trend-range"
+              role="group"
+              aria-label={isZh ? "趋势时间窗口" : "Trend time window"}
+            >
+              <Button
+                type="button"
+                size="xs"
+                variant={trendRange === "7d" ? "secondary" : "ghost"}
+                aria-pressed={trendRange === "7d"}
+                onClick={() => setTrendRange("7d")}
+              >
+                {isZh ? "近 7 天" : "7d"}
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant={trendRange === "14d" ? "secondary" : "ghost"}
+                aria-pressed={trendRange === "14d"}
+                onClick={() => setTrendRange("14d")}
+              >
+                {isZh ? "近 14 天" : "14d"}
+              </Button>
+            </div>
             <span className="inline-flex items-center gap-1">
               <span className="size-2 rounded-sm bg-success" aria-hidden />
               {t(($) => $.relay.overview.analytics.trend.first_pass)}
@@ -296,7 +349,7 @@ export function RelayAnalyticsPanel({ wsId }: { wsId: string }) {
         </div>
 
         <div className="flex h-28 items-end gap-1 pt-2">
-          {analytics.daily_trend.map((point) => {
+          {visibleTrend.map((point) => {
             const reworkedApproved = Math.max(
               0,
               point.approved_count - point.first_pass_count,
@@ -363,16 +416,52 @@ export function RelayAnalyticsPanel({ wsId }: { wsId: string }) {
       </section>
 
       <section className="min-w-0 space-y-2" data-testid="relay-analytics-hotspots">
-        <h3 className="text-label font-medium">
-          {t(($) => $.relay.overview.analytics.hotspots.title)}
-        </h3>
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+          <h3 className="text-label font-medium">
+            {t(($) => $.relay.overview.analytics.hotspots.title)}
+          </h3>
+          {analytics.rework_hotspots.length > 0 && (
+            <div
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border bg-muted/40 p-0.5"
+              data-testid="relay-analytics-hotspot-filter"
+              role="group"
+              aria-label={isZh ? "按阶段筛选热点" : "Filter hotspots by stage"}
+            >
+              {(
+                [
+                  { key: "all", label: isZh ? "全部" : "All" },
+                  { key: "open", label: isZh ? "未完成" : "Open" },
+                  { key: "approved", label: isZh ? "已通过" : "Approved" },
+                ] as const
+              ).map((option) => (
+                <Button
+                  key={option.key}
+                  type="button"
+                  size="xs"
+                  variant={hotspotFilter === option.key ? "secondary" : "ghost"}
+                  aria-pressed={hotspotFilter === option.key}
+                  onClick={() => setHotspotFilter(option.key)}
+                >
+                  {option.label}
+                </Button>
+              ))}
+            </div>
+          )}
+        </div>
         {analytics.rework_hotspots.length === 0 ? (
           <p className="text-caption text-muted-foreground">
             {t(($) => $.relay.overview.analytics.hotspots.empty)}
           </p>
+        ) : visibleHotspots.length === 0 ? (
+          <p
+            className="rounded-md border bg-background/60 px-3 py-4 text-center text-caption text-muted-foreground"
+            data-testid="relay-analytics-hotspots-filter-empty"
+          >
+            {isZh ? "当前筛选无匹配热点问题单" : "No hotspot issues match this filter"}
+          </p>
         ) : (
           <div className="min-w-0 space-y-1.5">
-            {analytics.rework_hotspots.map((item) => (
+            {visibleHotspots.map((item) => (
               <div
                 key={item.issue_id}
                 className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-md border bg-background/60 px-3 py-2 text-caption"

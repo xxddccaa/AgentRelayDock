@@ -208,4 +208,144 @@ describe("RelayAnalyticsPanel", () => {
     expect(links[0]).toHaveAttribute("href", "/acme/issues/AGEN-42");
     expect(links[1]).toHaveAttribute("href", "/acme/issues/AGEN-42");
   });
+
+  it("defaults to 14d trend window and switches to 7d with recalculated totals", () => {
+    const dailyTrend = Array.from({ length: 14 }, (_, idx) => {
+      const day = String(idx + 1).padStart(2, "0");
+      return {
+        date: `2026-12-${day}`,
+        approved_count: idx < 7 ? 2 : 1,
+        first_pass_count: idx < 7 ? 1 : 1,
+        failed_count: idx < 7 ? 1 : 0,
+      };
+    });
+
+    analyticsHookState.analytics = {
+      ...emptyAnalytics(),
+      daily_trend: dailyTrend,
+    };
+
+    render(wrap(<RelayAnalyticsPanel wsId="ws-1" />));
+
+    const rangeGroup = screen.getByTestId("relay-analytics-trend-range");
+    const btn7d = rangeGroup.querySelectorAll("button")[0]!;
+    const btn14d = rangeGroup.querySelectorAll("button")[1]!;
+
+    expect(btn14d).toHaveAttribute("aria-pressed", "true");
+    expect(btn7d).toHaveAttribute("aria-pressed", "false");
+    expect(document.querySelectorAll('[data-testid^="relay-analytics-trend-bar-"]')).toHaveLength(
+      14,
+    );
+    expect(screen.getByTestId("relay-analytics-trend-totals")).toHaveTextContent(
+      "Approved 21 · Failed 7",
+    );
+    expect(screen.getByTestId("relay-analytics-trend")).toHaveTextContent("12-01");
+    expect(screen.getByTestId("relay-analytics-trend")).toHaveTextContent("12-14");
+
+    fireEvent.click(btn7d);
+
+    expect(btn7d).toHaveAttribute("aria-pressed", "true");
+    expect(btn14d).toHaveAttribute("aria-pressed", "false");
+    expect(document.querySelectorAll('[data-testid^="relay-analytics-trend-bar-"]')).toHaveLength(
+      7,
+    );
+    expect(screen.queryByTestId("relay-analytics-trend-bar-2026-12-07")).not.toBeInTheDocument();
+    expect(screen.getByTestId("relay-analytics-trend-bar-2026-12-08")).toBeInTheDocument();
+    expect(screen.getByTestId("relay-analytics-trend-bar-2026-12-14")).toBeInTheDocument();
+    expect(screen.getByTestId("relay-analytics-trend-totals")).toHaveTextContent(
+      "Approved 7 · Failed 0",
+    );
+    expect(screen.getByTestId("relay-analytics-trend")).toHaveTextContent("12-08");
+  });
+
+  it("keeps the panel mounted when switching to an all-zero 7d window if older data exists", () => {
+    const dailyTrend = Array.from({ length: 14 }, (_, idx) => {
+      const day = String(idx + 1).padStart(2, "0");
+      return {
+        date: `2026-12-${day}`,
+        approved_count: idx === 0 ? 1 : 0,
+        first_pass_count: idx === 0 ? 1 : 0,
+        failed_count: 0,
+      };
+    });
+
+    analyticsHookState.analytics = {
+      ...emptyAnalytics(),
+      daily_trend: dailyTrend,
+    };
+
+    render(wrap(<RelayAnalyticsPanel wsId="ws-1" />));
+    fireEvent.click(screen.getByTestId("relay-analytics-trend-range").querySelectorAll("button")[0]!);
+
+    expect(screen.getByTestId("relay-analytics-panel")).toBeInTheDocument();
+    expect(screen.queryByTestId("relay-analytics-empty")).not.toBeInTheDocument();
+    expect(screen.getByTestId("relay-analytics-trend-totals")).toHaveTextContent(
+      "Approved 0 · Failed 0",
+    );
+  });
+
+  it("filters rework hotspots by All / Open / Approved and shows a filter empty state", () => {
+    analyticsHookState.analytics = {
+      ...emptyAnalytics(),
+      rework_hotspots: [
+        {
+          issue_id: "h-open",
+          identifier: "AGEN-50",
+          title: "Unfinished task",
+          stage: "coding",
+          round: 4,
+          b1_count: 1,
+          b2_count: 0,
+        },
+        {
+          issue_id: "h-approved",
+          identifier: "AGEN-51",
+          title: "Shipped task",
+          stage: "approved",
+          round: 3,
+          b1_count: 0,
+          b2_count: 0,
+        },
+      ],
+    };
+
+    const { rerender } = render(wrap(<RelayAnalyticsPanel wsId="ws-1" />));
+
+    const filterGroup = screen.getByTestId("relay-analytics-hotspot-filter");
+    const [allBtn, openBtn, approvedBtn] = Array.from(filterGroup.querySelectorAll("button"));
+
+    expect(allBtn).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("relay-analytics-hotspot-h-open")).toBeInTheDocument();
+    expect(screen.getByTestId("relay-analytics-hotspot-h-approved")).toBeInTheDocument();
+
+    fireEvent.click(openBtn!);
+    expect(openBtn).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("relay-analytics-hotspot-h-open")).toBeInTheDocument();
+    expect(screen.queryByTestId("relay-analytics-hotspot-h-approved")).not.toBeInTheDocument();
+
+    fireEvent.click(approvedBtn!);
+    expect(approvedBtn).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByTestId("relay-analytics-hotspot-h-open")).not.toBeInTheDocument();
+    expect(screen.getByTestId("relay-analytics-hotspot-h-approved")).toBeInTheDocument();
+
+    analyticsHookState.analytics = {
+      ...emptyAnalytics(),
+      rework_hotspots: [
+        {
+          issue_id: "h-only-open",
+          identifier: "AGEN-52",
+          title: "Still open",
+          stage: "failed",
+          round: 5,
+          b1_count: 2,
+          b2_count: 1,
+        },
+      ],
+    };
+    rerender(wrap(<RelayAnalyticsPanel wsId="ws-1" />));
+
+    expect(screen.getByTestId("relay-analytics-hotspots-filter-empty")).toHaveTextContent(
+      "No hotspot issues match this filter",
+    );
+  });
 });

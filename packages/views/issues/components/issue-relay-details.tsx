@@ -1,9 +1,9 @@
 "use client";
 
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
-import { BarChart3, ChevronDown, ChevronRight, Copy, Loader2, Pencil, Save, Sparkles, Terminal, Workflow } from "@multica/ui/icons";
-import type { Agent, AgentRuntime, AgentTask, RelayRun, UpdateIssueRelayCommandsInput } from "@multica/core/types";
+import { BarChart3, ChevronDown, ChevronRight, Copy, FileText, GitBranch, Loader2, Pencil, Save, Sparkles, Terminal, Workflow } from "@multica/ui/icons";
+import type { Agent, AgentRuntime, AgentTask, RelayDelivery, RelayRun, UpdateIssueRelayCommandsInput } from "@multica/core/types";
 import { useUpdateIssueRelayCommands } from "@multica/core/issues/mutations";
 import { useActorName } from "@multica/core/workspace/hooks";
 import { Button } from "@multica/ui/components/ui/button";
@@ -19,6 +19,9 @@ import {
   relayHistoryTasks,
   relayPipelinePhase,
   relayRoleForAgent,
+  sanitizeDirtyFileEntry,
+  sanitizeDisplayPath,
+  sanitizeDisplayText,
   useRoleLabel,
   useRoundRoleLabel,
   useStageLabel,
@@ -677,6 +680,365 @@ function RelayHistory({ run, tasks, agents, runtimes }: {
   );
 }
 
+type DiffLineKind = "header" | "hunk" | "add" | "del" | "context";
+
+interface DiffLine {
+  kind: DiffLineKind;
+  text: string;
+}
+
+interface DiffFileSection {
+  id: string;
+  path: string;
+  label: string;
+  lines: DiffLine[];
+}
+
+const DIFF_GIT_HEADER_RE = /^diff --git (?:"?a\/([^"\s]+)"?|a\/(\S+)) (?:"?b\/([^"\s]+)"?|b\/(\S+))$/;
+const DIFF_META_PREFIXES = [
+  "index ",
+  "--- ",
+  "+++ ",
+  "new file mode ",
+  "deleted file mode ",
+  "old mode ",
+  "new mode ",
+  "similarity index ",
+  "dissimilarity index ",
+  "rename from ",
+  "rename to ",
+  "copy from ",
+  "copy to ",
+  "Binary files ",
+];
+
+function diffBasename(filePath: string): string {
+  const parts = filePath.split(/[\\/]/).filter(Boolean);
+  return parts.at(-1) ?? filePath;
+}
+
+function parseUnifiedDiffSections(diffPreview: string, fallbackLabel: string): DiffFileSection[] {
+  const rawLines = diffPreview.split(/\r?\n/);
+  const sections: DiffFileSection[] = [];
+  let current: DiffFileSection | null = null;
+  let inHunk = false;
+
+  const startFallback = () => {
+    current = {
+      id: `diff-file-${sections.length}`,
+      path: fallbackLabel,
+      label: fallbackLabel,
+      lines: [],
+    };
+    sections.push(current);
+    inHunk = false;
+  };
+
+  for (const line of rawLines) {
+    if (line.startsWith("diff --git ")) {
+      const match = DIFF_GIT_HEADER_RE.exec(line);
+      const rawPath = match?.[3] ?? match?.[4] ?? match?.[1] ?? match?.[2] ?? line.slice("diff --git ".length);
+      const normalizedPath = /^(?:Users|home)\/[^/\s]+\//.test(rawPath) ? `/${rawPath}` : rawPath;
+      const sanitizedPath = sanitizeDisplayPath(normalizedPath) || fallbackLabel;
+      current = {
+        id: `diff-file-${sections.length}`,
+        path: sanitizedPath,
+        label: diffBasename(sanitizedPath) || sanitizedPath,
+        lines: [{ kind: "header", text: sanitizeDisplayText(line) }],
+      };
+      sections.push(current);
+      inHunk = false;
+      continue;
+    }
+
+    if (!current) {
+      startFallback();
+    }
+    const section = current!;
+
+    if (line.startsWith("@@")) {
+      inHunk = true;
+      section.lines.push({ kind: "hunk", text: line });
+      continue;
+    }
+
+    if (!inHunk && DIFF_META_PREFIXES.some((prefix) => line.startsWith(prefix))) {
+      // Only sanitize metadata headers; code body lines may contain literals like `/api/v1/...`.
+      section.lines.push({ kind: "header", text: sanitizeDisplayText(line) });
+      continue;
+    }
+
+    if (line.startsWith("+")) {
+      section.lines.push({ kind: "add", text: line });
+    } else if (line.startsWith("-")) {
+      section.lines.push({ kind: "del", text: line });
+    } else {
+      section.lines.push({ kind: "context", text: line });
+    }
+  }
+
+  return sections;
+}
+
+const DIFF_LINE_CLASS: Record<DiffLineKind, string> = {
+  header: "bg-muted/60 text-muted-foreground",
+  hunk: "bg-info/10 text-info",
+  add: "bg-success/10 text-success",
+  del: "bg-destructive/10 text-destructive",
+  context: "text-foreground",
+};
+
+function buildDeliverySummaryMarkdown(
+  run: RelayRun,
+  delivery: RelayDelivery,
+  stageText: string,
+  isZh: boolean,
+): string {
+  const lines: string[] = [isZh ? "## 交付摘要" : "## Delivery Summary"];
+  lines.push(`- ${isZh ? "分支" : "Branch"}: ${delivery.branch || "-"}`);
+  lines.push(`- Commit SHA: ${delivery.commit_sha || "-"}`);
+  const stageDisplay = stageText && stageText !== run.stage ? `${run.stage} (${stageText})` : run.stage;
+  lines.push(`- ${isZh ? "状态" : "Status"}: ${delivery.status || "-"} / ${stageDisplay}`);
+
+  const diffStat = delivery.diff_stat?.trim();
+  if (diffStat) {
+    lines.push("");
+    lines.push(isZh ? "### 改动文件统计" : "### Diff Stat");
+    lines.push("```");
+    lines.push(sanitizeDisplayText(diffStat));
+    lines.push("```");
+  }
+
+  const focusedCmd = run.focused_test_cmd?.trim();
+  const fullCmd = run.full_test_cmd?.trim();
+  if (focusedCmd || fullCmd) {
+    lines.push("");
+    lines.push(isZh ? "### 测试命令" : "### Test Commands");
+    if (focusedCmd) lines.push(`- ${isZh ? "定向测试" : "Focused"}: \`${focusedCmd}\``);
+    if (fullCmd) lines.push(`- ${isZh ? "全量测试" : "Full"}: \`${fullCmd}\``);
+  }
+
+  const testSummary = delivery.test_summary?.trim();
+  const lastSummary = run.last_summary?.trim();
+  if (testSummary || lastSummary) {
+    lines.push("");
+    lines.push(isZh ? "### 测试与结论摘要" : "### Test & Conclusion");
+    if (testSummary) {
+      lines.push(`- ${isZh ? "测试摘要" : "Test Summary"}: ${sanitizeDisplayText(testSummary)}`);
+    }
+    if (lastSummary) {
+      lines.push(`- ${isZh ? "结论" : "Conclusion"}: ${sanitizeDisplayText(lastSummary)}`);
+    }
+  }
+
+  const dirtyFiles = (delivery.dirty_files ?? [])
+    .map((entry) => sanitizeDirtyFileEntry(entry))
+    .filter((entry) => entry.length > 0);
+  if (dirtyFiles.length > 0) {
+    lines.push("");
+    lines.push(isZh ? "### 未提交文件" : "### Dirty Files");
+    for (const file of dirtyFiles) {
+      lines.push(`- ${file}`);
+    }
+  }
+
+  return lines.join("\n");
+}
+
+function DeliverySummary({ run, delivery }: { run: RelayRun; delivery: RelayDelivery }) {
+  const { i18n } = useT("issues");
+  const isZh = (i18n?.language ?? "en").toLowerCase().startsWith("zh");
+  const stageLabel = useStageLabel();
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [activeFileId, setActiveFileId] = useState<string | null>(null);
+  const [pendingScrollId, setPendingScrollId] = useState<string | null>(null);
+  const sectionRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  const diffPreview = delivery.diff_preview?.trim() ?? "";
+  const diffSections = useMemo(
+    () => (diffPreview ? parseUnifiedDiffSections(diffPreview, isZh ? "变更" : "diff") : []),
+    [diffPreview, isZh],
+  );
+  const sanitizedDirtyFiles = useMemo(
+    () => (delivery.dirty_files ?? []).map((entry) => sanitizeDirtyFileEntry(entry)).filter(Boolean),
+    [delivery.dirty_files],
+  );
+
+  useEffect(() => {
+    if (!diffOpen || !pendingScrollId) return;
+    const el = sectionRefs.current[pendingScrollId];
+    el?.scrollIntoView?.({ block: "start" });
+    setPendingScrollId(null);
+  }, [diffOpen, pendingScrollId]);
+
+  const copySummary = async () => {
+    const markdown = buildDeliverySummaryMarkdown(run, delivery, stageLabel(run.stage), isZh);
+    try {
+      await navigator.clipboard.writeText(markdown);
+      toast.success(isZh ? "交付摘要已复制" : "Delivery summary copied");
+    } catch (error) {
+      console.error("copy delivery summary failed", error);
+      toast.error(isZh ? "复制交付摘要失败" : "Could not copy the delivery summary");
+    }
+  };
+
+  const handleJumpToFile = (sectionId: string) => {
+    setActiveFileId(sectionId);
+    setPendingScrollId(sectionId);
+    setDiffOpen(true);
+  };
+
+  const sanitizedDiffStat = delivery.diff_stat?.trim()
+    ? sanitizeDisplayText(delivery.diff_stat.trim())
+    : "";
+
+  return (
+    <div
+      className="min-w-0 space-y-2 rounded-md border bg-background/60 p-2.5"
+      data-testid="relay-details-delivery"
+    >
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <SectionTitle icon={<GitBranch />} title={isZh ? "交付摘要" : "Delivery"} />
+        <Button
+          type="button"
+          size="xs"
+          variant="outline"
+          data-testid="relay-delivery-copy-summary"
+          onClick={() => void copySummary()}
+        >
+          <Copy />
+          {isZh ? "复制交付摘要" : "Copy Delivery"}
+        </Button>
+      </div>
+
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption">
+        {delivery.branch && (
+          <span className="min-w-0 truncate rounded-full border bg-muted/40 px-2 py-0.5 font-mono text-foreground">
+            {delivery.branch}
+          </span>
+        )}
+        {delivery.commit_sha && (
+          <span className="shrink-0 rounded-full bg-foreground/5 px-2 py-0.5 font-mono text-muted-foreground tabular-nums">
+            {delivery.commit_sha.slice(0, 12)}
+          </span>
+        )}
+        <span className="shrink-0 rounded-full border px-2 py-0.5 text-muted-foreground">
+          {delivery.status}
+        </span>
+      </div>
+
+      {sanitizedDiffStat && (
+        <pre className="max-h-24 min-w-0 overflow-auto whitespace-pre-wrap break-words rounded-sm border bg-muted/30 px-2 py-1 font-mono text-caption text-muted-foreground">
+          {sanitizedDiffStat}
+        </pre>
+      )}
+
+      {sanitizedDirtyFiles.length > 0 && (
+        <div className="min-w-0 space-y-1 text-caption">
+          <span className="text-muted-foreground">
+            {isZh ? `未提交文件（${sanitizedDirtyFiles.length}）` : `Dirty files (${sanitizedDirtyFiles.length})`}
+          </span>
+          <div className="flex min-w-0 flex-wrap gap-1">
+            {sanitizedDirtyFiles.map((file) => (
+              <span
+                key={file}
+                className="min-w-0 max-w-full truncate rounded-sm border border-warning/40 bg-warning/10 px-1.5 py-0.5 font-mono text-warning"
+              >
+                {file}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {diffSections.length > 0 && (
+        <div className="min-w-0 space-y-1.5 border-t pt-2">
+          {diffSections.length > 1 && (
+            <div
+              className="flex min-w-0 flex-wrap items-center gap-1"
+              data-testid="relay-diff-file-jump"
+              role="group"
+              aria-label={isZh ? "跳转至 diff 文件" : "Jump to diff file"}
+            >
+              {diffSections.map((section) => {
+                const isActive = activeFileId === section.id;
+                return (
+                  <Button
+                    key={section.id}
+                    type="button"
+                    size="xs"
+                    variant={isActive ? "secondary" : "outline"}
+                    aria-pressed={isActive}
+                    title={section.path}
+                    onClick={() => handleJumpToFile(section.id)}
+                  >
+                    <FileText />
+                    <span className="max-w-40 truncate">{section.label}</span>
+                  </Button>
+                );
+              })}
+            </div>
+          )}
+
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            aria-expanded={diffOpen}
+            data-testid="relay-delivery-diff-toggle"
+            onClick={() => setDiffOpen((value) => !value)}
+          >
+            {diffOpen ? <ChevronDown /> : <ChevronRight />}
+            {isZh
+              ? diffOpen ? "收起 Unified Diff" : "展开 Unified Diff"
+              : diffOpen ? "Hide Unified Diff" : "Show Unified Diff"}
+            <span className="font-mono text-muted-foreground tabular-nums">({diffSections.length})</span>
+          </Button>
+
+          {diffOpen && (
+            <div className="max-h-80 min-w-0 space-y-2 overflow-y-auto rounded-md border bg-background p-1.5">
+              {diffSections.map((section) => {
+                const isActive = activeFileId === section.id;
+                return (
+                  <div
+                    key={section.id}
+                    ref={(el) => {
+                      sectionRefs.current[section.id] = el;
+                    }}
+                    data-diff-file-section={section.path}
+                    data-active={isActive || undefined}
+                    className={cn(
+                      "min-w-0 overflow-hidden rounded-sm border",
+                      isActive ? "border-info/60 ring-1 ring-info/40" : "border-border",
+                    )}
+                  >
+                    <div className="flex min-w-0 items-center gap-1.5 border-b bg-muted/40 px-2 py-1 font-mono text-caption font-medium text-foreground">
+                      <FileText aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+                      <span className="min-w-0 truncate" title={section.path}>
+                        {section.path}
+                      </span>
+                    </div>
+                    <pre className="min-w-0 overflow-x-auto font-mono text-caption leading-relaxed">
+                      {section.lines.map((line, idx) => (
+                        <div
+                          key={`${section.id}-${idx}`}
+                          className={cn("min-w-full whitespace-pre px-2", DIFF_LINE_CLASS[line.kind])}
+                        >
+                          {line.text || " "}
+                        </div>
+                      ))}
+                    </pre>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** Whitebox view of a relay run: stage machine, prompts, and task history. */
 export function IssueRelayDetails({ run, agents, runtimes, tasks }: {
   run: RelayRun;
@@ -687,6 +1049,7 @@ export function IssueRelayDetails({ run, agents, runtimes, tasks }: {
   return (
     <div className="min-w-0 space-y-3">
       <StatePipeline run={run} />
+      {run.delivery && <DeliverySummary run={run} delivery={run.delivery} />}
       <TestCommands run={run} />
       <RolePrompts run={run} agents={agents} runtimes={runtimes} />
       <RelayHistory run={run} tasks={tasks} agents={agents} runtimes={runtimes} />
