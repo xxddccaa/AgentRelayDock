@@ -534,7 +534,7 @@ function IssueRelayCostMeterView({
             </span>
           </div>
 
-          {budgetPercentText && (
+          {maxCost !== null && budgetPercentText && (
             <div className="mb-2 flex items-center justify-between gap-2 text-micro">
               <span className="font-mono tabular-nums text-muted-foreground">
                 {`${formatUsd(summary.totalCostUsd)} / ${formatUsd(maxCost)}`}
