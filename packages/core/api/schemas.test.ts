@@ -2924,3 +2924,40 @@ describe("BatchActionWorkspaceRelaysResponseSchema", () => {
     expect(fallback).toEqual(EMPTY_BATCH_ACTION_WORKSPACE_RELAYS_RESPONSE);
   });
 });
+
+describe("WorkspaceRelaySummarySchema", () => {
+  it("parses optional project_id and project_title safely across present, null, omitted, and malformed values", async () => {
+    const { WorkspaceRelaySummarySchema } = await import("./schemas");
+
+    const base = { id: "run-1", issue_id: "issue-1", issue_identifier: "AGEN-1", issue_title: "Relay" };
+
+    const withProject = WorkspaceRelaySummarySchema.parse({
+      ...base,
+      project_id: "proj-1",
+      project_title: "Analytics",
+    });
+    expect(withProject.project_id).toBe("proj-1");
+    expect(withProject.project_title).toBe("Analytics");
+
+    const withNull = WorkspaceRelaySummarySchema.parse({
+      ...base,
+      project_id: null,
+      project_title: null,
+    });
+    expect(withNull.project_id).toBeNull();
+    expect(withNull.project_title).toBeNull();
+
+    const omitted = WorkspaceRelaySummarySchema.parse(base);
+    expect(omitted.project_id).toBeUndefined();
+    expect(omitted.project_title).toBeUndefined();
+
+    const malformed = WorkspaceRelaySummarySchema.parse({
+      ...base,
+      project_id: 123,
+      project_title: { bad: true },
+    });
+    expect(malformed.id).toBe("run-1");
+    expect(malformed.project_id).toBeUndefined();
+    expect(malformed.project_title).toBeUndefined();
+  });
+});

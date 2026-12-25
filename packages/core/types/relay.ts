@@ -276,6 +276,9 @@ export interface WorkspaceRelaySummary extends RelayRun {
   issue_identifier: string;
   issue_title: string;
   issue_status: string;
+  /** Project ownership metadata, omitted when the issue is not in a project. */
+  project_id?: string | null;
+  project_title?: string | null;
   /** Number of B2 decisions still waiting on a person for this run. */
   pending_b2_count: number;
   /** The newest pending B2 decision, or null when none is waiting. */

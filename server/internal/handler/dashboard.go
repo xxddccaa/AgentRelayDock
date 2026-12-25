@@ -430,6 +430,115 @@ func (h *Handler) listDashboardUsageByAgent(
 	return resp, nil
 }
 
+// DashboardUsageByProjectResponse is one (project, provider, model) row.
+// ProjectID and ProjectTitle are "" for runs outside any project. Preserving
+// provider + model keeps per-model client pricing compatible with by-agent.
+type DashboardUsageByProjectResponse struct {
+	ProjectID                string `json:"project_id"`
+	ProjectTitle             string `json:"project_title"`
+	Provider                 string `json:"provider"`
+	Model                    string `json:"model"`
+	InputTokens              int64  `json:"input_tokens"`
+	OutputTokens             int64  `json:"output_tokens"`
+	CacheReadTokens          int64  `json:"cache_read_tokens"`
+	CacheWriteTokens         int64  `json:"cache_write_tokens"`
+	CostUSDTicks             int64  `json:"cost_usd_ticks"`
+	UncostedInputTokens      int64  `json:"uncosted_input_tokens"`
+	UncostedOutputTokens     int64  `json:"uncosted_output_tokens"`
+	UncostedCacheReadTokens  int64  `json:"uncosted_cache_read_tokens"`
+	UncostedCacheWriteTokens int64  `json:"uncosted_cache_write_tokens"`
+	TaskCount                int32  `json:"task_count"`
+}
+
+// GetDashboardUsageByProject returns per-(project, provider, model) token
+// aggregates for the workspace, excluding private projects the caller cannot
+// see. Uses the exact N-day cutoff to match GetDashboardUsageByAgent.
+func (h *Handler) GetDashboardUsageByProject(w http.ResponseWriter, r *http.Request) {
+	workspaceID := h.resolveWorkspaceID(r)
+	if _, ok := h.workspaceMember(w, r, workspaceID); !ok {
+		return
+	}
+	projectID, ok := parseProjectIDParam(w, r)
+	if !ok {
+		return
+	}
+	squadScope, squadID, ok := parseSquadScopeParam(w, r)
+	if !ok {
+		return
+	}
+	hidden, ok := h.requestHiddenProjects(w, r, workspaceID)
+	if !ok {
+		return
+	}
+	if !hidden.CanSeeProject(projectID) {
+		writeJSON(w, http.StatusOK, []DashboardUsageByProjectResponse{})
+		return
+	}
+	tz := h.resolveViewingTZ(r)
+	window := h.dashboardCutoff(w, r, workspaceID, tz, 1)
+
+	resp, err := h.listDashboardUsageByProject(
+		r.Context(),
+		parseUUID(workspaceID),
+		window.since,
+		projectID,
+		squadScope,
+		squadID,
+		hidden.Param(),
+	)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list usage by project")
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) listDashboardUsageByProject(
+	ctx context.Context,
+	workspaceID pgtype.UUID,
+	since pgtype.Timestamptz,
+	projectID pgtype.UUID,
+	squadScope string,
+	squadID pgtype.UUID,
+	hiddenProjectIDs []pgtype.UUID,
+) ([]DashboardUsageByProjectResponse, error) {
+	rows, err := h.Queries.ListDashboardUsageByProject(ctx, db.ListDashboardUsageByProjectParams{
+		WorkspaceID:      workspaceID,
+		Since:            since,
+		ProjectID:        projectID,
+		SquadScope:       squadScope,
+		SquadID:          squadID,
+		HiddenProjectIds: hiddenProjectIDs,
+	})
+	if err != nil {
+		return nil, err
+	}
+	resp := make([]DashboardUsageByProjectResponse, len(rows))
+	for i, row := range rows {
+		var projectTitle string
+		if row.ProjectTitle.Valid {
+			projectTitle = row.ProjectTitle.String
+		}
+		resp[i] = DashboardUsageByProjectResponse{
+			ProjectID:                uuidToString(row.ProjectID),
+			ProjectTitle:             projectTitle,
+			Provider:                 row.Provider,
+			Model:                    row.Model,
+			InputTokens:              row.InputTokens,
+			OutputTokens:             row.OutputTokens,
+			CacheReadTokens:          row.CacheReadTokens,
+			CacheWriteTokens:         row.CacheWriteTokens,
+			CostUSDTicks:             row.CostUsdTicks,
+			UncostedInputTokens:      row.UncostedInputTokens,
+			UncostedOutputTokens:     row.UncostedOutputTokens,
+			UncostedCacheReadTokens:  row.UncostedCacheReadTokens,
+			UncostedCacheWriteTokens: row.UncostedCacheWriteTokens,
+			TaskCount:                row.TaskCount,
+		}
+	}
+	return resp, nil
+}
+
 // DashboardUsageBySquadResponse is one (squad, agent, provider, model) row.
 // SquadID is "" for standalone (non-squad-triggered) runs. Keeping agent_id
 // lets the client aggregate squad totals and render inline member breakdowns

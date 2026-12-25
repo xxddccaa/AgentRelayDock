@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/auth"
 	"github.com/multica-ai/multica/server/internal/middleware"
+	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -1936,6 +1937,117 @@ func TestAgentManagementUsageSummary(t *testing.T) {
 	}
 	if sum60.Days != 60 || sum60.CostUSDTicks != 52_500_000_000 || sum60.TotalCostUSD != 5.25 {
 		t.Fatalf("60d summary = days %d ticks %d ($%v), want 60 / 52500000000 ($5.25)", sum60.Days, sum60.CostUSDTicks, sum60.TotalCostUSD)
+	}
+	if len(sum.ByProject) != 1 || sum.ByProject[0].ProjectID != "" || sum.ByProject[0].TaskCount != 4 || sum.ByProject[0].UncostedInputTokens != 400 {
+		t.Fatalf("by_project = %+v, want single no-project bucket with 4 tasks and 400 uncosted input tokens", sum.ByProject)
+	}
+}
+
+func TestAgentManagementUsageSummaryByProject(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	owner := dbfx.User(t, "Usage proj owner", "usage-proj-owner-"+uuid.NewString()+"@example.test")
+	ws := dbfx.Workspace(t, "Usage proj ws", "usage-proj-ws-"+uuid.NewString()[:8])
+	dbfx.Member(t, ws, owner, "owner")
+	rt := dbfx.Runtime(t, "Usage proj rt", testutil.Cols{"workspace_id": ws, "owner_id": owner})
+	manager := dbfx.Agent(t, "Usage proj manager", rt, testutil.Cols{"workspace_id": ws, "owner_id": owner, "management_enabled": true})
+	issue := dbfx.Issue(t, "Usage proj host issue", testutil.Cols{"workspace_id": ws})
+
+	task := dbfx.Task(t, manager, testutil.Cols{
+		"runtime_id": rt, "status": "running", "issue_id": issue,
+		"originator_user_id": owner, "accountable_user_id": owner,
+	})
+	token := "mat_usage_proj_" + task
+	_, err := testHandler.Queries.CreateTaskToken(context.Background(), db.CreateTaskTokenParams{
+		TokenHash: auth.HashToken(token), TaskID: parseUUID(task), AgentID: parseUUID(manager), UserID: parseUUID(owner),
+		WorkspaceID: parseUUID(ws), ExpiresAt: pgtype.Timestamptz{Time: time.Now().Add(time.Hour), Valid: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = testHandler.Queries.DeleteTaskTokensByTask(context.Background(), parseUUID(task)) })
+
+	router := chi.NewRouter()
+	router.Use(middleware.Auth(testHandler.Queries, nil, nil))
+	router.Use(middleware.RequireWorkspaceRole(testHandler.Queries, "owner", "admin"))
+	router.Post("/api/management/mcp", testHandler.AgentManagementMCP)
+	call := func() managementTestResponse {
+		t.Helper()
+		req := newRequest(http.MethodPost, "/api/management/mcp", map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "usage_summary", "arguments": nil},
+		})
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-Workspace-ID", ws)
+		var resp managementTestResponse
+		testutil.Call(t, router.ServeHTTP, req).Want(http.StatusOK).JSON(&resp)
+		return resp
+	}
+
+	// Empty workspace must serialize by_project as [] rather than null.
+	emptyResp := call()
+	if emptyResp.Error != nil || emptyResp.Result.IsError || len(emptyResp.Result.Content) != 1 {
+		t.Fatalf("empty usage_summary failed: %+v", emptyResp)
+	}
+	if !strings.Contains(emptyResp.Result.Content[0].Text, `"by_project":[]`) {
+		t.Fatalf("expected empty by_project array, got %s", emptyResp.Result.Content[0].Text)
+	}
+
+	pubProject := dbfx.Project(t, "Visible Project", testutil.Cols{"workspace_id": ws})
+	hiddenPrivateProject := dbfx.Project(t, "Hidden Secret Project", testutil.Cols{
+		"workspace_id": ws,
+		"visibility":   projectaccess.VisibilityPrivate,
+	})
+	seed := func(projectID any, model string, inTok, outTok, crTok, cwTok, costTicks, uncostedIn, uncostedOut, uncostedCR, uncostedCW int64, taskCount int) {
+		t.Helper()
+		cols := testutil.Cols{
+			"bucket_hour":                 testutil.Raw("date_trunc('hour', now())"),
+			"workspace_id":                ws,
+			"runtime_id":                  rt,
+			"agent_id":                    manager,
+			"provider":                    "claude",
+			"model":                       model,
+			"input_tokens":                inTok,
+			"output_tokens":               outTok,
+			"cache_read_tokens":           crTok,
+			"cache_write_tokens":          cwTok,
+			"cost_usd_ticks":              costTicks,
+			"uncosted_input_tokens":       uncostedIn,
+			"uncosted_output_tokens":      uncostedOut,
+			"uncosted_cache_read_tokens":  uncostedCR,
+			"uncosted_cache_write_tokens": uncostedCW,
+			"task_count":                  taskCount,
+		}
+		if projectID != nil {
+			cols["project_id"] = projectID
+		}
+		dbfx.InsertNoID(t, "task_usage_hourly", cols, "workspace_id = $1 AND model = $2", ws, model)
+	}
+	seed(pubProject, "claude-pub", 1000, 200, 300, 50, 10_000_000_000, 10, 20, 30, 40, 2)
+	seed(hiddenPrivateProject, "claude-priv", 5000, 1000, 0, 0, 50_000_000_000, 0, 0, 0, 0, 3)
+
+	resp := call()
+	if resp.Error != nil || resp.Result.IsError || len(resp.Result.Content) != 1 {
+		t.Fatalf("usage_summary failed: %+v", resp)
+	}
+	raw := resp.Result.Content[0].Text
+	if strings.Contains(raw, hiddenPrivateProject) || strings.Contains(raw, "Hidden Secret Project") {
+		t.Fatalf("usage_summary.by_project leaked hidden private project: %s", raw)
+	}
+	var sum managementUsageSummaryResponse
+	if err := json.Unmarshal([]byte(raw), &sum); err != nil {
+		t.Fatalf("decode usage_summary: %v", err)
+	}
+	if len(sum.ByProject) != 1 {
+		t.Fatalf("len(by_project) = %d, want 1: %+v", len(sum.ByProject), sum.ByProject)
+	}
+	got := sum.ByProject[0]
+	if got.ProjectID != pubProject || got.ProjectTitle != "Visible Project" ||
+		got.InputTokens != 1000 || got.OutputTokens != 200 || got.CacheReadTokens != 300 || got.CacheWriteTokens != 50 ||
+		got.TotalTokens != 1550 || got.CostUSDTicks != 10_000_000_000 || got.CostUSD != 1 ||
+		got.UncostedInputTokens != 10 || got.UncostedOutputTokens != 20 || got.UncostedCacheReadTokens != 30 || got.UncostedCacheWriteTokens != 40 ||
+		got.TaskCount != 2 {
+		t.Fatalf("unexpected by_project entry: %+v", got)
 	}
 }
 

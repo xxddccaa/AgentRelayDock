@@ -13,6 +13,7 @@ import {
   buildConciseDigestSummary,
   buildRelayDigestMarkdown,
   computeDigestEfficiency,
+  computeDigestWindowSince,
   computeRelayDigest,
   filterRelaysByWindow,
   formatDigestCostUsd,
@@ -21,6 +22,13 @@ import {
 } from "./relay-digest-panel";
 
 const localeState = vi.hoisted(() => ({ locale: "en" }));
+const getWorkspaceRelayMetricsMock = vi.hoisted(() => vi.fn());
+
+vi.mock("@multica/core/api", () => ({
+  api: {
+    getWorkspaceRelayMetrics: getWorkspaceRelayMetricsMock,
+  },
+}));
 
 vi.mock("@multica/core/hooks", () => ({
   useWorkspaceId: () => "ws-1",
@@ -548,6 +556,57 @@ describe("relay digest pure helpers", () => {
     expect(crowdedBrief).toContain("All time");
     expect(crowdedBrief).toContain("AGEN-60 (R4/10)");
   });
+
+  it("rounds finite window cutoffs to the minute and strips workspace-total labels when metrics are window-scoped", () => {
+    const jitterNow = new Date("2026-12-25T02:00:47.987Z");
+    expect(computeDigestWindowSince("12h", jitterNow)).toBe("2026-12-24T14:00:00.000Z");
+    expect(computeDigestWindowSince("24h", jitterNow)).toBe("2026-12-24T02:00:00.000Z");
+    expect(computeDigestWindowSince("7d", jitterNow)).toBe("2026-12-18T02:00:00.000Z");
+    expect(computeDigestWindowSince("all", jitterNow)).toBeUndefined();
+
+    const digest24h = computeRelayDigest(sampleRelays, "24h", FIXED_NOW);
+    const metrics = makeMetrics({ total_cost_usd_ticks: 40_000_000_000 });
+
+    const enMd = buildRelayDigestMarkdown({
+      digest: digest24h,
+      metrics,
+      locale: "en",
+      now: FIXED_NOW,
+      isWindowMetrics: true,
+    });
+    expect(enMd).toContain("- Cost / Tokens (Last 24h): $4.00 / 20.0K");
+    expect(enMd).not.toContain("workspace total");
+
+    const zhMd = buildRelayDigestMarkdown({
+      digest: digest24h,
+      metrics,
+      locale: "zh-Hans",
+      now: FIXED_NOW,
+      isWindowMetrics: true,
+    });
+    expect(zhMd).toContain("- 费用 / Token（近 24 小时）：$4.00 / 20.0K");
+    expect(zhMd).not.toContain("工作区累计");
+
+    const enBrief = buildConciseDigestSummary({
+      digest: digest24h,
+      metrics,
+      locale: "en",
+      now: FIXED_NOW,
+      isWindowMetrics: true,
+    });
+    expect(enBrief).toContain("Cost: $4.00 / 20.0K (avg $2.00/approved)");
+    expect(enBrief).not.toContain("workspace total");
+
+    const zhBrief = buildConciseDigestSummary({
+      digest: digest24h,
+      metrics,
+      locale: "zh-Hans",
+      now: FIXED_NOW,
+      isWindowMetrics: true,
+    });
+    expect(zhBrief).toContain("费用：$4.00 / 20.0K（单均 $2.00）");
+    expect(zhBrief).not.toContain("工作区累计");
+  });
 });
 
 describe("RelayDigestPanel interactions", () => {
@@ -1055,6 +1114,118 @@ describe("RelayDigestPanel interactions", () => {
         configurable: true,
         value: originalExecCommand,
       });
+    }
+  });
+
+  it("fetches matching windowed metrics for 24h and 12h when wsId is provided and computes avg cost from window ticks", async () => {
+    vi.setSystemTime(new Date("2026-12-25T02:00:45.789Z"));
+    const metrics24h = makeMetrics({
+      total_input_tokens: 12_000,
+      total_output_tokens: 8_000,
+      total_cost_usd_ticks: 40_000_000_000,
+    });
+    const metrics12h = makeMetrics({
+      total_input_tokens: 5_000,
+      total_output_tokens: 3_000,
+      total_cost_usd_ticks: 15_000_000_000,
+    });
+    const allTimeMetrics = makeMetrics({
+      total_input_tokens: 90_000,
+      total_output_tokens: 10_000,
+      total_cost_usd_ticks: 100_000_000_000,
+    });
+
+    getWorkspaceRelayMetricsMock.mockReset().mockImplementation(async (_wsId, options) => {
+      if (options?.since === "2026-12-24T02:00:00.000Z") return metrics24h;
+      if (options?.since === "2026-12-24T14:00:00.000Z") return metrics12h;
+      throw new Error(`unexpected since: ${options?.since}`);
+    });
+
+    try {
+      const relays: WorkspaceRelaySummary[] = [
+        makeRelay({
+          id: "r-win-1",
+          issue_id: "i-win-1",
+          issue_identifier: "AGEN-101",
+          issue_title: "Recent approved",
+          stage: "approved",
+          round: 1,
+          updated_at: "2026-12-25T00:00:00Z",
+        }),
+        makeRelay({
+          id: "r-win-2",
+          issue_id: "i-win-2",
+          issue_identifier: "AGEN-102",
+          issue_title: "Earlier 24h approved",
+          stage: "approved",
+          round: 2,
+          updated_at: "2026-12-24T10:00:00Z",
+        }),
+      ];
+
+      renderPanel(
+        <RelayDigestPanel wsId="ws-1" relays={relays} metrics={allTimeMetrics} />,
+      );
+
+      await waitFor(() => {
+        expect(document.querySelector('[data-digest-stat="cost-tokens"]')).toHaveTextContent(
+          "$4.00 / 20.0K",
+        );
+      });
+      expect(getWorkspaceRelayMetricsMock).toHaveBeenCalledWith("ws-1", {
+        since: "2026-12-24T02:00:00.000Z",
+      });
+      expect(document.querySelector('[data-digest-stat="cost-tokens"]')).not.toHaveTextContent(
+        "Workspace total",
+      );
+      const avgCostEl = document.querySelector('[data-digest-efficiency-stat="avg-cost"]');
+      expect(avgCostEl).toHaveTextContent("$2.00");
+      expect(avgCostEl).not.toHaveTextContent("workspace total");
+
+      // Switch to 12h: only AGEN-101 is approved; avg cost uses 12h window ticks / 1.
+      fireEvent.click(screen.getByTestId("relay-digest-window-12h"));
+      await waitFor(() => {
+        expect(document.querySelector('[data-digest-stat="cost-tokens"]')).toHaveTextContent(
+          "$1.50 / 8.0K",
+        );
+      });
+      expect(getWorkspaceRelayMetricsMock).toHaveBeenCalledWith("ws-1", {
+        since: "2026-12-24T14:00:00.000Z",
+      });
+      expect(document.querySelector('[data-digest-efficiency-stat="avg-cost"]')).toHaveTextContent(
+        "$1.50",
+      );
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("relay-digest-copy-btn"));
+      });
+      await waitFor(() => {
+        expect(writeText).toHaveBeenCalledTimes(1);
+      });
+      expect(writeText.mock.calls[0]?.[0]).toContain("$1.50 / 8.0K");
+      expect(writeText.mock.calls[0]?.[0]).not.toContain("workspace total");
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("relay-digest-copy-brief"));
+      });
+      await waitFor(() => {
+        expect(writeText).toHaveBeenCalledTimes(2);
+      });
+      expect(writeText.mock.calls[1]?.[0]).toContain("Cost: $1.50 / 8.0K (avg $1.50/approved)");
+      expect(writeText.mock.calls[1]?.[0]).not.toContain("workspace total");
+
+      // Switching to all reuses the parent metrics prop without another network call.
+      const callsBeforeAll = getWorkspaceRelayMetricsMock.mock.calls.length;
+      fireEvent.click(screen.getByTestId("relay-digest-window-all"));
+      expect(document.querySelector('[data-digest-stat="cost-tokens"]')).toHaveTextContent(
+        "$10.00 / 100.0K",
+      );
+      expect(document.querySelector('[data-digest-efficiency-stat="avg-cost"]')).toHaveTextContent(
+        "$5.00",
+      );
+      expect(getWorkspaceRelayMetricsMock).toHaveBeenCalledTimes(callsBeforeAll);
+    } finally {
+      getWorkspaceRelayMetricsMock.mockReset();
     }
   });
 });

@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -1610,5 +1611,79 @@ describe("RelayOverviewDialog open full page and list filters", () => {
     expect(screen.getByTestId("relay-manager-console")).toBeInTheDocument();
     expect(screen.getByTestId("manager-console-agent-missing")).toBeInTheDocument();
     expect(screen.getByTestId("manager-console-submit")).toBeDisabled();
+  });
+
+  it("renders project badges and filters relays by project combined with stage and search", async () => {
+    const user = userEvent.setup();
+    relayState.relays = [
+      relay({
+        id: "r-proj-a1",
+        issue_id: "i-proj-a1",
+        issue_identifier: "AGEN-601",
+        issue_title: "Alpha coding task",
+        stage: "coding",
+        project_id: "proj-alpha",
+        project_title: "Alpha",
+      }),
+      relay({
+        id: "r-proj-a2",
+        issue_id: "i-proj-a2",
+        issue_identifier: "AGEN-602",
+        issue_title: "Alpha done task",
+        stage: "approved",
+        project_id: "proj-alpha",
+        project_title: "Alpha",
+        delivery: delivery({ status: "delivered" }),
+      }),
+      relay({
+        id: "r-proj-b1",
+        issue_id: "i-proj-b1",
+        issue_identifier: "AGEN-603",
+        issue_title: "Beta coding task",
+        stage: "coding",
+        project_id: "proj-beta",
+        project_title: "Beta",
+      }),
+      relay({
+        id: "r-proj-none",
+        issue_id: "i-proj-none",
+        issue_identifier: "AGEN-604",
+        issue_title: "Unassigned coding task",
+        stage: "coding",
+      }),
+    ];
+
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+    const allSection = () => screen.getByTestId("relay-overview-all-section");
+    const runIds = () =>
+      Array.from(allSection().querySelectorAll("[data-relay-overview-run]")).map((el) =>
+        el.getAttribute("data-relay-overview-run"),
+      );
+
+    expect(screen.getByTestId("relay-overview-project-r-proj-a1")).toHaveTextContent("Alpha");
+    expect(screen.getByTestId("relay-overview-project-r-proj-b1")).toHaveTextContent("Beta");
+    expect(screen.queryByTestId("relay-overview-project-r-proj-none")).not.toBeInTheDocument();
+
+    const trigger = screen.getByTestId("relay-list-project-filter");
+    await user.click(trigger);
+    await user.click(await screen.findByRole("option", { name: "Alpha" }));
+    await waitFor(() => {
+      expect(runIds()).toEqual(["r-proj-a1", "r-proj-a2"]);
+    });
+
+    // Combine project filter with stage filter.
+    await user.click(screen.getByTestId("relay-list-filter-active"));
+    expect(runIds()).toEqual(["r-proj-a1"]);
+
+    // Switch to No project bucket.
+    await user.click(trigger);
+    await user.click(await screen.findByRole("option", { name: "No project" }));
+    await waitFor(() => {
+      expect(runIds()).toEqual(["r-proj-none"]);
+    });
+
+    // Combine with search query.
+    fireEvent.change(screen.getByTestId("relay-list-search"), { target: { value: "alpha" } });
+    expect(runIds()).toEqual([]);
   });
 });

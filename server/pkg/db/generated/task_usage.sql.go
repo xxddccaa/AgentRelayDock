@@ -866,6 +866,110 @@ func (q *Queries) ListDashboardUsageByAgent(ctx context.Context, arg ListDashboa
 	return items, nil
 }
 
+const listDashboardUsageByProject = `-- name: ListDashboardUsageByProject :many
+SELECT
+    tuh.project_id,
+    p.title AS project_title,
+    LOWER(tuh.provider) AS provider,
+    tuh.model,
+    SUM(tuh.input_tokens)::bigint                                               AS input_tokens,
+    SUM(tuh.output_tokens)::bigint                                              AS output_tokens,
+    SUM(tuh.cache_read_tokens)::bigint                                          AS cache_read_tokens,
+    SUM(tuh.cache_write_tokens)::bigint                                         AS cache_write_tokens,
+    SUM(tuh.cost_usd_ticks)::bigint                                             AS cost_usd_ticks,
+    SUM(COALESCE(tuh.uncosted_input_tokens, tuh.input_tokens))::bigint          AS uncosted_input_tokens,
+    SUM(COALESCE(tuh.uncosted_output_tokens, tuh.output_tokens))::bigint        AS uncosted_output_tokens,
+    SUM(COALESCE(tuh.uncosted_cache_read_tokens, tuh.cache_read_tokens))::bigint AS uncosted_cache_read_tokens,
+    SUM(COALESCE(tuh.uncosted_cache_write_tokens, tuh.cache_write_tokens))::bigint AS uncosted_cache_write_tokens,
+    SUM(tuh.task_count)::int                                                    AS task_count
+FROM task_usage_hourly tuh
+LEFT JOIN project p ON p.id = tuh.project_id AND p.workspace_id = tuh.workspace_id
+WHERE tuh.workspace_id = $1
+  AND tuh.bucket_hour >= $2::timestamptz
+  AND ($3::uuid IS NULL OR tuh.project_id = $3)
+  AND (
+      $4::text = ''
+      OR ($4::text = 'standalone' AND tuh.squad_id IS NULL)
+      OR ($4::text = 'squad' AND tuh.squad_id = $5::uuid)
+  )
+  AND ($6::uuid[] IS NULL OR NOT (COALESCE(tuh.project_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY($6::uuid[])))
+GROUP BY tuh.project_id, p.title, LOWER(tuh.provider), tuh.model
+ORDER BY tuh.project_id NULLS LAST, LOWER(tuh.provider), tuh.model
+`
+
+type ListDashboardUsageByProjectParams struct {
+	WorkspaceID      pgtype.UUID        `json:"workspace_id"`
+	Since            pgtype.Timestamptz `json:"since"`
+	ProjectID        pgtype.UUID        `json:"project_id"`
+	SquadScope       string             `json:"squad_scope"`
+	SquadID          pgtype.UUID        `json:"squad_id"`
+	HiddenProjectIds []pgtype.UUID      `json:"hidden_project_ids"`
+}
+
+type ListDashboardUsageByProjectRow struct {
+	ProjectID                pgtype.UUID `json:"project_id"`
+	ProjectTitle             pgtype.Text `json:"project_title"`
+	Provider                 string      `json:"provider"`
+	Model                    string      `json:"model"`
+	InputTokens              int64       `json:"input_tokens"`
+	OutputTokens             int64       `json:"output_tokens"`
+	CacheReadTokens          int64       `json:"cache_read_tokens"`
+	CacheWriteTokens         int64       `json:"cache_write_tokens"`
+	CostUsdTicks             int64       `json:"cost_usd_ticks"`
+	UncostedInputTokens      int64       `json:"uncosted_input_tokens"`
+	UncostedOutputTokens     int64       `json:"uncosted_output_tokens"`
+	UncostedCacheReadTokens  int64       `json:"uncosted_cache_read_tokens"`
+	UncostedCacheWriteTokens int64       `json:"uncosted_cache_write_tokens"`
+	TaskCount                int32       `json:"task_count"`
+}
+
+// Per-(project, provider, model) token aggregates from `task_usage_hourly`.
+// Preserves provider+model so callers can price uncosted tokens from their
+// per-model rate table, and joins `project` for display titles while keeping
+// project-less runs in their own bucket (project_id IS NULL). Hidden private
+// projects are excluded with the same predicate used on the relay board.
+func (q *Queries) ListDashboardUsageByProject(ctx context.Context, arg ListDashboardUsageByProjectParams) ([]ListDashboardUsageByProjectRow, error) {
+	rows, err := q.db.Query(ctx, listDashboardUsageByProject,
+		arg.WorkspaceID,
+		arg.Since,
+		arg.ProjectID,
+		arg.SquadScope,
+		arg.SquadID,
+		arg.HiddenProjectIds,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDashboardUsageByProjectRow{}
+	for rows.Next() {
+		var i ListDashboardUsageByProjectRow
+		if err := rows.Scan(
+			&i.ProjectID,
+			&i.ProjectTitle,
+			&i.Provider,
+			&i.Model,
+			&i.InputTokens,
+			&i.OutputTokens,
+			&i.CacheReadTokens,
+			&i.CacheWriteTokens,
+			&i.CostUsdTicks,
+			&i.UncostedInputTokens,
+			&i.UncostedOutputTokens,
+			&i.UncostedCacheReadTokens,
+			&i.UncostedCacheWriteTokens,
+			&i.TaskCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listDashboardUsageBySquad = `-- name: ListDashboardUsageBySquad :many
 SELECT
     squad_id,

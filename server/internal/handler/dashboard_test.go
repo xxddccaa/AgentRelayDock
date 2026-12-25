@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -1965,5 +1967,142 @@ func TestDashboardMismatchedRequestTimezoneHidesTheRun(t *testing.T) {
 		t.Errorf("a request pinned to UTC counted %ds of a run the fixture placed in %s — "+
 			"the pin is meant to be the thing that keeps the two windows together, so a mismatch has to be visible here",
 			mismatched, dashboardFixtureTZ)
+	}
+}
+
+func TestDashboardUsageByProjectAggregatesFiltersAndIsolatesPrivate(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	owner := dbfx.User(t, "Usage by project owner", "usage-by-project-owner-"+uuid.NewString()+"@example.test")
+	member := createPlainMember(t, "usage-by-project-member-"+uuid.NewString()+"@example.test")
+	guest := createPlainMember(t, "usage-by-project-guest-"+uuid.NewString()+"@example.test")
+	ws := dbfx.Workspace(t, "Usage by project ws", "usage-by-proj-"+uuid.NewString()[:8])
+	dbfx.Member(t, ws, owner, "owner")
+	dbfx.Member(t, ws, member, "member")
+	dbfx.Member(t, ws, guest, "guest")
+	rt := dbfx.Runtime(t, "Usage by project rt", testutil.Cols{"workspace_id": ws, "owner_id": owner})
+	agent := dbfx.Agent(t, "Usage by project agent", rt, testutil.Cols{"workspace_id": ws, "owner_id": owner})
+
+	pubProject := dbfx.Project(t, "Public Alpha", testutil.Cols{"workspace_id": ws})
+	privProject := dbfx.Project(t, "Secret Beta", testutil.Cols{
+		"workspace_id": ws,
+		"visibility":   projectaccess.VisibilityPrivate,
+	})
+	dbfx.InsertNoID(t, "project_member", testutil.Cols{
+		"workspace_id": ws,
+		"project_id":   privProject,
+		"user_id":      owner,
+	}, "project_id = $1 AND user_id = $2", privProject, owner)
+	dbfx.InsertNoID(t, "project_member", testutil.Cols{
+		"workspace_id": ws,
+		"project_id":   privProject,
+		"user_id":      guest,
+	}, "project_id = $1 AND user_id = $2", privProject, guest)
+
+	seed := func(projectID any, provider, model, age string, inTok, outTok, costTicks, uncostedIn int64, taskCount int) {
+		t.Helper()
+		cols := testutil.Cols{
+			"bucket_hour":           testutil.Raw("date_trunc('hour', now() - interval '" + age + "')"),
+			"workspace_id":          ws,
+			"runtime_id":            rt,
+			"agent_id":              agent,
+			"provider":              provider,
+			"model":                 model,
+			"input_tokens":          inTok,
+			"output_tokens":         outTok,
+			"cost_usd_ticks":        costTicks,
+			"uncosted_input_tokens": uncostedIn,
+			"task_count":            taskCount,
+		}
+		if projectID != nil {
+			cols["project_id"] = projectID
+		}
+		dbfx.InsertNoID(t, "task_usage_hourly", cols, "workspace_id = $1 AND model = $2 AND input_tokens = $3", ws, model, inTok)
+	}
+	// Mixed-case providers on the same project + model must merge via LOWER(provider).
+	seed(pubProject, "Claude", "claude-sonnet", "1 hour", 1000, 200, 4_000_000_000, 0, 1)
+	seed(pubProject, "claude", "claude-sonnet", "2 hours", 500, 100, 2_000_000_000, 100, 2)
+	// Outside 7-day window, inside 30-day window.
+	seed(pubProject, "claude", "claude-sonnet", "240 hours", 9000, 900, 9_000_000_000, 0, 3)
+	// No-project bucket.
+	seed(nil, "codex", "gpt-mini", "1 hour", 300, 50, 1_000_000_000, 0, 1)
+	// Private project bucket.
+	seed(privProject, "antigravity", "gemini-helium", "1 hour", 700, 140, 3_500_000_000, 0, 1)
+
+	get := func(userID, query string) []DashboardUsageByProjectResponse {
+		t.Helper()
+		req := asUser(newRequest(http.MethodGet, "/api/dashboard/usage/by-project"+query, nil), userID)
+		req.Header.Set("X-Workspace-ID", ws)
+		w := httptest.NewRecorder()
+		testHandler.GetDashboardUsageByProject(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("user %s query %q: got %d %s", userID, query, w.Code, w.Body.String())
+		}
+		var rows []DashboardUsageByProjectResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &rows); err != nil {
+			t.Fatalf("decode by-project: %v", err)
+		}
+		return rows
+	}
+
+	byKey := func(rows []DashboardUsageByProjectResponse) map[string]DashboardUsageByProjectResponse {
+		m := make(map[string]DashboardUsageByProjectResponse, len(rows))
+		for _, r := range rows {
+			m[r.ProjectID+"|"+r.Provider+"|"+r.Model] = r
+		}
+		return m
+	}
+
+	// Owner sees public, private, and no-project buckets; 7d window excludes 10d-old bucket.
+	ownerRows := byKey(get(owner, "?days=7"))
+	if len(ownerRows) != 3 {
+		t.Fatalf("owner 7d rows = %+v, want 3 buckets", ownerRows)
+	}
+	pub := ownerRows[pubProject+"|claude|claude-sonnet"]
+	if pub.ProjectTitle != "Public Alpha" || pub.InputTokens != 1500 || pub.OutputTokens != 300 ||
+		pub.CostUSDTicks != 6_000_000_000 || pub.UncostedInputTokens != 100 || pub.TaskCount != 3 {
+		t.Fatalf("public 7d bucket = %+v", pub)
+	}
+	noProj := ownerRows["|codex|gpt-mini"]
+	if noProj.ProjectTitle != "" || noProj.InputTokens != 300 || noProj.CostUSDTicks != 1_000_000_000 {
+		t.Fatalf("no-project bucket = %+v", noProj)
+	}
+	priv := ownerRows[privProject+"|antigravity|gemini-helium"]
+	if priv.ProjectTitle != "Secret Beta" || priv.CostUSDTicks != 3_500_000_000 {
+		t.Fatalf("private bucket = %+v", priv)
+	}
+
+	// Expanding to 30d pulls in the 240-hour-old bucket.
+	owner30 := byKey(get(owner, "?days=30"))
+	if got := owner30[pubProject+"|claude|claude-sonnet"]; got.InputTokens != 10500 || got.TaskCount != 6 {
+		t.Fatalf("public 30d bucket = %+v, want 10500 tokens / 6 tasks", got)
+	}
+
+	// Non-member workspace member must not see the private project at all.
+	memberRows := byKey(get(member, "?days=7"))
+	if _, leaked := memberRows[privProject+"|antigravity|gemini-helium"]; leaked {
+		t.Fatalf("member saw hidden private project: %+v", memberRows)
+	}
+	if len(memberRows) != 2 {
+		t.Fatalf("member rows = %+v, want public + no-project only", memberRows)
+	}
+	if filteredHidden := get(member, "?days=7&project_id="+privProject); len(filteredHidden) != 0 {
+		t.Fatalf("member filtering hidden project_id got %+v, want []", filteredHidden)
+	}
+
+	// Guests are refused workspace dashboard endpoints by the guest allowlist.
+	guestReq := asUser(newRequest(http.MethodGet, "/api/dashboard/usage/by-project?days=7", nil), guest)
+	guestReq.Header.Set("X-Workspace-ID", ws)
+	guestW := httptest.NewRecorder()
+	testHandler.GetDashboardUsageByProject(guestW, guestReq)
+	if guestW.Code != http.StatusForbidden {
+		t.Fatalf("guest access got %d %s, want 403", guestW.Code, guestW.Body.String())
+	}
+
+	// Explicit ?project_id filter scopes owner results to the public project.
+	pubOnly := get(owner, "?days=7&project_id="+pubProject)
+	if len(pubOnly) != 1 || pubOnly[0].ProjectID != pubProject {
+		t.Fatalf("project_id filter got %+v, want only %s", pubOnly, pubProject)
 	}
 }

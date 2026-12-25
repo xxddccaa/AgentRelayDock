@@ -118,7 +118,7 @@ var managementTools = []managementTool{
 	newManagementTool("autopilot_update", "Update an autopilot's title, description, or status (active or paused). Send only the fields to change.", map[string]string{"autopilot_id": "string", "title": "string", "description": "string", "status": "string"}, "autopilot_id"),
 	newManagementTool("autopilot_trigger", "Trigger one manual run of an active autopilot.", map[string]string{"autopilot_id": "string"}, "autopilot_id"),
 	newManagementTool("autopilot_runs", "List recent runs for an autopilot, newest first. Use limit and offset to page through them.", map[string]string{"autopilot_id": "string", "limit": "integer", "offset": "integer"}, "autopilot_id"),
-	newManagementTool("usage_summary", "Read workspace-wide token and cost totals across all tasks (including Management AI and non-relay runs), with a per-agent cost breakdown. Optional days defaults to 30 (max 371).", map[string]string{"days": "integer"}),
+	newManagementTool("usage_summary", "Read workspace-wide token and cost totals across all tasks (including Management AI and non-relay runs), with per-agent and per-project cost breakdowns (private projects you cannot see are excluded from by_project). Optional days defaults to 30 (max 371).", map[string]string{"days": "integer"}),
 }
 
 // Page sizes for the run tools. An issue's run history and a run's transcript
@@ -654,21 +654,39 @@ type managementUsageAgentSummary struct {
 	UncostedCacheWriteTokens int64   `json:"uncosted_cache_write_tokens"`
 }
 
+type managementUsageProjectSummary struct {
+	ProjectID                string  `json:"project_id"`
+	ProjectTitle             string  `json:"project_title,omitempty"`
+	InputTokens              int64   `json:"input_tokens"`
+	OutputTokens             int64   `json:"output_tokens"`
+	CacheReadTokens          int64   `json:"cache_read_tokens"`
+	CacheWriteTokens         int64   `json:"cache_write_tokens"`
+	TotalTokens              int64   `json:"total_tokens"`
+	CostUSDTicks             int64   `json:"cost_usd_ticks"`
+	CostUSD                  float64 `json:"cost_usd"`
+	UncostedInputTokens      int64   `json:"uncosted_input_tokens"`
+	UncostedOutputTokens     int64   `json:"uncosted_output_tokens"`
+	UncostedCacheReadTokens  int64   `json:"uncosted_cache_read_tokens"`
+	UncostedCacheWriteTokens int64   `json:"uncosted_cache_write_tokens"`
+	TaskCount                int32   `json:"task_count"`
+}
+
 type managementUsageSummaryResponse struct {
-	Days                     int                           `json:"days"`
-	WindowStart              string                        `json:"window_start"`
-	InputTokens              int64                         `json:"input_tokens"`
-	OutputTokens             int64                         `json:"output_tokens"`
-	CacheReadTokens          int64                         `json:"cache_read_tokens"`
-	CacheWriteTokens         int64                         `json:"cache_write_tokens"`
-	TotalTokens              int64                         `json:"total_tokens"`
-	CostUSDTicks             int64                         `json:"cost_usd_ticks"`
-	TotalCostUSD             float64                       `json:"total_cost_usd"`
-	UncostedInputTokens      int64                         `json:"uncosted_input_tokens"`
-	UncostedOutputTokens     int64                         `json:"uncosted_output_tokens"`
-	UncostedCacheReadTokens  int64                         `json:"uncosted_cache_read_tokens"`
-	UncostedCacheWriteTokens int64                         `json:"uncosted_cache_write_tokens"`
-	ByAgent                  []managementUsageAgentSummary `json:"by_agent"`
+	Days                     int                             `json:"days"`
+	WindowStart              string                          `json:"window_start"`
+	InputTokens              int64                           `json:"input_tokens"`
+	OutputTokens             int64                           `json:"output_tokens"`
+	CacheReadTokens          int64                           `json:"cache_read_tokens"`
+	CacheWriteTokens         int64                           `json:"cache_write_tokens"`
+	TotalTokens              int64                           `json:"total_tokens"`
+	CostUSDTicks             int64                           `json:"cost_usd_ticks"`
+	TotalCostUSD             float64                         `json:"total_cost_usd"`
+	UncostedInputTokens      int64                           `json:"uncosted_input_tokens"`
+	UncostedOutputTokens     int64                           `json:"uncosted_output_tokens"`
+	UncostedCacheReadTokens  int64                           `json:"uncosted_cache_read_tokens"`
+	UncostedCacheWriteTokens int64                           `json:"uncosted_cache_write_tokens"`
+	ByAgent                  []managementUsageAgentSummary   `json:"by_agent"`
+	ByProject                []managementUsageProjectSummary `json:"by_project"`
 }
 
 func (h *Handler) managementUsageSummary(w http.ResponseWriter, r *http.Request) {
@@ -681,10 +699,19 @@ func (h *Handler) managementUsageSummary(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	hidden, ok := h.requestHiddenProjects(w, r, workspaceID)
+	if !ok {
+		return
+	}
 	tz := h.resolveViewingTZ(r)
 	window := h.dashboardCutoff(w, r, workspaceID, tz, 1)
 
 	rows, err := h.listDashboardUsageByAgent(r.Context(), parseUUID(workspaceID), window.since, pgtype.UUID{}, "", pgtype.UUID{})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load usage summary")
+		return
+	}
+	projectRows, err := h.listDashboardUsageByProject(r.Context(), parseUUID(workspaceID), window.since, pgtype.UUID{}, "", pgtype.UUID{}, hidden.Param())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load usage summary")
 		return
@@ -754,5 +781,43 @@ func (h *Handler) managementUsageSummary(w http.ResponseWriter, r *http.Request)
 		return byAgent[i].AgentID < byAgent[j].AgentID
 	})
 	summary.ByAgent = byAgent
+
+	byProjectMap := make(map[string]*managementUsageProjectSummary)
+	for _, row := range projectRows {
+		entry, exists := byProjectMap[row.ProjectID]
+		if !exists {
+			entry = &managementUsageProjectSummary{
+				ProjectID:    row.ProjectID,
+				ProjectTitle: row.ProjectTitle,
+			}
+			byProjectMap[row.ProjectID] = entry
+		}
+		entry.InputTokens += row.InputTokens
+		entry.OutputTokens += row.OutputTokens
+		entry.CacheReadTokens += row.CacheReadTokens
+		entry.CacheWriteTokens += row.CacheWriteTokens
+		entry.CostUSDTicks += row.CostUSDTicks
+		entry.UncostedInputTokens += row.UncostedInputTokens
+		entry.UncostedOutputTokens += row.UncostedOutputTokens
+		entry.UncostedCacheReadTokens += row.UncostedCacheReadTokens
+		entry.UncostedCacheWriteTokens += row.UncostedCacheWriteTokens
+		entry.TaskCount += row.TaskCount
+	}
+	byProject := make([]managementUsageProjectSummary, 0, len(byProjectMap))
+	for _, entry := range byProjectMap {
+		entry.TotalTokens = entry.InputTokens + entry.OutputTokens + entry.CacheReadTokens + entry.CacheWriteTokens
+		entry.CostUSD = float64(entry.CostUSDTicks) / managementUSDTicksPerDollar
+		byProject = append(byProject, *entry)
+	}
+	sort.Slice(byProject, func(i, j int) bool {
+		if byProject[i].CostUSDTicks != byProject[j].CostUSDTicks {
+			return byProject[i].CostUSDTicks > byProject[j].CostUSDTicks
+		}
+		if byProject[i].TotalTokens != byProject[j].TotalTokens {
+			return byProject[i].TotalTokens > byProject[j].TotalTokens
+		}
+		return byProject[i].ProjectID < byProject[j].ProjectID
+	})
+	summary.ByProject = byProject
 	writeJSON(w, http.StatusOK, summary)
 }

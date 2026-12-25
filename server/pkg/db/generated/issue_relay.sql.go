@@ -717,6 +717,7 @@ WITH visible_runs AS (
     JOIN issue i ON i.id = r.issue_id
     WHERE r.workspace_id = $1
       AND ($2::uuid[] IS NULL OR NOT (COALESCE(i.project_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY($2::uuid[])))
+      AND ($3::timestamptz IS NULL OR r.updated_at >= $3::timestamptz)
 ),
 run_stats AS (
     SELECT
@@ -757,6 +758,7 @@ relay_tasks AS (
     SELECT DISTINCT t.id, t.status, t.started_at, t.completed_at
     FROM agent_task_queue t
     JOIN visible_runs r ON r.issue_id = t.issue_id
+    WHERE ($3::timestamptz IS NULL OR COALESCE(t.completed_at, t.started_at, t.created_at) >= $3::timestamptz)
 ),
 task_stats AS (
     SELECT
@@ -781,8 +783,9 @@ SELECT total_runs, active_runs, approved_runs, failed_runs, b2_blocked_runs, pau
 `
 
 type GetWorkspaceRelayMetricsParams struct {
-	WorkspaceID      pgtype.UUID   `json:"workspace_id"`
-	HiddenProjectIds []pgtype.UUID `json:"hidden_project_ids"`
+	WorkspaceID      pgtype.UUID        `json:"workspace_id"`
+	HiddenProjectIds []pgtype.UUID      `json:"hidden_project_ids"`
+	Since            pgtype.Timestamptz `json:"since"`
 }
 
 type GetWorkspaceRelayMetricsRow struct {
@@ -819,7 +822,7 @@ type GetWorkspaceRelayMetricsRow struct {
 // separate CTEs: joining task_usage into the task rows would multiply the task
 // count and the summed duration once per provider/model row.
 func (q *Queries) GetWorkspaceRelayMetrics(ctx context.Context, arg GetWorkspaceRelayMetricsParams) (GetWorkspaceRelayMetricsRow, error) {
-	row := q.db.QueryRow(ctx, getWorkspaceRelayMetrics, arg.WorkspaceID, arg.HiddenProjectIds)
+	row := q.db.QueryRow(ctx, getWorkspaceRelayMetrics, arg.WorkspaceID, arg.HiddenProjectIds, arg.Since)
 	var i GetWorkspaceRelayMetricsRow
 	err := row.Scan(
 		&i.TotalRuns,
@@ -1341,10 +1344,13 @@ func (q *Queries) ListWorkspaceRelayDecisions(ctx context.Context, relayRunIds [
 const listWorkspaceRelayRuns = `-- name: ListWorkspaceRelayRuns :many
 SELECT r.id, r.workspace_id, r.issue_id, r.coder_agent_id, r.reviewer_agent_id, r.lead_agent_id, r.stage, r.round, r.max_context_rounds, r.max_total_rounds, r.focused_test_cmd, r.full_test_cmd, r.active_task_id, r.last_processed_task_id, r.pending_handoff_note, r.last_summary, r.blocked_reason, r.paused_from_stage, r.revision, r.created_by_user_id, r.created_at, r.updated_at, r.delivery_json, r.delivery_status, r.delivery_note, r.delivered_by_user_id, r.delivered_at, i.number AS issue_number, i.title AS issue_title,
        i.status AS issue_status,
+       i.project_id AS project_id,
+       p.title AS project_title,
        w.issue_prefix AS issue_prefix
 FROM issue_relay_run r
 JOIN issue i ON i.id = r.issue_id
 JOIN workspace w ON w.id = r.workspace_id
+LEFT JOIN project p ON p.id = i.project_id AND p.workspace_id = r.workspace_id
 WHERE r.workspace_id = $1
   AND ($2::text IS NULL OR r.stage = $2::text)
   AND ($3::uuid[] IS NULL OR NOT (COALESCE(i.project_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY($3::uuid[])))
@@ -1363,6 +1369,8 @@ type ListWorkspaceRelayRunsRow struct {
 	IssueNumber   int32         `json:"issue_number"`
 	IssueTitle    string        `json:"issue_title"`
 	IssueStatus   string        `json:"issue_status"`
+	ProjectID     pgtype.UUID   `json:"project_id"`
+	ProjectTitle  pgtype.Text   `json:"project_title"`
 	IssuePrefix   string        `json:"issue_prefix"`
 }
 
@@ -1409,6 +1417,8 @@ func (q *Queries) ListWorkspaceRelayRuns(ctx context.Context, arg ListWorkspaceR
 			&i.IssueNumber,
 			&i.IssueTitle,
 			&i.IssueStatus,
+			&i.ProjectID,
+			&i.ProjectTitle,
 			&i.IssuePrefix,
 		); err != nil {
 			return nil, err

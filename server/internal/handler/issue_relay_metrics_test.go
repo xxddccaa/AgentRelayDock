@@ -458,3 +458,104 @@ func TestWorkspaceRelayMetricsEstimatesUncostedUsage(t *testing.T) {
 		t.Fatalf("member TotalCostUsdTicks = %d, want %d (must include private project)", memberMetrics.TotalCostUsdTicks, wantMember)
 	}
 }
+
+func TestWorkspaceRelayMetricsSinceWindow(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	since := now.Add(-12 * time.Hour)
+
+	getWithQuery := func(query string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := asUser(newRequest(http.MethodGet, "/api/workspaces/"+f.workspaceID+"/relays/metrics"+query, nil), testUserID)
+		req = withURLParam(req, "id", f.workspaceID)
+		w := httptest.NewRecorder()
+		testHandler.GetWorkspaceRelayMetrics(w, req)
+		return w
+	}
+
+	if w := getWithQuery("?since=not-a-timestamp"); w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid since = %d %s, want 400", w.Code, w.Body.String())
+	}
+
+	recentIssue := dbfx.Issue(t, "metrics since recent", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	oldIssue := dbfx.Issue(t, "metrics since old", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	recentRun := insertMetricRelayRun(t, f, recentIssue, issuerelay.StageApproved, 1, 8)
+	oldRun := insertMetricRelayRun(t, f, oldIssue, issuerelay.StageApproved, 2, 8)
+	dbfx.Exec(t, `UPDATE issue_relay_run SET updated_at = $2 WHERE id = $1`, recentRun, now.Add(-time.Hour))
+	dbfx.Exec(t, `UPDATE issue_relay_run SET updated_at = $2 WHERE id = $1`, oldRun, now.Add(-48*time.Hour))
+
+	// Recent run has one in-window costed task, one in-window uncosted task,
+	// and one historical task whose completed_at falls outside the window.
+	recentCostedTask := dbfx.Task(t, f.coderID, testutil.Cols{
+		"runtime_id":   f.runtimeID,
+		"issue_id":     recentIssue,
+		"status":       "completed",
+		"started_at":   now.Add(-2 * time.Hour),
+		"completed_at": now.Add(-time.Hour),
+	})
+	recentUncostedTask := dbfx.Task(t, f.coderID, testutil.Cols{
+		"runtime_id":   f.runtimeID,
+		"issue_id":     recentIssue,
+		"status":       "completed",
+		"started_at":   now.Add(-3 * time.Hour),
+		"completed_at": now.Add(-2 * time.Hour),
+	})
+	staleTaskOnRecentRun := dbfx.Task(t, f.coderID, testutil.Cols{
+		"runtime_id":   f.runtimeID,
+		"issue_id":     recentIssue,
+		"status":       "completed",
+		"started_at":   now.Add(-36 * time.Hour),
+		"completed_at": now.Add(-35 * time.Hour),
+	})
+	oldRunTask := dbfx.Task(t, f.coderID, testutil.Cols{
+		"runtime_id":   f.runtimeID,
+		"issue_id":     oldIssue,
+		"status":       "completed",
+		"started_at":   now.Add(-49 * time.Hour),
+		"completed_at": now.Add(-48 * time.Hour),
+	})
+
+	const builtinTicks int64 = 4_050_000_000
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": recentCostedTask, "provider": "anthropic", "model": "claude-sonnet-5",
+		"input_tokens": 1000, "output_tokens": 200, "cost_usd_ticks": 5000,
+	})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": recentUncostedTask, "provider": "antigravity", "model": "gemini-helium-high",
+		"input_tokens": 100_000, "output_tokens": 20_000, "cache_read_tokens": 400_000, "cache_write_tokens": 50_000,
+	})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": staleTaskOnRecentRun, "provider": "antigravity", "model": "gemini-helium-high",
+		"input_tokens": 100_000, "output_tokens": 20_000, "cache_read_tokens": 400_000, "cache_write_tokens": 50_000,
+	})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": oldRunTask, "provider": "anthropic", "model": "claude-sonnet-5",
+		"input_tokens": 9000, "output_tokens": 1000, "cost_usd_ticks": 90_000,
+	})
+
+	windowed := decodeWorkspaceRelayMetrics(t, getWithQuery("?since="+since.Format(time.RFC3339)))
+	if windowed.TotalRuns != 1 || windowed.ApprovedRuns != 1 {
+		t.Fatalf("windowed runs = %+v, want only recent run", windowed)
+	}
+	if windowed.TotalRelayTasks != 2 || windowed.CompletedRelayTasks != 2 {
+		t.Fatalf("windowed tasks = %d/%d, want 2/2 (must exclude stale task on recent run)", windowed.TotalRelayTasks, windowed.CompletedRelayTasks)
+	}
+	if windowed.TotalInputTokens != 101_000 || windowed.TotalOutputTokens != 20_200 {
+		t.Fatalf("windowed tokens = %d/%d, want 101000/20200", windowed.TotalInputTokens, windowed.TotalOutputTokens)
+	}
+	if windowed.TotalCostUsdTicks != 5000+builtinTicks {
+		t.Fatalf("windowed cost ticks = %d, want %d (must include only in-window costed + uncosted)", windowed.TotalCostUsdTicks, 5000+builtinTicks)
+	}
+
+	// Omitting since keeps full historical totals unchanged.
+	all := decodeWorkspaceRelayMetrics(t, getWithQuery(""))
+	if all.TotalRuns != 2 || all.TotalRelayTasks != 4 {
+		t.Fatalf("all-time metrics = %+v, want 2 runs / 4 tasks", all)
+	}
+	if all.TotalCostUsdTicks != 95_000+2*builtinTicks {
+		t.Fatalf("all-time cost ticks = %d, want %d", all.TotalCostUsdTicks, 95_000+2*builtinTicks)
+	}
+}

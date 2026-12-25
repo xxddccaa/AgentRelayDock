@@ -22,6 +22,7 @@ import {
 } from "@multica/ui/icons";
 import { AppLink } from "../../navigation";
 import { useLocale, useT } from "../../i18n";
+import { useWorkspaceRelayMetrics } from "../hooks/use-workspace-relays";
 import { RelayBoardCleanupBar } from "./relay-board-cleanup-bar";
 import {
   buildRelayReleaseNotes,
@@ -37,6 +38,21 @@ const WINDOW_DURATION_MS: Record<Exclude<DigestWindow, "all">, number> = {
   "24h": 24 * 60 * 60 * 1000,
   "7d": 7 * 24 * 60 * 60 * 1000,
 };
+
+const WINDOW_SINCE_ROUND_MS = 60_000;
+
+/**
+ * Computes a minute-rounded RFC3339 cutoff for windowed metrics queries so
+ * re-renders within the same minute share one stable TanStack Query key.
+ */
+export function computeDigestWindowSince(
+  window: DigestWindow,
+  now: Date = new Date(),
+): string | undefined {
+  if (window === "all") return undefined;
+  const roundedNowMs = Math.floor(now.getTime() / WINDOW_SINCE_ROUND_MS) * WINDOW_SINCE_ROUND_MS;
+  return new Date(roundedNowMs - WINDOW_DURATION_MS[window]).toISOString();
+}
 
 export interface RelayDigestData {
   window: DigestWindow;
@@ -213,11 +229,13 @@ export function buildRelayDigestMarkdown({
   metrics,
   locale,
   now = new Date(),
+  isWindowMetrics = false,
 }: {
   digest: RelayDigestData;
   metrics: WorkspaceRelayMetrics | null;
   locale: string;
   now?: Date;
+  isWindowMetrics?: boolean;
 }): string {
   const isZh = locale.toLowerCase().startsWith("zh");
   const windowLabel = windowDisplayText(digest.window, isZh);
@@ -240,7 +258,8 @@ export function buildRelayDigestMarkdown({
     lines.push(`- 待签收交付：${digest.pendingDeliveryCount}`);
     lines.push(`- 失败 / 暂停：${digest.failedCount} / ${digest.pausedCount}`);
     if (totalCost !== null && totalTokens !== null) {
-      lines.push(`- 费用 / Token（工作区累计）：${totalCost} / ${totalTokens}`);
+      const scopeLabel = isWindowMetrics && digest.window !== "all" ? windowLabel : "工作区累计";
+      lines.push(`- 费用 / Token（${scopeLabel}）：${totalCost} / ${totalTokens}`);
     }
 
     lines.push("");
@@ -302,7 +321,8 @@ export function buildRelayDigestMarkdown({
   lines.push(`- Pending sign-off: ${digest.pendingDeliveryCount}`);
   lines.push(`- Failed / Paused: ${digest.failedCount} / ${digest.pausedCount}`);
   if (totalCost !== null && totalTokens !== null) {
-    lines.push(`- Cost / Tokens (workspace total): ${totalCost} / ${totalTokens}`);
+    const scopeLabel = isWindowMetrics && digest.window !== "all" ? windowLabel : "workspace total";
+    lines.push(`- Cost / Tokens (${scopeLabel}): ${totalCost} / ${totalTokens}`);
   }
 
   lines.push("");
@@ -408,11 +428,13 @@ export function buildConciseDigestSummary({
   metrics,
   locale,
   now = new Date(),
+  isWindowMetrics = false,
 }: {
   digest: RelayDigestData;
   metrics: WorkspaceRelayMetrics | null;
   locale: string;
   now?: Date;
+  isWindowMetrics?: boolean;
 }): string {
   const isZh = locale.toLowerCase().startsWith("zh");
   const windowLabel = windowDisplayText(digest.window, isZh);
@@ -440,7 +462,8 @@ export function buildConciseDigestSummary({
       `汇总：通过 ${digest.approvedCount} · 返工(R>1) ${digest.reworkedCount} · B2 阻塞 ${digest.pendingB2Count} · 待签收 ${digest.pendingDeliveryCount} · 失败 ${digest.failedCount}`,
     );
     if (totalCost !== null && totalTokens !== null) {
-      const scopeHint = digest.window !== "all" ? "工作区累计，" : "";
+      const scopeHint =
+        digest.window !== "all" && !isWindowMetrics ? "工作区累计，" : "";
       lines.push(
         `费用：${totalCost} / ${totalTokens}（${scopeHint}单均 ${avgCostText}）`,
       );
@@ -473,7 +496,8 @@ export function buildConciseDigestSummary({
     `Summary: Approved ${digest.approvedCount} · Reworked (R>1) ${digest.reworkedCount} · B2 blocked ${digest.pendingB2Count} · Pending sign-off ${digest.pendingDeliveryCount} · Failed ${digest.failedCount}`,
   );
   if (totalCost !== null && totalTokens !== null) {
-    const scopeHint = digest.window !== "all" ? "workspace total, " : "";
+    const scopeHint =
+      digest.window !== "all" && !isWindowMetrics ? "workspace total, " : "";
     lines.push(
       `Cost: ${totalCost} / ${totalTokens} (${scopeHint}avg ${avgCostText}/approved)`,
     );
@@ -512,18 +536,21 @@ function deliveryBadgeClass(status: string | undefined): string {
 }
 
 /**
- * Pure frontend Morning Digest view inside the relay overview dialog.
- * Summarizes overnight relay results by `updated_at` window with a one-click
- * Markdown copy action; metrics cost/tokens remain workspace totals since
- * no backend window query is used.
+ * Morning Digest view inside the relay overview dialog. Summarizes relay
+ * results by `updated_at` window with one-click Markdown/brief copy actions.
+ * When `wsId` is supplied in a finite window (`12h`/`24h`/`7d`), fetches
+ * matching windowed metrics so cost totals and per-approved averages share the
+ * same time range.
  */
 export function RelayDigestPanel({
   relays,
   metrics,
+  wsId,
   defaultWindow = "24h",
 }: {
   relays: readonly WorkspaceRelaySummary[];
   metrics: WorkspaceRelayMetrics | null;
+  wsId?: string;
   defaultWindow?: DigestWindow;
 }) {
   const { t } = useT("issues");
@@ -555,13 +582,32 @@ export function RelayDigestPanel({
     };
   }, []);
 
+  const nowMinuteBucket = Math.floor(Date.now() / WINDOW_SINCE_ROUND_MS);
+  const windowSince = useMemo(
+    () =>
+      window === "all"
+        ? undefined
+        : new Date(
+            nowMinuteBucket * WINDOW_SINCE_ROUND_MS - WINDOW_DURATION_MS[window],
+          ).toISOString(),
+    [window, nowMinuteBucket],
+  );
+  const shouldFetchWindowMetrics = Boolean(wsId) && window !== "all";
+  const { metrics: fetchedWindowMetrics } = useWorkspaceRelayMetrics(wsId ?? "", {
+    since: windowSince,
+    enabled: shouldFetchWindowMetrics,
+  });
+  const effectiveMetrics = shouldFetchWindowMetrics
+    ? (fetchedWindowMetrics ?? null)
+    : metrics;
+
   const digest = useMemo(
     () => computeRelayDigest(relays, window),
     [relays, window],
   );
   const efficiency = useMemo(
-    () => computeDigestEfficiency(digest, metrics),
-    [digest, metrics],
+    () => computeDigestEfficiency(digest, effectiveMetrics),
+    [digest, effectiveMetrics],
   );
 
   const windowLabel = (value: DigestWindow): string => {
@@ -604,8 +650,9 @@ export function RelayDigestPanel({
   const handleCopyBrief = async () => {
     const summary = buildConciseDigestSummary({
       digest,
-      metrics,
+      metrics: effectiveMetrics,
       locale,
+      isWindowMetrics: shouldFetchWindowMetrics,
     });
     const ok = await copyText(summary);
     if (ok) {
@@ -625,8 +672,9 @@ export function RelayDigestPanel({
   const handleCopyMarkdown = async () => {
     const markdown = buildRelayDigestMarkdown({
       digest,
-      metrics,
+      metrics: effectiveMetrics,
       locale,
+      isWindowMetrics: shouldFetchWindowMetrics,
     });
     const ok = await copyText(markdown);
     if (ok) {
@@ -662,11 +710,13 @@ export function RelayDigestPanel({
     }
   };
 
-  const totalTokens = metrics
-    ? formatDigestTokens(metrics.total_input_tokens + metrics.total_output_tokens)
+  const totalTokens = effectiveMetrics
+    ? formatDigestTokens(
+        effectiveMetrics.total_input_tokens + effectiveMetrics.total_output_tokens,
+      )
     : "—";
-  const totalCost = metrics
-    ? formatDigestCostUsd(metrics.total_cost_usd_ticks)
+  const totalCost = effectiveMetrics
+    ? formatDigestCostUsd(effectiveMetrics.total_cost_usd_ticks)
     : "—";
   const avgCostText =
     efficiency.avgCostUsdTicks !== null
@@ -909,7 +959,7 @@ export function RelayDigestPanel({
           <p className="truncate text-body font-semibold tabular-nums">
             {totalCost} / {totalTokens}
           </p>
-          {window !== "all" && (
+          {window !== "all" && !shouldFetchWindowMetrics && (
             <p className="truncate text-caption text-muted-foreground">
               {t(($) => $.relay.overview.digest.summary.workspace_total_hint)}
             </p>
@@ -931,11 +981,13 @@ export function RelayDigestPanel({
           <span className="font-mono text-label font-semibold text-foreground tabular-nums">
             {avgCostText}
           </span>
-          {window !== "all" && efficiency.avgCostUsdTicks !== null && (
-            <span className="text-muted-foreground">
-              {isZh ? "(工作区累计)" : "(workspace total)"}
-            </span>
-          )}
+          {window !== "all" &&
+            !shouldFetchWindowMetrics &&
+            efficiency.avgCostUsdTicks !== null && (
+              <span className="text-muted-foreground">
+                {isZh ? "(工作区累计)" : "(workspace total)"}
+              </span>
+            )}
         </div>
 
         <div

@@ -53,10 +53,10 @@ export function workspaceRelaysOptions(wsId: string) {
 }
 
 /** Workspace-wide 8+2 observability totals. */
-export function workspaceRelayMetricsOptions(wsId: string) {
+export function workspaceRelayMetricsOptions(wsId: string, since?: string) {
   return queryOptions({
-    queryKey: issueKeys.workspaceRelayMetrics(wsId),
-    queryFn: () => api.getWorkspaceRelayMetrics(wsId),
+    queryKey: issueKeys.workspaceRelayMetrics(wsId, since),
+    queryFn: () => api.getWorkspaceRelayMetrics(wsId, since ? { since } : undefined),
     enabled: !!wsId,
   });
 }
@@ -262,8 +262,10 @@ export const issueKeys = {
     [...issueKeys.workspaceRelaysAll(), wsId] as const,
   /** Workspace-wide 8+2 observability totals. */
   workspaceRelayMetricsAll: () => ["issues", "workspace-relay-metrics"] as const,
-  workspaceRelayMetrics: (wsId: string) =>
-    [...issueKeys.workspaceRelayMetricsAll(), wsId] as const,
+  workspaceRelayMetrics: (wsId: string, since?: string) =>
+    since
+      ? ([...issueKeys.workspaceRelayMetricsAll(), wsId, since] as const)
+      : ([...issueKeys.workspaceRelayMetricsAll(), wsId] as const),
   /** Workspace-wide 8+2 quality review analytics. */
   workspaceRelayAnalyticsAll: () => ["issues", "workspace-relay-analytics"] as const,
   workspaceRelayAnalytics: (wsId: string) =>

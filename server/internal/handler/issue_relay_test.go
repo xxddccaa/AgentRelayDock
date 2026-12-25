@@ -1381,6 +1381,56 @@ func TestListWorkspaceRelays_OrdersB2FirstAndIncludesDecisions(t *testing.T) {
 	}
 }
 
+func TestListWorkspaceRelays_IncludesProjectMetadata(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	project := dbfx.Project(t, "Cross Project Relay", testutil.Cols{"workspace_id": f.workspaceID})
+	withProjIssue := dbfx.Issue(t, "issue in project", testutil.Cols{
+		"workspace_id": f.workspaceID,
+		"project_id":   project,
+	})
+	noProjIssue := dbfx.Issue(t, "issue without project", testutil.Cols{
+		"workspace_id": f.workspaceID,
+	})
+	withProjRun := insertWorkspaceRelayRun(t, f, withProjIssue, issuerelay.StageCoding, time.Now().UTC())
+	noProjRun := insertWorkspaceRelayRun(t, f, noProjIssue, issuerelay.StageCoding, time.Now().UTC())
+
+	w := listWorkspaceRelays(t, testUserID, f.workspaceID, "")
+	relays := decodeWorkspaceRelays(t, w)
+
+	withProj := relaySummaryByRunID(t, relays, withProjRun)
+	if withProj.ProjectID == nil || *withProj.ProjectID != project {
+		t.Fatalf("withProj.ProjectID = %v, want %s", withProj.ProjectID, project)
+	}
+	if withProj.ProjectTitle == nil || *withProj.ProjectTitle != "Cross Project Relay" {
+		t.Fatalf("withProj.ProjectTitle = %v, want Cross Project Relay", withProj.ProjectTitle)
+	}
+
+	noProj := relaySummaryByRunID(t, relays, noProjRun)
+	if noProj.ProjectID != nil || noProj.ProjectTitle != nil {
+		t.Fatalf("noProj project fields = (%v, %v), want (nil, nil)", noProj.ProjectID, noProj.ProjectTitle)
+	}
+
+	var raw struct {
+		Relays []map[string]any `json:"relays"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode raw relays: %v", err)
+	}
+	for _, item := range raw.Relays {
+		if item["id"] == noProjRun {
+			if _, ok := item["project_id"]; ok {
+				t.Fatalf("no-project relay leaked project_id key: %+v", item)
+			}
+			if _, ok := item["project_title"]; ok {
+				t.Fatalf("no-project relay leaked project_title key: %+v", item)
+			}
+		}
+	}
+}
+
 func TestListWorkspaceRelays_HidesPrivateProjectIssuesFromNonMembers(t *testing.T) {
 	if testHandler == nil || testPool == nil {
 		t.Skip("database not available")

@@ -260,10 +260,13 @@ RETURNING *;
 -- first, then runs waiting on the lead, then everything still working.
 SELECT sqlc.embed(r), i.number AS issue_number, i.title AS issue_title,
        i.status AS issue_status,
+       i.project_id AS project_id,
+       p.title AS project_title,
        w.issue_prefix AS issue_prefix
 FROM issue_relay_run r
 JOIN issue i ON i.id = r.issue_id
 JOIN workspace w ON w.id = r.workspace_id
+LEFT JOIN project p ON p.id = i.project_id AND p.workspace_id = r.workspace_id
 WHERE r.workspace_id = sqlc.arg('workspace_id')
   AND (sqlc.narg('stage')::text IS NULL OR r.stage = sqlc.narg('stage')::text)
   AND (sqlc.narg('hidden_project_ids')::uuid[] IS NULL OR NOT (COALESCE(i.project_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY(sqlc.narg('hidden_project_ids')::uuid[])))
@@ -379,6 +382,7 @@ WITH visible_runs AS (
     JOIN issue i ON i.id = r.issue_id
     WHERE r.workspace_id = sqlc.arg('workspace_id')
       AND (sqlc.narg('hidden_project_ids')::uuid[] IS NULL OR NOT (COALESCE(i.project_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY(sqlc.narg('hidden_project_ids')::uuid[])))
+      AND (sqlc.narg('since')::timestamptz IS NULL OR r.updated_at >= sqlc.narg('since')::timestamptz)
 ),
 run_stats AS (
     SELECT
@@ -419,6 +423,7 @@ relay_tasks AS (
     SELECT DISTINCT t.id, t.status, t.started_at, t.completed_at
     FROM agent_task_queue t
     JOIN visible_runs r ON r.issue_id = t.issue_id
+    WHERE (sqlc.narg('since')::timestamptz IS NULL OR COALESCE(t.completed_at, t.started_at, t.created_at) >= sqlc.narg('since')::timestamptz)
 ),
 task_stats AS (
     SELECT

@@ -5662,6 +5662,8 @@ export const WorkspaceRelaySummarySchema = RelayRunSchema.extend({
   issue_identifier: z.string().default(""),
   issue_title: z.string().default(""),
   issue_status: z.string().default(""),
+  project_id: z.string().nullable().optional().catch(undefined),
+  project_title: z.string().nullable().optional().catch(undefined),
   pending_b2_count: z.number().int().nonnegative().default(0),
   pending_b2_decision: RelayDecisionSchema.nullable().default(null),
   b1_decisions: z.array(RelayDecisionSchema).default([]),

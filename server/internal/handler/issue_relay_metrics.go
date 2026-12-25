@@ -6,7 +6,10 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"strings"
+	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	obsmetrics "github.com/multica-ai/multica/server/internal/metrics"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -21,11 +24,13 @@ WITH visible_runs AS (
     JOIN issue i ON i.id = r.issue_id
     WHERE r.workspace_id = $1
       AND ($2::uuid[] IS NULL OR NOT (COALESCE(i.project_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY($2::uuid[])))
+      AND ($3::timestamptz IS NULL OR r.updated_at >= $3::timestamptz)
 ),
 relay_tasks AS (
     SELECT DISTINCT t.id, t.runtime_id
     FROM agent_task_queue t
     JOIN visible_runs r ON r.issue_id = t.issue_id
+    WHERE ($3::timestamptz IS NULL OR COALESCE(t.completed_at, t.started_at, t.created_at) >= $3::timestamptz)
 )
 SELECT
     tu.provider,
@@ -156,6 +161,15 @@ func (h *Handler) GetWorkspaceRelayMetrics(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
+	var since pgtype.Timestamptz
+	if raw := strings.TrimSpace(r.URL.Query().Get("since")); raw != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid since")
+			return
+		}
+		since = pgtype.Timestamptz{Time: parsed.UTC(), Valid: true}
+	}
 	hidden, ok := h.requestHiddenProjects(w, r, workspaceID)
 	if !ok {
 		return
@@ -163,6 +177,7 @@ func (h *Handler) GetWorkspaceRelayMetrics(w http.ResponseWriter, r *http.Reques
 	metrics, err := h.Queries.GetWorkspaceRelayMetrics(r.Context(), db.GetWorkspaceRelayMetricsParams{
 		WorkspaceID:      wsUUID,
 		HiddenProjectIds: hidden.Param(),
+		Since:            since,
 	})
 	if err != nil {
 		slog.Warn("get workspace relay metrics failed", "workspace_id", workspaceID, "error", err)
@@ -174,6 +189,7 @@ func (h *Handler) GetWorkspaceRelayMetrics(w http.ResponseWriter, r *http.Reques
 		workspaceRelayUncostedUsageSQL,
 		wsUUID,
 		hidden.Param(),
+		since,
 	)
 	writeJSON(w, http.StatusOK, map[string]any{"metrics": metrics})
 }

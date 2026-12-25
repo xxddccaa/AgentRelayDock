@@ -19,6 +19,13 @@ import type {
 import { Button } from "@multica/ui/components/ui/button";
 import { Input } from "@multica/ui/components/ui/input";
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@multica/ui/components/ui/select";
+import {
   AlertDialog,
   AlertDialogAction,
   AlertDialogCancel,
@@ -764,6 +771,8 @@ type RelayListStageFilter =
   | "failed";
 
 const RELAY_LIST_PAGE_SIZE = 15;
+const RELAY_PROJECT_FILTER_ALL = "all";
+const RELAY_PROJECT_FILTER_NONE = "__none__";
 
 function isPriorityRelay(relay: WorkspaceRelaySummary): boolean {
   return (
@@ -911,8 +920,38 @@ export function RelayCommandCenterBody({
   };
 
   const [stageFilter, setStageFilter] = useState<RelayListStageFilter>("all");
+  const [projectFilter, setProjectFilter] = useState<string>(RELAY_PROJECT_FILTER_ALL);
   const [searchQuery, setSearchQuery] = useState("");
   const [visibleCount, setVisibleCount] = useState(RELAY_LIST_PAGE_SIZE);
+
+  const projectOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    let hasUnassigned = false;
+    for (const relay of relays) {
+      if (relay.project_id) {
+        if (!map.has(relay.project_id)) {
+          map.set(relay.project_id, relay.project_title || relay.project_id);
+        }
+      } else {
+        hasUnassigned = true;
+      }
+    }
+    const projects = Array.from(map.entries())
+      .map(([id, title]) => ({ id, title }))
+      .sort((a, b) => a.title.localeCompare(b.title));
+    return { projects, hasUnassigned };
+  }, [relays]);
+
+  const projectSelectItems = useMemo(
+    () => [
+      { value: RELAY_PROJECT_FILTER_ALL, label: isZh ? "全部项目" : "All projects" },
+      ...projectOptions.projects.map((p) => ({ value: p.id, label: p.title })),
+      ...(projectOptions.hasUnassigned
+        ? [{ value: RELAY_PROJECT_FILTER_NONE, label: isZh ? "无项目" : "No project" }]
+        : []),
+    ],
+    [isZh, projectOptions],
+  );
 
   const b2Relays = useMemo(
     () =>
@@ -935,6 +974,14 @@ export function RelayCommandCenterBody({
     const rest: WorkspaceRelaySummary[] = [];
     for (const relay of relays) {
       if (!matchesRelayStageFilter(relay, stageFilter)) continue;
+      if (projectFilter === RELAY_PROJECT_FILTER_NONE) {
+        if (relay.project_id) continue;
+      } else if (
+        projectFilter !== RELAY_PROJECT_FILTER_ALL &&
+        relay.project_id !== projectFilter
+      ) {
+        continue;
+      }
       if (
         normalizedQuery &&
         !relay.issue_identifier.toLowerCase().includes(normalizedQuery) &&
@@ -949,7 +996,7 @@ export function RelayCommandCenterBody({
       }
     }
     return { ordered: [...priority, ...rest], priorityCount: priority.length };
-  }, [relays, stageFilter, normalizedQuery]);
+  }, [relays, stageFilter, projectFilter, normalizedQuery]);
 
   // Keep every active, B2-blocked, or pending-delivery relay visible regardless of page size.
   const effectiveLimit = Math.max(visibleCount, priorityCount);
@@ -1112,18 +1159,48 @@ export function RelayCommandCenterBody({
           </Button>
         ))}
       </div>
-      <Input
-        type="search"
-        value={searchQuery}
-        onChange={(event) => {
-          setSearchQuery(event.target.value);
-          setVisibleCount(RELAY_LIST_PAGE_SIZE);
-        }}
-        placeholder={searchPlaceholder}
-        aria-label={searchLabel}
-        className="h-7 w-full sm:max-w-56"
-        data-testid="relay-list-search"
-      />
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        {projectOptions.projects.length > 0 && (
+          <Select
+            items={projectSelectItems}
+            value={projectFilter}
+            onValueChange={(value) => {
+              if (typeof value === "string") {
+                setProjectFilter(value);
+                setVisibleCount(RELAY_LIST_PAGE_SIZE);
+              }
+            }}
+          >
+            <SelectTrigger
+              size="sm"
+              className="h-7 w-full max-w-44"
+              aria-label={isZh ? "按项目筛选接力" : "Filter relays by project"}
+              data-testid="relay-list-project-filter"
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {projectSelectItems.map((item) => (
+                <SelectItem key={item.value} value={item.value}>
+                  {item.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
+        <Input
+          type="search"
+          value={searchQuery}
+          onChange={(event) => {
+            setSearchQuery(event.target.value);
+            setVisibleCount(RELAY_LIST_PAGE_SIZE);
+          }}
+          placeholder={searchPlaceholder}
+          aria-label={searchLabel}
+          className="h-7 w-full sm:max-w-56"
+          data-testid="relay-list-search"
+        />
+      </div>
     </div>
   );
 
@@ -1148,7 +1225,7 @@ export function RelayCommandCenterBody({
         ) : viewMode === "queue" ? (
           <RelayQueuePanel wsId={wsId} />
         ) : viewMode === "digest" ? (
-          <RelayDigestPanel relays={relays} metrics={metrics ?? null} />
+          <RelayDigestPanel wsId={wsId} relays={relays} metrics={metrics ?? null} />
         ) : viewMode === "analytics" ? (
           <RelayAnalyticsPanel wsId={wsId} />
         ) : viewMode === "mission" ? (
@@ -1239,6 +1316,15 @@ export function RelayCommandCenterBody({
                     </span>{" "}
                     {relay.issue_title}
                   </AppLink>
+                  {relay.project_title && (
+                    <span
+                      className="max-w-36 shrink-0 truncate rounded-full border bg-muted/40 px-1.5 py-0.5 text-caption text-muted-foreground"
+                      title={relay.project_title}
+                      data-testid={`relay-overview-project-${relay.id}`}
+                    >
+                      {relay.project_title}
+                    </span>
+                  )}
                   {relay.active_task && (
                     <span
                       className="flex max-w-48 shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 font-mono text-caption text-muted-foreground"

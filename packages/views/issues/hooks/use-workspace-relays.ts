@@ -74,8 +74,14 @@ export function useWorkspaceRelayMap(wsId: string) {
  * first answer, so the overview renders no zero-filled panel while loading or
  * after a failed read.
  */
-export function useWorkspaceRelayMetrics(wsId: string) {
-  const query = useQuery(workspaceRelayMetricsOptions(wsId));
+export function useWorkspaceRelayMetrics(
+  wsId: string,
+  options?: { since?: string; enabled?: boolean },
+) {
+  const query = useQuery({
+    ...workspaceRelayMetricsOptions(wsId, options?.since),
+    enabled: !!wsId && (options?.enabled ?? true),
+  });
   return {
     metrics: query.data,
     isLoading: query.isLoading,

@@ -338,6 +338,8 @@ type WorkspaceRelaySummary struct {
 	IssueIdentifier   string                  `json:"issue_identifier"`
 	IssueTitle        string                  `json:"issue_title"`
 	IssueStatus       string                  `json:"issue_status"`
+	ProjectID         *string                 `json:"project_id,omitempty"`
+	ProjectTitle      *string                 `json:"project_title,omitempty"`
 	PendingB2Count    int                     `json:"pending_b2_count"`
 	PendingB2Decision *RelayDecisionResponse  `json:"pending_b2_decision"`
 	B1Decisions       []RelayDecisionResponse `json:"b1_decisions"`
@@ -403,6 +405,8 @@ func (h *Handler) ListWorkspaceRelays(w http.ResponseWriter, r *http.Request) {
 			IssueIdentifier:   service.IssueIdentifier(row.IssuePrefix, row.IssueNumber),
 			IssueTitle:        row.IssueTitle,
 			IssueStatus:       row.IssueStatus,
+			ProjectID:         uuidToPtr(row.ProjectID),
+			ProjectTitle:      textToPtr(row.ProjectTitle),
 			B1Decisions:       []RelayDecisionResponse{},
 			BlockedByIssueIDs: []string{},
 		}

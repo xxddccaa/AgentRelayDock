@@ -3814,8 +3814,14 @@ export class ApiClient {
     );
   }
 
-  async getWorkspaceRelayMetrics(workspaceId: string): Promise<WorkspaceRelayMetrics> {
-    const raw = await this.fetch<unknown>(`/api/workspaces/${workspaceId}/relays/metrics`);
+  async getWorkspaceRelayMetrics(
+    workspaceId: string,
+    options?: { since?: string },
+  ): Promise<WorkspaceRelayMetrics> {
+    const search = new URLSearchParams();
+    if (options?.since) search.set("since", options.since);
+    const query = search.size ? `?${search}` : "";
+    const raw = await this.fetch<unknown>(`/api/workspaces/${workspaceId}/relays/metrics${query}`);
     const parsed = parseWithFallback<typeof EMPTY_WORKSPACE_RELAY_METRICS_RESPONSE>(
       raw,
       WorkspaceRelayMetricsResponseSchema,

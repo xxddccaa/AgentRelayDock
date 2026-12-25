@@ -258,6 +258,41 @@ WHERE workspace_id = $1
 GROUP BY squad_id, agent_id, LOWER(provider), model
 ORDER BY squad_id NULLS LAST, agent_id, LOWER(provider), model;
 
+-- name: ListDashboardUsageByProject :many
+-- Per-(project, provider, model) token aggregates from `task_usage_hourly`.
+-- Preserves provider+model so callers can price uncosted tokens from their
+-- per-model rate table, and joins `project` for display titles while keeping
+-- project-less runs in their own bucket (project_id IS NULL). Hidden private
+-- projects are excluded with the same predicate used on the relay board.
+SELECT
+    tuh.project_id,
+    p.title AS project_title,
+    LOWER(tuh.provider) AS provider,
+    tuh.model,
+    SUM(tuh.input_tokens)::bigint                                               AS input_tokens,
+    SUM(tuh.output_tokens)::bigint                                              AS output_tokens,
+    SUM(tuh.cache_read_tokens)::bigint                                          AS cache_read_tokens,
+    SUM(tuh.cache_write_tokens)::bigint                                         AS cache_write_tokens,
+    SUM(tuh.cost_usd_ticks)::bigint                                             AS cost_usd_ticks,
+    SUM(COALESCE(tuh.uncosted_input_tokens, tuh.input_tokens))::bigint          AS uncosted_input_tokens,
+    SUM(COALESCE(tuh.uncosted_output_tokens, tuh.output_tokens))::bigint        AS uncosted_output_tokens,
+    SUM(COALESCE(tuh.uncosted_cache_read_tokens, tuh.cache_read_tokens))::bigint AS uncosted_cache_read_tokens,
+    SUM(COALESCE(tuh.uncosted_cache_write_tokens, tuh.cache_write_tokens))::bigint AS uncosted_cache_write_tokens,
+    SUM(tuh.task_count)::int                                                    AS task_count
+FROM task_usage_hourly tuh
+LEFT JOIN project p ON p.id = tuh.project_id AND p.workspace_id = tuh.workspace_id
+WHERE tuh.workspace_id = $1
+  AND tuh.bucket_hour >= @since::timestamptz
+  AND (sqlc.narg('project_id')::uuid IS NULL OR tuh.project_id = sqlc.narg('project_id'))
+  AND (
+      sqlc.arg('squad_scope')::text = ''
+      OR (sqlc.arg('squad_scope')::text = 'standalone' AND tuh.squad_id IS NULL)
+      OR (sqlc.arg('squad_scope')::text = 'squad' AND tuh.squad_id = sqlc.narg('squad_id')::uuid)
+  )
+  AND (sqlc.narg('hidden_project_ids')::uuid[] IS NULL OR NOT (COALESCE(tuh.project_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY(sqlc.narg('hidden_project_ids')::uuid[])))
+GROUP BY tuh.project_id, p.title, LOWER(tuh.provider), tuh.model
+ORDER BY tuh.project_id NULLS LAST, LOWER(tuh.provider), tuh.model;
+
 -- name: ListDashboardRunTimeDaily :many
 -- Daily per-date run time + task counts for the workspace, optionally
 -- scoped to a single project. Powers the workspace dashboard's "Time"
