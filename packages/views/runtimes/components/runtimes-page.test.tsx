@@ -112,7 +112,7 @@ function renderPage({
 }: {
   /** `null` leaves the runtime list unseeded, so the page renders loading. */
   runtimes?: AgentRuntime[] | null;
-  connection?: QoderConnection;
+  connection?: QoderConnection | null;
   desktop?: boolean;
 } = {}) {
   const qc = new QueryClient({
@@ -187,8 +187,23 @@ describe("RuntimesPage", () => {
     expect(screen.getByText("dev-machine.local")).toBeInTheDocument();
     expect(screen.getByText("Not connected")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Connect" })).toBeInTheDocument();
-    expect(screen.getByText("Cursor Cloud Agents")).toBeInTheDocument();
-    expect(screen.getByText("Claude Managed Agents")).toBeInTheDocument();
+    expect(screen.queryByText("Cursor Cloud Agents")).not.toBeInTheDocument();
+    expect(screen.queryByText("Claude Managed Agents")).not.toBeInTheDocument();
+  });
+
+  it("hides the cloud services group and menu section when Qoder is unavailable", async () => {
+    const user = userEvent.setup();
+    renderPage({ connection: null });
+
+    expect(screen.getByText("Machines")).toBeInTheDocument();
+    expect(screen.queryByText("Cloud services")).not.toBeInTheDocument();
+    expect(screen.queryByText("Cursor Cloud Agents")).not.toBeInTheDocument();
+    expect(screen.queryByText("Claude Managed Agents")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Add runtime" }));
+    const menu = await screen.findByRole("menu");
+    expect(within(menu).getByText("Machines")).toBeInTheDocument();
+    expect(within(menu).queryByText("Cloud services")).not.toBeInTheDocument();
   });
 
   it("keeps the header and column headers up while the list loads", () => {
@@ -226,8 +241,8 @@ describe("RuntimesPage", () => {
     expect(within(menu).getByText("Other machine or server")).toBeInTheDocument();
     expect(within(menu).getByText("Cloud services")).toBeInTheDocument();
     expect(within(menu).getByText("Qoder Cloud Agents")).toBeInTheDocument();
-    expect(within(menu).getByText("Cursor Cloud Agents")).toBeInTheDocument();
-    expect(within(menu).getByText("Claude Managed Agents")).toBeInTheDocument();
+    expect(within(menu).queryByText("Cursor Cloud Agents")).not.toBeInTheDocument();
+    expect(within(menu).queryByText("Claude Managed Agents")).not.toBeInTheDocument();
   });
 
   it("counts machines and cloud services per status in the scope menu", async () => {
@@ -326,6 +341,7 @@ describe("RuntimesPage", () => {
     expect(screen.getByText("build-server")).toBeInTheDocument();
     expect(screen.queryByText("dev-machine.local")).not.toBeInTheDocument();
     expect(screen.queryByText("Qoder Cloud Agents")).not.toBeInTheDocument();
+    expect(screen.queryByText("Cloud services")).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Offline/ }));
     await user.click(await screen.findByRole("menuitemradio", { name: /All runtimes/ }));

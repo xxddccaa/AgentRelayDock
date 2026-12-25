@@ -329,3 +329,32 @@ describe("UpdateSection queued updates", () => {
     expect(screen.getByRole("button", { name: "Update" })).toBeInTheDocument();
   });
 });
+
+describe("UpdateSection release feed", () => {
+  let clock = Date.now() + 200 * 60 * 60 * 1000;
+
+  beforeEach(() => {
+    clock += 60 * 60 * 1000;
+    vi.spyOn(Date, "now").mockReturnValue(clock);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("checks the AgentRelayDock latest release endpoint", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ tag_name: "v0.4.0" }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderSection({ runtimeId: "runtime-1", currentVersion: "v0.4.0" });
+
+    expect(await screen.findByText("Latest")).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://api.github.com/repos/xxddccaa/AgentRelayDock/releases/latest",
+      { headers: { Accept: "application/vnd.github+json" } },
+    );
+  });
+});

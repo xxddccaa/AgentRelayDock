@@ -129,15 +129,9 @@ export interface RuntimesPageProps {
 type StatusFilter = "all" | "online" | "offline";
 const STATUS_FILTERS: StatusFilter[] = ["all", "online", "offline"];
 
-const COMING_SOON_SERVICES = [
-  { provider: "cursor", name: "Cursor Cloud Agents", vendor: "Cursor" },
-  { provider: "claude", name: "Claude Managed Agents", vendor: "Anthropic" },
-];
-
 type RuntimeRow =
   | { kind: "machine"; id: string; machine: RuntimeMachine; agentCount: number }
   | { kind: "qoder"; id: string; connection: QoderConnection; agentCount: number }
-  | { kind: "coming-soon"; id: string; provider: string; name: string; vendor: string }
   | {
       kind: "action";
       id: string;
@@ -306,7 +300,6 @@ export function RuntimesPage({
     qoder !== null &&
     (statusFilter === "all" ||
       (qoderConfigured && matchesStatus(qoderIsOnline(qoder))));
-  const visibleComingSoon = statusFilter === "all" ? COMING_SOON_SERVICES : [];
 
   const showAddMachineRow = !filtering && machineList.length === 0;
   const showIntro =
@@ -320,8 +313,7 @@ export function RuntimesPage({
   const nothingMatches =
     filtering &&
     visibleMachines.length === 0 &&
-    !showQoderRow &&
-    visibleComingSoon.length === 0;
+    !showQoderRow;
 
   const configuredCloudCount = qoderConfigured ? 1 : 0;
   const totalCount = machineList.length + configuredCloudCount;
@@ -438,9 +430,6 @@ export function RuntimesPage({
       agentCount: qoderAgentCount,
     });
   }
-  for (const service of visibleComingSoon) {
-    cloudRows.push({ kind: "coming-soon", id: `soon:${service.provider}`, ...service });
-  }
   const groups: CollectionGroup<RuntimeRow>[] = nothingMatches
     ? []
     : [
@@ -450,12 +439,16 @@ export function RuntimesPage({
           count: machineList.length,
           rows: machineRows,
         },
-        {
-          key: "cloud",
-          label: t(($) => $.page.groups.cloud.title),
-          count: configuredCloudCount,
-          rows: cloudRows,
-        },
+        ...(cloudRows.length > 0
+          ? [
+              {
+                key: "cloud",
+                label: t(($) => $.page.groups.cloud.title),
+                count: configuredCloudCount,
+                rows: cloudRows,
+              },
+            ]
+          : []),
       ];
   const rowHref = (row: RuntimeRow) =>
     row.kind === "machine"
@@ -621,43 +614,29 @@ function AddRuntimeMenu({
             onClick={onAddMachine}
           />
         </DropdownMenuGroup>
-        <DropdownMenuSeparator />
-        <DropdownMenuGroup>
-          <DropdownMenuLabel>{t(($) => $.page.add_menu.cloud_services)}</DropdownMenuLabel>
-          {qoder && (
-            <AddMenuItem
-              icon={<ProviderLogo provider="qoder_cloud" className="size-4" />}
-              title={t(($) => $.qoder.cloud_title)}
-              description={
-                qoder.configured
-                  ? t(($) => $.page.add_menu.qoder_manage_hint)
-                  : t(($) => $.page.rows.provided_by, { vendor: "Qoder" })
-              }
-              trailing={
-                qoder.configured ? (
-                  <Check className="size-4 text-muted-foreground" />
-                ) : undefined
-              }
-              onClick={onQoder}
-            />
-          )}
-          {COMING_SOON_SERVICES.map((service) => (
-            <AddMenuItem
-              key={service.provider}
-              icon={<ProviderLogo provider={service.provider} className="size-4" />}
-              title={service.name}
-              description={t(($) => $.page.rows.provided_by, {
-                vendor: service.vendor,
-              })}
-              trailing={
-                <Badge variant="secondary" className="shrink-0">
-                  {t(($) => $.page.groups.cloud.coming_soon)}
-                </Badge>
-              }
-              disabled
-            />
-          ))}
-        </DropdownMenuGroup>
+        {qoder && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuGroup>
+              <DropdownMenuLabel>{t(($) => $.page.add_menu.cloud_services)}</DropdownMenuLabel>
+              <AddMenuItem
+                icon={<ProviderLogo provider="qoder_cloud" className="size-4" />}
+                title={t(($) => $.qoder.cloud_title)}
+                description={
+                  qoder.configured
+                    ? t(($) => $.page.add_menu.qoder_manage_hint)
+                    : t(($) => $.page.rows.provided_by, { vendor: "Qoder" })
+                }
+                trailing={
+                  qoder.configured ? (
+                    <Check className="size-4 text-muted-foreground" />
+                  ) : undefined
+                }
+                onClick={onQoder}
+              />
+            </DropdownMenuGroup>
+          </>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -754,19 +733,6 @@ function RuntimeNameCell({
         />
       );
     }
-    case "coming-soon":
-      return (
-        <CollectionNameCell
-          icon={
-            <span className="shrink-0 opacity-60">
-              <ProviderLogo provider={row.provider} className="size-4" />
-            </span>
-          }
-          title={row.name}
-          description={t(($) => $.page.rows.provided_by, { vendor: row.vendor })}
-          muted
-        />
-      );
     case "action": {
       const Icon = row.icon;
       return (
@@ -941,8 +907,6 @@ function RuntimeStatusCell({
         </>
       );
     }
-    case "coming-soon":
-      return <Badge variant="secondary">{t(($) => $.page.groups.cloud.coming_soon)}</Badge>;
     case "action":
       return null;
   }
