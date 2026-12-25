@@ -1,4 +1,4 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
@@ -19,6 +19,9 @@ const mockState = vi.hoisted(() => ({
   queue: [] as RelayQueueItem[],
   metrics: undefined as WorkspaceRelayMetrics | undefined,
   reducedMotion: false,
+  refetchRelays: vi.fn(),
+  refetchHealth: vi.fn(),
+  refetchQueue: vi.fn(),
 }));
 
 vi.mock("@multica/core/appearance", () => ({
@@ -52,13 +55,13 @@ vi.mock("../hooks/use-workspace-relays", () => ({
     isLoading: false,
     isPending: false,
     isError: false,
-    refetch: vi.fn(),
+    refetch: mockState.refetchRelays,
   }),
   useWorkspaceRelayHealth: () => ({
     health: mockState.health,
     isLoading: false,
     isError: false,
-    refetch: vi.fn(),
+    refetch: mockState.refetchHealth,
   }),
   useWorkspaceRelayQueue: () => ({
     items: mockState.queue,
@@ -66,7 +69,7 @@ vi.mock("../hooks/use-workspace-relays", () => ({
     isLoading: false,
     isPending: false,
     isError: false,
-    refetch: vi.fn(),
+    refetch: mockState.refetchQueue,
   }),
   useWorkspaceRelayMetrics: () => ({
     metrics: mockState.metrics,
@@ -236,6 +239,9 @@ beforeEach(() => {
   mockState.queue = [];
   mockState.metrics = undefined;
   mockState.reducedMotion = false;
+  mockState.refetchRelays.mockReset().mockResolvedValue(undefined);
+  mockState.refetchHealth.mockReset().mockResolvedValue(undefined);
+  mockState.refetchQueue.mockReset().mockResolvedValue(undefined);
 });
 
 afterEach(() => {
@@ -566,5 +572,189 @@ describe("RelayMissionControlWall", () => {
     render(<RelayMissionControlWall wsId="ws-1" />);
     const liveBadge = screen.getByTestId("mission-live-indicator");
     expect(liveBadge.querySelector(".animate-pulse")).toBeNull();
+  });
+
+  it("filters sections with toolbar view pills including B2 empty state", () => {
+    mockState.relays = [
+      makeRelay({
+        id: "r-b2",
+        issue_id: "i-b2",
+        issue_identifier: "AGEN-50",
+        stage: "b2_blocked",
+        pending_b2_count: 1,
+      }),
+      makeRelay({
+        id: "r-code",
+        issue_id: "i-code",
+        issue_identifier: "AGEN-52",
+        stage: "coding",
+      }),
+      makeRelay({
+        id: "r-done",
+        issue_id: "i-done",
+        issue_identifier: "AGEN-51",
+        stage: "approved",
+        delivery: makeDelivery(),
+      }),
+    ];
+
+    const { rerender } = render(<RelayMissionControlWall wsId="ws-1" />);
+
+    const allBtn = screen.getByTestId("mission-wall-filter-all");
+    const activeBtn = screen.getByTestId("mission-wall-filter-active");
+    const b2Btn = screen.getByTestId("mission-wall-filter-b2");
+
+    expect(allBtn).toHaveAttribute("aria-pressed", "true");
+    expect(activeBtn).toHaveAttribute("aria-pressed", "false");
+    expect(b2Btn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByTestId("mission-b2-banner")).toBeInTheDocument();
+    expect(screen.getByTestId("mission-kpi-strip")).toBeInTheDocument();
+    expect(screen.getByTestId("mission-active-stations")).toBeInTheDocument();
+    expect(screen.getByTestId("mission-locks-queue")).toBeInTheDocument();
+    expect(screen.getByTestId("mission-recent-completed")).toBeInTheDocument();
+
+    fireEvent.click(activeBtn);
+    expect(activeBtn).toHaveAttribute("aria-pressed", "true");
+    expect(allBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByTestId("mission-kpi-strip")).toBeInTheDocument();
+    expect(screen.getByTestId("mission-active-stations")).toBeInTheDocument();
+    expect(screen.queryByTestId("mission-b2-banner")).toBeNull();
+    expect(screen.queryByTestId("mission-locks-queue")).toBeNull();
+    expect(screen.queryByTestId("mission-recent-completed")).toBeNull();
+
+    fireEvent.click(b2Btn);
+    expect(b2Btn).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("mission-kpi-strip")).toBeInTheDocument();
+    expect(screen.getByTestId("mission-b2-banner")).toBeInTheDocument();
+    expect(screen.queryByTestId("mission-b2-empty")).toBeNull();
+    expect(screen.queryByTestId("mission-active-stations")).toBeNull();
+    expect(screen.queryByTestId("mission-locks-queue")).toBeNull();
+    expect(screen.queryByTestId("mission-recent-completed")).toBeNull();
+
+    // Switching away from B2 alerts when none exist renders an empty state.
+    mockState.relays = [
+      makeRelay({
+        id: "r-code-only",
+        issue_id: "i-code-only",
+        issue_identifier: "AGEN-55",
+        stage: "coding",
+      }),
+    ];
+    rerender(<RelayMissionControlWall wsId="ws-1" />);
+    expect(screen.queryByTestId("mission-b2-banner")).toBeNull();
+    expect(screen.getByTestId("mission-b2-empty")).toHaveTextContent(
+      "No pending B2 redline decisions",
+    );
+    expect(screen.getByTestId("mission-kpi-strip")).toBeInTheDocument();
+    expect(screen.queryByTestId("mission-active-stations")).toBeNull();
+    expect(screen.queryByTestId("mission-locks-queue")).toBeNull();
+    expect(screen.queryByTestId("mission-recent-completed")).toBeNull();
+  });
+
+  it("refreshes map, health, and queue in parallel and updates timestamp even if one fails", async () => {
+    vi.useFakeTimers();
+    const t0 = new Date(2026, 11, 25, 9, 10, 5);
+    vi.setSystemTime(t0);
+
+    let resolveRelays!: () => void;
+    mockState.refetchRelays.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveRelays = resolve;
+        }),
+    );
+    mockState.refetchHealth.mockRejectedValue(new Error("network blip"));
+    mockState.refetchQueue.mockResolvedValue(undefined);
+
+    render(<RelayMissionControlWall wsId="ws-1" />);
+
+    const refreshBtn = screen.getByTestId("mission-wall-refresh");
+    const timestamp = screen.getByTestId("mission-wall-last-updated");
+    expect(timestamp).toHaveTextContent("Updated 09:10:05");
+
+    vi.setSystemTime(new Date(2026, 11, 25, 9, 11, 42));
+    fireEvent.click(refreshBtn);
+
+    expect(refreshBtn).toBeDisabled();
+    expect(mockState.refetchRelays).toHaveBeenCalledTimes(1);
+    expect(mockState.refetchHealth).toHaveBeenCalledTimes(1);
+    expect(mockState.refetchQueue).toHaveBeenCalledTimes(1);
+
+    // Clicking again while refreshing does not issue duplicate calls.
+    fireEvent.click(refreshBtn);
+    expect(mockState.refetchRelays).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveRelays();
+    });
+
+    expect(refreshBtn).not.toBeDisabled();
+    expect(screen.getByTestId("mission-wall-last-updated")).toHaveTextContent(
+      "Updated 09:11:42",
+    );
+  });
+
+  it("renders elapsed warning badges based on active station duration thresholds", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-25T03:30:00Z"));
+
+    mockState.relays = [
+      makeRelay({
+        id: "r-ok",
+        issue_id: "i-ok",
+        issue_identifier: "AGEN-90",
+        stage: "coding",
+        updated_at: "2026-12-25T03:20:00Z", // exactly 10m (600s)
+      }),
+      makeRelay({
+        id: "r-warn",
+        issue_id: "i-warn",
+        issue_identifier: "AGEN-91",
+        stage: "coding",
+        updated_at: "2026-12-25T03:18:00Z", // 12m (720s)
+      }),
+      makeRelay({
+        id: "r-warn-edge",
+        issue_id: "i-warn-edge",
+        issue_identifier: "AGEN-92",
+        stage: "reviewing",
+        updated_at: "2026-12-25T03:10:00Z", // exactly 20m (1200s)
+      }),
+      makeRelay({
+        id: "r-crit",
+        issue_id: "i-crit",
+        issue_identifier: "AGEN-93",
+        stage: "full_testing",
+        updated_at: "2026-12-25T03:05:00Z", // 25m (1500s)
+      }),
+    ];
+
+    render(<RelayMissionControlWall wsId="ws-1" />);
+
+    const okCard = screen.getByTestId("mission-station-i-ok");
+    expect(within(okCard).queryByTestId("mission-wall-elapsed-warning")).toBeNull();
+
+    const warnCard = screen.getByTestId("mission-station-i-warn");
+    const warnBadge = within(warnCard).getByTestId("mission-wall-elapsed-warning");
+    expect(warnBadge).toHaveAttribute("data-warning-level", "warning");
+    expect(warnBadge).toHaveTextContent(">10m");
+    expect(warnBadge).toHaveClass("border-warning/40", "bg-warning/10", "text-warning");
+
+    const warnEdgeCard = screen.getByTestId("mission-station-i-warn-edge");
+    const warnEdgeBadge = within(warnEdgeCard).getByTestId(
+      "mission-wall-elapsed-warning",
+    );
+    expect(warnEdgeBadge).toHaveAttribute("data-warning-level", "warning");
+    expect(warnEdgeBadge).toHaveTextContent(">10m");
+
+    const critCard = screen.getByTestId("mission-station-i-crit");
+    const critBadge = within(critCard).getByTestId("mission-wall-elapsed-warning");
+    expect(critBadge).toHaveAttribute("data-warning-level", "destructive");
+    expect(critBadge).toHaveTextContent(">20m");
+    expect(critBadge).toHaveClass(
+      "border-destructive/40",
+      "bg-destructive/10",
+      "text-destructive",
+    );
   });
 });

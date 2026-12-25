@@ -8,6 +8,7 @@ import type {
   RelayStage,
   WorkspaceRelaySummary,
 } from "@multica/core/types";
+import { Button } from "@multica/ui/components/ui/button";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -18,6 +19,7 @@ import {
   Layers,
   ListOrdered,
   Lock,
+  RefreshCw,
   Server,
   Shield,
   Zap,
@@ -41,6 +43,24 @@ const ACTIVE_STAGES = new Set<RelayStage>([
 const MAX_QUEUE_PREVIEW = 6;
 const MAX_RECENT_COMPLETED = 8;
 const STOPWATCH_TICK_MS = 1000;
+const ELAPSED_WARNING_SECONDS = 600;
+const ELAPSED_CRITICAL_SECONDS = 1200;
+
+type MissionWallFilter = "all" | "active" | "b2";
+type ElapsedWarningLevel = "warning" | "destructive";
+
+function getElapsedWarningLevel(
+  elapsedSeconds: number,
+): ElapsedWarningLevel | null {
+  if (elapsedSeconds > ELAPSED_CRITICAL_SECONDS) return "destructive";
+  if (elapsedSeconds > ELAPSED_WARNING_SECONDS) return "warning";
+  return null;
+}
+
+function formatLastUpdatedTime(date: Date): string {
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
 
 function parseTimestampMs(value: string | null | undefined): number | null {
   if (!value) return null;
@@ -122,15 +142,25 @@ function isUpcomingQueueItem(item: RelayQueueItem): boolean {
  * zero additional backend endpoints or client stores.
  */
 export function RelayMissionControlWall({ wsId }: { wsId: string }) {
-  const { t } = useT("issues");
+  const { t, i18n } = useT("issues");
+  const isZh = (i18n?.language ?? "en").toLowerCase().startsWith("zh");
   const timeAgo = useTimeAgo();
   const paths = useWorkspacePaths();
   const reducedMotion = useReducedMotion();
 
-  const { relays, b2BlockedCount } = useWorkspaceRelayMap(wsId);
-  const { health } = useWorkspaceRelayHealth(wsId);
-  const { items: queueItems } = useWorkspaceRelayQueue(wsId);
+  const {
+    relays,
+    b2BlockedCount,
+    refetch: refetchRelays,
+  } = useWorkspaceRelayMap(wsId);
+  const { health, refetch: refetchHealth } = useWorkspaceRelayHealth(wsId);
+  const { items: queueItems, refetch: refetchQueue } =
+    useWorkspaceRelayQueue(wsId);
   const { metrics } = useWorkspaceRelayMetrics(wsId);
+
+  const [filter, setFilter] = useState<MissionWallFilter>("all");
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<Date>(() => new Date());
 
   const activeRelays = useMemo(
     () =>
@@ -244,14 +274,95 @@ export function RelayMissionControlWall({ wsId }: { wsId: string }) {
     (sum, lock) => sum + lock.waiting_issue_ids.length,
     0,
   );
+  const handleRefresh = async () => {
+    if (isRefreshing) return;
+    setIsRefreshing(true);
+    try {
+      await Promise.allSettled([
+        refetchRelays(),
+        refetchHealth(),
+        refetchQueue(),
+      ]);
+      setLastUpdatedAt(new Date());
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
+
+  const showB2Banner = (filter === "all" || filter === "b2") && hasB2Alert;
+  const showB2Empty = filter === "b2" && !hasB2Alert;
+  const showActiveStations = filter === "all" || filter === "active";
+  const showLocksQueue = filter === "all";
+  const showRecentCompleted = filter === "all";
+
+  const filterOptions: ReadonlyArray<{
+    value: MissionWallFilter;
+    label: string;
+  }> = [
+    { value: "all", label: isZh ? "全部" : "All" },
+    { value: "active", label: isZh ? "仅活跃" : "Active" },
+    { value: "b2", label: isZh ? "仅待决 B2" : "B2 Alerts" },
+  ];
+
   const livePulseClass = reducedMotion ? "" : "animate-pulse motion-reduce:animate-none";
+  const refreshSpinClass =
+    isRefreshing && !reducedMotion ? "animate-spin motion-reduce:animate-none" : "";
 
   return (
     <div
       className="min-w-0 space-y-3"
       data-testid="relay-mission-control-wall"
     >
-      {hasB2Alert && (
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+        <div
+          className="inline-flex shrink-0 items-center gap-0.5 rounded-md border bg-muted/40 p-0.5"
+          role="group"
+          // eslint-disable-next-line no-restricted-syntax -- bilingual inline label; locales/** is locked for this scoped change
+          aria-label={isZh ? "视图筛选" : "View filter"}
+          data-testid="mission-wall-filter"
+        >
+          {filterOptions.map((option) => (
+            <Button
+              key={option.value}
+              type="button"
+              size="xs"
+              variant={filter === option.value ? "default" : "ghost"}
+              aria-pressed={filter === option.value}
+              data-testid={`mission-wall-filter-${option.value}`}
+              onClick={() => setFilter(option.value)}
+            >
+              {option.label}
+            </Button>
+          ))}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2">
+          <span
+            className="font-mono text-micro text-muted-foreground tabular-nums"
+            data-testid="mission-wall-last-updated"
+          >
+            {isZh
+              ? `更新于 ${formatLastUpdatedTime(lastUpdatedAt)}`
+              : `Updated ${formatLastUpdatedTime(lastUpdatedAt)}`}
+          </span>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={isRefreshing}
+            data-testid="mission-wall-refresh"
+            onClick={() => void handleRefresh()}
+          >
+            <RefreshCw
+              className={`size-3.5 shrink-0 ${refreshSpinClass}`}
+              aria-hidden
+            />
+            {isZh ? "刷新" : "Refresh"}
+          </Button>
+        </div>
+      </div>
+
+      {showB2Banner && (
         <section
           role="alert"
           data-testid="mission-b2-banner"
@@ -299,6 +410,20 @@ export function RelayMissionControlWall({ wsId }: { wsId: string }) {
               })}
             </div>
           )}
+        </section>
+      )}
+
+      {showB2Empty && (
+        <section
+          data-testid="mission-b2-empty"
+          className="flex min-h-32 flex-col items-center justify-center gap-1.5 rounded-md border border-dashed bg-background/40 px-4 py-6 text-center text-caption text-muted-foreground"
+        >
+          <Shield className="size-5 shrink-0 text-faint-foreground" aria-hidden />
+          <p>
+            {isZh
+              ? "当前没有待决的 B2 红线决策"
+              : "No pending B2 redline decisions"}
+          </p>
         </section>
       )}
 
@@ -431,11 +556,15 @@ export function RelayMissionControlWall({ wsId }: { wsId: string }) {
         </div>
       </section>
 
-      <div className="grid min-w-0 grid-cols-1 gap-3 lg:grid-cols-3">
-        <section
-          className="min-w-0 space-y-2 rounded-md border bg-background/60 p-3 lg:col-span-2"
-          data-testid="mission-active-stations"
-        >
+      {(showActiveStations || showLocksQueue) && (
+        <div className="grid min-w-0 grid-cols-1 gap-3 lg:grid-cols-3">
+          {showActiveStations && (
+            <section
+              className={`min-w-0 space-y-2 rounded-md border bg-background/60 p-3 ${
+                showLocksQueue ? "lg:col-span-2" : "lg:col-span-3"
+              }`}
+              data-testid="mission-active-stations"
+            >
           <div className="flex min-w-0 items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
               <h3 className="text-label font-semibold">
@@ -473,6 +602,7 @@ export function RelayMissionControlWall({ wsId }: { wsId: string }) {
                 const startedMs = getStartedTimestampMs(relay);
                 const elapsedSeconds =
                   startedMs !== null ? Math.max(0, (nowMs - startedMs) / 1000) : 0;
+                const warningLevel = getElapsedWarningLevel(elapsedSeconds);
                 const branch = relay.active_task?.branch_name;
                 const issueHref = paths.issueDetail(
                   issueRouteRef({
@@ -533,6 +663,30 @@ export function RelayMissionControlWall({ wsId }: { wsId: string }) {
                             total: relay.max_total_rounds,
                           })}
                         </span>
+                        {warningLevel && (
+                          <span
+                            data-testid="mission-wall-elapsed-warning"
+                            data-warning-level={warningLevel}
+                            className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-micro font-medium tabular-nums ${
+                              warningLevel === "destructive"
+                                ? "border-destructive/40 bg-destructive/10 text-destructive"
+                                : "border-warning/40 bg-warning/10 text-warning"
+                            }`}
+                          >
+                            {warningLevel === "destructive" ? (
+                              <AlertTriangle className="size-3 shrink-0" aria-hidden />
+                            ) : (
+                              <Clock className="size-3 shrink-0" aria-hidden />
+                            )}
+                            {warningLevel === "destructive"
+                              ? isZh
+                                ? "超时 >20m"
+                                : ">20m"
+                              : isZh
+                                ? "耗时 >10m"
+                                : ">10m"}
+                          </span>
+                        )}
                       </div>
                     </div>
 
@@ -563,12 +717,14 @@ export function RelayMissionControlWall({ wsId }: { wsId: string }) {
               })}
             </div>
           )}
-        </section>
+          </section>
+          )}
 
-        <aside
-          className="flex min-w-0 flex-col gap-3"
-          data-testid="mission-locks-queue"
-        >
+          {showLocksQueue && (
+            <aside
+              className="flex min-w-0 flex-col gap-3"
+              data-testid="mission-locks-queue"
+            >
           <section
             className="min-w-0 space-y-2 rounded-md border bg-background/60 p-3"
             data-testid="mission-directory-locks"
@@ -714,13 +870,16 @@ export function RelayMissionControlWall({ wsId }: { wsId: string }) {
               </div>
             )}
           </section>
-        </aside>
-      </div>
+            </aside>
+          )}
+        </div>
+      )}
 
-      <section
-        className="min-w-0 space-y-2 rounded-md border bg-background/60 p-3"
-        data-testid="mission-recent-completed"
-      >
+      {showRecentCompleted && (
+        <section
+          className="min-w-0 space-y-2 rounded-md border bg-background/60 p-3"
+          data-testid="mission-recent-completed"
+        >
         <div className="flex min-w-0 items-center justify-between gap-2">
           <h3 className="flex min-w-0 items-center gap-1.5 text-label font-semibold">
             <CheckCircle2 className="size-3.5 shrink-0 text-success" aria-hidden />
@@ -783,7 +942,8 @@ export function RelayMissionControlWall({ wsId }: { wsId: string }) {
             })}
           </div>
         )}
-      </section>
+        </section>
+      )}
     </div>
   );
 }
