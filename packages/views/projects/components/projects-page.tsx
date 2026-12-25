@@ -8,6 +8,7 @@ import {
   Folder,
   FolderKanban,
   FolderMinus,
+  FolderPlus,
   Pin,
   Rows3,
   Trash2,
@@ -83,6 +84,7 @@ import {
 } from "../../layout/collection-list";
 import { ProjectIcon } from "./project-icon";
 import { ProjectsIntro } from "./projects-intro";
+import { LocalRepoOnboardDialog } from "./local-repo-onboard-dialog";
 import { useT } from "../../i18n";
 import { DeleteProjectsDialog, ProjectRowActions } from "./project-row-actions";
 import { useArchiveProjects, useRestoreProjects } from "./project-archive";
@@ -316,7 +318,7 @@ function ProjectBatchToolbar({
 // Page
 
 export function ProjectsPage() {
-  const { t } = useT("projects");
+  const { t, i18n } = useT("projects");
   const wsId = useWorkspaceId();
   const wsPaths = useWorkspacePaths();
   const currentUser = useAuthStore((s) => s.user);
@@ -360,6 +362,10 @@ export function ProjectsPage() {
   const openCreateProject = () => useModalStore.getState().open("create-project");
 
   const role = members.find((m: MemberWithUser) => m.user_id === currentUser?.id)?.role ?? null;
+  const canOnboardLocal = role !== "guest";
+  const [onboardOpen, setOnboardOpen] = useState(false);
+  const isZh = (i18n?.language ?? "en").toLowerCase().startsWith("zh");
+  const onboardLabel = isZh ? "接入本地仓库" : "Onboard Repo";
   const mayDelete = (project: Project) =>
     canDeleteProject(project, currentUser?.id ?? null, role, agents);
 
@@ -939,6 +945,18 @@ export function ProjectsPage() {
                 </div>
               }
             />
+            {canOnboardLocal ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="projects-onboard-local-btn"
+                onClick={() => setOnboardOpen(true)}
+              >
+                <FolderPlus className="size-3.5" />
+                {onboardLabel}
+              </Button>
+            ) : null}
             <CollectionCreateButton
               label={t(($) => $.page.new_project)}
               onClick={openCreateProject}
@@ -995,6 +1013,13 @@ export function ProjectsPage() {
           />
         </>
       )}
+
+      {canOnboardLocal && onboardOpen ? (
+        <LocalRepoOnboardDialog
+          open={onboardOpen}
+          onOpenChange={setOnboardOpen}
+        />
+      ) : null}
     </div>
   );
 }
