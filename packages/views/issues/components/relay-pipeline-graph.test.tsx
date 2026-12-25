@@ -1,9 +1,15 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WorkspaceRelaySummary } from "@multica/core/types";
 import { NavigationProvider, type NavigationAdapter } from "../../navigation";
 import { buildRelayPipelineLayout, RelayPipelineGraph } from "./relay-pipeline-graph";
+
+let mockLanguage: string | undefined;
+
+afterEach(() => {
+  mockLanguage = undefined;
+});
 
 vi.mock("@multica/core/hooks", () => ({
   useWorkspaceId: () => "ws-1",
@@ -30,6 +36,7 @@ vi.mock("../../i18n", () => ({
       }
       return text;
     },
+    ...(mockLanguage ? { i18n: { language: mockLanguage } } : {}),
   }),
 }));
 
@@ -235,5 +242,244 @@ describe("RelayPipelineGraph", () => {
   it("renders the empty state when there are no relays", () => {
     render(wrap(<RelayPipelineGraph relays={[]} />));
     expect(screen.getByTestId("relay-pipeline-empty")).toBeTruthy();
+  });
+
+  it("defaults to All mode with accurate Active, Queued, and Done stage counts", () => {
+    const done = makeRelay({
+      issue_id: "done",
+      issue_identifier: "AGEN-1",
+      stage: "approved",
+      delivery: {
+        status: "delivered",
+        commit_sha: "abc1234",
+        branch: "main",
+        diff_stat: "1 file changed",
+        dirty_files: [],
+        test_summary: "ok",
+        note: null,
+        delivered_by_user_id: "user-1",
+        delivered_at: "2026-12-24T01:00:00Z",
+      },
+    });
+    const pendingReview = makeRelay({
+      issue_id: "pending-review",
+      issue_identifier: "AGEN-2",
+      stage: "approved",
+      delivery: {
+        status: "pending_review",
+        commit_sha: "def5678",
+        branch: "main",
+        diff_stat: "1 file changed",
+        dirty_files: [],
+        test_summary: "ok",
+        note: null,
+        delivered_by_user_id: null,
+        delivered_at: null,
+      },
+    });
+    const coding = makeRelay({
+      issue_id: "coding",
+      issue_identifier: "AGEN-3",
+      stage: "coding",
+    });
+    const b2 = makeRelay({
+      issue_id: "b2",
+      issue_identifier: "AGEN-4",
+      stage: "b2_blocked",
+      pending_b2_count: 1,
+    });
+    const queuedWithB2 = makeRelay({
+      issue_id: "queued-b2",
+      issue_identifier: "AGEN-5",
+      stage: "queued_dependency",
+      pending_b2_count: 1,
+    });
+    const queued = makeRelay({
+      issue_id: "queued",
+      issue_identifier: "AGEN-6",
+      stage: "queued_dependency",
+    });
+
+    render(
+      wrap(
+        <RelayPipelineGraph
+          relays={[done, pendingReview, coding, b2, queuedWithB2, queued]}
+        />,
+      ),
+    );
+
+    const toggle = screen.getByTestId("relay-pipeline-filter-toggle");
+    expect(within(toggle).getByRole("button", { name: "All" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(within(toggle).getByRole("button", { name: "Active Only" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(screen.getByTestId("relay-pipeline-stage-counts")).toHaveTextContent(
+      "Active 3 · Queued 1 · Done 1",
+    );
+
+    for (const id of ["done", "pending-review", "coding", "b2", "queued-b2", "queued"]) {
+      expect(screen.getByTestId(`relay-pipeline-node-${id}`)).toBeTruthy();
+    }
+  });
+
+  it("filters to incomplete relays while keeping direct completed prerequisites as context-only", () => {
+    const ancestor = makeRelay({
+      issue_id: "ancestor",
+      issue_identifier: "AGEN-1",
+      stage: "approved",
+    });
+    const directPrereq = makeRelay({
+      issue_id: "direct-prereq",
+      issue_identifier: "AGEN-2",
+      stage: "approved",
+      blocked_by_issue_ids: ["ancestor"],
+    });
+    const standaloneDone = makeRelay({
+      issue_id: "solo-done",
+      issue_identifier: "AGEN-3",
+      stage: "approved",
+      blocked_by_issue_ids: ["solo-done"],
+    });
+    const coding = makeRelay({
+      issue_id: "coding",
+      issue_identifier: "AGEN-4",
+      stage: "coding",
+      blocked_by_issue_ids: ["direct-prereq"],
+    });
+    const queued = makeRelay({
+      issue_id: "queued",
+      issue_identifier: "AGEN-5",
+      stage: "queued_dependency",
+      blocked_by_issue_ids: ["coding"],
+    });
+    const b2 = makeRelay({
+      issue_id: "b2",
+      issue_identifier: "AGEN-6",
+      stage: "b2_blocked",
+      pending_b2_count: 1,
+    });
+    const pendingReview = makeRelay({
+      issue_id: "pending-review",
+      issue_identifier: "AGEN-7",
+      stage: "approved",
+      delivery: {
+        status: "pending_review",
+        commit_sha: "abc9999",
+        branch: "main",
+        diff_stat: "2 files changed",
+        dirty_files: [],
+        test_summary: "ok",
+        note: null,
+        delivered_by_user_id: null,
+        delivered_at: null,
+      },
+    });
+
+    render(
+      wrap(
+        <RelayPipelineGraph
+          relays={[
+            ancestor,
+            directPrereq,
+            standaloneDone,
+            coding,
+            queued,
+            b2,
+            pendingReview,
+          ]}
+        />,
+      ),
+    );
+
+    fireEvent.click(screen.getByTestId("relay-pipeline-filter-active"));
+
+    expect(screen.getByTestId("relay-pipeline-filter-active")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    // Stage counts still reflect the full relay list.
+    expect(screen.getByTestId("relay-pipeline-stage-counts")).toHaveTextContent(
+      "Active 2 · Queued 1 · Done 3",
+    );
+
+    // Completed ancestor without direct incomplete downstream and standalone completed node are hidden.
+    expect(screen.queryByTestId("relay-pipeline-node-ancestor")).toBeNull();
+    expect(screen.queryByTestId("relay-pipeline-node-solo-done")).toBeNull();
+
+    // Direct completed prerequisite stays visible as context-only.
+    const prereqNode = screen.getByTestId("relay-pipeline-node-direct-prereq");
+    expect(prereqNode).toHaveAttribute("data-context-only", "true");
+    expect(prereqNode.className).toContain("border-dashed");
+    expect(prereqNode.className).toContain("opacity-65");
+
+    // All incomplete nodes remain visible and non-context.
+    for (const id of ["coding", "queued", "b2", "pending-review"]) {
+      expect(screen.getByTestId(`relay-pipeline-node-${id}`)).toHaveAttribute(
+        "data-context-only",
+        "false",
+      );
+    }
+
+    // Filtered DAG layers directPrereq -> coding -> queued.
+    expect(screen.getByTestId("relay-pipeline-column-0")).toContainElement(prereqNode);
+    expect(screen.getByTestId("relay-pipeline-column-1")).toContainElement(
+      screen.getByTestId("relay-pipeline-node-coding"),
+    );
+    expect(screen.getByTestId("relay-pipeline-column-2")).toContainElement(
+      screen.getByTestId("relay-pipeline-node-queued"),
+    );
+  });
+
+  it("shows an empty state when all relays are done in Active Only mode and restores them on Show all", () => {
+    const a = makeRelay({ issue_id: "a", issue_identifier: "AGEN-1", stage: "approved" });
+    const b = makeRelay({
+      issue_id: "b",
+      issue_identifier: "AGEN-2",
+      stage: "approved",
+      blocked_by_issue_ids: ["a"],
+    });
+
+    render(wrap(<RelayPipelineGraph relays={[a, b]} />));
+
+    fireEvent.click(screen.getByTestId("relay-pipeline-filter-active"));
+
+    expect(screen.getByTestId("relay-pipeline-stage-counts")).toHaveTextContent(
+      "Active 0 · Queued 0 · Done 2",
+    );
+    expect(screen.getByTestId("relay-pipeline-filter-toggle")).toBeTruthy();
+    expect(screen.getByTestId("relay-pipeline-active-empty")).toBeTruthy();
+    expect(screen.queryByTestId("relay-pipeline-dag-section")).toBeNull();
+    expect(screen.queryByTestId("relay-pipeline-standalone-section")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("relay-pipeline-show-all"));
+
+    expect(screen.queryByTestId("relay-pipeline-active-empty")).toBeNull();
+    expect(screen.getByTestId("relay-pipeline-filter-all")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByTestId("relay-pipeline-node-a")).toBeTruthy();
+    expect(screen.getByTestId("relay-pipeline-node-b")).toBeTruthy();
+  });
+
+  it("renders Chinese labels when i18n language starts with zh", () => {
+    mockLanguage = "zh-CN";
+    const done = makeRelay({ issue_id: "done", issue_identifier: "AGEN-1", stage: "approved" });
+
+    render(wrap(<RelayPipelineGraph relays={[done]} />));
+
+    expect(screen.getByTestId("relay-pipeline-stage-counts")).toHaveTextContent(
+      "活跃 0 · 排队 0 · 已完成 1",
+    );
+    expect(screen.getByRole("button", { name: "全部" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "仅看未完成" })).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("relay-pipeline-filter-active"));
+    expect(screen.getByTestId("relay-pipeline-active-empty")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "查看全部" })).toBeTruthy();
   });
 });

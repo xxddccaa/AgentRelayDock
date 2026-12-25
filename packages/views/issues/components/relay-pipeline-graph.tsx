@@ -1,12 +1,15 @@
 "use client";
 
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { issueRouteRef, useWorkspacePaths } from "@multica/core/paths";
 import type { RelayStage, WorkspaceRelaySummary } from "@multica/core/types";
+import { Button } from "@multica/ui/components/ui/button";
 import { AlertTriangle, ArrowRight, Shield } from "@multica/ui/icons";
 import { AppLink } from "../../navigation";
 import { useT } from "../../i18n";
 import { IssueRelayBadge } from "./issue-relay-badge";
+
+type RelayPipelineFilterMode = "all" | "active";
 
 const ACTIVE_WORKING_STAGES = new Set<RelayStage>([
   "coding",
@@ -21,6 +24,40 @@ function isRelayB2Blocked(relay: WorkspaceRelaySummary): boolean {
 
 function isRelayActive(relay: WorkspaceRelaySummary): boolean {
   return ACTIVE_WORKING_STAGES.has(relay.stage);
+}
+
+function isRelayIncomplete(relay: WorkspaceRelaySummary): boolean {
+  return (
+    relay.stage !== "approved" ||
+    relay.delivery?.status === "pending_review" ||
+    isRelayB2Blocked(relay)
+  );
+}
+
+interface RelayPipelineStageCounts {
+  active: number;
+  queued: number;
+  completed: number;
+}
+
+function countRelayStages(
+  relays: readonly WorkspaceRelaySummary[],
+): RelayPipelineStageCounts {
+  let active = 0;
+  let queued = 0;
+  let completed = 0;
+  for (const relay of relays) {
+    const b2Blocked = isRelayB2Blocked(relay);
+    if (isRelayActive(relay) || b2Blocked) {
+      active += 1;
+    } else if (relay.stage === "queued_dependency") {
+      queued += 1;
+    }
+    if (!isRelayIncomplete(relay)) {
+      completed += 1;
+    }
+  }
+  return { active, queued, completed };
 }
 
 function compareRelays(a: WorkspaceRelaySummary, b: WorkspaceRelaySummary): number {
@@ -216,11 +253,13 @@ function RelayPipelineNode({
   upstream,
   downstream,
   isCyclic,
+  isContextOnly = false,
 }: {
   relay: WorkspaceRelaySummary;
   upstream: readonly WorkspaceRelaySummary[];
   downstream: readonly WorkspaceRelaySummary[];
   isCyclic: boolean;
+  isContextOnly?: boolean;
 }) {
   const { t } = useT("issues");
   const paths = useWorkspacePaths();
@@ -239,10 +278,13 @@ function RelayPipelineNode({
       data-testid={`relay-pipeline-node-${relay.issue_id}`}
       data-relay-stage={relay.stage}
       data-b2-blocked={b2Blocked ? "true" : "false"}
+      data-context-only={isContextOnly ? "true" : "false"}
       className={`min-w-0 space-y-2 rounded-md border px-3 py-2.5 transition-colors ${
         b2Blocked
           ? "border-destructive/60 bg-destructive/10 ring-1 ring-destructive/30"
-          : "border-border bg-background/80"
+          : isContextOnly
+            ? "border-dashed border-border bg-muted/40 opacity-65"
+            : "border-border bg-background/80"
       }`}
     >
       <div className="flex min-w-0 items-center gap-1.5">
@@ -357,8 +399,57 @@ export function RelayPipelineGraph({
 }: {
   relays: readonly WorkspaceRelaySummary[];
 }) {
-  const { t } = useT("issues");
-  const layout = useMemo(() => buildRelayPipelineLayout(relays), [relays]);
+  const { t, i18n } = useT("issues");
+  const isZh = (i18n?.language ?? "en").toLowerCase().startsWith("zh");
+  const [filterMode, setFilterMode] = useState<RelayPipelineFilterMode>("all");
+
+  const stageCounts = useMemo(() => countRelayStages(relays), [relays]);
+
+  const { visibleRelays, contextOnlyIds } = useMemo(() => {
+    if (filterMode === "all") {
+      return {
+        visibleRelays: relays,
+        contextOnlyIds: new Set<string>(),
+      };
+    }
+
+    const byIssueId = new Map<string, WorkspaceRelaySummary>();
+    for (const relay of relays) {
+      byIssueId.set(relay.issue_id, relay);
+    }
+
+    const keptIds = new Set<string>();
+    const contextIds = new Set<string>();
+    const incompleteRelays: WorkspaceRelaySummary[] = [];
+
+    for (const relay of relays) {
+      if (isRelayIncomplete(relay)) {
+        keptIds.add(relay.issue_id);
+        incompleteRelays.push(relay);
+      }
+    }
+
+    // Keep completed direct prerequisites so active blocking chains stay legible.
+    for (const relay of incompleteRelays) {
+      for (const depId of relay.blocked_by_issue_ids ?? []) {
+        if (depId === relay.issue_id || !byIssueId.has(depId)) continue;
+        if (!keptIds.has(depId)) {
+          keptIds.add(depId);
+          contextIds.add(depId);
+        }
+      }
+    }
+
+    return {
+      visibleRelays: relays.filter((relay) => keptIds.has(relay.issue_id)),
+      contextOnlyIds: contextIds,
+    };
+  }, [relays, filterMode]);
+
+  const layout = useMemo(
+    () => buildRelayPipelineLayout(visibleRelays),
+    [visibleRelays],
+  );
 
   if (relays.length === 0) {
     return (
@@ -373,6 +464,78 @@ export function RelayPipelineGraph({
 
   return (
     <div className="min-w-0 space-y-5" data-testid="relay-pipeline-graph">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div
+          data-testid="relay-pipeline-stage-counts"
+          className="inline-flex flex-wrap items-center gap-1.5 rounded-md border border-border/70 bg-muted/40 px-2.5 py-1 text-caption text-muted-foreground tabular-nums"
+        >
+          <span className="inline-flex items-center gap-1">
+            <span aria-hidden className="size-1.5 rounded-full bg-info" />
+            <span>{isZh ? `活跃 ${stageCounts.active}` : `Active ${stageCounts.active}`}</span>
+          </span>
+          <span aria-hidden className="text-muted-foreground/60">{" · "}</span>
+          <span className="inline-flex items-center gap-1">
+            <span aria-hidden className="size-1.5 rounded-full bg-muted-foreground/50" />
+            <span>{isZh ? `排队 ${stageCounts.queued}` : `Queued ${stageCounts.queued}`}</span>
+          </span>
+          <span aria-hidden className="text-muted-foreground/60">{" · "}</span>
+          <span className="inline-flex items-center gap-1">
+            <span aria-hidden className="size-1.5 rounded-full bg-success" />
+            <span>{isZh ? `已完成 ${stageCounts.completed}` : `Done ${stageCounts.completed}`}</span>
+          </span>
+        </div>
+
+        <div
+          className="inline-flex min-w-0 flex-wrap items-center gap-0.5 rounded-md border bg-muted/40 p-0.5"
+          role="group"
+          aria-label={isZh ? "筛选流水线节点" : "Filter pipeline nodes"}
+          data-testid="relay-pipeline-filter-toggle"
+        >
+          <Button
+            type="button"
+            size="xs"
+            variant={filterMode === "all" ? "default" : "ghost"}
+            aria-pressed={filterMode === "all"}
+            data-testid="relay-pipeline-filter-all"
+            onClick={() => setFilterMode("all")}
+          >
+            {isZh ? "全部" : "All"}
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            variant={filterMode === "active" ? "default" : "ghost"}
+            aria-pressed={filterMode === "active"}
+            data-testid="relay-pipeline-filter-active"
+            onClick={() => setFilterMode("active")}
+          >
+            {isZh ? "仅看未完成" : "Active Only"}
+          </Button>
+        </div>
+      </div>
+
+      {filterMode === "active" && visibleRelays.length === 0 && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-dashed border-border bg-muted/25 px-4 py-6 text-caption text-muted-foreground"
+          data-testid="relay-pipeline-active-empty"
+        >
+          <span>
+            {isZh
+              ? "当前没有未完成的接力任务"
+              : "No active or pending relays right now"}
+          </span>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            data-testid="relay-pipeline-show-all"
+            onClick={() => setFilterMode("all")}
+          >
+            {isZh ? "查看全部" : "Show all"}
+          </Button>
+        </div>
+      )}
+
       {layout.cyclicIssueIds.size > 0 && (
         <div
           className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-caption text-warning"
@@ -429,6 +592,7 @@ export function RelayPipelineGraph({
                           upstream={layout.upstreamByIssueId.get(relay.issue_id) ?? []}
                           downstream={layout.downstreamByIssueId.get(relay.issue_id) ?? []}
                           isCyclic={layout.cyclicIssueIds.has(relay.issue_id)}
+                          isContextOnly={contextOnlyIds.has(relay.issue_id)}
                         />
                       ))}
                     </div>
@@ -461,6 +625,7 @@ export function RelayPipelineGraph({
                 upstream={[]}
                 downstream={[]}
                 isCyclic={false}
+                isContextOnly={contextOnlyIds.has(relay.issue_id)}
               />
             ))}
           </div>
