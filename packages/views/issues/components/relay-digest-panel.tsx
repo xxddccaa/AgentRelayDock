@@ -21,6 +21,7 @@ import {
 } from "@multica/ui/icons";
 import { AppLink } from "../../navigation";
 import { useLocale, useT } from "../../i18n";
+import { RelayBoardCleanupBar } from "./relay-board-cleanup-bar";
 import {
   buildRelayReleaseNotes,
   type ReleaseNotesFormat,
@@ -612,10 +613,12 @@ export function RelayDigestPanel({
         clearTimeout(briefResetTimerRef.current);
       }
       briefResetTimerRef.current = setTimeout(() => setBriefCopied(false), 1800);
-      toast.success(isZh ? "已复制简版通知" : "Brief copied to clipboard");
+      const briefCopiedMessage = isZh ? "已复制简版通知" : "Brief copied to clipboard";
+      toast.success(briefCopiedMessage);
     } catch (error) {
       console.error("copy relay brief failed", error);
-      toast.error(isZh ? "复制简版通知失败" : "Could not copy brief");
+      const briefCopyErrorMessage = isZh ? "复制简版通知失败" : "Could not copy brief";
+      toast.error(briefCopyErrorMessage);
     }
   };
 
@@ -699,6 +702,8 @@ export function RelayDigestPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          <RelayBoardCleanupBar relays={relays} />
+
           <Button
             type="button"
             size="xs"

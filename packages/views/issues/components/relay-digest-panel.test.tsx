@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
@@ -20,6 +21,19 @@ import {
 } from "./relay-digest-panel";
 
 const localeState = vi.hoisted(() => ({ locale: "en" }));
+
+vi.mock("@multica/core/hooks", () => ({
+  useWorkspaceId: () => "ws-1",
+}));
+
+function renderPanel(ui: ReactNode) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>,
+  );
+}
 
 vi.mock("@multica/core/paths", () => ({
   issueRouteRef: (issue: { id: string; identifier?: string | null }) =>
@@ -591,7 +605,7 @@ describe("RelayDigestPanel interactions", () => {
       }),
     ];
 
-    render(<RelayDigestPanel relays={relays} metrics={makeMetrics()} />);
+    renderPanel(<RelayDigestPanel relays={relays} metrics={makeMetrics()} />);
 
     // Default window is 24h: AGEN-21 and AGEN-22 included, AGEN-23 excluded.
     expect(screen.getByTestId("relay-digest-window-24h")).toHaveAttribute(
@@ -657,7 +671,7 @@ describe("RelayDigestPanel interactions", () => {
       }),
     ];
 
-    render(<RelayDigestPanel relays={relays} metrics={makeMetrics()} />);
+    renderPanel(<RelayDigestPanel relays={relays} metrics={makeMetrics()} />);
 
     await act(async () => {
       fireEvent.click(screen.getByTestId("relay-digest-copy-btn"));
@@ -675,7 +689,7 @@ describe("RelayDigestPanel interactions", () => {
     const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     writeText.mockRejectedValueOnce(new Error("Permission denied"));
 
-    render(<RelayDigestPanel relays={[]} metrics={null} />);
+    renderPanel(<RelayDigestPanel relays={[]} metrics={null} />);
 
     await act(async () => {
       fireEvent.click(screen.getByTestId("relay-digest-copy-btn"));
@@ -733,7 +747,7 @@ describe("RelayDigestPanel interactions", () => {
       }),
     ];
 
-    render(<RelayDigestPanel relays={relays} metrics={makeMetrics()} />);
+    renderPanel(<RelayDigestPanel relays={relays} metrics={makeMetrics()} />);
 
     expect(screen.queryByTestId("relay-release-notes-panel")).not.toBeInTheDocument();
 
@@ -790,7 +804,7 @@ describe("RelayDigestPanel interactions", () => {
     localeState.locale = "zh-Hans";
     writeText.mockRejectedValueOnce(new Error("Clipboard blocked"));
 
-    render(<RelayDigestPanel relays={[]} metrics={null} />);
+    renderPanel(<RelayDigestPanel relays={[]} metrics={null} />);
 
     fireEvent.click(screen.getByTestId("relay-release-notes-toggle"));
     expect(screen.getByTestId("relay-release-notes-preview")).toHaveTextContent(
@@ -837,7 +851,7 @@ describe("RelayDigestPanel interactions", () => {
       }),
     ];
 
-    render(
+    renderPanel(
       <RelayDigestPanel
         relays={relays}
         metrics={makeMetrics({ total_cost_usd_ticks: 20_000_000_000 })}
@@ -905,7 +919,7 @@ describe("RelayDigestPanel interactions", () => {
       }),
     ];
 
-    const { unmount } = render(
+    const { unmount } = renderPanel(
       <RelayDigestPanel relays={relays} metrics={makeMetrics()} />,
     );
 
@@ -932,7 +946,7 @@ describe("RelayDigestPanel interactions", () => {
     localeState.locale = "zh-Hans";
     writeText.mockReset().mockResolvedValueOnce(undefined);
 
-    render(<RelayDigestPanel relays={relays} metrics={makeMetrics()} />);
+    renderPanel(<RelayDigestPanel relays={relays} metrics={makeMetrics()} />);
     const zhBriefBtn = screen.getByTestId("relay-digest-copy-brief");
     expect(zhBriefBtn).toHaveTextContent("复制简版通知");
     expect(screen.getByTestId("relay-digest-efficiency")).toHaveTextContent("单均费用");
@@ -957,5 +971,39 @@ describe("RelayDigestPanel interactions", () => {
       expect(toast.error).toHaveBeenCalledWith("复制简版通知失败");
     });
     consoleErrorSpy.mockRestore();
+  });
+
+  it("mounts relay-board-cleanup-bar with full unfiltered relays list", () => {
+    const relays: WorkspaceRelaySummary[] = [
+      makeRelay({
+        id: "r-old-delivered",
+        issue_id: "i-old-delivered",
+        issue_identifier: "AGEN-90",
+        issue_title: "Old delivered open item",
+        issue_status: "in_review",
+        stage: "approved",
+        updated_at: "2026-12-10T00:00:00Z",
+        delivery: makeDelivery({ status: "delivered" }),
+      }),
+      makeRelay({
+        id: "r-recent-pending",
+        issue_id: "i-recent-pending",
+        issue_identifier: "AGEN-91",
+        issue_title: "Recent pending item",
+        issue_status: "in_review",
+        stage: "approved",
+        updated_at: "2026-12-25T01:00:00Z",
+        delivery: makeDelivery({ status: "pending_review" }),
+      }),
+    ];
+
+    renderPanel(<RelayDigestPanel relays={relays} metrics={makeMetrics()} />);
+
+    const cleanupBar = screen.getByTestId("relay-board-cleanup-bar");
+    expect(cleanupBar).toBeInTheDocument();
+    expect(screen.getByTestId("relay-board-cleanup-trigger")).toBeInTheDocument();
+    expect(screen.getByTestId("relay-board-cleanup-status")).toHaveTextContent(
+      "1 delivered open",
+    );
   });
 });
