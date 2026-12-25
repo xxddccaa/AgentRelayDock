@@ -124,7 +124,7 @@ function renderPage({
   qc.setQueryData(memberListOptions(WS).queryKey, []);
   qc.setQueryData(agentTaskSnapshotOptions(WS).queryKey, []);
   qc.setQueryData(chatSessionsOptions(WS).queryKey, []);
-  qc.setQueryData(qoderOptions(WS).queryKey, connection);
+  if (connection) qc.setQueryData(qoderOptions(WS).queryKey, connection);
   qc.setQueryData(
     runtimeFailoverAdvisoryOptions(WS).queryKey,
     EMPTY_RUNTIME_FAILOVER_ADVISORY_RESPONSE,
