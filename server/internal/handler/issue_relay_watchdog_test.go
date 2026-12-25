@@ -17,8 +17,7 @@ func setTaskRunningStale(t *testing.T, taskID, staleInterval string) {
 		UPDATE agent_task_queue
 		SET status = 'running',
 		    created_at = now() - $2::interval,
-		    started_at = now() - $2::interval,
-		    last_heartbeat_at = now() - $2::interval
+		    started_at = now() - $2::interval
 		WHERE id = $1`, taskID, staleInterval)
 }
 

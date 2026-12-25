@@ -19,20 +19,19 @@ import (
 const stuckRelayTaskFailureReason = "watchdog_stuck_idle"
 
 type stuckRelayCandidate struct {
-	runID               pgtype.UUID
-	revision            int32
-	issueID             pgtype.UUID
-	stage               string
-	round               int32
-	maxContextRounds    int32
-	taskID              pgtype.UUID
-	taskStatus          string
-	taskCreatedAt       pgtype.Timestamptz
-	taskStartedAt       pgtype.Timestamptz
-	taskLastHeartbeatAt pgtype.Timestamptz
-	lastMessageAt       pgtype.Timestamptz
-	taskHandoffNote     pgtype.Text
-	rescueCount         int
+	runID            pgtype.UUID
+	revision         int32
+	issueID          pgtype.UUID
+	stage            string
+	round            int32
+	maxContextRounds int32
+	taskID           pgtype.UUID
+	taskStatus       string
+	taskCreatedAt    pgtype.Timestamptz
+	taskStartedAt    pgtype.Timestamptz
+	lastMessageAt    pgtype.Timestamptz
+	taskHandoffNote  pgtype.Text
+	rescueCount      int
 }
 
 const listStuckRelayCandidatesSQL = `
@@ -46,7 +45,6 @@ SELECT r.id,
        t.status,
        t.created_at,
        t.started_at,
-       t.last_heartbeat_at,
        (
            SELECT MAX(tm.created_at)
            FROM task_message tm
@@ -72,7 +70,7 @@ WHERE r.stage IN ('coding', 'reviewing', 'b1_pending', 'full_testing')
         AND LOWER(d.category) = 'b2'
         AND d.status = 'pending'
   )
-ORDER BY COALESCE(t.last_heartbeat_at, t.started_at, t.created_at) ASC, r.id ASC
+ORDER BY COALESCE(t.started_at, t.created_at) ASC, r.id ASC
 LIMIT $1
 `
 
@@ -116,7 +114,6 @@ func (h *Handler) listStuckRelayCandidates(ctx context.Context, limit int) ([]st
 			&c.taskStatus,
 			&c.taskCreatedAt,
 			&c.taskStartedAt,
-			&c.taskLastHeartbeatAt,
 			&c.lastMessageAt,
 			&c.taskHandoffNote,
 			&c.rescueCount,
@@ -139,7 +136,7 @@ func (h *Handler) rescueStuckRelayTask(ctx context.Context, cfg issuerelay.Stuck
 		RescueCount:     c.rescueCount,
 		CreatedAt:       timestamptzTime(c.taskCreatedAt),
 		StartedAt:       timestamptzTime(c.taskStartedAt),
-		LastHeartbeatAt: timestamptzTime(c.taskLastHeartbeatAt),
+		LastHeartbeatAt: time.Time{},
 		LastMessageAt:   timestamptzTime(c.lastMessageAt),
 		Now:             now,
 	})
@@ -172,6 +169,16 @@ func (h *Handler) rescueStuckRelayTask(ctx context.Context, cfg issuerelay.Stuck
 		reason := fmt.Sprintf("%s: task idle for %d minutes without activity", stuckRelayTaskFailureReason, idleMinutes)
 		if _, err := h.TaskService.CancelTaskWithReason(ctx, c.taskID, reason, stuckRelayTaskFailureReason); err != nil {
 			slog.Warn("relay stuck watchdog: cancel task failed", "relay_run_id", uuidToString(claimed.ID), "task_id", uuidToString(c.taskID), "error", err)
+			// Restore active_task_id so the orphan sweep does not concurrently
+			// redispatch while the stuck task may still be running and bypass MaxRescues.
+			if _, rebindErr := h.Queries.SetIssueRelayRunActiveTask(ctx, db.SetIssueRelayRunActiveTaskParams{
+				ID:           claimed.ID,
+				Stage:        claimed.Stage,
+				Round:        claimed.Round,
+				ActiveTaskID: c.taskID,
+			}); rebindErr != nil && !errors.Is(rebindErr, pgx.ErrNoRows) {
+				slog.Warn("relay stuck watchdog: restore active task failed", "relay_run_id", uuidToString(claimed.ID), "task_id", uuidToString(c.taskID), "error", rebindErr)
+			}
 			return
 		}
 	}
