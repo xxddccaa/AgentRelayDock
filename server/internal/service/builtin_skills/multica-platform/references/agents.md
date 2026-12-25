@@ -68,7 +68,7 @@ when its flag was provided — `description`/`instructions` on a non-empty value
 the rest (`runtime-config`, `custom-args`, `conversation-starters`, `model`,
 `thinking-level`, `service-tier`, `visibility`, …) on the flag being explicitly
 set — so omitted flags fall through to server defaults rather than sending
-empty strings. `--max-concurrent-tasks` is validated as 1–50 before the
+empty strings. `--max-concurrent-tasks` is validated as 1–100 before the
 request is sent. `--conversation-starters` is a JSON array of `{label, prompt}`
 objects (at most 3); pass `'[]'` on update to clear.
 
@@ -98,7 +98,7 @@ multica agent copy <source-agent-id> --runtime-id <target> --model <model>  # cr
   `max_concurrent_tasks`, invocation permission (`permission_mode` +
   allow-list), and assigned workspace skills.
 - A copied `max_concurrent_tasks` is included only when the source value is
-  within 1–50. Historical out-of-range values are omitted so the new agent
+  within 1–100. Historical out-of-range values are omitted so the new agent
   receives the server default (`6`); an explicit out-of-range
   `--max-concurrent-tasks` override is rejected before any API request.
 - Runtime-specific fields (`model`, `thinking_level`, `service_tier`) are copied
@@ -130,7 +130,7 @@ multica agent copy <source-agent-id> --runtime-id <target> --model <model>  # cr
 | `custom_env` | `custom_env` (JSON object) | — | daemon (process env); see Env and secrets |
 | `mcp_config` | `mcp_config` (raw JSON) | CLI checks it is a JSON object or `null`; server stores as-is. At create, literal `null` is dropped (no-op); at update, `null` clears the field | daemon → provider (provider-specific MCP handling); redacted on read |
 | `visibility` | `visibility` | — | access control; defaults to `private`; gates who can read/route a private agent (e.g. a private squad leader) — NOT the runtime prompt |
-| `max_concurrent_tasks` | `max_concurrent_tasks` | integer from 1 through 50; out-of-range values return 400 | scheduler task cap; defaults to `6` |
+| `max_concurrent_tasks` | `max_concurrent_tasks` | integer from 1 through 100; out-of-range values return 400 | scheduler task cap; defaults to `6` |
 
 Defaults when omitted or explicitly `null`: `max_concurrent_tasks` → `6`.
 Other defaults when omitted: `runtime_config` → `{}`, `custom_env` → `{}`,
@@ -139,7 +139,7 @@ Other defaults when omitted: `runtime_config` → `{}`, `custom_env` → `{}`,
 `custom_args`/`runtime_config` are stored as given — the JSON-shape rejection
 happens in the CLI, not on the server.
 
-The 1–50 concurrency range applies consistently to create and update. On
+The 1–100 concurrency range applies consistently to create and update. On
 create, an omitted field defaults to 6 while an explicitly supplied 0 is
 rejected; on update, omission preserves the current value. The CLI performs the
 same range check before sending create or update requests.

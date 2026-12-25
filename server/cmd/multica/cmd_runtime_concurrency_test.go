@@ -11,9 +11,9 @@ func TestParseRuntimeConcurrencyArg(t *testing.T) {
 		{arg: "none", want: nil},
 		{arg: "NONE", want: nil},
 		{arg: "1", want: 1},
-		{arg: " 50 ", want: 50},
+		{arg: " 100 ", want: 100},
 		{arg: "0", wantErr: true},
-		{arg: "51", wantErr: true},
+		{arg: "101", wantErr: true},
 		{arg: "two", wantErr: true},
 		{arg: "", wantErr: true},
 	}

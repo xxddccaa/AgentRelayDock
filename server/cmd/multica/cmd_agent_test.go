@@ -884,12 +884,12 @@ func TestAgentMaxConcurrentTasksFlagValidation(t *testing.T) {
 		return cmd
 	}
 
-	for _, value := range []string{"0", "-1", "51"} {
+	for _, value := range []string{"0", "-1", "101"} {
 		t.Run("create rejects "+value, func(t *testing.T) {
 			before := requestCount
 			err := runAgentCreate(newCreateCmd(t, value), nil)
-			if err == nil || !strings.Contains(err.Error(), "between 1 and 50") {
-				t.Fatalf("error = %v, want readable 1-50 validation error", err)
+			if err == nil || !strings.Contains(err.Error(), "between 1 and 100") {
+				t.Fatalf("error = %v, want readable 1-100 validation error", err)
 			}
 			if requestCount != before {
 				t.Fatalf("invalid create sent %d HTTP request(s), want 0", requestCount-before)
@@ -899,8 +899,8 @@ func TestAgentMaxConcurrentTasksFlagValidation(t *testing.T) {
 		t.Run("update rejects "+value, func(t *testing.T) {
 			before := requestCount
 			err := runAgentUpdate(newUpdateCmd(t, value), []string{"agent-123"})
-			if err == nil || !strings.Contains(err.Error(), "between 1 and 50") {
-				t.Fatalf("error = %v, want readable 1-50 validation error", err)
+			if err == nil || !strings.Contains(err.Error(), "between 1 and 100") {
+				t.Fatalf("error = %v, want readable 1-100 validation error", err)
 			}
 			if requestCount != before {
 				t.Fatalf("invalid update sent %d HTTP request(s), want 0", requestCount-before)
@@ -908,15 +908,15 @@ func TestAgentMaxConcurrentTasksFlagValidation(t *testing.T) {
 		})
 	}
 
-	for _, value := range []string{"1", "50"} {
+	for _, value := range []string{"1", "100"} {
 		t.Run("create accepts "+value, func(t *testing.T) {
 			gotBody = nil
 			if err := runAgentCreate(newCreateCmd(t, value), nil); err != nil {
 				t.Fatalf("runAgentCreate: %v", err)
 			}
 			want := float64(1)
-			if value == "50" {
-				want = 50
+			if value == "100" {
+				want = 100
 			}
 			if gotBody["max_concurrent_tasks"] != want {
 				t.Fatalf("body max_concurrent_tasks = %v, want %v", gotBody["max_concurrent_tasks"], want)
@@ -929,8 +929,8 @@ func TestAgentMaxConcurrentTasksFlagValidation(t *testing.T) {
 				t.Fatalf("runAgentUpdate: %v", err)
 			}
 			want := float64(1)
-			if value == "50" {
-				want = 50
+			if value == "100" {
+				want = 100
 			}
 			if gotBody["max_concurrent_tasks"] != want {
 				t.Fatalf("body max_concurrent_tasks = %v, want %v", gotBody["max_concurrent_tasks"], want)

@@ -176,7 +176,7 @@ func runAgentCopy(cmd *cobra.Command, args []string) error {
 	}
 
 	// max_concurrent_tasks: a valid source value is portable. Historical rows
-	// may predate the 1-50 invariant; omit those values so create applies its
+	// may predate the 1-100 invariant; omit those values so create applies its
 	// default instead of turning Duplicate into a 400. An explicit flag is
 	// validated before any API request and remains authoritative.
 	if maxConcurrentTasksOverride != nil {

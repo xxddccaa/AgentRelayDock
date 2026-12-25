@@ -157,7 +157,7 @@ func TestAgentCopySameRuntimeCopiesPortableFields(t *testing.T) {
 }
 
 func TestAgentCopyOmitsInvalidHistoricalConcurrency(t *testing.T) {
-	for _, value := range []any{0, -1, 51} {
+	for _, value := range []any{0, -1, 101} {
 		t.Run(fmt.Sprint(value), func(t *testing.T) {
 			source := fullSourceAgent()
 			source["max_concurrent_tasks"] = value
@@ -200,14 +200,14 @@ func TestAgentCopyValidConcurrencyOverrideRepairsInvalidSource(t *testing.T) {
 
 func TestAgentCopyRejectsInvalidConcurrencyOverrideBeforeRequest(t *testing.T) {
 	cmd := newAgentCopyTestCmd()
-	_ = cmd.Flags().Set("max-concurrent-tasks", "51")
+	_ = cmd.Flags().Set("max-concurrent-tasks", "101")
 
 	err := runAgentCopy(cmd, []string{"agent-src"})
 	if err == nil {
 		t.Fatal("expected invalid --max-concurrent-tasks error")
 	}
-	if !strings.Contains(err.Error(), "between 1 and 50") {
-		t.Fatalf("error = %q, want 1-50 range", err.Error())
+	if !strings.Contains(err.Error(), "between 1 and 100") {
+		t.Fatalf("error = %q, want 1-100 range", err.Error())
 	}
 }
 
