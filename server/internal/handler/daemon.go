@@ -5958,23 +5958,40 @@ func (h *Handler) ReportTaskUsage(w http.ResponseWriter, r *http.Request) {
 	// Provider is lowercased on write so client-side pricing lookups tolerate
 	// case drift. An empty provider (an older daemon that omits the field) is
 	// stamped from the task's runtime, so generic model ids like `auto` still
-	// resolve to a provider instead of landing as '' and pricing $0.
+	// resolve to a provider instead of landing as '' and pricing $0. The same
+	// lazy runtime lookup also supplies model_pricing overrides when the
+	// provider reports no authoritative cost.
 	var runtimeProvider string
-	runtimeProviderLoaded := false
+	var runtimePricing map[string]*runtimeModelPricing
+	runtimeLoaded := false
+	loadRuntime := func() {
+		if runtimeLoaded {
+			return
+		}
+		runtimeLoaded = true
+		if rt, err := h.getAgentRuntime(r.Context(), obsmetrics.RuntimeLookupSourceTask, task.RuntimeID); err == nil {
+			runtimeProvider = normalizeProvider(rt.Provider)
+			runtimePricing = readRuntimeModelPricing(rt)
+		} else {
+			slog.Warn("load runtime for usage backfill failed",
+				"task_id", taskID, "runtime_id", uuidToString(task.RuntimeID), "error", err)
+		}
+	}
 	updated := false
 	for _, u := range req.Usage {
 		provider := normalizeProvider(u.Provider)
 		if provider == "" {
-			if !runtimeProviderLoaded {
-				if rt, err := h.getAgentRuntime(r.Context(), obsmetrics.RuntimeLookupSourceTask, task.RuntimeID); err == nil {
-					runtimeProvider = normalizeProvider(rt.Provider)
-				} else {
-					slog.Warn("load runtime provider for usage backfill failed",
-						"task_id", taskID, "runtime_id", uuidToString(task.RuntimeID), "error", err)
-				}
-				runtimeProviderLoaded = true
-			}
+			loadRuntime()
 			provider = runtimeProvider
+		}
+		costTicks := authoritativeCostTicks(u.CostUSDTicks)
+		metricsCostTicks := u.CostUSDTicks
+		if !costTicks.Valid {
+			loadRuntime()
+			if ticks, ok := runtimeModelPricingCostTicks(runtimePricing, u.Model, u.InputTokens, u.OutputTokens, u.CacheReadTokens, u.CacheWriteTokens); ok {
+				costTicks = pgtype.Int8{Int64: ticks, Valid: true}
+				metricsCostTicks = ticks
+			}
 		}
 		if err := h.Queries.UpsertTaskUsage(r.Context(), db.UpsertTaskUsageParams{
 			TaskID:           task.ID,
@@ -5984,7 +6001,7 @@ func (h *Handler) ReportTaskUsage(w http.ResponseWriter, r *http.Request) {
 			OutputTokens:     u.OutputTokens,
 			CacheReadTokens:  u.CacheReadTokens,
 			CacheWriteTokens: u.CacheWriteTokens,
-			CostUsdTicks:     authoritativeCostTicks(u.CostUSDTicks),
+			CostUsdTicks:     costTicks,
 			CreditsMicros:    reportedCredits(u.CreditsMicros),
 		}); err != nil {
 			slog.Warn("upsert task usage failed", "task_id", taskID, "model", u.Model, "error", err)
@@ -5995,7 +6012,7 @@ func (h *Handler) ReportTaskUsage(w http.ResponseWriter, r *http.Request) {
 		// RecordLLMUsage adds, and each flush would bill the tokens the previous
 		// flush already billed. The terminal report carries them once.
 		if !req.Snapshot {
-			h.TaskService.CaptureTaskUsage(r.Context(), task, provider, u.Model, u.InputTokens, u.OutputTokens, u.CacheReadTokens, u.CacheWriteTokens, u.CostUSDTicks)
+			h.TaskService.CaptureTaskUsage(r.Context(), task, provider, u.Model, u.InputTokens, u.OutputTokens, u.CacheReadTokens, u.CacheWriteTokens, metricsCostTicks)
 		}
 
 		// Surface prompt-cache effectiveness per run so cache hit rates are

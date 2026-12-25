@@ -107,3 +107,22 @@ func readRuntimeModelPricing(runtime db.AgentRuntime) map[string]*runtimeModelPr
 	_ = json.Unmarshal(runtime.ModelPricing, &pricing)
 	return pricing
 }
+
+// runtimeModelPricingCostTicks computes cost in 1e-10 USD ticks from an exact
+// runtime model_pricing override. A valid all-zero free rate returns (0, true)
+// so callers distinguish explicitly priced $0 models from uncosted NULL rows.
+func runtimeModelPricingCostTicks(
+	pricing map[string]*runtimeModelPricing,
+	model string,
+	inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens int64,
+) (int64, bool) {
+	p, ok := pricing[model]
+	if !ok || !isValidRuntimeModelPricing(p) {
+		return 0, false
+	}
+	usd := positiveTokenCostUSD(inputTokens, p.Input) +
+		positiveTokenCostUSD(outputTokens, p.Output) +
+		positiveTokenCostUSD(cacheReadTokens, p.CacheRead) +
+		positiveTokenCostUSD(cacheWriteTokens, p.CacheWrite)
+	return int64(math.Round(usd * obsmetrics.CostUSDTicksPerUSD)), true
+}
