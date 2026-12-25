@@ -27,9 +27,9 @@ function localReferences(source) {
 test("README language links and local assets remain resolvable", () => {
   const readme = resolve(root, "README.md");
   const languages = localReferences(readFileSync(readme, "utf8"))
-    .filter((target) => /README\.(?:zh|ja|pt-BR)\.md$/.test(target))
+    .filter((target) => /README\.[^/]+\.md$/.test(target))
     .map((target) => resolve(root, target));
-  assert.equal(new Set(languages).size, 3);
+  assert.deepEqual([...new Set(languages)], [resolve(root, "docs/readme/README.zh.md")]);
   for (const file of new Set([readme, ...languages])) {
     assert.ok(existsSync(file), `missing README ${file}`);
     for (const target of localReferences(readFileSync(file, "utf8"))) {
