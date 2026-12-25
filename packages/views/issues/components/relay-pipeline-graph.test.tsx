@@ -309,6 +309,7 @@ describe("RelayPipelineGraph", () => {
     );
 
     const toggle = screen.getByTestId("relay-pipeline-filter-toggle");
+    expect(screen.getByRole("group", { name: "Filter pipeline nodes" })).toBe(toggle);
     expect(within(toggle).getByRole("button", { name: "All" })).toHaveAttribute(
       "aria-pressed",
       "true",
@@ -474,6 +475,9 @@ describe("RelayPipelineGraph", () => {
 
     expect(screen.getByTestId("relay-pipeline-stage-counts")).toHaveTextContent(
       "活跃 0 · 排队 0 · 已完成 1",
+    );
+    expect(screen.getByRole("group", { name: "筛选流水线节点" })).toBe(
+      screen.getByTestId("relay-pipeline-filter-toggle"),
     );
     expect(screen.getByRole("button", { name: "全部" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "仅看未完成" })).toBeTruthy();

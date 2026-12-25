@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { issueRouteRef, useWorkspacePaths } from "@multica/core/paths";
 import type { RelayStage, WorkspaceRelaySummary } from "@multica/core/types";
 import { Button } from "@multica/ui/components/ui/button";
@@ -401,6 +401,7 @@ export function RelayPipelineGraph({
 }) {
   const { t, i18n } = useT("issues");
   const isZh = (i18n?.language ?? "en").toLowerCase().startsWith("zh");
+  const filterLabelId = useId();
   const [filterMode, setFilterMode] = useState<RelayPipelineFilterMode>("all");
 
   const stageCounts = useMemo(() => countRelayStages(relays), [relays]);
@@ -488,9 +489,12 @@ export function RelayPipelineGraph({
         <div
           className="inline-flex min-w-0 flex-wrap items-center gap-0.5 rounded-md border bg-muted/40 p-0.5"
           role="group"
-          aria-label={isZh ? "筛选流水线节点" : "Filter pipeline nodes"}
+          aria-labelledby={filterLabelId}
           data-testid="relay-pipeline-filter-toggle"
         >
+          <span id={filterLabelId} className="sr-only">
+            {isZh ? "筛选流水线节点" : "Filter pipeline nodes"}
+          </span>
           <Button
             type="button"
             size="xs"
