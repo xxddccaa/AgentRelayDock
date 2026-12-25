@@ -22,6 +22,12 @@ vi.mock("../hooks/use-workspace-relays", () => ({
   useWorkspaceRelayAnalytics: () => analyticsHookState,
 }));
 
+vi.mock("./relay-prompt-ab-card", () => ({
+  RelayPromptAbCard: ({ wsId }: { wsId: string }) => (
+    <div data-testid="relay-prompt-ab-card-stub" data-ws-id={wsId} />
+  ),
+}));
+
 vi.mock("../../i18n", async () => {
   const { default: enIssues } = await import("../../locales/en/issues.json");
   const makeProxy = (node: unknown): unknown =>
@@ -106,12 +112,14 @@ describe("RelayAnalyticsPanel", () => {
     analyticsHookState.isLoading = true;
     render(wrap(<RelayAnalyticsPanel wsId="ws-1" />));
     expect(screen.getByTestId("relay-analytics-loading")).toBeInTheDocument();
+    expect(screen.queryByTestId("relay-prompt-ab-card-stub")).not.toBeInTheDocument();
   });
 
   it("renders an error state and retries on click", () => {
     analyticsHookState.isError = true;
     render(wrap(<RelayAnalyticsPanel wsId="ws-1" />));
     expect(screen.getByTestId("relay-analytics-error")).toBeInTheDocument();
+    expect(screen.queryByTestId("relay-prompt-ab-card-stub")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("relay-analytics-retry"));
     expect(analyticsHookState.refetch).toHaveBeenCalledTimes(1);
   });
@@ -120,6 +128,7 @@ describe("RelayAnalyticsPanel", () => {
     analyticsHookState.analytics = emptyAnalytics();
     render(wrap(<RelayAnalyticsPanel wsId="ws-1" />));
     expect(screen.getByTestId("relay-analytics-empty")).toBeInTheDocument();
+    expect(screen.queryByTestId("relay-prompt-ab-card-stub")).not.toBeInTheDocument();
   });
 
   it("renders summary KPIs, attribution bars, daily trend, and clickable hotspots", () => {
@@ -164,6 +173,7 @@ describe("RelayAnalyticsPanel", () => {
     render(wrap(<RelayAnalyticsPanel wsId="ws-1" />));
 
     expect(screen.getByTestId("relay-analytics-panel")).toBeInTheDocument();
+    expect(screen.getByTestId("relay-prompt-ab-card-stub")).toHaveAttribute("data-ws-id", "ws-1");
     expect(document.querySelector('[data-analytics-stat="first-pass-rate"]')).toHaveTextContent(
       "67%",
     );

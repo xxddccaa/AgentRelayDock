@@ -19,6 +19,7 @@ import {
 import { AppLink } from "../../navigation";
 import { useT } from "../../i18n";
 import { useWorkspaceRelayAnalytics } from "../hooks/use-workspace-relays";
+import { RelayPromptAbCard } from "./relay-prompt-ab-card";
 
 type TrendRange = "7d" | "14d";
 type HotspotFilter = "all" | "open" | "approved";
@@ -743,6 +744,8 @@ export function RelayAnalyticsPanel({ wsId }: { wsId: string }) {
           </div>
         )}
       </section>
+
+      <RelayPromptAbCard wsId={wsId} />
     </div>
   );
 }
