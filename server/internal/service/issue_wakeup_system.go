@@ -395,43 +395,23 @@ func closingChangePending(ctx context.Context, tx pgx.Tx, w db.IssueWakeup) (boo
 	return pending, err
 }
 
-// relayOwnsBlockers reports whether the issue's relay already dispatched for
-// the prerequisites that just completed and still owns the follow-up work.
-// approved has left the relay's orchestration, and a run with no dispatch
-// record (a start the blocker gate refused, or a queue that never released)
-// leaves the ordinary dependency admission in charge.
+// relayOwnsBlockers reports whether an issue's relay still owns follow-up work
+// when prerequisites finish. Only an approved relay hands the issue back to
+// ordinary blockers_done admission; queued, paused (including paused from
+// queued_dependency), failed, blocked, and working stages stay under 8+2
+// orchestration even before active_task_id or last_processed_task_id is set.
 func relayOwnsBlockers(run db.IssueRelayRun) bool {
-	// Cancelling the relay's task pauses the run and clears active_task_id;
-	// a released first round has no last_processed_task_id yet. The pause
-	// itself is then the record that the relay dispatched, so it keeps owning
-	// the issue until a person resumes or restarts it.
-	if run.Stage == issuerelay.StagePaused && relayWorkedStage(run.PausedFromStage) {
-		return true
-	}
-	if !run.ActiveTaskID.Valid && !run.LastProcessedTaskID.Valid {
-		return false
-	}
 	switch run.Stage {
-	case issuerelay.StageCoding, issuerelay.StageReviewing, issuerelay.StageB1Pending,
+	case issuerelay.StageQueuedDependency,
+		issuerelay.StageCoding, issuerelay.StageReviewing, issuerelay.StageB1Pending,
 		issuerelay.StageFullTesting, issuerelay.StagePaused, issuerelay.StageFailed,
 		issuerelay.StageB2Blocked:
 		return true
-	}
-	return false
-}
-
-// relayWorkedStage reports whether a pause was taken from a stage that has an
-// agent working the issue.
-func relayWorkedStage(stage pgtype.Text) bool {
-	if !stage.Valid {
+	case issuerelay.StageApproved:
+		return false
+	default:
 		return false
 	}
-	switch stage.String {
-	case issuerelay.StageCoding, issuerelay.StageReviewing, issuerelay.StageB1Pending,
-		issuerelay.StageFullTesting:
-		return true
-	}
-	return false
 }
 
 // dispatchSystem evaluates a system rule and wakes, notifies or records its

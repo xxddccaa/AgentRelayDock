@@ -5519,6 +5519,12 @@ func (h *Handler) BatchUpdateIssues(w http.ResponseWriter, r *http.Request) {
 		if hasFieldUpdate {
 			resp := issueToResponse(issue, prefix)
 			h.advanceRunStep(r.Context(), callerRun, prevIssue, issue)
+			if req.Updates.Status != nil || params.Status.Valid {
+				h.releaseDependentRelays(r.Context(), issue.WorkspaceID, issue.ID)
+			}
+			if issueBlockerGraphTouched(rawUpdates) {
+				h.releaseQueuedRelayForIssue(r.Context(), issue)
+			}
 
 			fillBatch(&resp)
 			assigneeChanged := (req.Updates.AssigneeType != nil || req.Updates.AssigneeID != nil || handoff != nil) &&

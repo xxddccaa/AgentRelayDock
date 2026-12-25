@@ -18,10 +18,10 @@ const (
 	dispatchProcessed = "processed"
 )
 
-// A relay run that dispatched for the prerequisites keeps the blockers_done
-// wakeup from starting a second ordinary run — but only while it still owns
-// the issue's follow-up work. An approved run, a run still queued, and a start
-// the blocker gate refused all leave ordinary admission in charge.
+// A relay run keeps the blockers_done wakeup from starting a second ordinary
+// run while it remains under 8+2 orchestration — including queued_dependency,
+// pauses from queued_dependency, and coding before the first task ID is
+// written. Only an approved relay hands the issue back to ordinary admission.
 func TestIssueBlockerReleaseRelayOwnershipControlsOrdinaryAdmission(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -38,14 +38,13 @@ func TestIssueBlockerReleaseRelayOwnershipControlsOrdinaryAdmission(t *testing.T
 		{"full_testing with a live task acknowledges", issuerelay.StageFullTesting, "", dispatchActive, false},
 		{"failed after a processed round acknowledges", issuerelay.StageFailed, "", dispatchProcessed, false},
 		{"b2_blocked after a processed round acknowledges", issuerelay.StageB2Blocked, "", dispatchProcessed, false},
-		// Cancelling the released coding task pauses the run and clears both
-		// task columns; the pause is the only dispatch record left.
 		{"paused from coding after a cancelled task acknowledges", issuerelay.StagePaused, issuerelay.StageCoding, dispatchNone, false},
 		{"paused from reviewing after a cancelled task acknowledges", issuerelay.StagePaused, issuerelay.StageReviewing, dispatchNone, false},
-		{"paused from queued_dependency without a dispatch hands back", issuerelay.StagePaused, issuerelay.StageQueuedDependency, dispatchNone, true},
+		{"paused from queued_dependency without a dispatch acknowledges", issuerelay.StagePaused, issuerelay.StageQueuedDependency, dispatchNone, false},
+		{"queued_dependency without a dispatch acknowledges", issuerelay.StageQueuedDependency, "", dispatchNone, false},
+		{"queued_dependency after a processed round acknowledges", issuerelay.StageQueuedDependency, "", dispatchProcessed, false},
+		{"coding before the first dispatch writes a task acknowledges", issuerelay.StageCoding, "", dispatchNone, false},
 		{"approved hands the issue back to ordinary admission", issuerelay.StageApproved, "", dispatchProcessed, true},
-		{"queued_dependency hands the issue back to ordinary admission", issuerelay.StageQueuedDependency, "", dispatchProcessed, true},
-		{"a start the blocker gate refused hands the issue back", issuerelay.StageCoding, "", dispatchNone, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

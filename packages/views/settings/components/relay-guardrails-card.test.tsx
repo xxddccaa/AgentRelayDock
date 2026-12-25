@@ -283,7 +283,7 @@ describe("RelayGuardrailsCard", () => {
         "export MULTICA_RELAY_MAX_COST_USD=7",
         "export MULTICA_RELAY_MAX_DURATION_MINUTES=45",
         "export MULTICA_RELAY_PROTECTED_PATHS='migrations/,scripts/dock-engine.sh'",
-        "# Optional extension (not yet read by server env): export MULTICA_RELAY_WEBHOOK_URL='https://hooks.example.com/relay'",
+        "# webhook_url is read from workspace settings and pushed asynchronously on B2 blocks; env export is optional reference: export MULTICA_RELAY_WEBHOOK_URL='https://hooks.example.com/relay'",
       ].join("\n"),
     );
     expect(mockToastSuccess).toHaveBeenCalledWith("Copied relay environment config.");

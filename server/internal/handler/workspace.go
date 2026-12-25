@@ -532,7 +532,15 @@ func (h *Handler) UpdateWorkspace(w http.ResponseWriter, r *http.Request) {
 			}
 			reconcilePRMergeSettings(stored, incoming)
 		}
-		s, _ := json.Marshal(req.Settings)
+		s, err := json.Marshal(req.Settings)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid settings payload")
+			return
+		}
+		if _, err := ParseWorkspaceRelayGuardrails(s); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		params.Settings = s
 	}
 	if req.Repos != nil {

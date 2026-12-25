@@ -2193,14 +2193,16 @@ func hasProtectedPathOverrideDecision(decisions []db.IssueRelayDecision) bool {
 }
 
 // applyRelayProtectedPathGuardrail blocks a full_testing -> approved transition
-// behind a B2 human red-line decision whenever MULTICA_RELAY_PROTECTED_PATHS is
-// configured, the delivery touches a protected path, and no human has already
-// approved releasing protected paths for this run.
+// behind a B2 human red-line decision whenever MULTICA_RELAY_PROTECTED_PATHS or
+// workspace.settings.relay_guardrails.protected_paths is configured (union),
+// the delivery touches a protected path, and no human has already approved
+// releasing protected paths for this run.
 func (h *Handler) applyRelayProtectedPathGuardrail(ctx context.Context, run db.IssueRelayRun, plan issuerelay.Plan) issuerelay.Plan {
 	if run.Stage != issuerelay.StageFullTesting || plan.Stage != issuerelay.StageApproved {
 		return plan
 	}
-	patterns := issuerelay.ParseProtectedPathPatterns(os.Getenv(relayEnvProtectedPaths))
+	wsCfg := h.loadWorkspaceRelayGuardrails(ctx, run.WorkspaceID)
+	patterns := mergeRelayProtectedPaths(os.Getenv(relayEnvProtectedPaths), wsCfg.ProtectedPaths)
 	if len(patterns) == 0 {
 		return plan
 	}
@@ -2315,14 +2317,18 @@ GROUP BY tu.provider, tu.model, COALESCE(ar.model_pricing, '{}'::jsonb)
 `
 
 // applyRelayBudgetGuardrail pauses the relay behind a B2 human decision before
-// dispatching another task when cumulative cost or duration exceeds an optional
-// environment limit. The intercepted plan is preserved in pending_handoff_note
-// so Option A replays the exact transition without burning an extra round.
+// dispatching another task when cumulative cost or duration exceeds the
+// effective limit. Explicit workspace.settings.relay_guardrails fields override
+// environment fallbacks (0 disables that limit); omitted fields fall back to
+// MULTICA_RELAY_MAX_COST_USD / MULTICA_RELAY_MAX_DURATION_MINUTES. The
+// intercepted plan is preserved in pending_handoff_note so Option A replays the
+// exact transition without burning an extra round.
 func (h *Handler) applyRelayBudgetGuardrail(ctx context.Context, run db.IssueRelayRun, plan issuerelay.Plan) issuerelay.Plan {
 	if plan.Dispatch == issuerelay.RoleNone {
 		return plan
 	}
-	limits := loadRelayBudgetLimits()
+	wsCfg := h.loadWorkspaceRelayGuardrails(ctx, run.WorkspaceID)
+	limits := resolveRelayBudgetLimits(wsCfg, loadRelayBudgetLimits())
 	if limits.maxCostUSD <= 0 && limits.maxDurationMinutes <= 0 {
 		return plan
 	}
@@ -3002,8 +3008,20 @@ func (h *Handler) notifyRelayBlocked(ctx context.Context, issue db.Issue, run db
 	}
 	// Point the notice at the decision it asks about so the inbox can deep-link
 	// to the B2 card instead of the bare issue.
+	var webhookDecision *relayBlockedWebhookDecision
 	if pending, err := h.Queries.GetLatestPendingIssueRelayDecision(ctx, run.ID); err == nil {
-		details["decision_id"] = uuidToString(pending.ID)
+		decisionID := uuidToString(pending.ID)
+		details["decision_id"] = decisionID
+		webhookDecision = &relayBlockedWebhookDecision{
+			ID:      decisionID,
+			Title:   pending.Title,
+			Context: clipText(pending.ContextSummary, 4000),
+		}
+	} else if plan.NewDecision != nil {
+		webhookDecision = &relayBlockedWebhookDecision{
+			Title:   plan.NewDecision.Title,
+			Context: clipText(plan.NewDecision.Context, 4000),
+		}
 	}
 	encoded, _ := json.Marshal(details)
 	title := clipText(relayIssueLabel(issue)+" relay blocked", 200)
@@ -3034,6 +3052,22 @@ func (h *Handler) notifyRelayBlocked(ctx context.Context, issue db.Issue, run db
 		if err != nil {
 			slog.Warn("relay blocked notice failed", "relay_run_id", uuidToString(run.ID), "recipient_id", uuidToString(recipient), "error", err)
 		}
+	}
+	wsCfg := h.loadWorkspaceRelayGuardrails(ctx, issue.WorkspaceID)
+	if wsCfg.WebhookURL != "" {
+		dispatchRelayBlockedWebhook(wsCfg.WebhookURL, relayBlockedWebhookPayload{
+			Event:           "relay.blocked",
+			WorkspaceID:     uuidToString(issue.WorkspaceID),
+			IssueID:         uuidToString(issue.ID),
+			IssueIdentifier: service.IssueIdentifier(h.getIssuePrefix(ctx, issue.WorkspaceID), issue.Number),
+			IssueTitle:      issue.Title,
+			RelayRunID:      uuidToString(run.ID),
+			Stage:           run.Stage,
+			Round:           run.Round,
+			BlockedReason:   plan.BlockedReason,
+			FailureReason:   failureReason,
+			Decision:        webhookDecision,
+		})
 	}
 }
 

@@ -817,6 +817,9 @@ func (h *Handler) UpdateIssueWorkflow(w http.ResponseWriter, r *http.Request) {
 	// notifies subscribers per issue nor looks like a handoff.
 	h.publishIssueSnapshots(ctx, changed, "member", uuidToString(member.UserID))
 	h.broadcastCancelledWakeups(ctx, wsUUID, cancelledWakeups)
+	for _, issue := range changed {
+		h.releaseDependentRelays(ctx, wsUUID, issue.ID)
+	}
 	if len(createdStatuses) > 0 {
 		h.publishIssueStatusChanged(workspaceID, member, "created")
 	}
@@ -1071,6 +1074,9 @@ func (h *Handler) SetProjectWorkflow(w http.ResponseWriter, r *http.Request) {
 	}
 	h.publishIssueSnapshots(ctx, changed, "member", uuidToString(member.UserID))
 	h.broadcastCancelledWakeups(ctx, wsUUID, cancelledWakeups)
+	for _, issue := range changed {
+		h.releaseDependentRelays(ctx, wsUUID, issue.ID)
+	}
 	resp := h.publishProjectWorkflowUpdate(ctx, workspaceID, member, updated)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"project":        resp,

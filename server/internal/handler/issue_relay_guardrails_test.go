@@ -3,12 +3,18 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/multica-ai/multica/server/internal/issuerelay"
+	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -314,6 +320,348 @@ func TestIssueRelayBudgetGuardrailEstimatesUncostedUsage(t *testing.T) {
 		run := f.run(t)
 		if run.Stage != issuerelay.StageReviewing {
 			t.Fatalf("expected reviewing when cost_usd_ticks explicitly 0, got %+v", run)
+		}
+	})
+}
+
+func setTestWorkspaceSettingsForTest(t *testing.T, settingsJSON string) {
+	t.Helper()
+	var prev []byte
+	dbfx.QueryRow(t, `SELECT settings FROM workspace WHERE id = $1`, testWorkspaceID).Scan(&prev)
+	t.Cleanup(func() {
+		dbfx.Exec(t, `UPDATE workspace SET settings = $2::jsonb WHERE id = $1`, testWorkspaceID, string(prev))
+	})
+	dbfx.Exec(t, `UPDATE workspace SET settings = $2::jsonb WHERE id = $1`, testWorkspaceID, settingsJSON)
+}
+
+func TestUpdateWorkspaceRelayGuardrailsValidation(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	wsID := dbfx.Workspace(t, "Guardrails Validation", "relay-guardrails-validation-"+uuid.NewString()[:8])
+	dbfx.Member(t, wsID, testUserID, "owner")
+
+	t.Run("accepts valid relay_guardrails config", func(t *testing.T) {
+		req := withURLParam(newRequest(http.MethodPatch, "/api/workspaces/"+wsID, map[string]any{
+			"settings": map[string]any{
+				"theme": "dark",
+				"relay_guardrails": map[string]any{
+					"max_cost_usd":         5.5,
+					"max_duration_minutes": 90,
+					"protected_paths":      []string{"migrations/", "scripts/dock-engine.sh"},
+					"webhook_url":          "http://127.0.0.1:9000/relay",
+				},
+			},
+		}), "id", wsID)
+		testutil.Call(t, testHandler.UpdateWorkspace, req).Want(http.StatusOK)
+
+		var raw []byte
+		dbfx.QueryRow(t, `SELECT settings FROM workspace WHERE id = $1`, wsID).Scan(&raw)
+		cfg, err := ParseWorkspaceRelayGuardrails(raw)
+		if err != nil {
+			t.Fatalf("stored settings invalid: %v (%s)", err, string(raw))
+		}
+		if cfg.MaxCostUSD == nil || *cfg.MaxCostUSD != 5.5 {
+			t.Fatalf("max_cost_usd = %v, want 5.5", cfg.MaxCostUSD)
+		}
+		if cfg.MaxDurationMinutes == nil || *cfg.MaxDurationMinutes != 90 {
+			t.Fatalf("max_duration_minutes = %v, want 90", cfg.MaxDurationMinutes)
+		}
+		if cfg.WebhookURL != "http://127.0.0.1:9000/relay" {
+			t.Fatalf("webhook_url = %q, want http://127.0.0.1:9000/relay", cfg.WebhookURL)
+		}
+	})
+
+	var baseline []byte
+	dbfx.QueryRow(t, `SELECT settings FROM workspace WHERE id = $1`, wsID).Scan(&baseline)
+
+	invalidCases := []struct {
+		name     string
+		settings map[string]any
+	}{
+		{"negative max_cost_usd", map[string]any{"relay_guardrails": map[string]any{"max_cost_usd": -1}}},
+		{"negative max_duration_minutes", map[string]any{"relay_guardrails": map[string]any{"max_duration_minutes": -5}}},
+		{"non-integer max_duration_minutes", map[string]any{"relay_guardrails": map[string]any{"max_duration_minutes": 12.5}}},
+		{"http non-local webhook_url", map[string]any{"relay_guardrails": map[string]any{"webhook_url": "http://example.com/hook"}}},
+		{"ftp webhook_url", map[string]any{"relay_guardrails": map[string]any{"webhook_url": "ftp://example.com/hook"}}},
+	}
+	for _, tc := range invalidCases {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			req := withURLParam(newRequest(http.MethodPatch, "/api/workspaces/"+wsID, map[string]any{
+				"settings": tc.settings,
+			}), "id", wsID)
+			testutil.Call(t, testHandler.UpdateWorkspace, req).Want(http.StatusBadRequest)
+
+			var after []byte
+			dbfx.QueryRow(t, `SELECT settings FROM workspace WHERE id = $1`, wsID).Scan(&after)
+			if string(after) != string(baseline) {
+				t.Fatalf("invalid settings persisted: got %s, want %s", string(after), string(baseline))
+			}
+		})
+	}
+}
+
+func TestIssueRelayGuardrailWorkspaceSettings(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+
+	t.Run("workspace protected_paths unions with env patterns", func(t *testing.T) {
+		t.Setenv(relayEnvProtectedPaths, "server/migrations/**")
+		setTestWorkspaceSettingsForTest(t, `{"relay_guardrails":{"protected_paths":["scripts/dock-engine.sh"]}}`)
+
+		fEnv := newRelayFixture(t)
+		fEnv.start(t, false, "go test ./...")
+		_, envRun := advanceRelayToFullTestPass(t, fEnv, map[string]any{
+			"commit_sha": "env123",
+			"diff_stat":  "server/migrations/009.sql | 3 +++",
+		})
+		if envRun.Stage != issuerelay.StageB2Blocked || !strings.Contains(envRun.BlockedReason.String, "server/migrations/009.sql") {
+			t.Fatalf("expected env pattern to stay enforced, got stage=%q reason=%q", envRun.Stage, envRun.BlockedReason.String)
+		}
+
+		fWS := newRelayFixture(t)
+		fWS.start(t, false, "go test ./...")
+		_, wsRun := advanceRelayToFullTestPass(t, fWS, map[string]any{
+			"commit_sha": "ws123",
+			"diff_stat":  "scripts/dock-engine.sh | 4 ++++",
+		})
+		if wsRun.Stage != issuerelay.StageB2Blocked || !strings.Contains(wsRun.BlockedReason.String, "scripts/dock-engine.sh") {
+			t.Fatalf("expected workspace protected path to block, got stage=%q reason=%q", wsRun.Stage, wsRun.BlockedReason.String)
+		}
+	})
+
+	t.Run("workspace max_cost_usd triggers block when env is unset", func(t *testing.T) {
+		t.Setenv(relayEnvMaxCostUSD, "")
+		t.Setenv(relayEnvMaxDurationMin, "")
+		setTestWorkspaceSettingsForTest(t, `{"relay_guardrails":{"max_cost_usd":0.5}}`)
+
+		f := newRelayFixture(t)
+		f.start(t, false, "")
+		coderTask := f.latestTaskFor(t, f.coderID)
+		dbfx.Insert(t, "task_usage", testutil.Cols{
+			"task_id":      uuidToString(coderTask.ID),
+			"provider":     "antigravity",
+			"model":        "gemini-helium-high",
+			"input_tokens": 400_000,
+		})
+		completeRelayTask(t, uuidToString(coderTask.ID), "Implemented changes.")
+
+		run := f.run(t)
+		if run.Stage != issuerelay.StageB2Blocked || !strings.Contains(run.BlockedReason.String, "cost $0.6000 exceeded limit $0.5000") {
+			t.Fatalf("expected workspace cost guardrail block, got stage=%q reason=%q", run.Stage, run.BlockedReason.String)
+		}
+	})
+
+	t.Run("workspace max_cost_usd overrides env value", func(t *testing.T) {
+		t.Setenv(relayEnvMaxCostUSD, "0.10")
+		t.Setenv(relayEnvMaxDurationMin, "")
+		setTestWorkspaceSettingsForTest(t, `{"relay_guardrails":{"max_cost_usd":5}}`)
+
+		f := newRelayFixture(t)
+		f.start(t, false, "")
+		coderTask := f.latestTaskFor(t, f.coderID)
+		dbfx.Insert(t, "task_usage", testutil.Cols{
+			"task_id":      uuidToString(coderTask.ID),
+			"provider":     "antigravity",
+			"model":        "gemini-helium-high",
+			"input_tokens": 400_000,
+		})
+		completeRelayTask(t, uuidToString(coderTask.ID), "Implemented changes.")
+
+		if run := f.run(t); run.Stage != issuerelay.StageReviewing {
+			t.Fatalf("expected workspace max_cost_usd=5 to override env=0.10, got stage=%q reason=%q", run.Stage, run.BlockedReason.String)
+		}
+	})
+
+	t.Run("workspace explicit zero disables env max_cost_usd", func(t *testing.T) {
+		t.Setenv(relayEnvMaxCostUSD, "0.10")
+		t.Setenv(relayEnvMaxDurationMin, "")
+		setTestWorkspaceSettingsForTest(t, `{"relay_guardrails":{"max_cost_usd":0}}`)
+
+		f := newRelayFixture(t)
+		f.start(t, false, "")
+		coderTask := f.latestTaskFor(t, f.coderID)
+		dbfx.Insert(t, "task_usage", testutil.Cols{
+			"task_id":      uuidToString(coderTask.ID),
+			"provider":     "antigravity",
+			"model":        "gemini-helium-high",
+			"input_tokens": 400_000,
+		})
+		completeRelayTask(t, uuidToString(coderTask.ID), "Implemented changes.")
+
+		if run := f.run(t); run.Stage != issuerelay.StageReviewing {
+			t.Fatalf("expected workspace max_cost_usd=0 to disable env limit, got stage=%q reason=%q", run.Stage, run.BlockedReason.String)
+		}
+	})
+
+	t.Run("omitted workspace max_cost_usd falls back to env while workspace duration applies", func(t *testing.T) {
+		t.Setenv(relayEnvMaxCostUSD, "0.50")
+		t.Setenv(relayEnvMaxDurationMin, "")
+		setTestWorkspaceSettingsForTest(t, `{"relay_guardrails":{"max_duration_minutes":2}}`)
+
+		fCost := newRelayFixture(t)
+		fCost.start(t, false, "")
+		coderTask := fCost.latestTaskFor(t, fCost.coderID)
+		dbfx.Insert(t, "task_usage", testutil.Cols{
+			"task_id":      uuidToString(coderTask.ID),
+			"provider":     "antigravity",
+			"model":        "gemini-helium-high",
+			"input_tokens": 400_000,
+		})
+		completeRelayTask(t, uuidToString(coderTask.ID), "Implemented changes.")
+		if run := fCost.run(t); run.Stage != issuerelay.StageB2Blocked || !strings.Contains(run.BlockedReason.String, "cost $0.6000 exceeded limit $0.5000") {
+			t.Fatalf("expected omitted max_cost_usd to fall back to env, got stage=%q reason=%q", run.Stage, run.BlockedReason.String)
+		}
+
+		t.Setenv(relayEnvMaxCostUSD, "")
+		fDur := newRelayFixture(t)
+		fDur.start(t, false, "")
+		durTask := fDur.latestTaskFor(t, fDur.coderID)
+		startedAt := time.Now().Add(-5 * time.Minute)
+		dbfx.Exec(t, `UPDATE agent_task_queue SET started_at = $2 WHERE id = $1`, durTask.ID, startedAt)
+		completeRelayTask(t, uuidToString(durTask.ID), "Implemented changes.")
+		if run := fDur.run(t); run.Stage != issuerelay.StageB2Blocked || !strings.Contains(run.BlockedReason.String, "duration ") {
+			t.Fatalf("expected workspace duration limit to block, got stage=%q reason=%q", run.Stage, run.BlockedReason.String)
+		}
+	})
+}
+
+func TestIssueRelayGuardrailBlockedWebhook(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+
+	t.Run("delivers JSON payload asynchronously with decision summary", func(t *testing.T) {
+		received := make(chan relayBlockedWebhookPayload, 1)
+		var contentType atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			contentType.Store(r.Header.Get("Content-Type"))
+			body, _ := io.ReadAll(r.Body)
+			var payload relayBlockedWebhookPayload
+			if err := json.Unmarshal(body, &payload); err == nil {
+				received <- payload
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		t.Setenv(relayEnvProtectedPaths, "server/migrations/**")
+		setTestWorkspaceSettingsForTest(t, `{"relay_guardrails":{"webhook_url":"`+srv.URL+`"}}`)
+
+		f := newRelayFixture(t)
+		f.start(t, false, "go test ./...")
+		_, run := advanceRelayToFullTestPass(t, f, map[string]any{
+			"commit_sha": "wh123",
+			"diff_stat":  "server/migrations/010.sql | 2 ++",
+		})
+		if run.Stage != issuerelay.StageB2Blocked {
+			t.Fatalf("expected b2_blocked, got %q", run.Stage)
+		}
+		decisions := f.decisions(t, uuidToString(run.ID))
+		if len(decisions) != 1 {
+			t.Fatalf("decisions = %+v, want 1", decisions)
+		}
+
+		select {
+		case got := <-received:
+			if ct, _ := contentType.Load().(string); ct != "application/json" {
+				t.Fatalf("Content-Type = %q, want application/json", ct)
+			}
+			issue, err := testHandler.Queries.GetIssue(context.Background(), parseUUID(f.issueID))
+			if err != nil {
+				t.Fatalf("load issue: %v", err)
+			}
+			wantIdentifier := service.IssueIdentifier(testHandler.getIssuePrefix(context.Background(), issue.WorkspaceID), issue.Number)
+			if got.Event != "relay.blocked" {
+				t.Fatalf("event = %q, want relay.blocked", got.Event)
+			}
+			if got.WorkspaceID != testWorkspaceID || got.IssueID != f.issueID || got.IssueIdentifier != wantIdentifier || got.IssueTitle != issue.Title {
+				t.Fatalf("unexpected issue fields: %+v", got)
+			}
+			if got.RelayRunID != uuidToString(run.ID) || got.Stage != run.Stage || got.Round != run.Round {
+				t.Fatalf("unexpected run fields: %+v", got)
+			}
+			if !strings.Contains(got.BlockedReason, "server/migrations/010.sql") {
+				t.Fatalf("blocked_reason = %q", got.BlockedReason)
+			}
+			if got.Decision == nil || got.Decision.ID != uuidToString(decisions[0].ID) || got.Decision.Title != decisions[0].Title || got.Decision.Context == "" {
+				t.Fatalf("unexpected decision payload: %+v", got.Decision)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for relay.blocked webhook")
+		}
+	})
+
+	t.Run("slow and failing webhooks do not block notifyRelayBlocked", func(t *testing.T) {
+		gate := make(chan struct{})
+		done := make(chan struct{})
+		var status atomic.Int32
+		status.Store(http.StatusInternalServerError)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(done)
+			<-gate
+			w.WriteHeader(int(status.Load()))
+		}))
+		defer srv.Close()
+		defer func() {
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Error("webhook goroutine did not exit after releasing gate")
+			}
+		}()
+
+		setTestWorkspaceSettingsForTest(t, `{"relay_guardrails":{"webhook_url":"`+srv.URL+`"}}`)
+		f := newRelayFixture(t)
+		f.start(t, false, "")
+		issue, err := testHandler.Queries.GetIssue(context.Background(), parseUUID(f.issueID))
+		if err != nil {
+			t.Fatalf("load issue: %v", err)
+		}
+		run := f.run(t)
+
+		start := time.Now()
+		testHandler.notifyRelayBlocked(context.Background(), issue, run, issuerelay.Plan{
+			Stage:         issuerelay.StageB2Blocked,
+			Round:         int(run.Round),
+			BlockedReason: "slow webhook check",
+			NewDecision: &issuerelay.DecisionPlan{
+				Category: issuerelay.DecisionB2,
+				Title:    "Slow webhook decision",
+				Context:  "verifying non-blocking delivery",
+			},
+		}, "dispatch timeout")
+		elapsed := time.Since(start)
+		close(gate)
+		if elapsed > 200*time.Millisecond {
+			t.Fatalf("notifyRelayBlocked blocked for %v while webhook waited on gate", elapsed)
+		}
+	})
+
+	t.Run("invalid stored webhook_url is skipped", func(t *testing.T) {
+		var called atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called.Store(true)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		// Directly persist a non-local http URL bypassing UpdateWorkspace.
+		setTestWorkspaceSettingsForTest(t, `{"relay_guardrails":{"webhook_url":"http://example.com/hook"}}`)
+		f := newRelayFixture(t)
+		f.start(t, false, "")
+		issue, err := testHandler.Queries.GetIssue(context.Background(), parseUUID(f.issueID))
+		if err != nil {
+			t.Fatalf("load issue: %v", err)
+		}
+		testHandler.notifyRelayBlocked(context.Background(), issue, f.run(t), issuerelay.Plan{
+			Stage:         issuerelay.StageB2Blocked,
+			Round:         1,
+			BlockedReason: "invalid webhook test",
+		}, "")
+		if called.Load() {
+			t.Fatal("unexpected call to test server for invalid stored URL")
 		}
 	})
 }

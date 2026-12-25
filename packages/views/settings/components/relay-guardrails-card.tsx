@@ -171,8 +171,8 @@ function buildEnvSnippet(config: ParsedGuardrails, isZh: boolean): string {
   if (trimmedWebhook && isValidWebhookUrl(trimmedWebhook)) {
     lines.push(
       isZh
-        ? `# 可选扩展（服务端暂未读取该环境变量）：export MULTICA_RELAY_WEBHOOK_URL=${shellQuoteSingle(trimmedWebhook)}`
-        : `# Optional extension (not yet read by server env): export MULTICA_RELAY_WEBHOOK_URL=${shellQuoteSingle(trimmedWebhook)}`,
+        ? `# webhook_url 已由服务端在 B2 阻塞时从工作区设置直接读取并异步推送；环境变量仅作可选参考：export MULTICA_RELAY_WEBHOOK_URL=${shellQuoteSingle(trimmedWebhook)}`
+        : `# webhook_url is read from workspace settings and pushed asynchronously on B2 blocks; env export is optional reference: export MULTICA_RELAY_WEBHOOK_URL=${shellQuoteSingle(trimmedWebhook)}`,
     );
   }
   return lines.join("\n");

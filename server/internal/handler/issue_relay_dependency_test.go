@@ -114,8 +114,10 @@ func TestIssueRelayWaitForBlockersQueuesUntilTheBlockerCloses(t *testing.T) {
 
 // Without wait_for_blockers the start keeps the historical path: the run is
 // created at coding, and the ordinary blocker admission still refuses to
-// dispatch the coder while a prerequisite issue is open.
-func TestIssueRelayStartWithoutWaitKeepsTheOrdinaryBlockerAdmission(t *testing.T) {
+// dispatch the coder while a prerequisite issue is open. Because the relay now
+// owns the issue even before its first task ID is written, closing the
+// prerequisite later must not bypass the relay with an ordinary wakeup run.
+func TestIssueRelayStartWithoutWaitKeepsRelayOwnershipOnBlockerClose(t *testing.T) {
 	if testHandler == nil || testPool == nil {
 		t.Skip("database not available")
 	}
@@ -140,16 +142,16 @@ func TestIssueRelayStartWithoutWaitKeepsTheOrdinaryBlockerAdmission(t *testing.T
 		t.Fatalf("start dispatched %d coder tasks past the blocker admission", n)
 	}
 
-	// The relay never dispatched, so it must not consume the dependency wait:
-	// closing the prerequisite lets the ordinary blockers_done admission start
-	// the run the start could not.
 	updateIssueForTest(t, blocker, map[string]any{"status": "done"}).Want(http.StatusOK)
 	svc := service.IssueWakeupService{Tasks: testHandler.TaskService}
 	if err := svc.TickWorkspaces(context.Background(), parseUUID(testWorkspaceID)); err != nil {
 		t.Fatalf("tick wakeups: %v", err)
 	}
-	if n := f.taskCountFor(t, f.coderID); n != 1 {
-		t.Fatalf("closing the prerequisite created %d coder tasks, want 1", n)
+	if n := f.taskCountFor(t, f.coderID); n != 0 {
+		t.Fatalf("closing the prerequisite created %d ordinary coder tasks, want 0 while relay owns the issue", n)
+	}
+	if run := f.run(t); run.Stage != issuerelay.StageCoding {
+		t.Fatalf("wakeup moved relay stage to %q, want coding", run.Stage)
 	}
 }
 
@@ -855,4 +857,130 @@ func TestRelayDispatchFailureLandsTheRunInFailed(t *testing.T) {
 	if reopened.BlockedReason.Valid {
 		t.Fatalf("reopened run kept the block: %q", reopened.BlockedReason.String)
 	}
+}
+
+// Every path that closes an issue (or removes a blocked_by edge in batch)
+// releases queued dependent relays so they do not stall after their
+// prerequisites finish.
+func TestIssueRelayDependencyBatchAndClosePathsRelease(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+
+	t.Run("batch update status closes prerequisite", func(t *testing.T) {
+		f := newRelayFixture(t)
+		blocker := dbfx.Issue(t, "batch close prerequisite")
+		linkRelayBlocker(t, f.issueID, blocker)
+		if out := startRelayWaiting(t, f, true); out.Run.Stage != issuerelay.StageQueuedDependency {
+			t.Fatalf("started relay = %q, want queued_dependency", out.Run.Stage)
+		}
+
+		req := newRequest(http.MethodPost, "/api/issues/batch-update", map[string]any{
+			"issue_ids": []string{blocker},
+			"updates":   map[string]any{"status": "done"},
+		})
+		testutil.Call(t, testHandler.BatchUpdateIssues, req).Want(http.StatusOK)
+
+		if run := f.run(t); run.Stage != issuerelay.StageCoding {
+			t.Fatalf("released relay = %q, want coding", run.Stage)
+		}
+		if n := f.taskCountFor(t, f.coderID); n != 1 {
+			t.Fatalf("released relay dispatched %d coder tasks, want 1", n)
+		}
+	})
+
+	t.Run("batch update remove_blocked_by releases queued relay", func(t *testing.T) {
+		f := newRelayFixture(t)
+		blocker := dbfx.Issue(t, "batch remove blocker prerequisite")
+		linkRelayBlocker(t, f.issueID, blocker)
+		if out := startRelayWaiting(t, f, true); out.Run.Stage != issuerelay.StageQueuedDependency {
+			t.Fatalf("started relay = %q, want queued_dependency", out.Run.Stage)
+		}
+
+		req := newRequest(http.MethodPost, "/api/issues/batch-update", map[string]any{
+			"issue_ids": []string{f.issueID},
+			"updates":   map[string]any{"remove_blocked_by": []string{blocker}},
+		})
+		testutil.Call(t, testHandler.BatchUpdateIssues, req).Want(http.StatusOK)
+
+		if run := f.run(t); run.Stage != issuerelay.StageCoding {
+			t.Fatalf("released relay = %q, want coding", run.Stage)
+		}
+		if n := f.taskCountFor(t, f.coderID); n != 1 {
+			t.Fatalf("released relay dispatched %d coder tasks, want 1", n)
+		}
+	})
+
+	t.Run("merged pull request auto-complete releases dependent relay", func(t *testing.T) {
+		f := newRelayFixture(t)
+		blocker := dbfx.Issue(t, "pr auto-complete prerequisite")
+		linkRelayBlocker(t, f.issueID, blocker)
+		if out := startRelayWaiting(t, f, true); out.Run.Stage != issuerelay.StageQueuedDependency {
+			t.Fatalf("started relay = %q, want queued_dependency", out.Run.Stage)
+		}
+
+		linkMergedGitHubPRForTest(t, blocker, "relay-dep-release")
+		testHandler.maybeAutoCompleteIssue(ctx, parseUUID(testWorkspaceID), parseUUID(blocker), nil)
+
+		if run := f.run(t); run.Stage != issuerelay.StageCoding {
+			t.Fatalf("released relay = %q, want coding", run.Stage)
+		}
+		if n := f.taskCountFor(t, f.coderID); n != 1 {
+			t.Fatalf("released relay dispatched %d coder tasks, want 1", n)
+		}
+	})
+
+	t.Run("SetProjectWorkflow remap to done releases dependent relay", func(t *testing.T) {
+		f := newRelayFixture(t)
+		projectID := createWorkflowTestProject(t, "relay remap project "+workflowTestSuffix())
+		wfA := createTestWorkflow(t, "relay-remap-a-"+workflowTestSuffix(), "in_review")
+		wfB := createTestWorkflow(t, "relay-remap-b-"+workflowTestSuffix(), "todo")
+		setProjectWorkflow(t, projectID, map[string]any{"workflow_id": wfA.ID}).Want(http.StatusOK)
+
+		blocker := dbfx.Issue(t, "workflow remap prerequisite", testutil.Cols{"project_id": projectID, "status": "in_review"})
+		linkRelayBlocker(t, f.issueID, blocker)
+		if out := startRelayWaiting(t, f, true); out.Run.Stage != issuerelay.StageQueuedDependency {
+			t.Fatalf("started relay = %q, want queued_dependency", out.Run.Stage)
+		}
+
+		setProjectWorkflow(t, projectID, map[string]any{
+			"workflow_id":    wfB.ID,
+			"status_mapping": map[string]string{"in_review": "done"},
+		}).Want(http.StatusOK)
+
+		if run := f.run(t); run.Stage != issuerelay.StageCoding {
+			t.Fatalf("released relay = %q, want coding", run.Stage)
+		}
+		if n := f.taskCountFor(t, f.coderID); n != 1 {
+			t.Fatalf("released relay dispatched %d coder tasks, want 1", n)
+		}
+	})
+
+	t.Run("UpdateIssueWorkflow remap to done releases dependent relay", func(t *testing.T) {
+		f := newRelayFixture(t)
+		projectID := createWorkflowTestProject(t, "relay wf update project "+workflowTestSuffix())
+		wf := createTestWorkflow(t, "relay-wf-update-"+workflowTestSuffix(), "in_review")
+		setProjectWorkflow(t, projectID, map[string]any{"workflow_id": wf.ID}).Want(http.StatusOK)
+
+		blocker := dbfx.Issue(t, "workflow update remap prerequisite", testutil.Cols{"project_id": projectID, "status": "in_review"})
+		linkRelayBlocker(t, f.issueID, blocker)
+		if out := startRelayWaiting(t, f, true); out.Run.Stage != issuerelay.StageQueuedDependency {
+			t.Fatalf("started relay = %q, want queued_dependency", out.Run.Stage)
+		}
+
+		req := withURLParam(workflowRequest(http.MethodPut, "/api/issue-workflows/"+wf.ID, map[string]any{
+			"name":           wf.Name,
+			"steps":          statusSteps("backlog", "todo", "blocked"),
+			"status_mapping": map[string]string{"in_review": "done"},
+		}), "id", wf.ID)
+		testutil.Call(t, testHandler.UpdateIssueWorkflow, req).Want(http.StatusOK)
+
+		if run := f.run(t); run.Stage != issuerelay.StageCoding {
+			t.Fatalf("released relay = %q, want coding", run.Stage)
+		}
+		if n := f.taskCountFor(t, f.coderID); n != 1 {
+			t.Fatalf("released relay dispatched %d coder tasks, want 1", n)
+		}
+	})
 }
