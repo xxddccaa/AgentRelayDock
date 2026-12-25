@@ -41,6 +41,7 @@ interface WSContextValue {
   onReconnect: (callback: () => void) => () => void;
   subscribeStatus: (listener: () => void) => () => void;
   getStatus: () => WSStatus;
+  reconnect?: () => void;
 }
 
 const WSContext = createContext<WSContextValue | null>(null);
@@ -199,15 +200,23 @@ export function WSProvider({
     [wsClient],
   );
 
+  const reconnect = useCallback(() => {
+    wsClient?.reconnect();
+  }, [wsClient]);
+
   const collabUrl = useMemo(() => collabUrlFromWsUrl(wsUrl), [wsUrl]);
 
   return (
     <WSContext.Provider
-      value={{ collabUrl, subscribe, onReconnect: onReconnectCb, subscribeStatus, getStatus }}
+      value={{ collabUrl, subscribe, onReconnect: onReconnectCb, subscribeStatus, getStatus, reconnect }}
     >
       {children}
     </WSContext.Provider>
   );
+}
+
+export function useOptionalWS() {
+  return use(WSContext);
 }
 
 export function useWS() {

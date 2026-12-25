@@ -1,8 +1,11 @@
 import type { ListWeixinInstallationsResponse, WeixinLogin } from "../types/weixin";
 import type {
+  BatchActionWorkspaceRelaysInput,
+  BatchActionWorkspaceRelaysResponse,
   DispatchIssueRelayDualReviewInput,
   DispatchIssueRelayDualReviewResponse,
   IssueRelayState,
+  PauseIssueRelayOptions,
   ResolveIssueRelayDecisionInput,
   SkipWorkspaceRelayQueueResponse,
   StartIssueRelayInput,
@@ -461,6 +464,8 @@ import {
   EMPTY_WORKSPACE_RELAY_QUEUE_RESPONSE,
   SkipWorkspaceRelayQueueResponseSchema,
   EMPTY_SKIP_WORKSPACE_RELAY_QUEUE_RESPONSE,
+  BatchActionWorkspaceRelaysResponseSchema,
+  EMPTY_BATCH_ACTION_WORKSPACE_RELAYS_RESPONSE,
   SourceContextPreviewSchema,
   CommentSubIssueTaskResponseSchema,
   ListWebhookDeliveriesResponseSchema,
@@ -3867,6 +3872,22 @@ export class ApiClient {
     );
   }
 
+  async batchActionWorkspaceRelays(
+    workspaceId: string,
+    body: BatchActionWorkspaceRelaysInput,
+  ): Promise<BatchActionWorkspaceRelaysResponse> {
+    const raw = await this.fetch<unknown>(`/api/workspaces/${workspaceId}/relays/batch`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    return parseWithFallback<BatchActionWorkspaceRelaysResponse>(
+      raw,
+      BatchActionWorkspaceRelaysResponseSchema,
+      EMPTY_BATCH_ACTION_WORKSPACE_RELAYS_RESPONSE,
+      { endpoint: "POST /api/workspaces/:id/relays/batch" },
+    );
+  }
+
   async getIssueRelay(issueId: string): Promise<IssueRelayState> {
     const raw = await this.fetch<unknown>(`/api/issues/${issueId}/relay`);
     return parseWithFallback<IssueRelayState>(raw, IssueRelayStateSchema, EMPTY_ISSUE_RELAY_STATE, {
@@ -3884,8 +3905,12 @@ export class ApiClient {
     });
   }
 
-  async pauseIssueRelay(issueId: string): Promise<IssueRelayState> {
-    const raw = await this.fetch<unknown>(`/api/issues/${issueId}/relay/pause`, { method: "POST" });
+  async pauseIssueRelay(issueId: string, options?: PauseIssueRelayOptions): Promise<IssueRelayState> {
+    const hasBody = options !== undefined && Object.keys(options).length > 0;
+    const raw = await this.fetch<unknown>(`/api/issues/${issueId}/relay/pause`, {
+      method: "POST",
+      ...(hasBody ? { body: JSON.stringify(options) } : {}),
+    });
     return parseWithFallback<IssueRelayState>(raw, IssueRelayStateSchema, EMPTY_ISSUE_RELAY_STATE, {
       endpoint: "POST /api/issues/:id/relay/pause",
     });

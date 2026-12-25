@@ -2,7 +2,10 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 import type { WSEventType } from "../types";
-import { useWS, type WSStatus } from "./provider";
+import { useOptionalWS, useWS, type WSStatus } from "./provider";
+
+const noopSubscribe = () => () => {};
+const getNullStatus = (): WSStatus | null => null;
 
 type EventHandler = (payload: unknown, actorId?: string, actorType?: string) => void;
 
@@ -36,4 +39,14 @@ export function useWSReconnect(callback: () => void) {
 export function useWSStatus(): WSStatus {
   const { subscribeStatus, getStatus } = useWS();
   return useSyncExternalStore(subscribeStatus, getStatus, () => "offline");
+}
+
+/** Like `useWSStatus`, returning null instead of throwing outside `WSProvider`. */
+export function useOptionalWSStatus(): WSStatus | null {
+  const ctx = useOptionalWS();
+  return useSyncExternalStore(
+    ctx?.subscribeStatus ?? noopSubscribe,
+    ctx?.getStatus ?? getNullStatus,
+    getNullStatus,
+  );
 }

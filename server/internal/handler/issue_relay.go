@@ -810,11 +810,55 @@ func (h *Handler) StartIssueRelay(w http.ResponseWriter, r *http.Request) {
 	h.respondRelay(r, w, http.StatusOK, run)
 }
 
+// PauseIssueRelayRequest configures optional stop-loss behavior when pausing.
+type PauseIssueRelayRequest struct {
+	CancelActiveTask bool   `json:"cancel_active_task"`
+	Reason           string `json:"reason"`
+}
+
+// BatchActionWorkspaceRelaysRequest pauses or resumes multiple workspace relays.
+type BatchActionWorkspaceRelaysRequest struct {
+	IssueIDs         []string `json:"issue_ids"`
+	Action           string   `json:"action"`
+	CancelActiveTask bool     `json:"cancel_active_task"`
+	Reason           string   `json:"reason"`
+}
+
+// BatchActionWorkspaceRelayItemResult reports one issue's outcome in a batch relay action.
+type BatchActionWorkspaceRelayItemResult struct {
+	IssueID         string `json:"issue_id"`
+	IssueIdentifier string `json:"issue_identifier,omitempty"`
+	Stage           string `json:"stage,omitempty"`
+	Code            string `json:"code,omitempty"`
+	Message         string `json:"message,omitempty"`
+}
+
+// BatchActionWorkspaceRelaysResponse lists succeeded and failed per-issue outcomes.
+type BatchActionWorkspaceRelaysResponse struct {
+	Succeeded []BatchActionWorkspaceRelayItemResult `json:"succeeded"`
+	Failed    []BatchActionWorkspaceRelayItemResult `json:"failed"`
+}
+
+type relayActionError struct {
+	status      int
+	code        string
+	message     string
+	dispatchErr error
+	run         db.IssueRelayRun
+}
+
 // PauseIssueRelay pauses a working relay, remembering the stage to restore.
 func (h *Handler) PauseIssueRelay(w http.ResponseWriter, r *http.Request) {
 	issue, ok := h.loadIssueForUser(w, r, chi.URLParam(r, "id"))
 	if !ok {
 		return
+	}
+	var req PauseIssueRelayRequest
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
 	}
 	run, found, err := h.loadIssueRelayRun(r.Context(), issue.ID)
 	if err != nil {
@@ -825,7 +869,7 @@ func (h *Handler) PauseIssueRelay(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "relay not started")
 		return
 	}
-	paused, err := h.Queries.PauseIssueRelayRun(r.Context(), db.PauseIssueRelayRunParams{ID: run.ID, Revision: run.Revision})
+	paused, err := h.pauseIssueRelayRun(r.Context(), issue, run, req)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusConflict, "the relay is not in a pausable stage; reload and retry")
 		return
@@ -835,10 +879,246 @@ func (h *Handler) PauseIssueRelay(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to pause relay")
 		return
 	}
-	// The task already running keeps running. Its terminal callback finds the
-	// run paused and changes nothing, so resuming re-dispatches the stage.
-	h.publishRelayUpdated(r.Context(), issue, paused)
 	h.respondRelay(r, w, http.StatusOK, paused)
+}
+
+func (h *Handler) pauseIssueRelayRun(ctx context.Context, issue db.Issue, run db.IssueRelayRun, req PauseIssueRelayRequest) (db.IssueRelayRun, error) {
+	var paused db.IssueRelayRun
+	reason := strings.TrimSpace(req.Reason)
+	if reason != "" {
+		summary := clipText("Paused: "+reason, 600)
+		tx, err := h.TxStarter.Begin(ctx)
+		if err != nil {
+			return run, err
+		}
+		defer tx.Rollback(ctx)
+		qtx := h.Queries.WithTx(tx)
+		paused, err = qtx.PauseIssueRelayRun(ctx, db.PauseIssueRelayRunParams{ID: run.ID, Revision: run.Revision})
+		if err != nil {
+			return run, err
+		}
+		// Keep paused_from_stage intact rather than routing through AdvanceIssueRelayRunWithRevision, which clears it.
+		if _, err := tx.Exec(ctx, `UPDATE issue_relay_run SET last_summary = $2 WHERE id = $1`, paused.ID, summary); err != nil {
+			return run, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return run, err
+		}
+		paused.LastSummary = textOrNull(summary)
+	} else {
+		var err error
+		paused, err = h.Queries.PauseIssueRelayRun(ctx, db.PauseIssueRelayRunParams{ID: run.ID, Revision: run.Revision})
+		if err != nil {
+			return run, err
+		}
+	}
+
+	// Default pause leaves the running task to finish and be ignored; opt-in
+	// stop-loss cancels it after pause commits so the terminal callback sees
+	// paused and does not overwrite paused_from_stage.
+	if req.CancelActiveTask && run.ActiveTaskID.Valid && h.relayTaskLive(ctx, run.ActiveTaskID) {
+		if _, err := h.TaskService.CancelTask(ctx, run.ActiveTaskID); err != nil {
+			slog.Warn("pause issue relay: cancel active task failed",
+				"relay_run_id", uuidToString(run.ID),
+				"task_id", uuidToString(run.ActiveTaskID),
+				"error", err,
+			)
+		}
+	}
+	h.publishRelayUpdated(ctx, issue, paused)
+	return paused, nil
+}
+
+// BatchActionWorkspaceRelays pauses or resumes multiple workspace relays with
+// per-issue visibility, state, and B2 redline checks.
+func (h *Handler) BatchActionWorkspaceRelays(w http.ResponseWriter, r *http.Request) {
+	workspaceID := workspaceIDFromURL(r, "id")
+	if _, ok := h.workspaceMember(w, r, workspaceID); !ok {
+		return
+	}
+	wsUUID, ok := parseUUIDOrBadRequest(w, workspaceID, "workspace id")
+	if !ok {
+		return
+	}
+	hidden, ok := h.requestHiddenProjects(w, r, workspaceID)
+	if !ok {
+		return
+	}
+	userID, ok := requireUserID(w, r)
+	if !ok {
+		return
+	}
+	actorUserID := parseUUID(userID)
+
+	var req BatchActionWorkspaceRelaysRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action != "pause" && action != "resume" {
+		writeError(w, http.StatusBadRequest, `action must be "pause" or "resume"`)
+		return
+	}
+	if len(req.IssueIDs) == 0 {
+		writeError(w, http.StatusBadRequest, "issue_ids is required")
+		return
+	}
+
+	ctx := r.Context()
+	issuePrefix := h.getIssuePrefix(ctx, wsUUID)
+	resp := BatchActionWorkspaceRelaysResponse{
+		Succeeded: []BatchActionWorkspaceRelayItemResult{},
+		Failed:    []BatchActionWorkspaceRelayItemResult{},
+	}
+	seen := make(map[string]struct{}, len(req.IssueIDs))
+	for _, raw := range req.IssueIDs {
+		rawID := strings.TrimSpace(raw)
+		if _, dup := seen[rawID]; dup {
+			continue
+		}
+		seen[rawID] = struct{}{}
+
+		issueUUID, err := util.ParseUUID(rawID)
+		if err != nil {
+			resp.Failed = append(resp.Failed, BatchActionWorkspaceRelayItemResult{
+				IssueID: rawID,
+				Code:    "invalid_issue_id",
+				Message: "invalid issue id",
+			})
+			continue
+		}
+		issue, err := h.Queries.GetIssue(ctx, issueUUID)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && (issue.WorkspaceID.Bytes != wsUUID.Bytes || !hidden.CanSeeProject(issue.ProjectID))) {
+			resp.Failed = append(resp.Failed, BatchActionWorkspaceRelayItemResult{
+				IssueID: rawID,
+				Code:    "not_found",
+				Message: "issue not found in this workspace",
+			})
+			continue
+		}
+		if err != nil {
+			slog.Warn("batch relay action: load issue failed", "issue_id", rawID, "error", err)
+			resp.Failed = append(resp.Failed, BatchActionWorkspaceRelayItemResult{
+				IssueID: rawID,
+				Code:    "internal_error",
+				Message: "failed to load issue",
+			})
+			continue
+		}
+
+		canonicalID := uuidToString(issue.ID)
+		identifier := service.IssueIdentifier(issuePrefix, issue.Number)
+		run, found, err := h.loadIssueRelayRun(ctx, issue.ID)
+		if err != nil {
+			slog.Warn("batch relay action: load relay failed", "issue_id", canonicalID, "error", err)
+			resp.Failed = append(resp.Failed, BatchActionWorkspaceRelayItemResult{
+				IssueID:         canonicalID,
+				IssueIdentifier: identifier,
+				Code:            "internal_error",
+				Message:         "failed to load relay",
+			})
+			continue
+		}
+		if !found {
+			resp.Failed = append(resp.Failed, BatchActionWorkspaceRelayItemResult{
+				IssueID:         canonicalID,
+				IssueIdentifier: identifier,
+				Code:            "relay_not_started",
+				Message:         "relay not started",
+			})
+			continue
+		}
+
+		hasB2, b2Err := h.Queries.HasPendingB2IssueRelayDecision(ctx, run.ID)
+		if b2Err != nil {
+			slog.Warn("batch relay action: check pending B2 failed", "relay_run_id", uuidToString(run.ID), "error", b2Err)
+			resp.Failed = append(resp.Failed, BatchActionWorkspaceRelayItemResult{
+				IssueID:         canonicalID,
+				IssueIdentifier: identifier,
+				Code:            "internal_error",
+				Message:         "failed to verify pending B2 decisions",
+			})
+			continue
+		}
+		if hasB2 {
+			resp.Failed = append(resp.Failed, BatchActionWorkspaceRelayItemResult{
+				IssueID:         canonicalID,
+				IssueIdentifier: identifier,
+				Code:            "b2_pending",
+				Message:         "resolve the pending B2 decision before changing this relay",
+			})
+			continue
+		}
+
+		if action == "pause" {
+			paused, pauseErr := h.pauseIssueRelayRun(ctx, issue, run, PauseIssueRelayRequest{
+				CancelActiveTask: req.CancelActiveTask,
+				Reason:           req.Reason,
+			})
+			if errors.Is(pauseErr, pgx.ErrNoRows) {
+				resp.Failed = append(resp.Failed, BatchActionWorkspaceRelayItemResult{
+					IssueID:         canonicalID,
+					IssueIdentifier: identifier,
+					Code:            "conflict",
+					Message:         "the relay is not in a pausable stage; reload and retry",
+				})
+				continue
+			}
+			if pauseErr != nil {
+				slog.Warn("batch relay action: pause failed", "relay_run_id", uuidToString(run.ID), "error", pauseErr)
+				resp.Failed = append(resp.Failed, BatchActionWorkspaceRelayItemResult{
+					IssueID:         canonicalID,
+					IssueIdentifier: identifier,
+					Code:            "internal_error",
+					Message:         "failed to pause relay",
+				})
+				continue
+			}
+			resp.Succeeded = append(resp.Succeeded, BatchActionWorkspaceRelayItemResult{
+				IssueID:         canonicalID,
+				IssueIdentifier: identifier,
+				Stage:           paused.Stage,
+			})
+			continue
+		}
+
+		resumed, actErr := h.resumeIssueRelayRun(ctx, issue, run, actorUserID)
+		if actErr != nil {
+			code, msg := actErr.code, actErr.message
+			if actErr.dispatchErr != nil {
+				switch {
+				case errors.Is(actErr.dispatchErr, service.ErrIssueInTriage):
+					code = string(ReasonIssueInTriage)
+					msg = "issue is in triage"
+				case errors.Is(actErr.dispatchErr, service.ErrProjectAccessDenied):
+					code = string(ReasonProjectAccessBlocked)
+					msg = "project access denied"
+				case errors.Is(actErr.dispatchErr, service.ErrDuplicatePendingTask):
+					code = "conflict"
+					msg = "the agent already has a pending run on this issue; wait for it or cancel it first"
+				default:
+					slog.Warn("batch relay action: dispatch failed", "issue_id", canonicalID, "relay_run_id", uuidToString(run.ID), "error", actErr.dispatchErr)
+					code = "internal_error"
+					msg = "failed to dispatch the relay's next run"
+				}
+			}
+			resp.Failed = append(resp.Failed, BatchActionWorkspaceRelayItemResult{
+				IssueID:         canonicalID,
+				IssueIdentifier: identifier,
+				Code:            code,
+				Message:         msg,
+			})
+			continue
+		}
+		resp.Succeeded = append(resp.Succeeded, BatchActionWorkspaceRelayItemResult{
+			IssueID:         canonicalID,
+			IssueIdentifier: identifier,
+			Stage:           resumed.Stage,
+		})
+	}
+
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // UpdateIssueRelayCommandsRequest changes the relay's test commands. A nil
@@ -1137,139 +1417,135 @@ func (h *Handler) ResumeIssueRelay(w http.ResponseWriter, r *http.Request) {
 	userID, _ := requireUserID(w, r)
 	actorUserID := parseUUID(userID)
 
+	resumed, actErr := h.resumeIssueRelayRun(r.Context(), issue, run, actorUserID)
+	if actErr != nil {
+		if actErr.dispatchErr != nil {
+			h.writeRelayDispatchError(w, r, issue, actErr.run, actErr.dispatchErr)
+			return
+		}
+		writeError(w, actErr.status, actErr.message)
+		return
+	}
+	h.respondRelay(r, w, http.StatusOK, resumed)
+}
+
+func (h *Handler) resumeIssueRelayRun(ctx context.Context, issue db.Issue, run db.IssueRelayRun, actorUserID pgtype.UUID) (db.IssueRelayRun, *relayActionError) {
 	switch run.Stage {
 	case issuerelay.StagePaused:
-		h.resumePausedRelay(w, r, issue, run, actorUserID)
+		return h.resumePausedRelayRun(ctx, issue, run, actorUserID)
 	case issuerelay.StageQueuedDependency:
 		// Resume on a queued run is a recheck: it releases when the
 		// prerequisites are ready and otherwise stays queued.
-		released, releaseErr := h.releaseQueuedRelay(r.Context(), issue, run, actorUserID)
+		released, releaseErr := h.releaseQueuedRelay(ctx, issue, run, actorUserID)
 		if releaseErr != nil {
-			h.writeRelayDispatchError(w, r, issue, released, releaseErr)
-			return
+			return released, &relayActionError{dispatchErr: releaseErr, run: released}
 		}
-		h.publishRelayUpdated(r.Context(), issue, released)
-		h.respondRelay(r, w, http.StatusOK, released)
+		h.publishRelayUpdated(ctx, issue, released)
+		return released, nil
 	case issuerelay.StageB2Blocked:
 		// A pending red line is a question only a person can answer; resuming
 		// around it would leave the run guessing. The decision endpoint is the
 		// way forward while one exists.
-		if _, err := h.Queries.GetLatestPendingIssueRelayDecision(r.Context(), run.ID); err == nil {
-			writeError(w, http.StatusConflict, "resolve the pending B2 decision to resume")
-			return
+		if _, err := h.Queries.GetLatestPendingIssueRelayDecision(ctx, run.ID); err == nil {
+			return run, &relayActionError{status: http.StatusConflict, code: "b2_pending", message: "resolve the pending B2 decision to resume"}
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			slog.Warn("resume issue relay: load pending decision failed", "relay_run_id", uuidToString(run.ID), "error", err)
-			writeError(w, http.StatusInternalServerError, "failed to resume relay")
-			return
+			return run, &relayActionError{status: http.StatusInternalServerError, code: "internal_error", message: "failed to resume relay"}
 		}
-		h.reopenRelayStage(w, r, issue, run, actorUserID)
+		return h.reopenRelayStageRun(ctx, issue, run, actorUserID)
 	case issuerelay.StageFailed:
-		h.reopenRelayStage(w, r, issue, run, actorUserID)
+		return h.reopenRelayStageRun(ctx, issue, run, actorUserID)
 	default:
 		if !relayStageWorking(run.Stage) {
-			writeError(w, http.StatusConflict, "the relay is not paused or blocked")
-			return
+			return run, &relayActionError{status: http.StatusConflict, code: "conflict", message: "the relay is not paused or blocked"}
 		}
-		if hasB2, b2Err := h.Queries.HasPendingB2IssueRelayDecision(r.Context(), run.ID); b2Err != nil {
+		if hasB2, b2Err := h.Queries.HasPendingB2IssueRelayDecision(ctx, run.ID); b2Err != nil {
 			slog.Warn("resume issue relay: load pending B2 decision failed", "relay_run_id", uuidToString(run.ID), "error", b2Err)
-			writeError(w, http.StatusInternalServerError, "failed to resume relay")
-			return
+			return run, &relayActionError{status: http.StatusInternalServerError, code: "internal_error", message: "failed to resume relay"}
 		} else if hasB2 {
-			writeError(w, http.StatusConflict, "resolve the pending B2 decision to resume")
-			return
+			return run, &relayActionError{status: http.StatusConflict, code: "b2_pending", message: "resolve the pending B2 decision to resume"}
 		}
-		if run.ActiveTaskID.Valid && h.relayTaskLive(r.Context(), run.ActiveTaskID) {
-			writeError(w, http.StatusConflict, "the relay is not paused or blocked")
-			return
+		if run.ActiveTaskID.Valid && h.relayTaskLive(ctx, run.ActiveTaskID) {
+			return run, &relayActionError{status: http.StatusConflict, code: "conflict", message: "the relay is not paused or blocked"}
 		}
 		role, fresh := issuerelay.ResumeStage(run.Stage, int(run.Round), int(run.MaxContextRounds))
 		if role == issuerelay.RoleNone {
-			writeError(w, http.StatusConflict, "the relay is not paused or blocked")
-			return
+			return run, &relayActionError{status: http.StatusConflict, code: "conflict", message: "the relay is not paused or blocked"}
 		}
 		// Claim the orphaned working stage under revision CAS before
 		// dispatching so any dead active_task_id is cleared and concurrent
 		// resume/sweep calls cannot both dispatch the stage.
-		claimed, clearErr := h.Queries.ClearOrphanedIssueRelayActiveTask(r.Context(), db.ClearOrphanedIssueRelayActiveTaskParams{
+		claimed, clearErr := h.Queries.ClearOrphanedIssueRelayActiveTask(ctx, db.ClearOrphanedIssueRelayActiveTaskParams{
 			ID:                   run.ID,
 			Revision:             run.Revision,
 			ExpectedActiveTaskID: run.ActiveTaskID,
 		})
 		if errors.Is(clearErr, pgx.ErrNoRows) {
-			writeError(w, http.StatusConflict, "the relay changed while resuming; reload and retry")
-			return
+			return run, &relayActionError{status: http.StatusConflict, code: "conflict", message: "the relay changed while resuming; reload and retry"}
 		}
 		if clearErr != nil {
 			slog.Warn("resume issue relay: clear orphaned active task failed", "relay_run_id", uuidToString(run.ID), "error", clearErr)
-			writeError(w, http.StatusInternalServerError, "failed to resume relay")
-			return
+			return run, &relayActionError{status: http.StatusInternalServerError, code: "internal_error", message: "failed to resume relay"}
 		}
-		dispatched, dispatchErr := h.dispatchRelayStage(r.Context(), issue, claimed, role, fresh, h.relayStageResumeNote(r.Context(), claimed, role), actorUserID)
+		dispatched, dispatchErr := h.dispatchRelayStage(ctx, issue, claimed, role, fresh, h.relayStageResumeNote(ctx, claimed, role), actorUserID)
 		if dispatchErr != nil && !errors.Is(dispatchErr, errRelayRunMoved) {
-			h.writeRelayDispatchError(w, r, issue, dispatched, dispatchErr)
-			return
+			return dispatched, &relayActionError{dispatchErr: dispatchErr, run: dispatched}
 		}
-		h.publishRelayUpdated(r.Context(), issue, dispatched)
-		h.respondRelay(r, w, http.StatusOK, dispatched)
+		h.publishRelayUpdated(ctx, issue, dispatched)
+		return dispatched, nil
 	}
 }
 
-// resumePausedRelay restores the stage recorded before the pause.
-func (h *Handler) resumePausedRelay(w http.ResponseWriter, r *http.Request, issue db.Issue, run db.IssueRelayRun, actorUserID pgtype.UUID) {
-	clearActive := run.ActiveTaskID.Valid && !h.relayTaskLive(r.Context(), run.ActiveTaskID)
-	resumed, err := h.Queries.ResumeIssueRelayRun(r.Context(), db.ResumeIssueRelayRunParams{
+// resumePausedRelayRun restores the stage recorded before the pause.
+func (h *Handler) resumePausedRelayRun(ctx context.Context, issue db.Issue, run db.IssueRelayRun, actorUserID pgtype.UUID) (db.IssueRelayRun, *relayActionError) {
+	clearActive := run.ActiveTaskID.Valid && !h.relayTaskLive(ctx, run.ActiveTaskID)
+	resumed, err := h.Queries.ResumeIssueRelayRun(ctx, db.ResumeIssueRelayRunParams{
 		ID: run.ID, Revision: run.Revision, ClearActive: clearActive,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusConflict, "the relay changed while resuming; reload and retry")
-		return
+		return run, &relayActionError{status: http.StatusConflict, code: "conflict", message: "the relay changed while resuming; reload and retry"}
 	}
 	if err != nil {
 		slog.Warn("resume issue relay failed", "relay_run_id", uuidToString(run.ID), "error", err)
-		writeError(w, http.StatusInternalServerError, "failed to resume relay")
-		return
+		return run, &relayActionError{status: http.StatusInternalServerError, code: "internal_error", message: "failed to resume relay"}
 	}
 	if resumed.Stage == issuerelay.StageQueuedDependency {
 		// A pause taken while queued restores the queue; resuming then means
 		// rechecking the prerequisites, not dispatching a task.
-		released, releaseErr := h.releaseQueuedRelay(r.Context(), issue, resumed, actorUserID)
+		released, releaseErr := h.releaseQueuedRelay(ctx, issue, resumed, actorUserID)
 		if releaseErr != nil {
-			h.writeRelayDispatchError(w, r, issue, released, releaseErr)
-			return
+			return released, &relayActionError{dispatchErr: releaseErr, run: released}
 		}
-		h.publishRelayUpdated(r.Context(), issue, released)
-		h.respondRelay(r, w, http.StatusOK, released)
-		return
+		h.publishRelayUpdated(ctx, issue, released)
+		return released, nil
 	}
 	role, fresh := issuerelay.ResumeStage(resumed.Stage, int(resumed.Round), int(resumed.MaxContextRounds))
-	live := resumed.ActiveTaskID.Valid && !clearActive && h.relayTaskLive(r.Context(), resumed.ActiveTaskID)
+	live := resumed.ActiveTaskID.Valid && !clearActive && h.relayTaskLive(ctx, resumed.ActiveTaskID)
 	if role != issuerelay.RoleNone && !live {
 		if fresh {
 			// A pause that lands between rounds leaves no note; rebuild the one
 			// the stage would have carried.
-			resumed, err = h.dispatchRelayStage(r.Context(), issue, resumed, role, fresh, h.relayStageResumeNote(r.Context(), resumed, role), actorUserID)
+			resumed, err = h.dispatchRelayStage(ctx, issue, resumed, role, fresh, h.relayStageResumeNote(ctx, resumed, role), actorUserID)
 			if err != nil && !errors.Is(err, errRelayRunMoved) {
-				h.writeRelayDispatchError(w, r, issue, resumed, err)
-				return
+				return resumed, &relayActionError{dispatchErr: err, run: resumed}
 			}
-		} else if note := h.relayStageResumeNote(r.Context(), resumed, role); note != "" {
-			resumed, err = h.dispatchRelayStage(r.Context(), issue, resumed, role, false, note, actorUserID)
+		} else if note := h.relayStageResumeNote(ctx, resumed, role); note != "" {
+			resumed, err = h.dispatchRelayStage(ctx, issue, resumed, role, false, note, actorUserID)
 			if err != nil && !errors.Is(err, errRelayRunMoved) {
-				h.writeRelayDispatchError(w, r, issue, resumed, err)
-				return
+				return resumed, &relayActionError{dispatchErr: err, run: resumed}
 			}
 		}
 	}
-	h.publishRelayUpdated(r.Context(), issue, resumed)
-	h.respondRelay(r, w, http.StatusOK, resumed)
+	h.publishRelayUpdated(ctx, issue, resumed)
+	return resumed, nil
 }
 
-// reopenRelayStage moves a blocked or failed run back into the stage it was
+// reopenRelayStageRun moves a blocked or failed run back into the stage it was
 // working and dispatches that stage's agent again.
-func (h *Handler) reopenRelayStage(w http.ResponseWriter, r *http.Request, issue db.Issue, run db.IssueRelayRun, actorUserID pgtype.UUID) {
-	clearActive := run.ActiveTaskID.Valid && !h.relayTaskLive(r.Context(), run.ActiveTaskID)
-	target := h.relayResumeTarget(r.Context(), run)
-	reopened, err := h.Queries.ReopenIssueRelayStage(r.Context(), db.ReopenIssueRelayStageParams{
+func (h *Handler) reopenRelayStageRun(ctx context.Context, issue db.Issue, run db.IssueRelayRun, actorUserID pgtype.UUID) (db.IssueRelayRun, *relayActionError) {
+	clearActive := run.ActiveTaskID.Valid && !h.relayTaskLive(ctx, run.ActiveTaskID)
+	target := h.relayResumeTarget(ctx, run)
+	reopened, err := h.Queries.ReopenIssueRelayStage(ctx, db.ReopenIssueRelayStageParams{
 		ID:          run.ID,
 		Revision:    run.Revision,
 		Stage:       target,
@@ -1277,26 +1553,23 @@ func (h *Handler) reopenRelayStage(w http.ResponseWriter, r *http.Request, issue
 		Stages:      []string{issuerelay.StageB2Blocked, issuerelay.StageFailed},
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusConflict, "the relay changed while resuming; reload and retry")
-		return
+		return run, &relayActionError{status: http.StatusConflict, code: "conflict", message: "the relay changed while resuming; reload and retry"}
 	}
 	if err != nil {
 		slog.Warn("reopen issue relay failed", "relay_run_id", uuidToString(run.ID), "error", err)
-		writeError(w, http.StatusInternalServerError, "failed to resume relay")
-		return
+		return run, &relayActionError{status: http.StatusInternalServerError, code: "internal_error", message: "failed to resume relay"}
 	}
 	role, fresh := issuerelay.ResumeStage(reopened.Stage, int(reopened.Round), int(reopened.MaxContextRounds))
-	live := reopened.ActiveTaskID.Valid && !clearActive && h.relayTaskLive(r.Context(), reopened.ActiveTaskID)
+	live := reopened.ActiveTaskID.Valid && !clearActive && h.relayTaskLive(ctx, reopened.ActiveTaskID)
 	if role != issuerelay.RoleNone && !live {
-		dispatched, dispatchErr := h.dispatchRelayStage(r.Context(), issue, reopened, role, fresh, h.relayStageResumeNote(r.Context(), reopened, role), actorUserID)
+		dispatched, dispatchErr := h.dispatchRelayStage(ctx, issue, reopened, role, fresh, h.relayStageResumeNote(ctx, reopened, role), actorUserID)
 		if dispatchErr != nil && !errors.Is(dispatchErr, errRelayRunMoved) {
-			h.writeRelayDispatchError(w, r, issue, reopened, dispatchErr)
-			return
+			return dispatched, &relayActionError{dispatchErr: dispatchErr, run: dispatched}
 		}
 		reopened = dispatched
 	}
-	h.publishRelayUpdated(r.Context(), issue, reopened)
-	h.respondRelay(r, w, http.StatusOK, reopened)
+	h.publishRelayUpdated(ctx, issue, reopened)
+	return reopened, nil
 }
 
 // relayResumeTarget names the work stage a blocked or failed run reopens into.

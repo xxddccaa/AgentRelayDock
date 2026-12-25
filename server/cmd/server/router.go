@@ -2064,6 +2064,7 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Get("/relays/queue", h.GetWorkspaceRelayQueue)
 					r.Post("/relays/queue/reorder", h.ReorderWorkspaceRelayQueue)
 					r.Post("/relays/queue/skip", h.SkipWorkspaceRelayQueueItem)
+					r.With(handler.RequireHumanActor).Post("/relays/batch", h.BatchActionWorkspaceRelays)
 				})
 				// Admin-level access
 				r.Group(func(r chi.Router) {

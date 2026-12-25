@@ -143,6 +143,8 @@ import type {
   WorkspaceRelayHealth,
   WorkspaceRelayQueueResponse,
   SkipWorkspaceRelayQueueResponse,
+  BatchActionWorkspaceRelayItemResult,
+  BatchActionWorkspaceRelaysResponse,
 } from "../types";
 import type { CreateFeedbackResponse } from "../feedback/types";
 
@@ -5882,3 +5884,34 @@ export const SkipWorkspaceRelayQueueResponseSchema = z.object({
   released_issue_ids: z.array(z.string()).default([]),
   items: z.array(RelayQueueItemSchema).default([]),
 }).loose();
+
+export const BatchActionWorkspaceRelayItemResultSchema = z
+  .object({
+    issue_id: z.string(),
+    issue_identifier: z.string().optional().catch(undefined),
+    stage: z.string().optional().catch(undefined),
+    code: z.string().optional().catch(undefined),
+    message: z.string().optional().catch(undefined),
+  })
+  .loose()
+  .transform(
+    (value): BatchActionWorkspaceRelayItemResult => ({
+      issue_id: value.issue_id,
+      ...(value.issue_identifier !== undefined ? { issue_identifier: value.issue_identifier } : {}),
+      ...(value.stage !== undefined ? { stage: value.stage } : {}),
+      ...(value.code !== undefined ? { code: value.code } : {}),
+      ...(value.message !== undefined ? { message: value.message } : {}),
+    }),
+  );
+
+export const EMPTY_BATCH_ACTION_WORKSPACE_RELAYS_RESPONSE: BatchActionWorkspaceRelaysResponse = {
+  succeeded: [],
+  failed: [],
+};
+
+export const BatchActionWorkspaceRelaysResponseSchema = z
+  .object({
+    succeeded: z.array(BatchActionWorkspaceRelayItemResultSchema).default([]),
+    failed: z.array(BatchActionWorkspaceRelayItemResultSchema).default([]),
+  })
+  .loose();

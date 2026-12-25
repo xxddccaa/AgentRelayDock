@@ -8,6 +8,7 @@ import type {
   WorkspaceRelaySummary,
 } from "@multica/core/types";
 import { Button } from "@multica/ui/components/ui/button";
+import { copyText } from "@multica/ui/lib/clipboard";
 import {
   AlertTriangle,
   Check,
@@ -606,8 +607,8 @@ export function RelayDigestPanel({
       metrics,
       locale,
     });
-    try {
-      await navigator.clipboard.writeText(summary);
+    const ok = await copyText(summary);
+    if (ok) {
       setBriefCopied(true);
       if (briefResetTimerRef.current !== null) {
         clearTimeout(briefResetTimerRef.current);
@@ -615,8 +616,7 @@ export function RelayDigestPanel({
       briefResetTimerRef.current = setTimeout(() => setBriefCopied(false), 1800);
       const briefCopiedMessage = isZh ? "已复制简版通知" : "Brief copied to clipboard";
       toast.success(briefCopiedMessage);
-    } catch (error) {
-      console.error("copy relay brief failed", error);
+    } else {
       const briefCopyErrorMessage = isZh ? "复制简版通知失败" : "Could not copy brief";
       toast.error(briefCopyErrorMessage);
     }
@@ -628,23 +628,22 @@ export function RelayDigestPanel({
       metrics,
       locale,
     });
-    try {
-      await navigator.clipboard.writeText(markdown);
+    const ok = await copyText(markdown);
+    if (ok) {
       setCopied(true);
       if (resetTimerRef.current !== null) {
         clearTimeout(resetTimerRef.current);
       }
       resetTimerRef.current = setTimeout(() => setCopied(false), 1800);
       toast.success(t(($) => $.relay.overview.digest.copied));
-    } catch (error) {
-      console.error("copy relay digest failed", error);
+    } else {
       toast.error(t(($) => $.relay.overview.digest.copy_failed));
     }
   };
 
   const handleCopyReleaseNotes = async () => {
-    try {
-      await navigator.clipboard.writeText(releaseNotesMarkdown);
+    const ok = await copyText(releaseNotesMarkdown);
+    if (ok) {
       setReleaseNotesCopied(true);
       if (releaseNotesResetTimerRef.current !== null) {
         clearTimeout(releaseNotesResetTimerRef.current);
@@ -658,8 +657,7 @@ export function RelayDigestPanel({
           ? t(($) => $.relay.overview.digest.release_notes.copied_pr)
           : t(($) => $.relay.overview.digest.release_notes.copied_changelog),
       );
-    } catch (error) {
-      console.error("copy relay release notes failed", error);
+    } else {
       toast.error(t(($) => $.relay.overview.digest.release_notes.copy_failed));
     }
   };

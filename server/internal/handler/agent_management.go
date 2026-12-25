@@ -105,8 +105,9 @@ var managementTools = []managementTool{
 	newManagementTool("relay_metrics", "Read aggregate 8+2 relay observability for the current workspace: run stages, first-pass and round-9 outcomes, B1/B2 decisions, structured submissions, task duration, and token/cost totals. Private projects you cannot see are excluded.", nil),
 	newManagementTool("relay_get", "Read the 8+2 relay run and B1/B2 decisions for an issue.", map[string]string{"issue_id": "string"}, "issue_id"),
 	newManagementTool("relay_start", "Start or reconfigure an 8+2 relay on an issue with coder, reviewer, optional lead, and test commands. Set wait_for_blockers to queue the relay until every prerequisite issue is closed or approved instead of dispatching coding now. Omit a test command when restarting to keep the stored one; a restart is refused while a human B2 decision is pending.", map[string]string{"issue_id": "string", "coder_agent_id": "string", "reviewer_agent_id": "string", "lead_agent_id": "string", "focused_test_cmd": "string", "full_test_cmd": "string", "wait_for_blockers": "boolean"}, "issue_id", "coder_agent_id", "reviewer_agent_id"),
-	newManagementTool("relay_pause", "Pause an active 8+2 relay on an issue.", map[string]string{"issue_id": "string"}, "issue_id"),
+	newManagementTool("relay_pause", "Pause an active 8+2 relay on an issue. Set cancel_active_task to true to cancel the running task immediately and stop token burn.", map[string]string{"issue_id": "string", "cancel_active_task": "boolean"}, "issue_id"),
 	newManagementTool("relay_resume", "Resume a paused or unblocked 8+2 relay on an issue (refuses while a B2 human redline decision is pending).", map[string]string{"issue_id": "string"}, "issue_id"),
+	newManagementTool("relay_batch_action", "Pause or resume multiple 8+2 relays in the current workspace. issue_ids is a JSON array of issue UUIDs encoded as a string, for example '[\"<uuid1>\",\"<uuid2>\"]'. action must be pause or resume. Set cancel_active_task to true to cancel live tasks when pausing. Never resolves pending B2 human redline decisions.", map[string]string{"issue_ids": "string", "action": "string", "cancel_active_task": "boolean", "reason": "string"}, "issue_ids", "action"),
 	newManagementTool("relay_update_commands", "Change an 8+2 relay's test commands without restarting it, keeping its round and stage. Omit a command to keep the stored one; send an empty string to clear it. Refused once the relay is approved, while a full test is running, or while a human B2 decision is pending.", map[string]string{"issue_id": "string", "focused_test_cmd": "string", "full_test_cmd": "string"}, "issue_id"),
 	newManagementTool("relay_queue_list", "List the ordered 8+2 relay queue in the current workspace (active running heads followed by queued, paused, failed, or blocked runs in dependency order). Optional project_id filter.", map[string]string{"project_id": "string"}),
 	newManagementTool("relay_queue_reorder", "Reorder queued, paused, or failed 8+2 relay issues by atomically rewriting their linear blocked_by chain without disturbing active heads. issue_ids is a JSON array of issue UUIDs encoded as a string, for example '[\"<uuid1>\",\"<uuid2>\"]'.", map[string]string{"issue_ids": "string"}, "issue_ids"),
@@ -356,10 +357,10 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 			query.Set("since", string(value))
 		}
 	}
-	if name == "relay_list" || name == "relay_metrics" || name == "relay_queue_list" || name == "relay_queue_reorder" || name == "relay_queue_skip" {
+	if name == "relay_list" || name == "relay_metrics" || name == "relay_queue_list" || name == "relay_queue_reorder" || name == "relay_queue_skip" || name == "relay_batch_action" {
 		params.URLParams.Add("id", h.resolveWorkspaceID(r))
 	}
-	if name == "relay_queue_reorder" {
+	if name == "relay_queue_reorder" || name == "relay_batch_action" {
 		var ids []string
 		if json.Unmarshal([]byte(managementString(args, "issue_ids")), &ids) != nil {
 			return managementToolRefusal(`issue_ids must be a JSON array of issue UUIDs encoded as a string, for example ["<uuid1>","<uuid2>"]`)
@@ -518,6 +519,8 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 		h.PauseIssueRelay(result, request)
 	case "relay_resume":
 		h.ResumeIssueRelay(result, request)
+	case "relay_batch_action":
+		h.BatchActionWorkspaceRelays(result, request)
 	case "relay_update_commands":
 		h.UpdateIssueRelayCommands(result, request)
 	case "relay_queue_list":

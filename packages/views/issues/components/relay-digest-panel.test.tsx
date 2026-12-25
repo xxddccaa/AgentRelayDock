@@ -1006,4 +1006,55 @@ describe("RelayDigestPanel interactions", () => {
       "1 delivered open",
     );
   });
+
+  it("falls back to execCommand copy in non-HTTPS environments without navigator.clipboard", async () => {
+    const originalClipboard = navigator.clipboard;
+    const originalExecCommand = document.execCommand;
+    const execCommandMock = vi.fn(() => true);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: undefined,
+    });
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      value: execCommandMock,
+    });
+
+    try {
+      renderPanel(<RelayDigestPanel relays={[]} metrics={null} />);
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("relay-digest-copy-brief"));
+      });
+      await waitFor(() => {
+        expect(execCommandMock).toHaveBeenCalledWith("copy");
+      });
+      expect(toast.success).toHaveBeenCalledWith("Brief copied to clipboard");
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("relay-digest-copy-btn"));
+      });
+      await waitFor(() => {
+        expect(toast.success).toHaveBeenCalledWith("Digest copied as Markdown");
+      });
+
+      fireEvent.click(screen.getByTestId("relay-release-notes-toggle"));
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("relay-release-notes-copy-btn"));
+      });
+      await waitFor(() => {
+        expect(toast.success).toHaveBeenCalledWith("Changelog copied as Markdown");
+      });
+      expect(execCommandMock).toHaveBeenCalledTimes(3);
+    } finally {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: originalClipboard,
+      });
+      Object.defineProperty(document, "execCommand", {
+        configurable: true,
+        value: originalExecCommand,
+      });
+    }
+  });
 });

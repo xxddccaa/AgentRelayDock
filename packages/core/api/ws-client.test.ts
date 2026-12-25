@@ -496,6 +496,47 @@ describe("WSClient", () => {
       simulateDisconnect();
       expect(lastTimerDelay()).toBe(1000);
     });
+
+    it("reconnect() cancels a pending retry, detaches the old socket, and connects immediately", () => {
+      const ws = new WSClient("ws://example.test/ws");
+      const onReconnect = vi.fn();
+      const onEvent = vi.fn();
+      ws.onReconnect(onReconnect);
+      ws.on("issue:updated", onEvent);
+      ws.setAuth("tok", "acme");
+
+      ws.connect();
+      simulateAuthAck();
+      const firstSocket = FakeWebSocket.lastInstance!;
+
+      // Drop into backoff with a pending reconnect timer.
+      simulateDisconnect();
+      expect(ws.getStatus()).toBe("reconnecting");
+
+      // Manual reconnect must replace the socket immediately and clear the timer.
+      ws.reconnect();
+      const secondSocket = FakeWebSocket.lastInstance!;
+      expect(secondSocket).not.toBe(firstSocket);
+      expect(firstSocket.onclose).toBeNull();
+      expect(firstSocket.onopen).toBeNull();
+      expect(firstSocket.onmessage).toBeNull();
+      expect(firstSocket.onerror).toBeNull();
+
+      // Late frame or close on the detached socket is ignored.
+      firstSocket.onmessage?.({
+        data: JSON.stringify({ type: "issue:updated", payload: { id: "stale" } }),
+      });
+      expect(onEvent).not.toHaveBeenCalled();
+
+      // Advancing past the old backoff timer must not create a third socket.
+      vi.advanceTimersByTime(60_000);
+      expect(FakeWebSocket.lastInstance).toBe(secondSocket);
+
+      // Auth ack on the new socket transitions to connected and notifies reconnect listeners.
+      simulateAuthAck();
+      expect(ws.getStatus()).toBe("connected");
+      expect(onReconnect).toHaveBeenCalledTimes(1);
+    });
   });
 });
 

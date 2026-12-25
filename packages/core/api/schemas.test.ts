@@ -2862,3 +2862,65 @@ describe("RelayHealthRuntimeSchema", () => {
     expect(parsed.runtimes[1]?.rate_limit_resets_at).toBeNull();
   });
 });
+
+describe("BatchActionWorkspaceRelaysResponseSchema", () => {
+  it("parses succeeded and failed batch relay entries and strips invalid optional fields", async () => {
+    const {
+      BatchActionWorkspaceRelaysResponseSchema,
+      EMPTY_BATCH_ACTION_WORKSPACE_RELAYS_RESPONSE,
+    } = await import("./schemas");
+
+    const parsed = parseWithFallback(
+      {
+        succeeded: [
+          { issue_id: "i-1", issue_identifier: "AGEN-1", stage: "paused" },
+        ],
+        failed: [
+          {
+            issue_id: "i-2",
+            issue_identifier: "AGEN-2",
+            code: "b2_pending",
+            message: "resolve the pending B2 decision before changing this relay",
+          },
+          {
+            issue_id: "i-3",
+            stage: 42,
+            code: null,
+          },
+        ],
+      },
+      BatchActionWorkspaceRelaysResponseSchema,
+      EMPTY_BATCH_ACTION_WORKSPACE_RELAYS_RESPONSE,
+      { endpoint: "POST /api/workspaces/:id/relays/batch" },
+    );
+
+    expect(parsed.succeeded).toEqual([
+      { issue_id: "i-1", issue_identifier: "AGEN-1", stage: "paused" },
+    ]);
+    expect(parsed.failed).toEqual([
+      {
+        issue_id: "i-2",
+        issue_identifier: "AGEN-2",
+        code: "b2_pending",
+        message: "resolve the pending B2 decision before changing this relay",
+      },
+      { issue_id: "i-3" },
+    ]);
+  });
+
+  it("falls back to empty arrays on malformed payloads", async () => {
+    const {
+      BatchActionWorkspaceRelaysResponseSchema,
+      EMPTY_BATCH_ACTION_WORKSPACE_RELAYS_RESPONSE,
+    } = await import("./schemas");
+
+    const fallback = parseWithFallback(
+      { succeeded: [{ issue_id: 123 }], failed: "nope" },
+      BatchActionWorkspaceRelaysResponseSchema,
+      EMPTY_BATCH_ACTION_WORKSPACE_RELAYS_RESPONSE,
+      { endpoint: "POST /api/workspaces/:id/relays/batch" },
+    );
+
+    expect(fallback).toEqual(EMPTY_BATCH_ACTION_WORKSPACE_RELAYS_RESPONSE);
+  });
+});

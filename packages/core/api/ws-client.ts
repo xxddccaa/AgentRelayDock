@@ -234,6 +234,24 @@ export class WSClient {
     this.ws?.close();
   }
 
+  /** Cancel any pending backoff retry, drop the current socket cleanly, and reconnect now. */
+  reconnect() {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      // Detach all handlers so the replaced socket cannot schedule a duplicate retry or dispatch late frames.
+      this.ws.onopen = null;
+      this.ws.onmessage = null;
+      this.ws.onclose = null;
+      this.ws.onerror = null;
+      this.ws.close();
+      this.ws = null;
+    }
+    this.connect();
+  }
+
   disconnect() {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);

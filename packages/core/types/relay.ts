@@ -368,3 +368,30 @@ export interface SkipWorkspaceRelayQueueResponse {
   released_issue_ids: string[];
   items: RelayQueueItem[];
 }
+
+export interface PauseIssueRelayOptions {
+  cancel_active_task?: boolean;
+  reason?: string;
+}
+
+export type WorkspaceRelayBatchAction = "pause" | "resume";
+
+export interface BatchActionWorkspaceRelaysInput {
+  issue_ids: string[];
+  action: WorkspaceRelayBatchAction;
+  cancel_active_task?: boolean;
+  reason?: string;
+}
+
+export interface BatchActionWorkspaceRelayItemResult {
+  issue_id: string;
+  issue_identifier?: string;
+  stage?: string;
+  code?: string;
+  message?: string;
+}
+
+export interface BatchActionWorkspaceRelaysResponse {
+  succeeded: BatchActionWorkspaceRelayItemResult[];
+  failed: BatchActionWorkspaceRelayItemResult[];
+}

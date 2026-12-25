@@ -765,6 +765,9 @@ function invalidateWorkspaceScopedQueries(qc: QueryClient): void {
   qc.invalidateQueries({ queryKey: issueKeys.relayAll() });
   qc.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
   qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetricsAll() });
+  qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayQueueAll() });
+  qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayHealthAll() });
+  qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayAnalyticsAll() });
   // Per-chat-session caches are also keyed without wsId, so the
   // chatKeys.all(wsId) prefix above only reaches session lists / aggregates.
   // Message streams rely on WS invalidation with staleTime: Infinity; recover
@@ -1351,6 +1354,8 @@ export function useRealtimeSync(
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetricsAll() });
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayQueueAll() });
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayHealthAll() });
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayAnalyticsAll() });
         return;
       }
       qc.invalidateQueries({ queryKey: issueKeys.relay(issue_id) });
@@ -1362,10 +1367,14 @@ export function useRealtimeSync(
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelays(workspace_id) });
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetrics(workspace_id) });
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayQueue(workspace_id) });
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayHealth(workspace_id) });
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayAnalytics(workspace_id) });
       } else {
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetricsAll() });
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayQueueAll() });
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayHealthAll() });
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayAnalyticsAll() });
       }
     });
 
@@ -1394,9 +1403,15 @@ export function useRealtimeSync(
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelays(wsId) });
         // The totals counted the deleted issue's runs and tasks.
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetrics(wsId) });
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayQueue(wsId) });
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayHealth(wsId) });
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayAnalytics(wsId) });
       } else {
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelaysAll() });
         qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayMetricsAll() });
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayQueueAll() });
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayHealthAll() });
+        qc.invalidateQueries({ queryKey: issueKeys.workspaceRelayAnalyticsAll() });
       }
     });
 

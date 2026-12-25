@@ -4,6 +4,7 @@ import { Children, useMemo, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { useWorkspaceId } from "@multica/core/hooks";
 import { issueRouteRef, useWorkspacePaths } from "@multica/core/paths";
+import { useOptionalWS, useOptionalWSStatus } from "@multica/core/realtime";
 import {
   useBatchMarkRelaysDelivered,
   useResolveIssueRelayDecision,
@@ -48,7 +49,9 @@ import {
   Monitor,
   Newspaper,
   Play,
+  RefreshCw,
   Shield,
+  WifiOff,
   Workflow,
 } from "@multica/ui/icons";
 import { AppLink } from "../../navigation";
@@ -806,6 +809,77 @@ export interface RelayCommandCenterBodyProps {
 }
 
 /**
+ * Compact WS status badge with manual reconnect button for the relay command
+ * center header. Renders nothing while connected or outside `WSProvider`.
+ */
+export function RelayWSStatusIndicator() {
+  const { i18n } = useT("issues");
+  const isZh = (i18n?.language ?? "en").toLowerCase().startsWith("zh");
+  const ws = useOptionalWS();
+  const status = useOptionalWSStatus();
+
+  if (!status || status === "connected") {
+    return null;
+  }
+
+  const label =
+    status === "reconnecting"
+      ? isZh
+        ? "实时同步重连中"
+        : "Reconnecting"
+      : status === "connecting"
+        ? isZh
+          ? "正在连接实时同步"
+          : "Connecting"
+        : isZh
+          ? "实时同步已断开"
+          : "Realtime disconnected";
+  const reconnectLabel = isZh ? "立即重连" : "Reconnect now";
+  const toneClass =
+    status === "offline"
+      ? "border-destructive/40 bg-destructive/10 text-destructive"
+      : status === "reconnecting"
+        ? "border-warning/40 bg-warning/10 text-warning"
+        : "border-border bg-muted/60 text-muted-foreground";
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      data-testid="relay-ws-status-indicator"
+      data-ws-status={status}
+      className={`inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-0.5 text-caption ${toneClass}`}
+    >
+      {status === "offline" ? (
+        <WifiOff aria-hidden className="size-3 shrink-0" />
+      ) : status === "reconnecting" ? (
+        <RefreshCw
+          aria-hidden
+          className="size-3 shrink-0 animate-spin motion-reduce:animate-none"
+        />
+      ) : (
+        <Loader2
+          aria-hidden
+          className="size-3 shrink-0 animate-spin motion-reduce:animate-none"
+        />
+      )}
+      <span>{label}</span>
+      <Button
+        type="button"
+        size="xs"
+        variant="ghost"
+        className="h-5 px-1.5 text-caption text-current hover:bg-background/40 hover:text-current"
+        disabled={!ws?.reconnect}
+        data-testid="relay-ws-reconnect-btn"
+        onClick={() => ws?.reconnect?.()}
+      >
+        {reconnectLabel}
+      </Button>
+    </div>
+  );
+}
+
+/**
  * Shared 8+2 Command Center body reused by both the overview dialog and the
  * full-width `/{ws}/relay` route.
  */
@@ -907,6 +981,7 @@ export function RelayCommandCenterBody({
           {description}
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <RelayWSStatusIndicator />
           <div
             className="inline-flex min-w-0 flex-wrap items-center gap-0.5 rounded-md border bg-muted/40 p-0.5"
             role="group"

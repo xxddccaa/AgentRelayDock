@@ -154,12 +154,13 @@ describe("useRealtimeSync — ws instance change", () => {
     // view preferences, and docs] + 7 per-issue prefixes + the workspace
     // working-agents projection + 6 per-chat prefixes + 1 workspaceKeys.list()
     // subscribed issue ids + 1 account invitation list + 1 cross-workspace
-    // inbox unread summary + 1 workspace relay totals = 41 calls).
+    // inbox unread summary + 4 workspace relay prefixes [totals, queue, health,
+    // analytics] = 44 calls).
     //
     // Awaited rather than counted synchronously: the inbox unread summary
     // refresh cancels any in-flight request before invalidating (see
     // onInboxSummaryInvalidate), so that one lands after the synchronous ones.
-    await waitFor(() => expect(invalidateSpy).toHaveBeenCalledTimes(41));
+    await waitFor(() => expect(invalidateSpy).toHaveBeenCalledTimes(44));
   });
 
   it("does not re-invalidate when rerendered with the same ws instance", () => {
@@ -348,6 +349,28 @@ describe("useRealtimeSync — ws instance change", () => {
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.relay("issue-1") });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.tasks("issue-1") });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.workspaceRelays("ws-1") });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.workspaceRelayQueue("ws-1") });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.workspaceRelayHealth("ws-1") });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.workspaceRelayAnalytics("ws-1") });
+  });
+
+  it("invalidates relay health, analytics, and queue across workspaces when issue_relay:updated omits workspace or issue", () => {
+    const ws = createMockWs();
+    renderHook(() => useRealtimeSync(ws, stores), { wrapper: createWrapper(qc) });
+    const handler = vi.mocked(ws.on).mock.calls.find(([event]) => event === "issue_relay:updated")?.[1];
+    expect(handler).toBeDefined();
+
+    invalidateSpy.mockClear();
+    act(() => handler!({ issue_id: "issue-1" }));
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.workspaceRelayQueueAll() });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.workspaceRelayHealthAll() });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.workspaceRelayAnalyticsAll() });
+
+    invalidateSpy.mockClear();
+    act(() => handler!({}));
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.workspaceRelayQueueAll() });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.workspaceRelayHealthAll() });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.workspaceRelayAnalyticsAll() });
   });
 
   it("refetches the workspace relay totals when a relay stage moves", () => {
@@ -385,18 +408,32 @@ describe("useRealtimeSync — ws instance change", () => {
     expect(qc.getQueryState(issueKeys.workspaceRelayMetrics("ws-2"))?.isInvalidated).toBe(true);
   });
 
-  it("drops the relay totals for a deleted issue", () => {
+  it("drops the relay totals, queue, health, and analytics for a deleted issue", () => {
     const ws = createMockWs();
     renderHook(() => useRealtimeSync(ws, stores), { wrapper: createWrapper(qc) });
     const handler = vi.mocked(ws.on).mock.calls.find(([event]) => event === "issue:deleted")?.[1];
 
     qc.setQueryData(issueKeys.workspaceRelayMetrics("ws-1"), { total_runs: 3 });
+    qc.setQueryData(issueKeys.workspaceRelayQueue("ws-1"), { items: [] });
+    qc.setQueryData(issueKeys.workspaceRelayHealth("ws-1"), { runtimes: [] });
+    qc.setQueryData(issueKeys.workspaceRelayAnalytics("ws-1"), {});
     act(() => handler!({ issue_id: "issue-1" }));
 
     expect(qc.getQueryState(issueKeys.workspaceRelayMetrics("ws-1"))?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(issueKeys.workspaceRelayQueue("ws-1"))?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(issueKeys.workspaceRelayHealth("ws-1"))?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(issueKeys.workspaceRelayAnalytics("ws-1"))?.isInvalidated).toBe(true);
+
+    // Without a current workspace, invalidate all workspace relay prefixes.
+    vi.mocked(getCurrentWsId).mockReturnValueOnce(null);
+    invalidateSpy.mockClear();
+    act(() => handler!({ issue_id: "issue-2" }));
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.workspaceRelayQueueAll() });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.workspaceRelayHealthAll() });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: issueKeys.workspaceRelayAnalyticsAll() });
   });
 
-  it("drops the relay totals on reconnect, when relay events may have been missed", () => {
+  it("drops the relay totals, queue, health, and analytics on reconnect, when relay events may have been missed", () => {
     const ws = createMockWs();
     renderHook(() => useRealtimeSync(ws, stores), { wrapper: createWrapper(qc) });
 
@@ -406,6 +443,9 @@ describe("useRealtimeSync — ws instance change", () => {
 
     const calls = invalidateSpy.mock.calls.map((call: [{ queryKey?: unknown }, ...unknown[]]) => call[0].queryKey);
     expect(calls).toContainEqual(["issues", "workspace-relay-metrics"]);
+    expect(calls).toContainEqual(["issues", "workspace-relay-queue"]);
+    expect(calls).toContainEqual(["issues", "workspace-relay-health"]);
+    expect(calls).toContainEqual(["issues", "workspace-relay-analytics"]);
   });
 
   it("invalidates every workspace relay board when the event omits the workspace", () => {

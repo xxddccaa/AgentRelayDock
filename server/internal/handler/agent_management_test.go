@@ -69,8 +69,8 @@ func TestManagementRunPermissionsAndToolCalls(t *testing.T) {
 	testutil.Call(t, router.ServeHTTP, wrongWorkspace).Want(http.StatusForbidden)
 	var listed managementTestResponse
 	testutil.Call(t, router.ServeHTTP, request(managerToken, "tools/list", nil)).Want(http.StatusOK).JSON(&listed)
-	if len(listed.Result.Tools) != 43 {
-		t.Fatalf("got %d management tools, want 43", len(listed.Result.Tools))
+	if len(listed.Result.Tools) != 44 {
+		t.Fatalf("got %d management tools, want 44", len(listed.Result.Tools))
 	}
 	listedNames := make(map[string]bool, len(listed.Result.Tools))
 	for _, tool := range listed.Result.Tools {
@@ -79,7 +79,7 @@ func TestManagementRunPermissionsAndToolCalls(t *testing.T) {
 	for _, name := range []string{
 		"project_resources", "project_resource_add", "project_resource_remove", "issue_get", "issue_update",
 		"comment_list", "squad_list", "task_list", "task_messages", "runtime_update", "relay_update_commands", "relay_metrics",
-		"relay_queue_list", "relay_queue_reorder", "relay_queue_skip",
+		"relay_queue_list", "relay_queue_reorder", "relay_queue_skip", "relay_batch_action",
 		"autopilot_list", "autopilot_get", "autopilot_create", "autopilot_update", "autopilot_trigger", "autopilot_runs",
 		"usage_summary",
 	} {
@@ -2055,6 +2055,111 @@ func TestAgentManagementRelayQueueTools(t *testing.T) {
 	dbfx.QueryRow(t, `SELECT status FROM issue_relay_decision WHERE id = $1`, decisionID).Scan(&dStatus)
 	if dStatus != "pending" {
 		t.Fatalf("MCP skip mutated B2 decision status to %q", dStatus)
+	}
+}
+
+func TestAgentManagementRelayPauseCancelAndBatchAction(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	manager := createHandlerTestAgent(t, "Batch relay manager bot", nil)
+	dbfx.Exec(t, `UPDATE agent SET management_enabled = true WHERE id = $1`, manager)
+	hostIssue := dbfx.Issue(t, "Batch relay host issue")
+	managerToken := managementTaskToken(t, manager, hostIssue, testUserID)
+
+	router := chi.NewRouter()
+	router.Use(middleware.Auth(testHandler.Queries, nil, nil))
+	router.Use(middleware.RequireWorkspaceRole(testHandler.Queries, "owner", "admin"))
+	router.HandleFunc("/api/management/mcp", testHandler.AgentManagementMCP)
+
+	call := func(name string, args map[string]any) managementTestResponse {
+		t.Helper()
+		req := newRequest(http.MethodPost, "/api/management/mcp", map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": name, "arguments": args},
+		})
+		req.Header.Set("Authorization", "Bearer "+managerToken)
+		var resp managementTestResponse
+		testutil.Call(t, router.ServeHTTP, req).Want(http.StatusOK).JSON(&resp)
+		return resp
+	}
+
+	fPause := newRelayFixture(t)
+	pauseStart := fPause.start(t, false, "")
+	pauseTaskID := *pauseStart.Run.ActiveTaskID
+
+	pauseResp := call("relay_pause", map[string]any{
+		"issue_id":           fPause.issueID,
+		"cancel_active_task": true,
+	})
+	if pauseResp.Error != nil || pauseResp.Result.IsError {
+		t.Fatalf("relay_pause cancel_active_task failed: %+v", pauseResp)
+	}
+	var pauseTaskStatus string
+	dbfx.QueryRow(t, `SELECT status FROM agent_task_queue WHERE id = $1`, pauseTaskID).Scan(&pauseTaskStatus)
+	if pauseTaskStatus != "cancelled" {
+		t.Fatalf("relay_pause cancel_active_task left task %q", pauseTaskStatus)
+	}
+
+	fBatch := newRelayFixture(t)
+	batchStart := fBatch.start(t, false, "")
+	batchTaskID := *batchStart.Run.ActiveTaskID
+
+	fB2 := newRelayFixture(t)
+	b2Start := fB2.start(t, false, "")
+	dbfx.Exec(t, `UPDATE issue_relay_run SET stage = 'b2_blocked', active_task_id = NULL WHERE id = $1`, b2Start.Run.ID)
+	decisionID := dbfx.Insert(t, "issue_relay_decision", testutil.Cols{
+		"id":              uuid.NewString(),
+		"relay_run_id":    b2Start.Run.ID,
+		"workspace_id":    testWorkspaceID,
+		"issue_id":        fB2.issueID,
+		"round":           1,
+		"category":        "b2",
+		"title":           "Pending B2 in MCP batch",
+		"context_summary": "Must stay pending",
+		"options_json":    `[{"id":"A","label":"Proceed","recommended":true}]`,
+		"status":          "pending",
+	})
+
+	badBatch := call("relay_batch_action", map[string]any{
+		"issue_ids": "not-json",
+		"action":    "pause",
+	})
+	if !badBatch.Result.IsError {
+		t.Fatalf("expected invalid issue_ids refusal, got %+v", badBatch)
+	}
+
+	encoded, _ := json.Marshal([]string{fBatch.issueID, fB2.issueID})
+	batchResp := call("relay_batch_action", map[string]any{
+		"issue_ids":          string(encoded),
+		"action":             "pause",
+		"cancel_active_task": true,
+		"reason":             "mcp stop-loss",
+	})
+	if batchResp.Error != nil || batchResp.Result.IsError {
+		t.Fatalf("relay_batch_action failed: %+v", batchResp)
+	}
+	var batchOut BatchActionWorkspaceRelaysResponse
+	if err := json.Unmarshal([]byte(batchResp.Result.Content[0].Text), &batchOut); err != nil {
+		t.Fatalf("decode relay_batch_action: %v", err)
+	}
+	if len(batchOut.Succeeded) != 1 || batchOut.Succeeded[0].IssueID != fBatch.issueID {
+		t.Fatalf("unexpected relay_batch_action succeeded: %+v", batchOut.Succeeded)
+	}
+	if len(batchOut.Failed) != 1 || batchOut.Failed[0].IssueID != fB2.issueID || batchOut.Failed[0].Code != "b2_pending" {
+		t.Fatalf("unexpected relay_batch_action failed: %+v", batchOut.Failed)
+	}
+	var batchTaskStatus string
+	dbfx.QueryRow(t, `SELECT status FROM agent_task_queue WHERE id = $1`, batchTaskID).Scan(&batchTaskStatus)
+	if batchTaskStatus != "cancelled" {
+		t.Fatalf("relay_batch_action left task %q", batchTaskStatus)
+	}
+	var dStatus string
+	dbfx.QueryRow(t, `SELECT status FROM issue_relay_decision WHERE id = $1`, decisionID).Scan(&dStatus)
+	if dStatus != "pending" {
+		t.Fatalf("MCP batch mutated B2 decision status to %q", dStatus)
 	}
 }
 

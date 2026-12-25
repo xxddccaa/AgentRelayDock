@@ -594,6 +594,214 @@ func TestIssueRelayPauseFreezesTheRunAndResumeRedispatches(t *testing.T) {
 	}
 }
 
+func TestIssueRelayPauseCancelActiveTaskAndReason(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+
+	// cancel_active_task: false (default) leaves the running task live.
+	fKeep := newRelayFixture(t)
+	startedKeep := fKeep.start(t, false, "")
+	keepTaskID := *startedKeep.Run.ActiveTaskID
+
+	w := httptest.NewRecorder()
+	testHandler.PauseIssueRelay(w, relayURLParam("POST", map[string]any{
+		"cancel_active_task": false,
+		"reason":             "waiting for review",
+	}, map[string]string{"id": fKeep.issueID}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("pause keep task: %d %s", w.Code, w.Body.String())
+	}
+	var keepStatus string
+	dbfx.QueryRow(t, `SELECT status FROM agent_task_queue WHERE id = $1`, keepTaskID).Scan(&keepStatus)
+	if keepStatus == "cancelled" {
+		t.Fatalf("cancel_active_task=false cancelled task %s", keepTaskID)
+	}
+	keepRun := fKeep.run(t)
+	if keepRun.Stage != issuerelay.StagePaused || keepRun.PausedFromStage.String != issuerelay.StageCoding {
+		t.Fatalf("unexpected paused run (keep): %+v", keepRun)
+	}
+	if !strings.Contains(keepRun.LastSummary.String, "waiting for review") {
+		t.Fatalf("expected pause reason in last_summary, got %q", keepRun.LastSummary.String)
+	}
+
+	// cancel_active_task: true cancels the live task and still pauses cleanly.
+	fCancel := newRelayFixture(t)
+	startedCancel := fCancel.start(t, false, "")
+	cancelTaskID := *startedCancel.Run.ActiveTaskID
+
+	w = httptest.NewRecorder()
+	testHandler.PauseIssueRelay(w, relayURLParam("POST", map[string]any{
+		"cancel_active_task": true,
+		"reason":             "stop token burn",
+	}, map[string]string{"id": fCancel.issueID}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("pause cancel task: %d %s", w.Code, w.Body.String())
+	}
+	var cancelStatus string
+	dbfx.QueryRow(t, `SELECT status FROM agent_task_queue WHERE id = $1`, cancelTaskID).Scan(&cancelStatus)
+	if cancelStatus != "cancelled" {
+		t.Fatalf("cancel_active_task=true task status = %q, want cancelled", cancelStatus)
+	}
+	cancelRun := fCancel.run(t)
+	if cancelRun.Stage != issuerelay.StagePaused || cancelRun.PausedFromStage.String != issuerelay.StageCoding {
+		t.Fatalf("unexpected paused run (cancel): %+v", cancelRun)
+	}
+	if !strings.Contains(cancelRun.LastSummary.String, "stop token burn") {
+		t.Fatalf("expected pause reason in last_summary, got %q", cancelRun.LastSummary.String)
+	}
+
+	// Terminal task with cancel_active_task: true is tolerated without blocking pause.
+	fDone := newRelayFixture(t)
+	startedDone := fDone.start(t, false, "")
+	doneTaskID := *startedDone.Run.ActiveTaskID
+	dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'completed', completed_at = now() WHERE id = $1`, doneTaskID)
+
+	w = httptest.NewRecorder()
+	testHandler.PauseIssueRelay(w, relayURLParam("POST", map[string]any{
+		"cancel_active_task": true,
+	}, map[string]string{"id": fDone.issueID}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("pause terminal task: %d %s", w.Code, w.Body.String())
+	}
+	if after := fDone.run(t); after.Stage != issuerelay.StagePaused {
+		t.Fatalf("expected paused stage with terminal task, got %s", after.Stage)
+	}
+}
+
+func TestIssueRelayBatchActionMixedResultsAndB2Protection(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+
+	fWork := newRelayFixture(t)
+	workStart := fWork.start(t, false, "")
+	workTaskID := *workStart.Run.ActiveTaskID
+
+	fPaused := newRelayFixture(t)
+	fPaused.start(t, false, "")
+	dbfx.Exec(t, `UPDATE issue_relay_run SET paused_from_stage = 'coding', stage = 'paused' WHERE issue_id = $1`, fPaused.issueID)
+
+	fB2 := newRelayFixture(t)
+	b2Start := fB2.start(t, false, "")
+	dbfx.Exec(t, `UPDATE issue_relay_run SET stage = 'b2_blocked', active_task_id = NULL WHERE id = $1`, b2Start.Run.ID)
+	decisionID := dbfx.Insert(t, "issue_relay_decision", testutil.Cols{
+		"id":              uuid.NewString(),
+		"relay_run_id":    b2Start.Run.ID,
+		"workspace_id":    testWorkspaceID,
+		"issue_id":        fB2.issueID,
+		"round":           1,
+		"category":        "b2",
+		"title":           "Pending B2 in batch",
+		"context_summary": "Must never be bypassed",
+		"options_json":    `[{"id":"A","label":"Approve","recommended":true}]`,
+		"status":          "pending",
+	})
+
+	noRelayIssue := dbfx.Issue(t, "No relay started")
+	foreignWS := dbfx.Workspace(t, "Foreign batch ws", "foreign-batch-ws-"+uuid.NewString()[:8])
+	foreignIssue := dbfx.Insert(t, "issue", testutil.Cols{
+		"id":           uuid.NewString(),
+		"workspace_id": foreignWS,
+		"title":        "Foreign issue",
+		"status":       "todo",
+		"priority":     "none",
+		"number":       1,
+		"creator_type": "member",
+		"creator_id":   testUserID,
+	})
+
+	// Batch pause with cancel_active_task: true.
+	w := httptest.NewRecorder()
+	testHandler.BatchActionWorkspaceRelays(w, relayURLParam("POST", map[string]any{
+		"issue_ids":          []string{fWork.issueID, fPaused.issueID, fB2.issueID, noRelayIssue, foreignIssue, "not-a-uuid"},
+		"action":             "pause",
+		"cancel_active_task": true,
+		"reason":             "batch stop",
+	}, map[string]string{"id": testWorkspaceID}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("batch pause: %d %s", w.Code, w.Body.String())
+	}
+	var pauseResp BatchActionWorkspaceRelaysResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &pauseResp); err != nil {
+		t.Fatalf("decode batch pause: %v", err)
+	}
+	if len(pauseResp.Succeeded) != 1 || pauseResp.Succeeded[0].IssueID != fWork.issueID || pauseResp.Succeeded[0].Stage != issuerelay.StagePaused {
+		t.Fatalf("unexpected batch pause succeeded: %+v", pauseResp.Succeeded)
+	}
+	failedCodes := make(map[string]string, len(pauseResp.Failed))
+	for _, item := range pauseResp.Failed {
+		failedCodes[item.IssueID] = item.Code
+	}
+	if failedCodes[fPaused.issueID] != "conflict" {
+		t.Fatalf("expected conflict for already-paused issue, got %+v", failedCodes)
+	}
+	if failedCodes[fB2.issueID] != "b2_pending" {
+		t.Fatalf("expected b2_pending for B2 issue, got %+v", failedCodes)
+	}
+	if failedCodes[noRelayIssue] != "relay_not_started" {
+		t.Fatalf("expected relay_not_started, got %+v", failedCodes)
+	}
+	if failedCodes[foreignIssue] != "not_found" {
+		t.Fatalf("expected not_found for foreign issue, got %+v", failedCodes)
+	}
+	if failedCodes["not-a-uuid"] != "invalid_issue_id" {
+		t.Fatalf("expected invalid_issue_id, got %+v", failedCodes)
+	}
+	var workTaskStatus string
+	dbfx.QueryRow(t, `SELECT status FROM agent_task_queue WHERE id = $1`, workTaskID).Scan(&workTaskStatus)
+	if workTaskStatus != "cancelled" {
+		t.Fatalf("batch pause with cancel_active_task=true left task %q", workTaskStatus)
+	}
+
+	// Batch resume: resumes fWork (and fPaused), refuses fB2 without touching the pending B2 decision.
+	w = httptest.NewRecorder()
+	testHandler.BatchActionWorkspaceRelays(w, relayURLParam("POST", map[string]any{
+		"issue_ids": []string{fWork.issueID, fB2.issueID},
+		"action":    "resume",
+	}, map[string]string{"id": testWorkspaceID}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("batch resume: %d %s", w.Code, w.Body.String())
+	}
+	var resumeResp BatchActionWorkspaceRelaysResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resumeResp); err != nil {
+		t.Fatalf("decode batch resume: %v", err)
+	}
+	if len(resumeResp.Succeeded) != 1 || resumeResp.Succeeded[0].IssueID != fWork.issueID || resumeResp.Succeeded[0].Stage != issuerelay.StageCoding {
+		t.Fatalf("unexpected batch resume succeeded: %+v", resumeResp.Succeeded)
+	}
+	if len(resumeResp.Failed) != 1 || resumeResp.Failed[0].IssueID != fB2.issueID || resumeResp.Failed[0].Code != "b2_pending" {
+		t.Fatalf("unexpected batch resume failed: %+v", resumeResp.Failed)
+	}
+	var decisionStatus string
+	dbfx.QueryRow(t, `SELECT status FROM issue_relay_decision WHERE id = $1`, decisionID).Scan(&decisionStatus)
+	if decisionStatus != "pending" {
+		t.Fatalf("batch resume mutated B2 decision status to %q", decisionStatus)
+	}
+
+	// Invalid action is rejected with 400.
+	w = httptest.NewRecorder()
+	testHandler.BatchActionWorkspaceRelays(w, relayURLParam("POST", map[string]any{
+		"issue_ids": []string{fWork.issueID},
+		"action":    "approve",
+	}, map[string]string{"id": testWorkspaceID}))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid action, got %d", w.Code)
+	}
+
+	// Machine credential is refused at the router middleware boundary.
+	req := relayURLParam("POST", map[string]any{
+		"issue_ids": []string{fWork.issueID},
+		"action":    "pause",
+	}, map[string]string{"id": testWorkspaceID})
+	req.Header.Set("X-Actor-Source", "task_token")
+	w = httptest.NewRecorder()
+	RequireHumanActor(http.HandlerFunc(testHandler.BatchActionWorkspaceRelays)).ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for machine actor on batch endpoint, got %d", w.Code)
+	}
+}
+
 func TestIssueRelayAStalledTaskIsOpenedForRepair(t *testing.T) {
 	if testHandler == nil || testPool == nil {
 		t.Skip("database not available")
