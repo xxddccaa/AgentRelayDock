@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -329,5 +330,130 @@ func TestWorkspaceRelayMetricsKeepsHistoryAcrossRoleReconfigure(t *testing.T) {
 		after.TotalDurationSeconds != before.TotalDurationSeconds ||
 		after.TotalCostUsdTicks != before.TotalCostUsdTicks {
 		t.Fatalf("reconfigure changed the history: before %+v after %+v", before, after)
+	}
+}
+
+func TestEstimateUncostedTaskUsageTicks(t *testing.T) {
+	if got := (*Handler)(nil).sumUncostedUsageTicks(context.Background(), "SELECT 1"); got != 0 {
+		t.Fatalf("nil handler sumUncostedUsageTicks = %d, want 0", got)
+	}
+	if got := (&Handler{}).sumUncostedUsageTicks(context.Background(), "SELECT 1"); got != 0 {
+		t.Fatalf("nil DB sumUncostedUsageTicks = %d, want 0", got)
+	}
+
+	const (
+		inTokens  int64 = 100_000
+		outTokens int64 = 20_000
+		crTokens  int64 = 400_000
+		cwTokens  int64 = 50_000
+	)
+	builtinTicks := int64(4_050_000_000)
+
+	cases := []struct {
+		name    string
+		prov    string
+		model   string
+		pricing string
+		in      int64
+		out     int64
+		cr      int64
+		cw      int64
+		want    int64
+	}{
+		{"builtin fallback on empty json", "antigravity", "gemini-helium-high", "{}", inTokens, outTokens, crTokens, cwTokens, builtinTicks},
+		{"builtin fallback on null bytes", "antigravity", "gemini-helium-high", "", inTokens, outTokens, crTokens, cwTokens, builtinTicks},
+		{"builtin fallback on invalid json", "antigravity", "gemini-helium-high", "{invalid", inTokens, outTokens, crTokens, cwTokens, builtinTicks},
+		{"builtin fallback on null entry", "antigravity", "gemini-helium-high", `{"gemini-helium-high":null}`, inTokens, outTokens, crTokens, cwTokens, builtinTicks},
+		{"builtin fallback on negative rate", "antigravity", "gemini-helium-high", `{"gemini-helium-high":{"input":-1,"output":1,"cache_read":0,"cache_write":0}}`, inTokens, outTokens, crTokens, cwTokens, builtinTicks},
+		{"builtin fallback on non-exact key", "antigravity", "gemini-helium-high", `{"gemini-helium":{"input":10,"output":20,"cache_read":1,"cache_write":2}}`, inTokens, outTokens, crTokens, cwTokens, builtinTicks},
+		{"custom override wins", "antigravity", "gemini-helium-high", `{"gemini-helium-high":{"input":10,"output":20,"cache_read":1,"cache_write":2}}`, 100_000, 10_000, 0, 0, 12_000_000_000},
+		{"custom zero override does not fall back", "antigravity", "gemini-helium-high", `{"gemini-helium-high":{"input":0,"output":0,"cache_read":0,"cache_write":0}}`, inTokens, outTokens, crTokens, cwTokens, 0},
+		{"custom override clamps negative tokens", "antigravity", "gemini-helium-high", `{"gemini-helium-high":{"input":10,"output":20,"cache_read":1,"cache_write":2}}`, -100_000, 10_000, -50_000, 0, 2_000_000_000},
+		{"unknown model without override returns zero", "antigravity", "unknown-model-xyz", "{}", inTokens, outTokens, crTokens, cwTokens, 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := estimateUncostedTaskUsageTicks(tc.prov, tc.model, []byte(tc.pricing), tc.in, tc.out, tc.cr, tc.cw)
+			if got != tc.want {
+				t.Fatalf("estimateUncostedTaskUsageTicks = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWorkspaceRelayMetricsEstimatesUncostedUsage(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	outsider := createPlainMember(t, "ws-relay-metrics-est-outsider-"+uuid.NewString()+"@example.test")
+	dbfx.Member(t, f.workspaceID, outsider, "member")
+
+	customRuntime := dbfx.Runtime(t, "custom-pricing-rt-"+uuid.NewString()[:8], testutil.Cols{
+		"workspace_id":  f.workspaceID,
+		"model_pricing": `{"gemini-helium-high":{"input":10,"output":20,"cache_read":1,"cache_write":2,"source_url":"https://example.test/pricing"}}`,
+	})
+	privateProject := dbfx.Project(t, "secret metrics est project", testutil.Cols{
+		"workspace_id": f.workspaceID,
+		"visibility":   projectaccess.VisibilityPrivate,
+	})
+	dbfx.InsertNoID(t, "project_member", testutil.Cols{
+		"workspace_id": f.workspaceID,
+		"project_id":   privateProject,
+		"user_id":      testUserID,
+	}, "project_id = $1 AND user_id = $2", privateProject, testUserID)
+
+	publicIssue := dbfx.Issue(t, "public metrics uncosted", testutil.Cols{"workspace_id": f.workspaceID})
+	secretIssue := dbfx.Issue(t, "secret metrics uncosted", testutil.Cols{"workspace_id": f.workspaceID, "project_id": privateProject})
+	insertMetricRelayRun(t, f, publicIssue, issuerelay.StageCoding, 1, 8)
+	insertMetricRelayRun(t, f, secretIssue, issuerelay.StageCoding, 1, 8)
+
+	builtinTask := dbfx.Task(t, f.coderID, testutil.Cols{"runtime_id": f.runtimeID, "issue_id": publicIssue, "status": "completed"})
+	customTask := dbfx.Task(t, f.coderID, testutil.Cols{"runtime_id": customRuntime, "issue_id": publicIssue, "status": "completed"})
+	secretTask := dbfx.Task(t, f.coderID, testutil.Cols{"runtime_id": f.runtimeID, "issue_id": secretIssue, "status": "completed"})
+
+	// Reported non-null cost (1000) and explicit zero (0) must be preserved;
+	// NULL rows use runtime override when present, otherwise built-in rates.
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": builtinTask, "provider": "anthropic", "model": "claude-sonnet-5",
+		"input_tokens": 100, "output_tokens": 10, "cost_usd_ticks": 1000,
+	})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": builtinTask, "provider": "antigravity", "model": "gemini-helium-high",
+		"input_tokens": 100_000, "cost_usd_ticks": 0,
+	})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": builtinTask, "provider": "antigravity", "model": "gemini-helium-high",
+		"input_tokens": 100_000, "output_tokens": 20_000, "cache_read_tokens": 400_000, "cache_write_tokens": 50_000,
+	})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": builtinTask, "provider": "antigravity", "model": "unknown-model-xyz",
+		"input_tokens": 50_000,
+	})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": customTask, "provider": "antigravity", "model": "gemini-helium-high",
+		"input_tokens": 100_000, "output_tokens": 10_000,
+	})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": secretTask, "provider": "antigravity", "model": "gemini-helium-high",
+		"input_tokens": 100_000, "output_tokens": 20_000, "cache_read_tokens": 400_000, "cache_write_tokens": 50_000,
+	})
+
+	const (
+		reportedTicks int64 = 1000
+		builtinTicks  int64 = 4_050_000_000
+		customTicks   int64 = 12_000_000_000
+	)
+	outsiderMetrics := decodeWorkspaceRelayMetrics(t, getWorkspaceRelayMetrics(t, outsider, f.workspaceID))
+	wantOutsider := reportedTicks + builtinTicks + customTicks
+	if outsiderMetrics.TotalCostUsdTicks != wantOutsider {
+		t.Fatalf("outsider TotalCostUsdTicks = %d, want %d (must exclude private project)", outsiderMetrics.TotalCostUsdTicks, wantOutsider)
+	}
+
+	memberMetrics := decodeWorkspaceRelayMetrics(t, getWorkspaceRelayMetrics(t, testUserID, f.workspaceID))
+	wantMember := wantOutsider + builtinTicks
+	if memberMetrics.TotalCostUsdTicks != wantMember {
+		t.Fatalf("member TotalCostUsdTicks = %d, want %d (must include private project)", memberMetrics.TotalCostUsdTicks, wantMember)
 	}
 }

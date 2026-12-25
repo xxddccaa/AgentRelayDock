@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"math"
 	"regexp"
 	"strings"
 )
@@ -463,6 +464,21 @@ func priceForAntigravityModel(model string) (ModelPrice, bool) {
 		return antigravityGPTOSS120BPrice, true
 	}
 	return ModelPrice{}, false
+}
+
+// EstimateCostUSDTicks returns the estimated cost in CostUSDTicksPerUSD units
+// (1e10 ticks/USD) using PriceForRuntimeModel. Unknown models return (0, false),
+// and negative token counts are clamped to 0.
+func EstimateCostUSDTicks(provider, model string, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens int64) (int64, bool) {
+	price, ok := PriceForRuntimeModel(provider, model)
+	if !ok {
+		return 0, false
+	}
+	usd := tokenCostUSD(inputTokens, price.InputPerM) +
+		tokenCostUSD(outputTokens, price.OutputPerM) +
+		tokenCostUSD(cacheReadTokens, price.CacheReadPerM) +
+		tokenCostUSD(cacheWriteTokens, price.CacheWritePerM)
+	return int64(math.Round(usd * CostUSDTicksPerUSD)), true
 }
 
 func tokenCostUSD(tokens int64, pricePerM float64) float64 {

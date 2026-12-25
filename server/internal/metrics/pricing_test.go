@@ -926,3 +926,104 @@ func TestPriceForModelAliasDeepSeekV41Flash(t *testing.T) {
 		}
 	}
 }
+
+func TestEstimateCostUSDTicks(t *testing.T) {
+	cases := []struct {
+		name             string
+		provider         string
+		model            string
+		inputTokens      int64
+		outputTokens     int64
+		cacheReadTokens  int64
+		cacheWriteTokens int64
+		wantTicks        int64
+		wantOK           bool
+	}{
+		{
+			name:             "antigravity gemini-helium-high",
+			provider:         "antigravity",
+			model:            "gemini-helium-high",
+			inputTokens:      100_000,
+			outputTokens:     20_000,
+			cacheReadTokens:  400_000,
+			cacheWriteTokens: 50_000,
+			wantTicks:        4_050_000_000,
+			wantOK:           true,
+		},
+		{
+			name:             "antigravity prefixed gemini-helium-high",
+			provider:         "antigravity",
+			model:            "antigravity:gemini-helium-high",
+			inputTokens:      100_000,
+			outputTokens:     20_000,
+			cacheReadTokens:  400_000,
+			cacheWriteTokens: 50_000,
+			wantTicks:        4_050_000_000,
+			wantOK:           true,
+		},
+		{
+			name:             "unknown model",
+			provider:         "antigravity",
+			model:            "unknown-model-xyz",
+			inputTokens:      100_000,
+			outputTokens:     20_000,
+			cacheReadTokens:  0,
+			cacheWriteTokens: 0,
+			wantTicks:        0,
+			wantOK:           false,
+		},
+		{
+			name:             "zero tokens",
+			provider:         "antigravity",
+			model:            "gemini-helium-high",
+			inputTokens:      0,
+			outputTokens:     0,
+			cacheReadTokens:  0,
+			cacheWriteTokens: 0,
+			wantTicks:        0,
+			wantOK:           true,
+		},
+		{
+			name:             "all negative tokens clamped to zero",
+			provider:         "antigravity",
+			model:            "gemini-helium-high",
+			inputTokens:      -100_000,
+			outputTokens:     -20_000,
+			cacheReadTokens:  -400_000,
+			cacheWriteTokens: -50_000,
+			wantTicks:        0,
+			wantOK:           true,
+		},
+		{
+			name:             "mixed negative and positive tokens",
+			provider:         "antigravity",
+			model:            "gemini-helium-high",
+			inputTokens:      -100_000,
+			outputTokens:     20_000,
+			cacheReadTokens:  -400_000,
+			cacheWriteTokens: 50_000,
+			wantTicks:        2_250_000_000,
+			wantOK:           true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotTicks, gotOK := EstimateCostUSDTicks(
+				tc.provider,
+				tc.model,
+				tc.inputTokens,
+				tc.outputTokens,
+				tc.cacheReadTokens,
+				tc.cacheWriteTokens,
+			)
+			if gotOK != tc.wantOK || gotTicks != tc.wantTicks {
+				t.Fatalf("EstimateCostUSDTicks(%q, %q, %d, %d, %d, %d) = (%d, %v), want (%d, %v)",
+					tc.provider, tc.model,
+					tc.inputTokens, tc.outputTokens, tc.cacheReadTokens, tc.cacheWriteTokens,
+					gotTicks, gotOK, tc.wantTicks, tc.wantOK,
+				)
+			}
+		})
+	}
+}

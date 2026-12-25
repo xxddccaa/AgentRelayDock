@@ -303,3 +303,77 @@ func TestGetAgentScorecardExcludesSystemDecisionsFromReviewerCaught(t *testing.T
 		t.Fatalf("lead b1 decisions = %d, want 2", leadGot.LeadB1Decisions)
 	}
 }
+
+func TestGetAgentScorecardEstimatesUncostedUsage(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	outsider := createPlainMember(t, "agent-scorecard-est-outsider-"+uuid.NewString()+"@example.test")
+	dbfx.Member(t, f.workspaceID, outsider, "member")
+	dbfx.Exec(t, `UPDATE agent SET visibility = 'workspace', permission_mode = 'public_to' WHERE id = $1`, f.coderID)
+	dbfx.Insert(t, "agent_invocation_target", testutil.Cols{
+		"agent_id":    f.coderID,
+		"target_type": "workspace",
+		"target_id":   f.workspaceID,
+	})
+
+	customRuntime := dbfx.Runtime(t, "scorecard-custom-rt-"+uuid.NewString()[:8], testutil.Cols{
+		"workspace_id":  f.workspaceID,
+		"model_pricing": `{"gemini-helium-high":{"input":10,"output":20,"cache_read":1,"cache_write":2,"source_url":"https://example.test/pricing"}}`,
+	})
+	privateProject := dbfx.Project(t, "secret scorecard est project", testutil.Cols{
+		"workspace_id": f.workspaceID,
+		"visibility":   projectaccess.VisibilityPrivate,
+	})
+	dbfx.InsertNoID(t, "project_member", testutil.Cols{
+		"workspace_id": f.workspaceID,
+		"project_id":   privateProject,
+		"user_id":      testUserID,
+	}, "project_id = $1 AND user_id = $2", privateProject, testUserID)
+
+	publicIssue := dbfx.Issue(t, "public scorecard uncosted", testutil.Cols{"workspace_id": f.workspaceID})
+	secretIssue := dbfx.Issue(t, "secret scorecard uncosted", testutil.Cols{"workspace_id": f.workspaceID, "project_id": privateProject})
+
+	builtinTask := dbfx.Task(t, f.coderID, testutil.Cols{"runtime_id": f.runtimeID, "issue_id": publicIssue, "status": "completed"})
+	customTask := dbfx.Task(t, f.coderID, testutil.Cols{"runtime_id": customRuntime, "issue_id": publicIssue, "status": "completed"})
+	secretTask := dbfx.Task(t, f.coderID, testutil.Cols{"runtime_id": f.runtimeID, "issue_id": secretIssue, "status": "completed"})
+
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": builtinTask, "provider": "anthropic", "model": "claude-sonnet-5",
+		"input_tokens": 1000, "cost_usd_ticks": 1_000_000_000,
+	})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": builtinTask, "provider": "antigravity", "model": "gemini-helium-high",
+		"input_tokens": 100_000, "cost_usd_ticks": 0,
+	})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": builtinTask, "provider": "antigravity", "model": "gemini-helium-high",
+		"input_tokens": 100_000, "output_tokens": 20_000, "cache_read_tokens": 400_000, "cache_write_tokens": 50_000,
+	})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": customTask, "provider": "antigravity", "model": "gemini-helium-high",
+		"input_tokens": 100_000, "output_tokens": 10_000,
+	})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": secretTask, "provider": "antigravity", "model": "gemini-helium-high",
+		"input_tokens": 100_000, "output_tokens": 20_000, "cache_read_tokens": 400_000, "cache_write_tokens": 50_000,
+	})
+
+	const (
+		reportedTicks int64 = 1_000_000_000
+		builtinTicks  int64 = 4_050_000_000
+		customTicks   int64 = 12_000_000_000
+	)
+	outsiderGot := decodeAgentScorecard(t, getAgentScorecard(t, outsider, f.workspaceID, f.coderID))
+	wantOutsider := reportedTicks + builtinTicks + customTicks
+	if outsiderGot.TotalCostUsdTicks != wantOutsider {
+		t.Fatalf("outsider TotalCostUsdTicks = %d, want %d (must exclude private project)", outsiderGot.TotalCostUsdTicks, wantOutsider)
+	}
+
+	memberGot := decodeAgentScorecard(t, getAgentScorecard(t, testUserID, f.workspaceID, f.coderID))
+	wantMember := wantOutsider + builtinTicks
+	if memberGot.TotalCostUsdTicks != wantMember {
+		t.Fatalf("member TotalCostUsdTicks = %d, want %d (must include private project)", memberGot.TotalCostUsdTicks, wantMember)
+	}
+}

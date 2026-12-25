@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/multica-ai/multica/server/internal/issuerelay"
+	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
@@ -233,6 +234,86 @@ func TestIssueRelayGuardrailBlocksAndAllowsHumanRelease(t *testing.T) {
 		})
 		if blockedAgain.Stage != issuerelay.StageB2Blocked {
 			t.Fatalf("expected Option B not to grant override, got %+v", blockedAgain)
+		}
+	})
+}
+
+func TestIssueRelayBudgetGuardrailEstimatesUncostedUsage(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	t.Setenv("MULTICA_RELAY_MAX_COST_USD", "0.50")
+	t.Setenv("MULTICA_RELAY_MAX_DURATION_MINUTES", "0")
+
+	t.Run("builtin rate trips budget guardrail for null cost_usd_ticks", func(t *testing.T) {
+		f := newRelayFixture(t)
+		f.start(t, false, "")
+		coderTask := f.latestTaskFor(t, f.coderID)
+		// 400_000 input tokens at $1.5/M = $0.60 > $0.50 limit.
+		dbfx.Insert(t, "task_usage", testutil.Cols{
+			"task_id":      uuidToString(coderTask.ID),
+			"provider":     "antigravity",
+			"model":        "gemini-helium-high",
+			"input_tokens": 400_000,
+		})
+		completeRelayTask(t, uuidToString(coderTask.ID), "Implemented changes.")
+
+		run := f.run(t)
+		if run.Stage != issuerelay.StageB2Blocked || run.ActiveTaskID.Valid {
+			t.Fatalf("expected b2_blocked for uncosted built-in estimate, got %+v", run)
+		}
+		if !strings.Contains(run.BlockedReason.String, "cost $0.6000 exceeded limit $0.5000") {
+			t.Fatalf("blocked_reason = %q, want $0.6000 exceeded $0.5000", run.BlockedReason.String)
+		}
+		decisions := f.decisions(t, uuidToString(run.ID))
+		if len(decisions) != 1 || decisions[0].Category != issuerelay.DecisionB2 || decisions[0].Title != relayBudgetExceededTitle {
+			t.Fatalf("decisions = %+v", decisions)
+		}
+		if !strings.Contains(decisions[0].ContextSummary, "$0.6000") {
+			t.Fatalf("decision context = %q, want $0.6000", decisions[0].ContextSummary)
+		}
+	})
+
+	t.Run("runtime model_pricing override takes precedence over builtin rate", func(t *testing.T) {
+		f := newRelayFixture(t)
+		dbfx.Exec(t, `UPDATE agent_runtime SET model_pricing = $2::jsonb WHERE id = $1`,
+			f.runtimeID, `{"gemini-helium-high":{"input":10,"output":0,"cache_read":0,"cache_write":0,"source_url":"https://example.test/pricing"}}`)
+		f.start(t, false, "")
+		coderTask := f.latestTaskFor(t, f.coderID)
+		// 100_000 input tokens: $0.15 built-in (under limit) vs $1.00 custom override (over limit).
+		dbfx.Insert(t, "task_usage", testutil.Cols{
+			"task_id":      uuidToString(coderTask.ID),
+			"provider":     "antigravity",
+			"model":        "gemini-helium-high",
+			"input_tokens": 100_000,
+		})
+		completeRelayTask(t, uuidToString(coderTask.ID), "Implemented changes.")
+
+		run := f.run(t)
+		if run.Stage != issuerelay.StageB2Blocked || run.ActiveTaskID.Valid {
+			t.Fatalf("expected b2_blocked for custom model_pricing override, got %+v", run)
+		}
+		if !strings.Contains(run.BlockedReason.String, "cost $1.0000 exceeded limit $0.5000") {
+			t.Fatalf("blocked_reason = %q, want $1.0000 exceeded $0.5000", run.BlockedReason.String)
+		}
+	})
+
+	t.Run("explicit zero cost_usd_ticks is preserved", func(t *testing.T) {
+		f := newRelayFixture(t)
+		f.start(t, false, "")
+		coderTask := f.latestTaskFor(t, f.coderID)
+		dbfx.Insert(t, "task_usage", testutil.Cols{
+			"task_id":        uuidToString(coderTask.ID),
+			"provider":       "antigravity",
+			"model":          "gemini-helium-high",
+			"input_tokens":   400_000,
+			"cost_usd_ticks": 0,
+		})
+		completeRelayTask(t, uuidToString(coderTask.ID), "Implemented changes.")
+
+		run := f.run(t)
+		if run.Stage != issuerelay.StageReviewing {
+			t.Fatalf("expected reviewing when cost_usd_ticks explicitly 0, got %+v", run)
 		}
 	})
 }

@@ -143,6 +143,39 @@ SELECT
 FROM task_stats, usage_stats, relay_stats
 `
 
+// agentScorecardUncostedUsageSQL mirrors the agent_tasks CTE of
+// agentScorecardSQL to estimate NULL-cost task_usage rows with the same
+// workspace, agent, and hidden-project isolation.
+const agentScorecardUncostedUsageSQL = `
+WITH agent_tasks AS (
+    SELECT t.id, t.runtime_id
+    FROM agent_task_queue t
+    LEFT JOIN issue i ON i.id = t.issue_id
+    WHERE t.agent_id = $2
+      AND (
+          (t.issue_id IS NOT NULL AND i.id IS NOT NULL AND i.workspace_id = $1)
+          OR t.issue_id IS NULL
+      )
+      AND (
+          $3::uuid[] IS NULL
+          OR NOT (COALESCE(i.project_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY($3::uuid[]))
+      )
+)
+SELECT
+    tu.provider,
+    tu.model,
+    COALESCE(ar.model_pricing, '{}'::jsonb) AS model_pricing,
+    COALESCE(SUM(GREATEST(tu.input_tokens, 0)), 0)::bigint AS input_tokens,
+    COALESCE(SUM(GREATEST(tu.output_tokens, 0)), 0)::bigint AS output_tokens,
+    COALESCE(SUM(GREATEST(tu.cache_read_tokens, 0)), 0)::bigint AS cache_read_tokens,
+    COALESCE(SUM(GREATEST(tu.cache_write_tokens, 0)), 0)::bigint AS cache_write_tokens
+FROM task_usage tu
+JOIN agent_tasks t ON t.id = tu.task_id
+LEFT JOIN agent_runtime ar ON ar.id = t.runtime_id
+WHERE tu.cost_usd_ticks IS NULL
+GROUP BY tu.provider, tu.model, COALESCE(ar.model_pricing, '{}'::jsonb)
+`
+
 // GetAgentScorecard aggregates execution outcomes, token/cost usage, and 8+2
 // relay performance for one agent. Private agents are gated with the same
 // check as GetAgent, and issues inside private projects the caller cannot see
@@ -207,6 +240,13 @@ func (h *Handler) GetAgentScorecard(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load agent scorecard")
 		return
 	}
+	resp.TotalCostUsdTicks += h.sumUncostedUsageTicks(
+		r.Context(),
+		agentScorecardUncostedUsageSQL,
+		agent.WorkspaceID,
+		agent.ID,
+		hidden.Param(),
+	)
 	if decided := resp.CompletedTasks + resp.FailedTasks; decided > 0 {
 		resp.SuccessRate = float64(resp.CompletedTasks) / float64(decided)
 	}

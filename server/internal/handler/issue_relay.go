@@ -2290,6 +2290,30 @@ func decodeDeferredRelayPlan(raw string) (deferredRelayPlan, bool) {
 	}
 }
 
+// issueRelayBudgetUncostedUsageSQL estimates NULL-cost task_usage rows on the
+// relay's issue so providers that report tokens without USD cannot bypass the
+// budget guardrail.
+const issueRelayBudgetUncostedUsageSQL = `
+WITH issue_tasks AS (
+    SELECT t.id, t.runtime_id
+    FROM agent_task_queue t
+    WHERE t.issue_id = $1
+)
+SELECT
+    tu.provider,
+    tu.model,
+    COALESCE(ar.model_pricing, '{}'::jsonb) AS model_pricing,
+    COALESCE(SUM(GREATEST(tu.input_tokens, 0)), 0)::bigint AS input_tokens,
+    COALESCE(SUM(GREATEST(tu.output_tokens, 0)), 0)::bigint AS output_tokens,
+    COALESCE(SUM(GREATEST(tu.cache_read_tokens, 0)), 0)::bigint AS cache_read_tokens,
+    COALESCE(SUM(GREATEST(tu.cache_write_tokens, 0)), 0)::bigint AS cache_write_tokens
+FROM task_usage tu
+JOIN issue_tasks t ON t.id = tu.task_id
+LEFT JOIN agent_runtime ar ON ar.id = t.runtime_id
+WHERE tu.cost_usd_ticks IS NULL
+GROUP BY tu.provider, tu.model, COALESCE(ar.model_pricing, '{}'::jsonb)
+`
+
 // applyRelayBudgetGuardrail pauses the relay behind a B2 human decision before
 // dispatching another task when cumulative cost or duration exceeds an optional
 // environment limit. The intercepted plan is preserved in pending_handoff_note
@@ -2307,10 +2331,11 @@ func (h *Handler) applyRelayBudgetGuardrail(ctx context.Context, run db.IssueRel
 		slog.Warn("relay budget guardrail: load totals failed", "relay_run_id", uuidToString(run.ID), "error", err)
 		return plan
 	}
-	costUSD := float64(totals.TotalCostUsdTicks) / float64(obsmetrics.CostUSDTicksPerUSD)
+	totalCostTicks := totals.TotalCostUsdTicks + h.sumUncostedUsageTicks(ctx, issueRelayBudgetUncostedUsageSQL, run.IssueID)
+	costUSD := float64(totalCostTicks) / float64(obsmetrics.CostUSDTicksPerUSD)
 	durationMinutes := float64(totals.TotalDurationSeconds) / 60.0
 	var reasons []string
-	if limits.maxCostUSD > 0 && float64(totals.TotalCostUsdTicks) > limits.maxCostUSD*float64(obsmetrics.CostUSDTicksPerUSD) {
+	if limits.maxCostUSD > 0 && float64(totalCostTicks) > limits.maxCostUSD*float64(obsmetrics.CostUSDTicksPerUSD) {
 		reasons = append(reasons, fmt.Sprintf("cost $%.4f exceeded limit $%.4f", costUSD, limits.maxCostUSD))
 	}
 	if limits.maxDurationMinutes > 0 && float64(totals.TotalDurationSeconds) > limits.maxDurationMinutes*60 {
