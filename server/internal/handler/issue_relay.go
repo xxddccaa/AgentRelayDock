@@ -252,10 +252,10 @@ func relayDeliveryResponse(run db.IssueRelayRun) *RelayDeliveryResponse {
 // redactPrivateDeliveryDiffPreviews omits delivery.diff_preview whenever the
 // issue belongs to a private project so source snippets never leave the DB on
 // restricted project relays. Failures to resolve privacy fail closed.
-func (h *Handler) redactPrivateDeliveryDiffPreviews(ctx context.Context, workspaceID pgtype.UUID, targets []RelayRunResponse) {
+func (h *Handler) redactPrivateDeliveryDiffPreviews(ctx context.Context, workspaceID pgtype.UUID, targets []*RelayRunResponse) {
 	var issueIDs []pgtype.UUID
 	for i := range targets {
-		if targets[i].Delivery != nil && targets[i].Delivery.DiffPreview != "" {
+		if targets[i] != nil && targets[i].Delivery != nil && targets[i].Delivery.DiffPreview != "" {
 			if id, err := util.ParseUUID(targets[i].IssueID); err == nil {
 				issueIDs = append(issueIDs, id)
 			} else {
@@ -268,7 +268,7 @@ func (h *Handler) redactPrivateDeliveryDiffPreviews(ctx context.Context, workspa
 	}
 	clearAll := func() {
 		for i := range targets {
-			if targets[i].Delivery != nil {
+			if targets[i] != nil && targets[i].Delivery != nil {
 				targets[i].Delivery.DiffPreview = ""
 			}
 		}
@@ -297,7 +297,7 @@ func (h *Handler) redactPrivateDeliveryDiffPreviews(ctx context.Context, workspa
 		projectByIssue[uuidToString(row.ID)] = row.ProjectID
 	}
 	for i := range targets {
-		if targets[i].Delivery == nil || targets[i].Delivery.DiffPreview == "" {
+		if targets[i] == nil || targets[i].Delivery == nil || targets[i].Delivery.DiffPreview == "" {
 			continue
 		}
 		projectID, found := projectByIssue[targets[i].IssueID]
@@ -468,12 +468,22 @@ func (h *Handler) ListWorkspaceRelays(w http.ResponseWriter, r *http.Request) {
 			summaries[i].CanResume = false
 		}
 	}
+	includeDiffPreview := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_diff_preview")), "true")
 	if len(summaries) > 0 {
-		targets := make([]RelayRunResponse, len(summaries))
-		for i := range summaries {
-			targets[i] = summaries[i].RelayRunResponse
+		if includeDiffPreview {
+			targets := make([]*RelayRunResponse, len(summaries))
+			for i := range summaries {
+				targets[i] = &summaries[i].RelayRunResponse
+			}
+			h.redactPrivateDeliveryDiffPreviews(r.Context(), wsUUID, targets)
+		} else {
+			// Omit large diff previews from list payloads unless explicitly requested.
+			for i := range summaries {
+				if summaries[i].Delivery != nil {
+					summaries[i].Delivery.DiffPreview = ""
+				}
+			}
 		}
-		h.redactPrivateDeliveryDiffPreviews(r.Context(), wsUUID, targets)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"relays": summaries})
 }
@@ -552,7 +562,7 @@ func (h *Handler) respondRelay(r *http.Request, w http.ResponseWriter, status in
 	if relayShowsWaiting(run) {
 		resp.WaitingOnBlockers = h.waitingBlockerResponsesForRequest(r, run)
 	}
-	h.redactPrivateDeliveryDiffPreviews(r.Context(), run.WorkspaceID, []RelayRunResponse{resp})
+	h.redactPrivateDeliveryDiffPreviews(r.Context(), run.WorkspaceID, []*RelayRunResponse{&resp})
 	writeJSON(w, status, map[string]any{"run": resp, "decisions": resp.Decisions})
 }
 

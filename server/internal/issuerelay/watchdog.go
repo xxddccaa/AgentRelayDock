@@ -10,19 +10,22 @@ import (
 )
 
 const (
-	DefaultStuckIdleMinutes  = 15
-	DefaultStuckMaxRescues   = 1
-	WatchdogRescueMarker     = "watchdog_rescue"
-	EnvRelayStuckIdleMinutes = "MULTICA_RELAY_STUCK_IDLE_MINUTES"
-	EnvRelayStuckMaxRescues  = "MULTICA_RELAY_STUCK_MAX_RESCUES"
+	DefaultStuckIdleMinutes             = 15
+	DefaultStuckFullTestingIdleMinutes  = 45
+	DefaultStuckMaxRescues              = 1
+	WatchdogRescueMarker                = "watchdog_rescue"
+	EnvRelayStuckIdleMinutes            = "MULTICA_RELAY_STUCK_IDLE_MINUTES"
+	EnvRelayStuckFullTestingIdleMinutes = "MULTICA_RELAY_STUCK_FULL_TESTING_IDLE_MINUTES"
+	EnvRelayStuckMaxRescues             = "MULTICA_RELAY_STUCK_MAX_RESCUES"
 )
 
 const maxWatchdogIdleMinutes = int(math.MaxInt64 / int64(time.Minute))
 
 // StuckTaskWatchdogConfig controls automatic recovery of idle running relay tasks.
 type StuckTaskWatchdogConfig struct {
-	IdleTimeout time.Duration
-	MaxRescues  int
+	IdleTimeout            time.Duration
+	FullTestingIdleTimeout time.Duration
+	MaxRescues             int
 }
 
 // Enabled reports whether automatic stuck-task rescue is active.
@@ -32,15 +35,16 @@ func (c StuckTaskWatchdogConfig) Enabled() bool {
 
 // StuckTaskInput holds the state required to judge whether a running relay task is stuck.
 type StuckTaskInput struct {
-	Stage           string
-	TaskStatus      string
-	HasPendingB2    bool
-	RescueCount     int
-	CreatedAt       time.Time
-	StartedAt       time.Time
-	LastHeartbeatAt time.Time
-	LastMessageAt   time.Time
-	Now             time.Time
+	Stage             string
+	TaskStatus        string
+	HasPendingB2      bool
+	RescueCount       int
+	CreatedAt         time.Time
+	StartedAt         time.Time
+	LastHeartbeatAt   time.Time
+	RuntimeLastSeenAt time.Time
+	LastMessageAt     time.Time
+	Now               time.Time
 }
 
 // StuckTaskDecision is the outcome of evaluating one running relay task.
@@ -61,10 +65,19 @@ func ParseStuckTaskWatchdogConfig(getenv func(string) string) StuckTaskWatchdogC
 	if idleMinutes > maxWatchdogIdleMinutes {
 		idleMinutes = DefaultStuckIdleMinutes
 	}
+	fullTestingDefault := DefaultStuckFullTestingIdleMinutes
+	if idleMinutes > fullTestingDefault {
+		fullTestingDefault = idleMinutes
+	}
+	fullTestingIdleMinutes := parseNonNegativeInt(getenv(EnvRelayStuckFullTestingIdleMinutes), fullTestingDefault)
+	if fullTestingIdleMinutes > maxWatchdogIdleMinutes {
+		fullTestingIdleMinutes = fullTestingDefault
+	}
 	maxRescues := parseNonNegativeInt(getenv(EnvRelayStuckMaxRescues), DefaultStuckMaxRescues)
 	return StuckTaskWatchdogConfig{
-		IdleTimeout: time.Duration(idleMinutes) * time.Minute,
-		MaxRescues:  maxRescues,
+		IdleTimeout:            time.Duration(idleMinutes) * time.Minute,
+		FullTestingIdleTimeout: time.Duration(fullTestingIdleMinutes) * time.Minute,
+		MaxRescues:             maxRescues,
 	}
 }
 
@@ -111,7 +124,14 @@ func EvaluateStuckTask(cfg StuckTaskWatchdogConfig, in StuckTaskInput) StuckTask
 	if idle < 0 {
 		idle = 0
 	}
-	if idle < cfg.IdleTimeout {
+	timeout := cfg.IdleTimeout
+	// Only grant full_testing the longer grace window while its daemon is still
+	// heartbeating; a dead daemon or a stuck non-test stage stays on IdleTimeout.
+	runtimeAlive := !in.RuntimeLastSeenAt.IsZero() && in.Now.Sub(in.RuntimeLastSeenAt) < cfg.IdleTimeout
+	if in.Stage == StageFullTesting && runtimeAlive && cfg.FullTestingIdleTimeout > timeout {
+		timeout = cfg.FullTestingIdleTimeout
+	}
+	if idle < timeout {
 		return StuckTaskDecision{Reason: "task still within idle timeout", IdleFor: idle}
 	}
 	return StuckTaskDecision{

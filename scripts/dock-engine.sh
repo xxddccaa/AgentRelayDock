@@ -749,9 +749,10 @@ start_collab_stable() {
 }
 
 start_daemon_release() {
-  local release=$1
+  local release=$1 status=0 daemon_log="${MULTICA_DEV_PROFILES_HOME}/${PROFILE}/daemon.log"
   MULTICA_BIN="$release/bin/multica"
   (
+    set -o pipefail
     # What the previous daemon ran with, then the operator's file on top of it.
     if [ "${#DAEMON_CARRY_ENV[@]}" -gt 0 ]; then export "${DAEMON_CARRY_ENV[@]}"; fi
     if [ -f "$DAEMON_ENV_FILE" ]; then
@@ -761,8 +762,15 @@ start_daemon_release() {
       set +a
     fi
     "${CLEAN_ENV[@]}" MULTICA_WORKSPACES_ROOT="$WORKSPACES_ROOT" \
-      "$MULTICA_BIN" daemon start --profile "$PROFILE" 2>&1 | sed 's/^/    /' || true
-  )
+      "$MULTICA_BIN" daemon start --profile "$PROFILE" 2>&1 | sed 's/^/    /'
+  ) || status=$?
+  if [ "$status" -ne 0 ]; then
+    warn "daemon start exited with status $status (log: $daemon_log)"
+    if [ -s "$daemon_log" ]; then
+      tail -n 30 "$daemon_log" | sed 's/^/    /' >&2 || true
+    fi
+    return "$status"
+  fi
 }
 
 start_release_stack() {
@@ -772,7 +780,7 @@ start_release_stack() {
   start_api_release "$release" "$short"
   if [ "$WANT_COLLAB" = 1 ]; then start_collab_stable || return 1; fi
   start_web_release "$release"
-  if [ "$WANT_DAEMON" = 1 ]; then start_daemon_release "$release"; fi
+  if [ "$WANT_DAEMON" = 1 ]; then start_daemon_release "$release" || return 1; fi
   return 0
 }
 
@@ -1264,7 +1272,7 @@ cmd_release_promote() {
   start_web_release "$release"
   wait_gate "web answers HTTP 200 on :$FRONTEND_PORT" gate_web || promote_fail "Health gate failed: $GATE_FAILURE"
   if [ "$WANT_DAEMON" = 1 ]; then
-    start_daemon_release "$release"
+    start_daemon_release "$release" || promote_fail "The daemon failed to start."
     wait_gate "daemon is running commit ${new_full_gate:0:10}" gate_daemon "$new_full_gate" || promote_fail "Health gate failed: $GATE_FAILURE"
   fi
   if [ "${DOCK_SMOKE_GATE:-on}" != "off" ]; then
@@ -1430,7 +1438,7 @@ cmd_release_start() {
     started_any=1
   fi
   if [ "$WANT_DAEMON" = 1 ] && [ "$daemon_ok" != 1 ]; then
-    start_daemon_release "$release"
+    start_daemon_release "$release" || die "The daemon failed to start."
     started_any=1
   fi
 
@@ -1733,7 +1741,21 @@ cmd_sandbox_destroy() {
   if [ -n "$(env_name_for_dir "$SANDBOX_WT" || true)" ]; then
     in_sandbox bash scripts/dev-env.sh destroy --yes || die "Could not destroy the environment of sandbox $slug; the worktree was kept."
   fi
-  git -C "$SANDBOX_REPO" worktree remove --force "$SANDBOX_WT" || die "git worktree remove failed."
+  # Move the worktree aside on the same filesystem first so heavy node_modules
+  # or lingering handles do not stall destroy; prune immediately and delete in
+  # the background with stdio closed so caller pipes never hang.
+  local wt_parent trash_dir
+  wt_parent="$(dirname "$SANDBOX_WT")"
+  trash_dir="${wt_parent}/.trash-${SANDBOX_SLUG}-$$-${RANDOM:-0}-$(date +%s)"
+  if [ -e "$SANDBOX_WT" ] && mv "$SANDBOX_WT" "$trash_dir" 2>/dev/null; then
+    if ! git -C "$SANDBOX_REPO" worktree prune >/dev/null 2>&1; then
+      mv "$trash_dir" "$SANDBOX_WT" 2>/dev/null || true
+      die "git worktree prune failed."
+    fi
+    (rm -rf "$trash_dir" </dev/null >/dev/null 2>&1 &) </dev/null >/dev/null 2>&1
+  else
+    git -C "$SANDBOX_REPO" worktree remove --force "$SANDBOX_WT" || die "git worktree remove failed."
+  fi
   if [ "$drop_branch" = 1 ]; then
     git -C "$SANDBOX_REPO" branch -D "$SANDBOX_BRANCH" >/dev/null
     ok "deleted branch $SANDBOX_BRANCH"

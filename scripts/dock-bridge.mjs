@@ -5,8 +5,8 @@
 //   node scripts/dock-bridge.mjs doctor
 //   node scripts/dock-bridge.mjs bootstrap [--project TITLE] [--repo DIR]
 //   node scripts/dock-bridge.mjs onboard --repo DIR [--project TITLE] [--create-worktree SLUG] [--daemon-id ID] [--dry-run] [--json]
-//   node scripts/dock-bridge.mjs rebind --project TITLE --repo DIR [--daemon-id ID] [--execution-mode in_place|worktree]
-//   node scripts/dock-bridge.mjs ask --to AGENT --body TEXT [--issue REF] [--wait]
+//   node scripts/dock-bridge.mjs rebind --project TITLE --repo DIR [--daemon-id ID] [--execution-mode in_place|worktree] [--remote] [--replace-all]
+//   node scripts/dock-bridge.mjs ask --to AGENT --body TEXT [--issue REF | --project TITLE_OR_ID] [--allow-cross-daemon] [--wait]
 //   node scripts/dock-bridge.mjs relays [--stage STAGE]
 //   node scripts/dock-bridge.mjs watch --issue REF [--issue REF2 ...] [--interval SEC] [--timeout SEC] [--orphan-grace SEC] [--notify-macos] [--webhook-url URL]
 //   node scripts/dock-bridge.mjs digest [--since 12h] [--json]
@@ -25,7 +25,7 @@
 import { execFile } from "node:child_process";
 import { chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
@@ -113,7 +113,7 @@ Commands:
   doctor      Check the API, the credential, the relay team and the project
   bootstrap   Ensure the self-development project exists and has a repository
   onboard     Detect a repo's stack, optionally create a worktree, register it, and print a 6-section brief
-  rebind      Replace all local_directory resources on a project with a new repo path
+  rebind      Replace local_directory resources on a project with a new repo path
   ask         Send a question or task to an agent, optionally waiting for its run
   relays      List 8+2 relay runs, with pending red-line (B2) decisions
   watch       Poll one or more relay issues until approved, blocked, failed, or orphaned
@@ -134,10 +134,10 @@ Options accepted by every command (give them after the command):
 doctor      [--project TITLE]
 bootstrap   [--project TITLE] [--repo DIR] [--daemon-id ID]
 onboard     --repo DIR [--project TITLE] [--create-worktree SLUG] [--daemon-id ID] [--dry-run] [--json]
-rebind      --project TITLE --repo DIR [--daemon-id ID] [--execution-mode in_place|worktree] [--json]
+rebind      --project TITLE --repo DIR [--daemon-id ID] [--execution-mode in_place|worktree] [--remote] [--replace-all] [--json]
 ask         --to AGENT (--body TEXT | --body-file PATH)
             [--issue REF | --project TITLE_OR_ID] [--title TEXT]
-            [--wait] [--timeout SEC] [--poll-interval SEC]
+            [--allow-cross-daemon] [--wait] [--timeout SEC] [--poll-interval SEC]
 relays      [--stage ${RELAY_STAGES.join("|")}]
 watch       --issue REF [--issue REF2 ...] [--interval SEC] [--timeout SEC]
             [--orphan-grace SEC] [--notify-macos] [--webhook-url URL] [--json]
@@ -178,7 +178,14 @@ const COMMAND_OPTIONS = {
     "daemon-id": STRING,
     "dry-run": FLAG,
   },
-  rebind: { project: STRING, repo: STRING, "daemon-id": STRING, "execution-mode": STRING },
+  rebind: {
+    project: STRING,
+    repo: STRING,
+    "daemon-id": STRING,
+    "execution-mode": STRING,
+    remote: FLAG,
+    "replace-all": FLAG,
+  },
   ask: {
     to: STRING,
     issue: STRING,
@@ -186,6 +193,7 @@ const COMMAND_OPTIONS = {
     title: STRING,
     body: STRING,
     "body-file": STRING,
+    "allow-cross-daemon": FLAG,
     wait: FLAG,
     timeout: STRING,
     "poll-interval": STRING,
@@ -650,10 +658,25 @@ async function softCheck(add, name, run) {
 
 function pickDaemonId(runtimes, explicit) {
   if (explicit) return explicit;
-  const ids = [...new Set(runtimes.filter((r) => r.status === "online" && r.daemon_id).map((r) => r.daemon_id))];
+  const byDaemon = new Map();
+  for (const r of runtimes) {
+    if (r.status !== "online" || !r.daemon_id) continue;
+    let names = byDaemon.get(r.daemon_id);
+    if (!names) {
+      names = [];
+      byDaemon.set(r.daemon_id, names);
+    }
+    const label = (typeof r.custom_name === "string" && r.custom_name.trim()) || (typeof r.name === "string" && r.name.trim()) || "";
+    if (label && !names.includes(label)) names.push(label);
+  }
+  const ids = [...byDaemon.keys()];
   if (ids.length === 1) return ids[0];
   if (ids.length === 0) throw new BridgeError("no online runtime reports a daemon id; start the daemon or pass --daemon-id");
-  throw new BridgeError(`${ids.length} daemons are online (${ids.join(", ")}); pass --daemon-id`);
+  const details = ids.map((id) => {
+    const names = byDaemon.get(id);
+    return names.length > 0 ? `${id} (${names.join(", ")})` : id;
+  });
+  throw new BridgeError(`${ids.length} daemons are online (${details.join(", ")}); pass --daemon-id`);
 }
 
 async function cmdBootstrap({ client, opts }) {
@@ -1340,9 +1363,23 @@ async function cmdRebind({ client, opts }) {
   if (!EXECUTION_MODES.has(executionMode)) {
     throw new BridgeError("--execution-mode must be 'in_place' or 'worktree'", EXIT_USAGE);
   }
-  const repo = realOrResolved(repoInput);
-  if (!existsSync(repo) || !statSync(repo).isDirectory()) {
-    throw new BridgeError(`--repo ${repoInput} is not a directory`);
+  const isRemote = Boolean(opts.remote);
+  const replaceAll = Boolean(opts["replace-all"]);
+  let repo;
+  let label;
+  if (isRemote) {
+    // Remote paths belong to another host, so never resolve against local cwd or stat them here.
+    repo = repoInput.trim();
+    if (!repo || !posix.isAbsolute(repo)) {
+      throw new BridgeError(`--repo ${repoInput} must be an absolute path when --remote is set`, EXIT_USAGE);
+    }
+    label = posix.basename(repo) || repo;
+  } else {
+    repo = realOrResolved(repoInput);
+    if (!existsSync(repo) || !statSync(repo).isDirectory()) {
+      throw new BridgeError(`--repo ${repoInput} is not a directory`);
+    }
+    label = basename(repo);
   }
 
   await ensureWorkspace(client);
@@ -1354,15 +1391,15 @@ async function cmdRebind({ client, opts }) {
   const daemonId = pickDaemonId(list(await client.get("/api/runtimes?owner=me")), opts["daemon-id"]);
   const resources = list((await client.get(`/api/projects/${enc(project.id)}/resources`))?.resources);
   const localDirs = resources.filter((r) => r.resource_type === "local_directory");
+  const toRemove = replaceAll ? localDirs : localDirs.filter((r) => r.resource_ref?.daemon_id === daemonId);
 
   const removed = [];
-  for (const r of localDirs) {
+  for (const r of toRemove) {
     if (!r.id) throw new BridgeError("existing local_directory resource is missing its id");
     await client.del(`/api/projects/${enc(project.id)}/resources/${enc(r.id)}`);
     removed.push({ id: r.id, local_path: r.resource_ref?.local_path ?? null, daemon_id: r.resource_ref?.daemon_id ?? null });
   }
 
-  const label = basename(repo);
   const created = await client.post(`/api/projects/${enc(project.id)}/resources`, {
     resource_type: "local_directory",
     resource_ref: { local_path: repo, daemon_id: daemonId, execution_mode: executionMode },
@@ -1491,6 +1528,26 @@ async function cmdAsk({ client, opts }) {
     if (opts.project) {
       const project = findProject(await listProjects(client), opts.project.trim());
       if (!project) throw new BridgeError(`no project matches '${opts.project}'; run bootstrap`);
+      if (agent.runtime_id && !opts["allow-cross-daemon"]) {
+        const resources = list((await client.get(`/api/projects/${enc(project.id)}/resources`))?.resources);
+        const projectDaemonIds = [
+          ...new Set(
+            resources
+              .filter((r) => r.resource_type === "local_directory" && r.resource_ref?.daemon_id)
+              .map((r) => r.resource_ref.daemon_id),
+          ),
+        ];
+        if (projectDaemonIds.length > 0) {
+          const runtimes = list(await client.get("/api/runtimes"));
+          const runtime = runtimes.find((r) => r.id === agent.runtime_id);
+          const agentDaemonId = runtime?.daemon_id || null;
+          if (agentDaemonId && !projectDaemonIds.includes(agentDaemonId)) {
+            throw new BridgeError(
+              `cross-daemon --project mismatch: agent '${agent.name}' uses daemon '${agentDaemonId}' (${runtimeDisplayLabel(runtime)}), but project '${project.title}' is only bound to daemon(s) ${projectDaemonIds.join(", ")}; pass --allow-cross-daemon to override`,
+            );
+          }
+        }
+      }
       payload.project_id = project.id;
     }
     const created = await client.post("/api/issues", payload);

@@ -398,6 +398,31 @@ describe("bootstrap", () => {
     });
   });
 
+  it("lists online runtime names per daemon when multiple daemons are online", async () => {
+    const repo = join(sandbox, "repo-ambiguous-named");
+    mkdirSync(repo);
+    const routes = healthyRoutes({
+      [`GET /api/projects/${PROJECT.id}/resources`]: { resources: [], total: 0 },
+      "GET /api/runtimes": [
+        { ...RUNTIME, id: "bbbbbbbb-0000-4000-8000-000000000011", daemon_id: "daemon-mac", name: "mac-claude" },
+        { ...RUNTIME, id: "bbbbbbbb-0000-4000-8000-000000000012", daemon_id: "daemon-mac", custom_name: "mac-codex" },
+        { ...RUNTIME, id: "bbbbbbbb-0000-4000-8000-000000000013", daemon_id: "daemon-mac", name: "mac-claude" },
+        { ...RUNTIME, id: "bbbbbbbb-0000-4000-8000-000000000014", daemon_id: "daemon-mac", name: "mac-offline", status: "offline" },
+        { ...RUNTIME, id: "bbbbbbbb-0000-4000-8000-000000000015", daemon_id: "daemon-cloud", name: "aliyun-claude" },
+      ],
+    });
+    await withMock(routes, async (mock) => {
+      const result = await bridge(mock, "bootstrap", ["--repo", repo]);
+      assert.equal(result.code, 1);
+      assert.match(
+        result.stderr,
+        /2 daemons are online \(daemon-mac \(mac-claude, mac-codex\), daemon-cloud \(aliyun-claude\)\); pass --daemon-id/,
+      );
+      assert.doesNotMatch(result.stderr, /mac-offline/);
+      assert.deepEqual(mock.writes(), []);
+    });
+  });
+
   it("rejects a repository path that is not a directory before writing", async () => {
     await withMock(healthyRoutes(noProject), async (mock) => {
       const result = await bridge(mock, "bootstrap", ["--repo", join(sandbox, "missing")]);
@@ -431,6 +456,64 @@ describe("ask", () => {
       assert.equal(created.assignee_type, "agent");
       assert.equal(created.assignee_id, MANAGER.id);
       assert.equal(created.project_id, PROJECT.id);
+    });
+  });
+
+  it("blocks cross-daemon --project dispatch before creating an issue unless --allow-cross-daemon is passed", async () => {
+    const macRuntime = { ...RUNTIME, id: "bbbbbbbb-0000-4000-8000-000000000021", daemon_id: "daemon-mac", name: "mac-coder" };
+    const macManager = { ...MANAGER, runtime_id: macRuntime.id };
+    const cloudOnlyRoutes = healthyRoutes({
+      "GET /api/agents": [macManager, CODER, REVIEWER, LEAD],
+      "GET /api/runtimes": [macRuntime, { ...RUNTIME, id: "bbbbbbbb-0000-4000-8000-000000000022", daemon_id: "daemon-cloud", name: "aliyun-coder" }],
+      [`GET /api/projects/${PROJECT.id}/resources`]: {
+        resources: [{ id: "res-cloud", resource_type: "local_directory", resource_ref: { local_path: "/root/repo", daemon_id: "daemon-cloud" } }],
+        total: 1,
+      },
+      "POST /api/issues": [201, { id: "eeeeeeee-0000-4000-8000-000000000099", identifier: "MUL-99" }],
+    });
+    await withMock(cloudOnlyRoutes, async (mock) => {
+      const blocked = await bridge(mock, "ask", ["--to", "relay_manager", "--body", "Run task", "--project", PROJECT.title]);
+      assert.equal(blocked.code, 1);
+      assert.match(blocked.stderr, /cross-daemon --project mismatch/);
+      assert.match(blocked.stderr, /daemon-mac/);
+      assert.match(blocked.stderr, /daemon-cloud/);
+      assert.match(blocked.stderr, /--allow-cross-daemon/);
+      assert.equal(mock.seen("POST", "/api/issues").length, 0);
+
+      const allowed = await bridge(mock, "ask", ["--to", "relay_manager", "--body", "Run task", "--project", PROJECT.title, "--allow-cross-daemon"]);
+      assert.equal(allowed.code, 0, allowed.all);
+      assert.equal(mock.seen("POST", "/api/issues").length, 1);
+    });
+
+    // Intersection across multi-daemon bindings and projects without local_directory both pass.
+    const multiDaemonRoutes = healthyRoutes({
+      "GET /api/agents": [macManager, CODER, REVIEWER, LEAD],
+      "GET /api/runtimes": [macRuntime],
+      [`GET /api/projects/${PROJECT.id}/resources`]: {
+        resources: [
+          { id: "res-cloud", resource_type: "local_directory", resource_ref: { local_path: "/root/repo", daemon_id: "daemon-cloud" } },
+          { id: "res-mac", resource_type: "local_directory", resource_ref: { local_path: "/Users/dev/repo", daemon_id: "daemon-mac" } },
+        ],
+        total: 2,
+      },
+      "POST /api/issues": [201, { id: "eeeeeeee-0000-4000-8000-000000000100", identifier: "MUL-100" }],
+    });
+    await withMock(multiDaemonRoutes, async (mock) => {
+      const ok = await bridge(mock, "ask", ["--to", "relay_manager", "--body", "Run task", "--project", PROJECT.title]);
+      assert.equal(ok.code, 0, ok.all);
+      assert.equal(mock.seen("POST", "/api/issues").length, 1);
+    });
+
+    const noLocalDirRoutes = healthyRoutes({
+      "GET /api/agents": [macManager, CODER, REVIEWER, LEAD],
+      "GET /api/runtimes": [macRuntime],
+      [`GET /api/projects/${PROJECT.id}/resources`]: { resources: [], total: 0 },
+      "POST /api/issues": [201, { id: "eeeeeeee-0000-4000-8000-000000000101", identifier: "MUL-101" }],
+    });
+    await withMock(noLocalDirRoutes, async (mock) => {
+      const ok = await bridge(mock, "ask", ["--to", "relay_manager", "--body", "Run task", "--project", PROJECT.title]);
+      assert.equal(ok.code, 0, ok.all);
+      assert.equal(mock.seen("POST", "/api/issues").length, 1);
     });
   });
 
@@ -974,36 +1057,109 @@ describe("connection sources", () => {
 });
 
 describe("rebind", () => {
-  it("removes all existing local_directory resources and binds the new repo with default in_place mode", async () => {
+  it("replaces only local_directory resources matching the target daemon by default and preserves other daemons", async () => {
     const newRepo = join(sandbox, "rebind-repo");
     mkdirSync(newRepo);
     const routes = healthyRoutes({
       [`GET /api/projects/${PROJECT.id}/resources`]: {
         resources: [
-          { id: "res-local-1", resource_type: "local_directory", resource_ref: { local_path: "/old/one", daemon_id: "daemon-old" } },
-          { id: "res-local-2", resource_type: "local_directory", resource_ref: { local_path: "/old/two", daemon_id: "daemon-old" } },
+          { id: "res-local-same", resource_type: "local_directory", resource_ref: { local_path: "/old/mac", daemon_id: "daemon-1" } },
+          { id: "res-local-other", resource_type: "local_directory", resource_ref: { local_path: "/root/cloud", daemon_id: "daemon-other" } },
           { id: "res-git-1", resource_type: "github_repo", resource_ref: { url: "https://github.com/org/repo.git" } },
         ],
         total: 3,
       },
-      [`DELETE /api/projects/${PROJECT.id}/resources/res-local-1`]: [204, {}],
-      [`DELETE /api/projects/${PROJECT.id}/resources/res-local-2`]: [204, {}],
+      [`DELETE /api/projects/${PROJECT.id}/resources/res-local-same`]: [204, {}],
       [`POST /api/projects/${PROJECT.id}/resources`]: [201, { id: "res-new-1" }],
     });
     await withMock(routes, async (mock) => {
       const result = await bridge(mock, "rebind", ["--project", PROJECT.title, "--repo", newRepo, "--json"]);
       assert.equal(result.code, 0, result.all);
       const parsed = JSON.parse(result.stdout);
-      assert.equal(parsed.removed.length, 2);
+      assert.equal(parsed.removed.length, 1);
+      assert.equal(parsed.removed[0].id, "res-local-same");
       assert.equal(parsed.bound.id, "res-new-1");
       assert.equal(parsed.bound.local_path, newRepo);
       assert.equal(parsed.bound.daemon_id, "daemon-1");
       assert.equal(parsed.bound.execution_mode, "in_place");
       assert.deepEqual(mock.seen("DELETE", `/api/projects/${PROJECT.id}/resources/res-git-1`), []);
-      assert.equal(mock.seen("DELETE", `/api/projects/${PROJECT.id}/resources/res-local-1`).length, 1);
-      assert.equal(mock.seen("DELETE", `/api/projects/${PROJECT.id}/resources/res-local-2`).length, 1);
+      assert.deepEqual(mock.seen("DELETE", `/api/projects/${PROJECT.id}/resources/res-local-other`), []);
+      assert.equal(mock.seen("DELETE", `/api/projects/${PROJECT.id}/resources/res-local-same`).length, 1);
       const post = mock.seen("POST", `/api/projects/${PROJECT.id}/resources`)[0].body;
       assert.deepEqual(post.resource_ref, { local_path: newRepo, daemon_id: "daemon-1", execution_mode: "in_place" });
+    });
+  });
+
+  it("removes all local_directory resources across daemons when --replace-all is set", async () => {
+    const newRepo = join(sandbox, "rebind-replace-all");
+    mkdirSync(newRepo);
+    const routes = healthyRoutes({
+      [`GET /api/projects/${PROJECT.id}/resources`]: {
+        resources: [
+          { id: "res-local-1", resource_type: "local_directory", resource_ref: { local_path: "/old/one", daemon_id: "daemon-1" } },
+          { id: "res-local-2", resource_type: "local_directory", resource_ref: { local_path: "/root/cloud", daemon_id: "daemon-other" } },
+          { id: "res-git-1", resource_type: "github_repo", resource_ref: { url: "https://github.com/org/repo.git" } },
+        ],
+        total: 3,
+      },
+      [`DELETE /api/projects/${PROJECT.id}/resources/res-local-1`]: [204, {}],
+      [`DELETE /api/projects/${PROJECT.id}/resources/res-local-2`]: [204, {}],
+      [`POST /api/projects/${PROJECT.id}/resources`]: [201, { id: "res-new-2" }],
+    });
+    await withMock(routes, async (mock) => {
+      const result = await bridge(mock, "rebind", ["--project", PROJECT.title, "--repo", newRepo, "--replace-all", "--json"]);
+      assert.equal(result.code, 0, result.all);
+      const parsed = JSON.parse(result.stdout);
+      assert.equal(parsed.removed.length, 2);
+      assert.deepEqual(mock.seen("DELETE", `/api/projects/${PROJECT.id}/resources/res-git-1`), []);
+      assert.equal(mock.seen("DELETE", `/api/projects/${PROJECT.id}/resources/res-local-1`).length, 1);
+      assert.equal(mock.seen("DELETE", `/api/projects/${PROJECT.id}/resources/res-local-2`).length, 1);
+    });
+  });
+
+  it("supports --remote absolute paths without local stat checks and derives label via posix.basename", async () => {
+    const routes = healthyRoutes({
+      "GET /api/runtimes": [RUNTIME, { ...RUNTIME, id: "bbbbbbbb-0000-4000-8000-000000000002", daemon_id: "daemon-cloud", name: "aliyun" }],
+      [`GET /api/projects/${PROJECT.id}/resources`]: {
+        resources: [
+          { id: "res-mac", resource_type: "local_directory", resource_ref: { local_path: "/Users/dev/app", daemon_id: "daemon-1" } },
+          { id: "res-cloud-old", resource_type: "local_directory", resource_ref: { local_path: "/root/old-app", daemon_id: "daemon-cloud" } },
+        ],
+        total: 2,
+      },
+      [`DELETE /api/projects/${PROJECT.id}/resources/res-cloud-old`]: [204, {}],
+      [`POST /api/projects/${PROJECT.id}/resources`]: [201, { id: "res-cloud-new" }],
+    });
+    await withMock(routes, async (mock) => {
+      const badRemote = await bridge(mock, "rebind", ["--project", PROJECT.title, "--repo", "relative/path", "--remote", "--daemon-id", "daemon-cloud"]);
+      assert.equal(badRemote.code, 2);
+      assert.match(badRemote.stderr, /must be an absolute path/);
+      assert.equal(mock.requests.length, 0);
+
+      const result = await bridge(mock, "rebind", [
+        "--project",
+        PROJECT.title,
+        "--repo",
+        "/root/nonexistent-remote-app/",
+        "--remote",
+        "--daemon-id",
+        "daemon-cloud",
+        "--json",
+      ]);
+      assert.equal(result.code, 0, result.all);
+      const parsed = JSON.parse(result.stdout);
+      assert.equal(parsed.removed.length, 1);
+      assert.equal(parsed.removed[0].id, "res-cloud-old");
+      assert.equal(parsed.bound.local_path, "/root/nonexistent-remote-app/");
+      assert.equal(parsed.bound.label, "nonexistent-remote-app");
+      assert.deepEqual(mock.seen("DELETE", `/api/projects/${PROJECT.id}/resources/res-mac`), []);
+      const post = mock.seen("POST", `/api/projects/${PROJECT.id}/resources`)[0].body;
+      assert.equal(post.label, "nonexistent-remote-app");
+      assert.deepEqual(post.resource_ref, {
+        local_path: "/root/nonexistent-remote-app/",
+        daemon_id: "daemon-cloud",
+        execution_mode: "in_place",
+      });
     });
   });
 

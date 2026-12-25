@@ -9,8 +9,9 @@ import (
 
 func TestParseStuckTaskWatchdogConfig(t *testing.T) {
 	defaultCfg := StuckTaskWatchdogConfig{
-		IdleTimeout: DefaultStuckIdleMinutes * time.Minute,
-		MaxRescues:  DefaultStuckMaxRescues,
+		IdleTimeout:            DefaultStuckIdleMinutes * time.Minute,
+		FullTestingIdleTimeout: DefaultStuckFullTestingIdleMinutes * time.Minute,
+		MaxRescues:             DefaultStuckMaxRescues,
 	}
 
 	tests := []struct {
@@ -26,41 +27,55 @@ func TestParseStuckTaskWatchdogConfig(t *testing.T) {
 		{
 			name: "custom valid values with whitespace",
 			env: map[string]string{
-				EnvRelayStuckIdleMinutes: " 25 ",
-				EnvRelayStuckMaxRescues:  " 3 ",
+				EnvRelayStuckIdleMinutes:            " 25 ",
+				EnvRelayStuckFullTestingIdleMinutes: " 60 ",
+				EnvRelayStuckMaxRescues:             " 3 ",
 			},
-			want: StuckTaskWatchdogConfig{IdleTimeout: 25 * time.Minute, MaxRescues: 3},
+			want: StuckTaskWatchdogConfig{IdleTimeout: 25 * time.Minute, FullTestingIdleTimeout: 60 * time.Minute, MaxRescues: 3},
+		},
+		{
+			name: "high idle timeout raises default full testing timeout",
+			env:  map[string]string{EnvRelayStuckIdleMinutes: "60"},
+			want: StuckTaskWatchdogConfig{IdleTimeout: 60 * time.Minute, FullTestingIdleTimeout: 60 * time.Minute, MaxRescues: DefaultStuckMaxRescues},
 		},
 		{
 			name: "zero disables idle timeout",
 			env:  map[string]string{EnvRelayStuckIdleMinutes: "0"},
-			want: StuckTaskWatchdogConfig{IdleTimeout: 0, MaxRescues: DefaultStuckMaxRescues},
+			want: StuckTaskWatchdogConfig{IdleTimeout: 0, FullTestingIdleTimeout: DefaultStuckFullTestingIdleMinutes * time.Minute, MaxRescues: DefaultStuckMaxRescues},
+		},
+		{
+			name: "zero disables full testing grace override",
+			env:  map[string]string{EnvRelayStuckFullTestingIdleMinutes: "0"},
+			want: StuckTaskWatchdogConfig{IdleTimeout: DefaultStuckIdleMinutes * time.Minute, FullTestingIdleTimeout: 0, MaxRescues: DefaultStuckMaxRescues},
 		},
 		{
 			name: "zero disables max rescues",
 			env:  map[string]string{EnvRelayStuckMaxRescues: "0"},
-			want: StuckTaskWatchdogConfig{IdleTimeout: DefaultStuckIdleMinutes * time.Minute, MaxRescues: 0},
+			want: StuckTaskWatchdogConfig{IdleTimeout: DefaultStuckIdleMinutes * time.Minute, FullTestingIdleTimeout: DefaultStuckFullTestingIdleMinutes * time.Minute, MaxRescues: 0},
 		},
 		{
 			name: "invalid values fall back to defaults",
 			env: map[string]string{
-				EnvRelayStuckIdleMinutes: "abc",
-				EnvRelayStuckMaxRescues:  "1.5",
+				EnvRelayStuckIdleMinutes:            "abc",
+				EnvRelayStuckFullTestingIdleMinutes: "xyz",
+				EnvRelayStuckMaxRescues:             "1.5",
 			},
 			want: defaultCfg,
 		},
 		{
 			name: "negative values fall back to defaults",
 			env: map[string]string{
-				EnvRelayStuckIdleMinutes: "-5",
-				EnvRelayStuckMaxRescues:  "-1",
+				EnvRelayStuckIdleMinutes:            "-5",
+				EnvRelayStuckFullTestingIdleMinutes: "-10",
+				EnvRelayStuckMaxRescues:             "-1",
 			},
 			want: defaultCfg,
 		},
 		{
 			name: "overflow idle minutes falls back to default",
 			env: map[string]string{
-				EnvRelayStuckIdleMinutes: strconv.Itoa(maxWatchdogIdleMinutes + 1),
+				EnvRelayStuckIdleMinutes:            strconv.Itoa(maxWatchdogIdleMinutes + 1),
+				EnvRelayStuckFullTestingIdleMinutes: strconv.Itoa(maxWatchdogIdleMinutes + 1),
 			},
 			want: defaultCfg,
 		},
@@ -222,6 +237,41 @@ func TestEvaluateStuckTaskWatchdog(t *testing.T) {
 			if got := EvaluateStuckTask(cfg, in); got.ShouldRescue {
 				t.Fatalf("rescue count %d must not be rescued: %+v", count, got)
 			}
+		}
+	})
+
+	t.Run("full_testing uses lenient timeout only while runtime heartbeat is fresh", func(t *testing.T) {
+		graceCfg := StuckTaskWatchdogConfig{
+			IdleTimeout:            15 * time.Minute,
+			FullTestingIdleTimeout: 45 * time.Minute,
+			MaxRescues:             1,
+		}
+		aliveFull := baseInput()
+		aliveFull.Stage = StageFullTesting
+		aliveFull.CreatedAt = now.Add(-25 * time.Minute)
+		aliveFull.StartedAt = now.Add(-20 * time.Minute)
+		aliveFull.RuntimeLastSeenAt = now.Add(-1 * time.Minute)
+		if got := EvaluateStuckTask(graceCfg, aliveFull); got.ShouldRescue {
+			t.Fatalf("alive full_testing within grace window must not be rescued: %+v", got)
+		}
+
+		aliveOverCap := aliveFull
+		aliveOverCap.CreatedAt = now.Add(-50 * time.Minute)
+		aliveOverCap.StartedAt = now.Add(-45 * time.Minute)
+		if got := EvaluateStuckTask(graceCfg, aliveOverCap); !got.ShouldRescue {
+			t.Fatalf("alive full_testing at hard cap must be rescued: %+v", got)
+		}
+
+		staleRuntime := aliveFull
+		staleRuntime.RuntimeLastSeenAt = now.Add(-15 * time.Minute)
+		if got := EvaluateStuckTask(graceCfg, staleRuntime); !got.ShouldRescue {
+			t.Fatalf("full_testing with stale runtime must fall back to IdleTimeout: %+v", got)
+		}
+
+		aliveCoding := aliveFull
+		aliveCoding.Stage = StageCoding
+		if got := EvaluateStuckTask(graceCfg, aliveCoding); !got.ShouldRescue {
+			t.Fatalf("stuck coding task with alive daemon must still be rescued: %+v", got)
 		}
 	})
 

@@ -1659,6 +1659,88 @@ echo "✓ selfdev ship handles single/multi-sandbox rebase queues, conflict abor
 )
 echo "✓ non-/proc (macOS/BSD) drift detection and daemon env capture verified"
 
+# ------------------------------------ atomic destroy & daemon start failure ---
+
+(
+  # shellcheck source=scripts/dock-engine.sh
+  . "$root_dir/scripts/dock-engine.sh"
+
+  # 1. start_daemon_release must propagate non-zero exit status past `| sed`
+  # and print the tail of daemon.log immediately for diagnostics.
+  fail_rel="$tmp_dir/daemon-fail-rel"
+  PROFILE="daemon-fail-test"
+  DAEMON_ENV_FILE="$tmp_dir/no-daemon.env"
+  DAEMON_CARRY_ENV=()
+  CLEAN_ENV=(env)
+  WORKSPACES_ROOT="$tmp_dir/workspaces"
+  mkdir -p "$fail_rel/bin" "$MULTICA_DEV_PROFILES_HOME/$PROFILE"
+  cat > "$fail_rel/bin/multica" <<'EOF'
+#!/usr/bin/env bash
+echo "daemon boom line" >&2
+exit 42
+EOF
+  chmod +x "$fail_rel/bin/multica"
+  printf 'old line\nlast fatal daemon log line\n' > "$MULTICA_DEV_PROFILES_HOME/$PROFILE/daemon.log"
+
+  daemon_log_out="$tmp_dir/daemon-fail.out"
+  set +e
+  set +o pipefail
+  start_daemon_release "$fail_rel" > "$daemon_log_out" 2>&1
+  daemon_status=$?
+  set -euo pipefail
+  [ "$daemon_status" -eq 42 ] || fail "start_daemon_release masked exit status: got $daemon_status, want 42"
+  require_contains "$daemon_log_out" "daemon start exited with status 42"
+  require_contains "$daemon_log_out" "last fatal daemon log line"
+
+  # 2. cmd_sandbox_destroy atomically moves worktree aside, prunes, cleans up in
+  # the background without hanging caller pipes, and falls back when mv fails.
+  destroy_repo="$tmp_dir/destroy-repo"
+  destroy_wt_parent="$tmp_dir/destroy-wt"
+  mkdir -p "$destroy_repo" "$destroy_wt_parent"
+  git -C "$destroy_repo" init -q -b main
+  git -C "$destroy_repo" config user.name test
+  git -C "$destroy_repo" config user.email test@example.invalid
+  echo init > "$destroy_repo/README.md"
+  git -C "$destroy_repo" add README.md
+  git -C "$destroy_repo" commit -q -m init
+
+  wt_atomic="$destroy_wt_parent/atomic"
+  git -C "$destroy_repo" worktree add -q -b selfdev/atomic "$wt_atomic" main
+  env_name_for_dir() { return 1; }
+  SANDBOX_REPO="$destroy_repo"
+  MAIN_BRANCH="main"
+  require_sandbox() {
+    SANDBOX_SLUG="$1"
+    SANDBOX_WT="$destroy_wt_parent/$1"
+    SANDBOX_BRANCH="selfdev/$1"
+  }
+  destroy_log_out="$tmp_dir/destroy-atomic.out"
+  destroy_out="$(cmd_sandbox_destroy atomic 2>&1)"
+  printf '%s\n' "$destroy_out" > "$destroy_log_out"
+  [ ! -e "$wt_atomic" ] || fail "atomic destroy left worktree path behind"
+  ! git -C "$destroy_repo" worktree list --porcelain | grep -Fq "worktree $wt_atomic" || fail "atomic destroy did not prune worktree metadata"
+  ! git -C "$destroy_repo" show-ref --verify --quiet refs/heads/selfdev/atomic || fail "atomic destroy kept merged branch"
+  require_contains "$destroy_log_out" "sandbox atomic destroyed"
+  waited=0
+  while [ "$waited" -lt 20 ]; do
+    ls -A "$destroy_wt_parent" | grep -q '^\.trash-atomic-' || break
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  if ls -A "$destroy_wt_parent" | grep -q '^\.trash-atomic-'; then
+    fail "atomic destroy left trash directory behind"
+  fi
+
+  wt_fallback="$destroy_wt_parent/fallback"
+  git -C "$destroy_repo" worktree add -q -b selfdev/fallback "$wt_fallback" main
+  mv() { return 1; }
+  cmd_sandbox_destroy fallback >/dev/null 2>&1 || fail "fallback destroy failed when mv failed"
+  unset -f mv
+  [ ! -e "$wt_fallback" ] || fail "fallback destroy left worktree path behind"
+  ! git -C "$destroy_repo" show-ref --verify --quiet refs/heads/selfdev/fallback || fail "fallback destroy kept merged branch"
+)
+echo "✓ atomic sandbox destroy (with fallback) and fail-fast daemon start verified"
+
 # ----------------------------------------------------------- nothing leaked out ---
 
 [ ! -e "$HOME/.local/share/agentrelaydock" ] || fail "something wrote the default runtime home under HOME"

@@ -19,19 +19,20 @@ import (
 const stuckRelayTaskFailureReason = "watchdog_stuck_idle"
 
 type stuckRelayCandidate struct {
-	runID            pgtype.UUID
-	revision         int32
-	issueID          pgtype.UUID
-	stage            string
-	round            int32
-	maxContextRounds int32
-	taskID           pgtype.UUID
-	taskStatus       string
-	taskCreatedAt    pgtype.Timestamptz
-	taskStartedAt    pgtype.Timestamptz
-	lastMessageAt    pgtype.Timestamptz
-	taskHandoffNote  pgtype.Text
-	rescueCount      int
+	runID             pgtype.UUID
+	revision          int32
+	issueID           pgtype.UUID
+	stage             string
+	round             int32
+	maxContextRounds  int32
+	taskID            pgtype.UUID
+	taskStatus        string
+	taskCreatedAt     pgtype.Timestamptz
+	taskStartedAt     pgtype.Timestamptz
+	runtimeLastSeenAt pgtype.Timestamptz
+	lastMessageAt     pgtype.Timestamptz
+	taskHandoffNote   pgtype.Text
+	rescueCount       int
 }
 
 const listStuckRelayCandidatesSQL = `
@@ -45,6 +46,7 @@ SELECT r.id,
        t.status,
        t.created_at,
        t.started_at,
+       rt.last_seen_at AS runtime_last_seen_at,
        (
            SELECT MAX(tm.created_at)
            FROM task_message tm
@@ -56,12 +58,15 @@ SELECT r.id,
            FROM comment c
            WHERE c.issue_id = r.issue_id
              AND c.type = 'system'
-             AND c.content ~ ($2 || ' relay_run_id=' || r.id::text || ' round=' || r.round::text || '([^0-9]|$)')
+             -- Literal POSITION avoids regex cost and LIKE wildcard issues with '_' while closing on ']' so round=1 never matches round=10.
+             AND POSITION('[' || $2 || ' relay_run_id=' || r.id::text || ' round=' || r.round::text || ']' IN c.content) > 0
        ) AS rescue_count
 FROM issue_relay_run r
 JOIN agent_task_queue t
   ON t.id = r.active_task_id
  AND t.issue_id = r.issue_id
+LEFT JOIN agent_runtime rt
+  ON rt.id = t.runtime_id
 WHERE r.stage IN ('coding', 'reviewing', 'b1_pending', 'full_testing')
   AND t.status = 'running'
   AND NOT EXISTS (
@@ -114,6 +119,7 @@ func (h *Handler) listStuckRelayCandidates(ctx context.Context, limit int) ([]st
 			&c.taskStatus,
 			&c.taskCreatedAt,
 			&c.taskStartedAt,
+			&c.runtimeLastSeenAt,
 			&c.lastMessageAt,
 			&c.taskHandoffNote,
 			&c.rescueCount,
@@ -130,15 +136,15 @@ func (h *Handler) listStuckRelayCandidates(ctx context.Context, limit int) ([]st
 
 func (h *Handler) rescueStuckRelayTask(ctx context.Context, cfg issuerelay.StuckTaskWatchdogConfig, now time.Time, c stuckRelayCandidate) {
 	decision := issuerelay.EvaluateStuckTask(cfg, issuerelay.StuckTaskInput{
-		Stage:           c.stage,
-		TaskStatus:      c.taskStatus,
-		HasPendingB2:    false,
-		RescueCount:     c.rescueCount,
-		CreatedAt:       timestamptzTime(c.taskCreatedAt),
-		StartedAt:       timestamptzTime(c.taskStartedAt),
-		LastHeartbeatAt: time.Time{},
-		LastMessageAt:   timestamptzTime(c.lastMessageAt),
-		Now:             now,
+		Stage:             c.stage,
+		TaskStatus:        c.taskStatus,
+		HasPendingB2:      false,
+		RescueCount:       c.rescueCount,
+		CreatedAt:         timestamptzTime(c.taskCreatedAt),
+		StartedAt:         timestamptzTime(c.taskStartedAt),
+		RuntimeLastSeenAt: timestamptzTime(c.runtimeLastSeenAt),
+		LastMessageAt:     timestamptzTime(c.lastMessageAt),
+		Now:               now,
 	})
 	if !decision.ShouldRescue {
 		return

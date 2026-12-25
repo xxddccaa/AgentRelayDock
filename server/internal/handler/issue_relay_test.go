@@ -1239,6 +1239,85 @@ func TestListWorkspaceRelays_BlocksNonWorkspaceMembers(t *testing.T) {
 	}
 }
 
+func TestRedactPrivateDeliveryDiffPreviews_ExplicitPointers(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	privProject := dbfx.Project(t, "explicit ptr private project", testutil.Cols{
+		"workspace_id": f.workspaceID,
+		"visibility":   projectaccess.VisibilityPrivate,
+	})
+	pubIssue := dbfx.Issue(t, "explicit ptr public issue", testutil.Cols{"workspace_id": f.workspaceID})
+	privIssue := dbfx.Issue(t, "explicit ptr private issue", testutil.Cols{"workspace_id": f.workspaceID, "project_id": privProject})
+
+	pubResp := &RelayRunResponse{
+		IssueID:  pubIssue,
+		Delivery: &RelayDeliveryResponse{DiffPreview: "diff --git a/pub.go b/pub.go\n+ok"},
+	}
+	privResp := &RelayRunResponse{
+		IssueID:  privIssue,
+		Delivery: &RelayDeliveryResponse{DiffPreview: "diff --git a/sec.go b/sec.go\n+secret"},
+	}
+	noDelivery := &RelayRunResponse{IssueID: privIssue}
+
+	testHandler.redactPrivateDeliveryDiffPreviews(context.Background(), parseUUID(f.workspaceID), []*RelayRunResponse{nil, pubResp, privResp, noDelivery})
+
+	if pubResp.Delivery.DiffPreview == "" {
+		t.Fatalf("public diff_preview was unexpectedly redacted")
+	}
+	if privResp.Delivery.DiffPreview != "" {
+		t.Fatalf("private diff_preview was not redacted: %q", privResp.Delivery.DiffPreview)
+	}
+}
+
+func TestListWorkspaceRelays_OmitsDiffPreviewByDefaultAndRedactsWhenIncluded(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	privProject := dbfx.Project(t, "ws relay diff private", testutil.Cols{
+		"workspace_id": f.workspaceID,
+		"visibility":   projectaccess.VisibilityPrivate,
+	})
+	dbfx.InsertNoID(t, "project_member", testutil.Cols{
+		"workspace_id": f.workspaceID,
+		"project_id":   privProject,
+		"user_id":      testUserID,
+	}, "project_id = $1 AND user_id = $2", privProject, testUserID)
+
+	pubIssue := dbfx.Issue(t, "ws relay diff public", testutil.Cols{"workspace_id": f.workspaceID})
+	privIssue := dbfx.Issue(t, "ws relay diff secret", testutil.Cols{"workspace_id": f.workspaceID, "project_id": privProject})
+	pubRun := insertWorkspaceRelayRun(t, f, pubIssue, issuerelay.StageApproved, time.Now().UTC())
+	privRun := insertWorkspaceRelayRun(t, f, privIssue, issuerelay.StageApproved, time.Now().UTC())
+	dbfx.Exec(t, `UPDATE issue_relay_run SET delivery_status = 'delivered', delivery_json = $2::jsonb WHERE id = $1`,
+		pubRun, `{"commit_sha":"abc1111","diff_stat":"1 file changed","diff_preview":"diff --git a/pub.go b/pub.go\n+public_marker"}`)
+	dbfx.Exec(t, `UPDATE issue_relay_run SET delivery_status = 'delivered', delivery_json = $2::jsonb WHERE id = $1`,
+		privRun, `{"commit_sha":"def2222","diff_stat":"1 file changed","diff_preview":"diff --git a/sec.go b/sec.go\n+private_marker"}`)
+
+	defaultResp := listWorkspaceRelays(t, testUserID, f.workspaceID, "")
+	if strings.Contains(defaultResp.Body.String(), "diff_preview") ||
+		strings.Contains(defaultResp.Body.String(), "public_marker") ||
+		strings.Contains(defaultResp.Body.String(), "private_marker") {
+		t.Fatalf("default ListWorkspaceRelays leaked diff_preview: %s", defaultResp.Body.String())
+	}
+	defaultRelays := decodeWorkspaceRelays(t, defaultResp)
+	if got := relaySummaryByRunID(t, defaultRelays, pubRun); got.Delivery == nil || got.Delivery.DiffStat != "1 file changed" {
+		t.Fatalf("default list lost non-diff delivery metadata: %+v", got.Delivery)
+	}
+
+	includedResp := listWorkspaceRelays(t, testUserID, f.workspaceID, "?include_diff_preview=true")
+	includedRelays := decodeWorkspaceRelays(t, includedResp)
+	pubIncluded := relaySummaryByRunID(t, includedRelays, pubRun)
+	privIncluded := relaySummaryByRunID(t, includedRelays, privRun)
+	if pubIncluded.Delivery == nil || !strings.Contains(pubIncluded.Delivery.DiffPreview, "public_marker") {
+		t.Fatalf("include_diff_preview=true omitted public diff_preview: %+v", pubIncluded.Delivery)
+	}
+	if privIncluded.Delivery == nil || privIncluded.Delivery.DiffPreview != "" || strings.Contains(includedResp.Body.String(), "private_marker") {
+		t.Fatalf("include_diff_preview=true leaked private diff_preview: %s", includedResp.Body.String())
+	}
+}
+
 // patchRelayCommands calls the command update the way the router does.
 func patchRelayCommands(issueID string, body any) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()

@@ -351,9 +351,14 @@ func TestIssueRelayDeliveryDiffPreviewRoundTripAndRedaction(t *testing.T) {
 	if !strings.HasPrefix(pubView.Delivery.DiffPreview, "diff --git a/a.go b/a.go\n") {
 		t.Fatalf("diff_preview lost header: %q", pubView.Delivery.DiffPreview[:32])
 	}
-	pubBoard := relaySummaryByRunID(t, decodeWorkspaceRelays(t, listWorkspaceRelays(t, testUserID, testWorkspaceID, "")), uuidToString(pubRun.ID))
+	pubBoardDefault := relaySummaryByRunID(t, decodeWorkspaceRelays(t, listWorkspaceRelays(t, testUserID, testWorkspaceID, "")), uuidToString(pubRun.ID))
+	if pubBoardDefault.Delivery == nil || pubBoardDefault.Delivery.DiffPreview != "" {
+		t.Fatalf("board default response must omit diff_preview: %+v", pubBoardDefault.Delivery)
+	}
+	pubBoardResp := listWorkspaceRelays(t, testUserID, testWorkspaceID, "?include_diff_preview=true")
+	pubBoard := relaySummaryByRunID(t, decodeWorkspaceRelays(t, pubBoardResp), uuidToString(pubRun.ID))
 	if pubBoard.Delivery == nil || pubBoard.Delivery.DiffPreview != pubView.Delivery.DiffPreview {
-		t.Fatalf("board delivery diff_preview mismatch: %+v", pubBoard.Delivery)
+		t.Fatalf("board delivery diff_preview mismatch with include_diff_preview=true: %+v", pubBoard.Delivery)
 	}
 
 	// Private project issue strictly omits diff_preview from both detail and board reads.
@@ -400,5 +405,14 @@ func TestIssueRelayDeliveryDiffPreviewRoundTripAndRedaction(t *testing.T) {
 	}
 	if strings.Contains(boardResp.Body.String(), "const secret") {
 		t.Fatalf("private relay board body leaked source snippet: %s", boardResp.Body.String())
+	}
+
+	boardIncludeResp := listWorkspaceRelays(t, testUserID, testWorkspaceID, "?include_diff_preview=true")
+	privBoardInclude := relaySummaryByRunID(t, decodeWorkspaceRelays(t, boardIncludeResp), uuidToString(privRun.ID))
+	if privBoardInclude.Delivery == nil || privBoardInclude.Delivery.DiffPreview != "" {
+		t.Fatalf("private relay board leaked diff_preview with include_diff_preview=true: %+v", privBoardInclude.Delivery)
+	}
+	if strings.Contains(boardIncludeResp.Body.String(), "const secret") {
+		t.Fatalf("private relay board body leaked source snippet with include_diff_preview=true: %s", boardIncludeResp.Body.String())
 	}
 }
