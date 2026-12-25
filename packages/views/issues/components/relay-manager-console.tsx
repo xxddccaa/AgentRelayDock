@@ -364,7 +364,7 @@ export function RelayManagerConsole({ wsId }: RelayManagerConsoleProps) {
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 space-y-0.5">
-          <h2 className="flex items-center gap-1.5 text-subtitle font-semibold text-foreground">
+          <h2 className="flex items-center gap-1.5 text-title-sm font-semibold text-foreground">
             <Bot className="size-4 shrink-0 text-primary" aria-hidden />
             <span>{copy.headerTitle}</span>
           </h2>
