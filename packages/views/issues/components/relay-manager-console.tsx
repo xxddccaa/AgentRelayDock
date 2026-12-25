@@ -28,12 +28,14 @@ import {
   Loader2,
   MessageSquare,
   RefreshCw,
+  Scan,
   Send,
 } from "@multica/ui/icons";
 import { useT } from "../../i18n";
 import { AppLink, useNavigation } from "../../navigation";
 import { useWorkspaceRelayMap } from "../hooks/use-workspace-relays";
 import { IssueRelayBadge } from "./issue-relay-badge";
+import { RelayUpstreamAuditDialog } from "./relay-upstream-audit-dialog";
 
 const NONE_PROJECT_VALUE = "__none__";
 const MANAGER_HISTORY_LIMIT = 100;
@@ -46,6 +48,7 @@ interface ManagerConsoleCopy {
   managerMissingTitle: string;
   managerMissingDescription: string;
   managerActiveLabel: string;
+  upstreamAuditButton: string;
   retry: string;
   dispatchTitle: string;
   dispatchDescription: string;
@@ -81,6 +84,7 @@ function getManagerConsoleCopy(isZh: boolean): ManagerConsoleCopy {
       managerMissingDescription:
         "当前工作区尚未配置系统标识为 relay_manager 的可用智能体。请先在智能体设置中创建或启用管理 AI，再发起派单。",
       managerActiveLabel: "当前管理 AI",
+      upstreamAuditButton: "上游巡检台",
       retry: "重试",
       dispatchTitle: "向管理 AI 下达指令",
       dispatchDescription: "创建一个直接指派给管理 AI 的 Issue，便于在详情页持续沟通与跟进。",
@@ -124,6 +128,7 @@ function getManagerConsoleCopy(isZh: boolean): ManagerConsoleCopy {
     managerMissingDescription:
       "No active agent with system_key \"relay_manager\" was found in this workspace. Configure or restore one in agent settings before dispatching.",
     managerActiveLabel: "Active Manager AI",
+    upstreamAuditButton: "Upstream Audit",
     retry: "Retry",
     dispatchTitle: "Dispatch to Manager AI",
     dispatchDescription:
@@ -231,6 +236,7 @@ export function RelayManagerConsole({ wsId }: RelayManagerConsoleProps) {
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [selectedProjectId, setSelectedProjectId] = useState<string>(NONE_PROJECT_VALUE);
+  const [upstreamAuditOpen, setUpstreamAuditOpen] = useState(false);
 
   const agentsQuery = useQuery({
     ...agentListOptions(wsId),
@@ -372,17 +378,29 @@ export function RelayManagerConsole({ wsId }: RelayManagerConsoleProps) {
             {copy.headerDescription}
           </p>
         </div>
-        {managerAgent && (
-          <div
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-full border bg-muted/40 px-2.5 py-1 text-caption"
-            data-testid="manager-console-active-agent"
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {managerAgent && (
+            <div
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full border bg-muted/40 px-2.5 py-1 text-caption"
+              data-testid="manager-console-active-agent"
+            >
+              <span className="text-muted-foreground">{copy.managerActiveLabel}</span>
+              <span className="max-w-40 truncate font-medium text-foreground">
+                {managerAgent.name}
+              </span>
+            </div>
+          )}
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            data-testid="manager-open-upstream-audit"
+            onClick={() => setUpstreamAuditOpen(true)}
           >
-            <span className="text-muted-foreground">{copy.managerActiveLabel}</span>
-            <span className="max-w-40 truncate font-medium text-foreground">
-              {managerAgent.name}
-            </span>
-          </div>
-        )}
+            <Scan className="size-3" aria-hidden />
+            {copy.upstreamAuditButton}
+          </Button>
+        </div>
       </div>
 
       {agentsLoading ? (
@@ -670,6 +688,21 @@ export function RelayManagerConsole({ wsId }: RelayManagerConsoleProps) {
           </div>
         )}
       </section>
+
+      <RelayUpstreamAuditDialog
+        open={upstreamAuditOpen}
+        onOpenChange={setUpstreamAuditOpen}
+        wsId={wsId}
+        managerAgent={managerAgent}
+        activeProjects={activeProjects}
+        onDispatched={() => {
+          if (managerAgent) {
+            void queryClient.invalidateQueries({
+              queryKey: managerConsoleIssuesKey(wsId, managerAgent.id),
+            });
+          }
+        }}
+      />
     </div>
   );
 }

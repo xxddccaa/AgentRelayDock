@@ -524,4 +524,18 @@ describe("RelayManagerConsole", () => {
       expect(screen.getByTestId("manager-console-history-list")).toBeInTheDocument();
     });
   });
+
+  it("opens the upstream audit dialog from the console header button", async () => {
+    render(wrap(<RelayManagerConsole wsId="ws-1" />));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("manager-open-upstream-audit")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId("manager-open-upstream-audit"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("relay-upstream-audit-dialog")).toBeInTheDocument();
+    });
+  });
 });
