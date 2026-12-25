@@ -59,6 +59,19 @@ describe("RelayWSStatusIndicator", () => {
     expect(reconnect).toHaveBeenCalledTimes(1);
   });
 
+  it("disables Reconnect now when reconnect is undefined", () => {
+    mocks.ws = {};
+    mocks.status = "offline";
+
+    render(<RelayWSStatusIndicator />);
+
+    const indicator = screen.getByTestId("relay-ws-status-indicator");
+    expect(indicator).toHaveAttribute("data-ws-status", "offline");
+    const btn = screen.getByTestId("relay-ws-reconnect-btn");
+    expect(btn).toBeDisabled();
+    fireEvent.click(btn);
+  });
+
   it("renders localized Chinese labels when locale is zh-Hans", () => {
     mocks.locale = "zh-Hans";
     mocks.ws = { reconnect: vi.fn() };

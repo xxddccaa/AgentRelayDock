@@ -200,9 +200,10 @@ export function WSProvider({
     [wsClient],
   );
 
-  const reconnect = useCallback(() => {
-    wsClient?.reconnect();
-  }, [wsClient]);
+  const reconnect = useMemo(
+    () => (wsClient ? () => wsClient.reconnect() : undefined),
+    [wsClient],
+  );
 
   const collabUrl = useMemo(() => collabUrlFromWsUrl(wsUrl), [wsUrl]);
 

@@ -3760,8 +3760,60 @@ describe("ApiClient 8+2 relay", () => {
 
     expect(fetchMock.mock.calls[0]?.[0]).toBe("https://api.example.test/api/issues/issue-1/relay/pause");
     expect(fetchMock.mock.calls[0]?.[1]?.method).toBe("POST");
+    expect(fetchMock.mock.calls[0]?.[1]?.body).toBeUndefined();
     expect(fetchMock.mock.calls[1]?.[0]).toBe("https://api.example.test/api/issues/issue-1/relay/resume");
     expect(fetchMock.mock.calls[1]?.[1]?.method).toBe("POST");
+  });
+
+  it("serializes pauseIssueRelay options and batchActionWorkspaceRelays requests", async () => {
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.endsWith("/relays/batch")) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              succeeded: [{ issue_id: "i-1", issue_identifier: "AGEN-1", stage: "paused" }],
+              failed: [{ issue_id: "i-2", code: "b2_pending", message: "blocked" }],
+            }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ run: null, decisions: [] }),
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new ApiClient("https://api.example.test");
+
+    await client.pauseIssueRelay("issue-1", {
+      cancel_active_task: true,
+      reason: "stop-loss",
+    });
+    const batch = await client.batchActionWorkspaceRelays("ws-1", {
+      issue_ids: ["i-1", "i-2"],
+      action: "pause",
+      cancel_active_task: true,
+      reason: "batch stop",
+    });
+
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      cancel_active_task: true,
+      reason: "stop-loss",
+    });
+    expect(fetchMock.mock.calls[1]?.[0]).toBe("https://api.example.test/api/workspaces/ws-1/relays/batch");
+    expect(fetchMock.mock.calls[1]?.[1]?.method).toBe("POST");
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({
+      issue_ids: ["i-1", "i-2"],
+      action: "pause",
+      cancel_active_task: true,
+      reason: "batch stop",
+    });
+    expect(batch).toEqual({
+      succeeded: [{ issue_id: "i-1", issue_identifier: "AGEN-1", stage: "paused" }],
+      failed: [{ issue_id: "i-2", code: "b2_pending", message: "blocked" }],
+    });
   });
 
   it("resolves a decision through the decision endpoint", async () => {
