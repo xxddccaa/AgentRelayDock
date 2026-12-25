@@ -43,6 +43,7 @@ import {
   ListChecks,
   ListOrdered,
   Loader2,
+  Maximize2,
   Monitor,
   Newspaper,
   Play,
@@ -500,17 +501,20 @@ function OverviewSection({
   title,
   empty,
   testId,
+  toolbar,
   children,
 }: {
   title: string;
   empty: string;
   testId: string;
+  toolbar?: ReactNode;
   children: ReactNode;
 }) {
   const hasChildren = Children.count(children) > 0;
   return (
     <section className="min-w-0 space-y-2" data-testid={testId}>
       <h3 className="text-label font-medium">{title}</h3>
+      {toolbar}
       {hasChildren ? (
         <div className="min-w-0 space-y-1.5">{children}</div>
       ) : (
@@ -716,28 +720,107 @@ export function RelayHeaderControls() {
   );
 }
 
-/**
- * Workspace-wide relay board: B2 approvals can be resolved in place, the
- * Lead's B1 trail is auditable, and every run stays one click from its issue.
- */
-export function RelayOverviewDialog({
-  open,
-  onOpenChange,
-  wsId,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
+export type RelayCommandCenterView =
+  | "list"
+  | "pipeline"
+  | "queue"
+  | "digest"
+  | "analytics"
+  | "mission";
+
+const RELAY_COMMAND_CENTER_VIEW_SET = new Set<string>([
+  "list",
+  "pipeline",
+  "queue",
+  "digest",
+  "analytics",
+  "mission",
+]);
+
+export function parseRelayCommandCenterView(
+  value: string | null | undefined,
+): RelayCommandCenterView {
+  return value && RELAY_COMMAND_CENTER_VIEW_SET.has(value)
+    ? (value as RelayCommandCenterView)
+    : "list";
+}
+
+type RelayListStageFilter =
+  | "all"
+  | "active"
+  | "b2"
+  | "delivery"
+  | "approved"
+  | "failed";
+
+function matchesRelayStageFilter(
+  relay: WorkspaceRelaySummary,
+  filter: RelayListStageFilter,
+): boolean {
+  switch (filter) {
+    case "all":
+      return true;
+    case "active":
+      return relay.stage !== "approved" && relay.stage !== "failed";
+    case "b2":
+      return relay.stage === "b2_blocked" || relay.pending_b2_count > 0;
+    case "delivery":
+      return isPendingApprovedDelivery(relay);
+    case "approved":
+      return relay.stage === "approved";
+    case "failed":
+      return relay.stage === "failed";
+  }
+}
+
+export interface RelayCommandCenterBodyProps {
   wsId: string;
-}) {
-  const { t } = useT("issues");
+  mode?: "dialog" | "page";
+  viewMode?: RelayCommandCenterView;
+  onViewModeChange?: (view: RelayCommandCenterView) => void;
+  /** Controls lazy health query; defaults to true in page mode. */
+  enabled?: boolean;
+  /** Called in dialog mode when navigating to the full-width /relay page. */
+  onOpenFullPage?: () => void;
+  /** Title node (e.g. DialogTitle in dialog mode, h1 in page mode). */
+  title?: ReactNode;
+  /** Description node beneath the title. */
+  description?: ReactNode;
+}
+
+/**
+ * Shared 8+2 Command Center body reused by both the overview dialog and the
+ * full-width `/{ws}/relay` route.
+ */
+export function RelayCommandCenterBody({
+  wsId,
+  mode = "page",
+  viewMode: controlledViewMode,
+  onViewModeChange,
+  enabled = true,
+  onOpenFullPage,
+  title,
+  description,
+}: RelayCommandCenterBodyProps) {
+  const { t, i18n } = useT("issues");
+  const isZh = (i18n?.language ?? "en").toLowerCase().startsWith("zh");
   const paths = useWorkspacePaths();
   const { relays } = useWorkspaceRelayMap(wsId);
   const { metrics } = useWorkspaceRelayMetrics(wsId);
-  const { health } = useWorkspaceRelayHealth(wsId, { enabled: open });
+  const { health } = useWorkspaceRelayHealth(wsId, { enabled });
 
-  const [viewMode, setViewMode] = useState<
-    "list" | "pipeline" | "queue" | "digest" | "analytics" | "mission"
-  >("list");
+  const [internalViewMode, setInternalViewMode] =
+    useState<RelayCommandCenterView>("list");
+  const viewMode = controlledViewMode ?? internalViewMode;
+  const setViewMode = (next: RelayCommandCenterView) => {
+    if (controlledViewMode === undefined) {
+      setInternalViewMode(next);
+    }
+    onViewModeChange?.(next);
+  };
+
+  const [stageFilter, setStageFilter] = useState<RelayListStageFilter>("all");
+  const [searchQuery, setSearchQuery] = useState("");
 
   const b2Relays = useMemo(
     () =>
@@ -754,6 +837,295 @@ export function RelayOverviewDialog({
     [relays],
   );
 
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const filteredRelays = useMemo(
+    () =>
+      relays.filter((relay) => {
+        if (!matchesRelayStageFilter(relay, stageFilter)) return false;
+        if (!normalizedQuery) return true;
+        return (
+          relay.issue_identifier.toLowerCase().includes(normalizedQuery) ||
+          relay.issue_title.toLowerCase().includes(normalizedQuery)
+        );
+      }),
+    [relays, stageFilter, normalizedQuery],
+  );
+
+  const stageFilterOptions: ReadonlyArray<{
+    id: RelayListStageFilter;
+    label: string;
+  }> = [
+    { id: "all", label: isZh ? "全部" : "All" },
+    { id: "active", label: isZh ? "活跃" : "Active" },
+    { id: "b2", label: isZh ? "待决 B2" : "B2" },
+    { id: "delivery", label: isZh ? "待签收" : "Delivery" },
+    { id: "approved", label: isZh ? "已通过" : "Approved" },
+    { id: "failed", label: isZh ? "失败" : "Failed" },
+  ];
+
+  const headerInner = (
+    <>
+      <div
+        className={`flex flex-wrap items-start justify-between gap-2 ${
+          mode === "dialog" ? "pr-6" : ""
+        }`}
+      >
+        <div className="min-w-0 space-y-1">
+          {title}
+          {description}
+        </div>
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+          <div
+            className="inline-flex min-w-0 flex-wrap items-center gap-0.5 rounded-md border bg-muted/40 p-0.5"
+            role="group"
+            aria-label={t(($) => $.relay.overview.view.label)}
+            data-testid="relay-overview-view-toggle"
+          >
+            <Button
+              type="button"
+              size="xs"
+              variant={viewMode === "list" ? "default" : "ghost"}
+              aria-pressed={viewMode === "list"}
+              data-testid="relay-overview-view-list"
+              onClick={() => setViewMode("list")}
+            >
+              <List className="size-3.5" />
+              {t(($) => $.relay.overview.view.list)}
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant={viewMode === "pipeline" ? "default" : "ghost"}
+              aria-pressed={viewMode === "pipeline"}
+              data-testid="relay-overview-view-pipeline"
+              onClick={() => setViewMode("pipeline")}
+            >
+              <Workflow className="size-3.5" />
+              {t(($) => $.relay.overview.view.pipeline)}
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant={viewMode === "queue" ? "default" : "ghost"}
+              aria-pressed={viewMode === "queue"}
+              data-testid="relay-overview-view-queue"
+              onClick={() => setViewMode("queue")}
+            >
+              <ListOrdered className="size-3.5" />
+              {t(($) => $.relay.overview.view.queue)}
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant={viewMode === "digest" ? "default" : "ghost"}
+              aria-pressed={viewMode === "digest"}
+              data-testid="relay-overview-view-digest"
+              onClick={() => setViewMode("digest")}
+            >
+              <Newspaper className="size-3.5" />
+              {t(($) => $.relay.overview.view.digest)}
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant={viewMode === "analytics" ? "default" : "ghost"}
+              aria-pressed={viewMode === "analytics"}
+              data-testid="relay-overview-view-analytics"
+              onClick={() => setViewMode("analytics")}
+            >
+              <BarChart3 className="size-3.5" />
+              {t(($) => $.relay.overview.view.analytics)}
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant={viewMode === "mission" ? "default" : "ghost"}
+              aria-pressed={viewMode === "mission"}
+              data-testid="relay-overview-view-mission"
+              onClick={() => setViewMode("mission")}
+            >
+              <Monitor className="size-3.5" />
+              {t(($) => $.relay.overview.view.mission)}
+            </Button>
+          </div>
+          {mode === "dialog" && (
+            <AppLink
+              href={paths.relay()}
+              data-testid="relay-overview-open-full-page"
+              onClick={onOpenFullPage}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border bg-background px-2 text-caption font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
+            >
+              <Maximize2 aria-hidden className="size-3.5" />
+              <span>{isZh ? "全屏打开" : "Open Full Page"}</span>
+            </AppLink>
+          )}
+        </div>
+      </div>
+      <RelayBatchDeliverControl relays={relays} />
+    </>
+  );
+
+  const allSectionToolbar = (
+    <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+      <div
+        className="flex min-w-0 flex-wrap items-center gap-1"
+        role="group"
+        aria-label={isZh ? "按阶段筛选接力" : "Filter relays by stage"}
+        data-testid="relay-list-stage-filter"
+      >
+        {stageFilterOptions.map((option) => (
+          <Button
+            key={option.id}
+            type="button"
+            size="xs"
+            variant={stageFilter === option.id ? "default" : "outline"}
+            aria-pressed={stageFilter === option.id}
+            data-testid={`relay-list-filter-${option.id}`}
+            onClick={() => setStageFilter(option.id)}
+          >
+            {option.label}
+          </Button>
+        ))}
+      </div>
+      <Input
+        type="search"
+        value={searchQuery}
+        onChange={(event) => setSearchQuery(event.target.value)}
+        placeholder={isZh ? "搜索编号或标题…" : "Search identifier or title…"}
+        aria-label={isZh ? "搜索接力" : "Search relays"}
+        className="h-7 w-full sm:max-w-56"
+        data-testid="relay-list-search"
+      />
+    </div>
+  );
+
+  return (
+    <>
+      {mode === "dialog" ? (
+        <DialogHeader className="shrink-0 gap-2">{headerInner}</DialogHeader>
+      ) : (
+        <header className="shrink-0 space-y-2 border-b px-6 py-4">
+          {headerInner}
+        </header>
+      )}
+      <div
+        className={
+          mode === "dialog"
+            ? "min-h-0 flex-1 space-y-5 overflow-y-auto pr-1"
+            : "min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-5"
+        }
+      >
+        {viewMode === "pipeline" ? (
+          <RelayPipelineGraph relays={relays} />
+        ) : viewMode === "queue" ? (
+          <RelayQueuePanel wsId={wsId} />
+        ) : viewMode === "digest" ? (
+          <RelayDigestPanel relays={relays} metrics={metrics ?? null} />
+        ) : viewMode === "analytics" ? (
+          <RelayAnalyticsPanel wsId={wsId} />
+        ) : viewMode === "mission" ? (
+          <RelayMissionControlWall wsId={wsId} />
+        ) : (
+          <>
+            {health && <RelayHealthPanel health={health} />}
+            {metrics && <RelayMetricsPanel metrics={metrics} />}
+
+            <OverviewSection
+              title={t(($) => $.relay.overview.b2_section)}
+              empty={t(($) => $.relay.overview.empty_b2)}
+              testId="relay-overview-b2-section"
+            >
+              {b2Relays.map((relay) => (
+                <RelayB2Item key={relay.id} relay={relay} />
+              ))}
+            </OverviewSection>
+
+            <OverviewSection
+              title={t(($) => $.relay.overview.b1_section)}
+              empty={t(($) => $.relay.overview.empty_b1)}
+              testId="relay-overview-b1-section"
+            >
+              {b1Rows.map(({ relay, decision }) => (
+                <RelayB1Row key={decision.id} relay={relay} decision={decision} />
+              ))}
+            </OverviewSection>
+
+            <OverviewSection
+              title={t(($) => $.relay.overview.all_section)}
+              empty={
+                relays.length === 0
+                  ? t(($) => $.relay.overview.empty_all)
+                  : isZh
+                    ? "没有匹配的接力记录。"
+                    : "No relays match the current filter."
+              }
+              testId="relay-overview-all-section"
+              toolbar={allSectionToolbar}
+            >
+              {filteredRelays.map((relay) => (
+                <div
+                  key={relay.id}
+                  className="flex min-w-0 items-center gap-2 rounded-md border px-2.5 py-2 text-caption"
+                  data-relay-overview-run={relay.id}
+                >
+                  <AppLink
+                    href={paths.issueDetail(
+                      issueRouteRef({ id: relay.issue_id, identifier: relay.issue_identifier }),
+                    )}
+                    className="min-w-0 truncate hover:underline"
+                  >
+                    <span className="font-mono text-muted-foreground">
+                      {relay.issue_identifier}
+                    </span>{" "}
+                    {relay.issue_title}
+                  </AppLink>
+                  {relay.active_task && (
+                    <span
+                      className="flex max-w-48 shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 font-mono text-caption text-muted-foreground"
+                      title={relay.active_task.work_dir ?? undefined}
+                      aria-label={t(($) => $.relay.overview.active_task)}
+                      data-testid={`relay-overview-active-task-${relay.id}`}
+                    >
+                      <span>{relay.active_task.status}</span>
+                      {relay.active_task.branch_name && (
+                        <span className="truncate">{relay.active_task.branch_name}</span>
+                      )}
+                    </span>
+                  )}
+                  <span className="ml-auto shrink-0">
+                    <IssueRelayBadge relay={relay} />
+                  </span>
+                  {relay.last_summary && (
+                    <span className="hidden min-w-0 truncate text-muted-foreground md:block">
+                      {relay.last_summary}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </OverviewSection>
+          </>
+        )}
+      </div>
+    </>
+  );
+}
+
+/**
+ * Workspace-wide relay board: B2 approvals can be resolved in place, the
+ * Lead's B1 trail is auditable, and every run stays one click from its issue.
+ */
+export function RelayOverviewDialog({
+  open,
+  onOpenChange,
+  wsId,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  wsId: string;
+}) {
+  const { t } = useT("issues");
+  const [viewMode, setViewMode] = useState<RelayCommandCenterView>("list");
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
@@ -767,173 +1139,16 @@ export function RelayOverviewDialog({
                 : "max-h-[85%] sm:max-w-2xl"
         }`}
       >
-        <DialogHeader className="shrink-0 gap-2">
-          <div className="flex flex-wrap items-start justify-between gap-2 pr-6">
-            <div className="min-w-0 space-y-1">
-              <DialogTitle>{t(($) => $.relay.overview.title)}</DialogTitle>
-              <DialogDescription>{t(($) => $.relay.overview.description)}</DialogDescription>
-            </div>
-            <div
-              className="inline-flex min-w-0 flex-wrap items-center gap-0.5 rounded-md border bg-muted/40 p-0.5"
-              role="group"
-              aria-label={t(($) => $.relay.overview.view.label)}
-              data-testid="relay-overview-view-toggle"
-            >
-              <Button
-                type="button"
-                size="xs"
-                variant={viewMode === "list" ? "default" : "ghost"}
-                aria-pressed={viewMode === "list"}
-                data-testid="relay-overview-view-list"
-                onClick={() => setViewMode("list")}
-              >
-                <List className="size-3.5" />
-                {t(($) => $.relay.overview.view.list)}
-              </Button>
-              <Button
-                type="button"
-                size="xs"
-                variant={viewMode === "pipeline" ? "default" : "ghost"}
-                aria-pressed={viewMode === "pipeline"}
-                data-testid="relay-overview-view-pipeline"
-                onClick={() => setViewMode("pipeline")}
-              >
-                <Workflow className="size-3.5" />
-                {t(($) => $.relay.overview.view.pipeline)}
-              </Button>
-              <Button
-                type="button"
-                size="xs"
-                variant={viewMode === "queue" ? "default" : "ghost"}
-                aria-pressed={viewMode === "queue"}
-                data-testid="relay-overview-view-queue"
-                onClick={() => setViewMode("queue")}
-              >
-                <ListOrdered className="size-3.5" />
-                {t(($) => $.relay.overview.view.queue)}
-              </Button>
-              <Button
-                type="button"
-                size="xs"
-                variant={viewMode === "digest" ? "default" : "ghost"}
-                aria-pressed={viewMode === "digest"}
-                data-testid="relay-overview-view-digest"
-                onClick={() => setViewMode("digest")}
-              >
-                <Newspaper className="size-3.5" />
-                {t(($) => $.relay.overview.view.digest)}
-              </Button>
-              <Button
-                type="button"
-                size="xs"
-                variant={viewMode === "analytics" ? "default" : "ghost"}
-                aria-pressed={viewMode === "analytics"}
-                data-testid="relay-overview-view-analytics"
-                onClick={() => setViewMode("analytics")}
-              >
-                <BarChart3 className="size-3.5" />
-                {t(($) => $.relay.overview.view.analytics)}
-              </Button>
-              <Button
-                type="button"
-                size="xs"
-                variant={viewMode === "mission" ? "default" : "ghost"}
-                aria-pressed={viewMode === "mission"}
-                data-testid="relay-overview-view-mission"
-                onClick={() => setViewMode("mission")}
-              >
-                <Monitor className="size-3.5" />
-                {t(($) => $.relay.overview.view.mission)}
-              </Button>
-            </div>
-          </div>
-          <RelayBatchDeliverControl relays={relays} />
-        </DialogHeader>
-        <div className="min-h-0 flex-1 space-y-5 overflow-y-auto pr-1">
-          {viewMode === "pipeline" ? (
-            <RelayPipelineGraph relays={relays} />
-          ) : viewMode === "queue" ? (
-            <RelayQueuePanel wsId={wsId} />
-          ) : viewMode === "digest" ? (
-            <RelayDigestPanel relays={relays} metrics={metrics ?? null} />
-          ) : viewMode === "analytics" ? (
-            <RelayAnalyticsPanel wsId={wsId} />
-          ) : viewMode === "mission" ? (
-            <RelayMissionControlWall wsId={wsId} />
-          ) : (
-            <>
-              {health && <RelayHealthPanel health={health} />}
-              {metrics && <RelayMetricsPanel metrics={metrics} />}
-
-              <OverviewSection
-                title={t(($) => $.relay.overview.b2_section)}
-                empty={t(($) => $.relay.overview.empty_b2)}
-                testId="relay-overview-b2-section"
-              >
-                {b2Relays.map((relay) => (
-                  <RelayB2Item key={relay.id} relay={relay} />
-                ))}
-              </OverviewSection>
-
-              <OverviewSection
-                title={t(($) => $.relay.overview.b1_section)}
-                empty={t(($) => $.relay.overview.empty_b1)}
-                testId="relay-overview-b1-section"
-              >
-                {b1Rows.map(({ relay, decision }) => (
-                  <RelayB1Row key={decision.id} relay={relay} decision={decision} />
-                ))}
-              </OverviewSection>
-
-              <OverviewSection
-                title={t(($) => $.relay.overview.all_section)}
-                empty={t(($) => $.relay.overview.empty_all)}
-                testId="relay-overview-all-section"
-              >
-                {relays.map((relay) => (
-                  <div
-                    key={relay.id}
-                    className="flex min-w-0 items-center gap-2 rounded-md border px-2.5 py-2 text-caption"
-                    data-relay-overview-run={relay.id}
-                  >
-                    <AppLink
-                      href={paths.issueDetail(
-                        issueRouteRef({ id: relay.issue_id, identifier: relay.issue_identifier }),
-                      )}
-                      className="min-w-0 truncate hover:underline"
-                    >
-                      <span className="font-mono text-muted-foreground">
-                        {relay.issue_identifier}
-                      </span>{" "}
-                      {relay.issue_title}
-                    </AppLink>
-                    {relay.active_task && (
-                      <span
-                        className="flex max-w-48 shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 font-mono text-caption text-muted-foreground"
-                        title={relay.active_task.work_dir ?? undefined}
-                        aria-label={t(($) => $.relay.overview.active_task)}
-                        data-testid={`relay-overview-active-task-${relay.id}`}
-                      >
-                        <span>{relay.active_task.status}</span>
-                        {relay.active_task.branch_name && (
-                          <span className="truncate">{relay.active_task.branch_name}</span>
-                        )}
-                      </span>
-                    )}
-                    <span className="ml-auto shrink-0">
-                      <IssueRelayBadge relay={relay} />
-                    </span>
-                    {relay.last_summary && (
-                      <span className="hidden min-w-0 truncate text-muted-foreground md:block">
-                        {relay.last_summary}
-                      </span>
-                    )}
-                  </div>
-                ))}
-              </OverviewSection>
-            </>
-          )}
-        </div>
+        <RelayCommandCenterBody
+          wsId={wsId}
+          mode="dialog"
+          viewMode={viewMode}
+          onViewModeChange={setViewMode}
+          enabled={open}
+          onOpenFullPage={() => onOpenChange(false)}
+          title={<DialogTitle>{t(($) => $.relay.overview.title)}</DialogTitle>}
+          description={<DialogDescription>{t(($) => $.relay.overview.description)}</DialogDescription>}
+        />
       </DialogContent>
     </Dialog>
   );

@@ -31,6 +31,13 @@ describe("resolveTabPresentation — pages", () => {
       title: { kind: "tab", tabKey: "my_agents" },
     });
   });
+
+  it("presents the standalone relay command center route", () => {
+    expect(present("/acme/relay")).toEqual({
+      visual: { kind: "icon", icon: "Workflow" },
+      title: { kind: "text", text: "Relay Center" },
+    });
+  });
 });
 
 describe("resolveTabPresentation — direct resources", () => {

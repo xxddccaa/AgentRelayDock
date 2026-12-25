@@ -53,6 +53,8 @@ export type TabSubject =
   | { kind: "chat"; sessionId: string | null }
   /** A creation flow that has not produced a resource yet. */
   | { kind: "flow"; flow: "create-agent" }
+  /** Workspace-wide 8+2 relay command center. */
+  | { kind: "relay" }
   /** An unrecognized URL. Never impersonate a real page. */
   | { kind: "unknown" };
 
@@ -90,6 +92,8 @@ export function parseTabSubject(url: string): TabSubject {
       return isMyAgentsSearch(query) ? { kind: "myAgents" } : { kind: "page", page: "myIssues" };
     case "views":
       return { kind: "page", page: "views" };
+    case "relay":
+      return { kind: "relay" };
     case "projects":
       return id ? { kind: "project", id } : { kind: "page", page: "projects" };
     case "autopilots":
@@ -188,6 +192,8 @@ export function tabSubjectKey(subject: TabSubject): string {
       return `chat:${subject.sessionId ?? ""}`;
     case "flow":
       return `flow:${subject.flow}`;
+    case "relay":
+      return "relay";
     case "unknown":
       return "unknown";
   }

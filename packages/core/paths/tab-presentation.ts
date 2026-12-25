@@ -253,6 +253,11 @@ export function resolveTabPresentation(
         visual: { kind: "icon", icon: "Bot" },
         title: { kind: "tab", tabKey: "create_agent" },
       };
+    case "relay":
+      return {
+        visual: { kind: "icon", icon: "Workflow" },
+        title: { kind: "text", text: "Relay Center" },
+      };
     case "unknown":
       return {
         visual: DEFAULT_TAB_VISUAL,

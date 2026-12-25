@@ -5,6 +5,8 @@ export { StatusPicker, PriorityPicker, StagePicker, AssigneePicker, canAssignAge
 export { IssueDetail, IssueDetailSkeleton, issueHighlightMementoKey } from "./issue-detail";
 export { IssueDetailRoute } from "./issue-detail-route";
 export { IssuesPage } from "./issues-page";
+export { RelayCommandCenterPage } from "./relay-command-center-page";
+export { RelayCommandCenterBody } from "./relay-overview-dialog";
 export { CommentCard } from "./comment-card";
 export { CommentInput } from "./comment-input";
 export { ReplyInput } from "./reply-input";

@@ -16,7 +16,7 @@ import {
   RuntimeSettingsPage,
 } from "./pages/runtime-detail-page";
 import { AttachmentPreviewRoute } from "./pages/attachment-preview-page";
-import { IssuesPage } from "@multica/views/issues/components";
+import { IssuesPage, RelayCommandCenterPage } from "@multica/views/issues/components";
 import { ProjectsPage } from "@multica/views/projects/components";
 import { DashboardPage } from "@multica/views/dashboard";
 import { AutopilotsPage } from "@multica/views/autopilots/components";
@@ -145,6 +145,7 @@ export const appRoutes: RouteObject[] = [
             path: "issues/:id/deliverables/:name",
             element: <IssueDetailPage />,
           },
+          { path: "relay", element: <RelayCommandCenterPage /> },
           { path: "projects", element: <ProjectsPage /> },
           { path: "projects/:id", element: <ProjectDetailPage /> },
           { path: "autopilots", element: <AutopilotsPage /> },

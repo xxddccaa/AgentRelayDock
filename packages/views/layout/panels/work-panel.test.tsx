@@ -33,7 +33,11 @@ import { renderWithI18n } from "../../test/i18n";
 import { NavigationProvider, type NavigationAdapter } from "../../navigation";
 import { KeptRowsRelease, WorkPanel } from "./work-panel";
 
-const apiMock = vi.hoisted(() => ({ listIssueTableRows: vi.fn(), getIssue: vi.fn() }));
+const apiMock = vi.hoisted(() => ({
+  listIssueTableRows: vi.fn(),
+  getIssue: vi.fn(),
+  listWorkspaceRelays: vi.fn(),
+}));
 const actions = vi.hoisted(() => ({
   sidebar: {
     items: [
@@ -276,6 +280,7 @@ beforeEach(() => {
   } as unknown as IssueTableRowsResponse);
   // The issue page never finishes loading, so the panel cannot lean on it.
   apiMock.getIssue.mockReturnValue(new Promise<Issue>(() => {}));
+  apiMock.listWorkspaceRelays.mockResolvedValue({ relays: [] });
 });
 
 function inboxItem(issue: Issue): InboxItem {
@@ -863,5 +868,52 @@ describe("KeptRowsRelease Inbox Zero undo", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open peek" }));
     const peek = screen.getByTestId("peek");
     expect(within(peek).getByRole("tab", { name: /^Inbox/ })).toHaveAttribute("aria-selected", "true");
+  });
+});
+
+describe("WorkPanel Relay Center link", () => {
+  it("links to /acme/relay without badges when there are no relays", async () => {
+    renderPanel("/acme/my-issues");
+    const link = screen.getByTestId("sidebar-relay-link");
+    expect(link).toHaveAttribute("href", "/acme/relay");
+    expect(link).toHaveTextContent("Relay Center");
+    expect(link).not.toHaveAttribute("aria-current");
+    expect(screen.queryByTestId("sidebar-relay-active-badge")).toBeNull();
+    expect(screen.queryByTestId("sidebar-relay-b2-badge")).toBeNull();
+  });
+
+  it("marks the link current when on /acme/relay", () => {
+    renderPanel("/acme/relay");
+    expect(screen.getByTestId("sidebar-relay-link")).toHaveAttribute("aria-current", "page");
+  });
+
+  it("shows the active relay count when there are no pending B2 decisions", async () => {
+    apiMock.listWorkspaceRelays.mockResolvedValue({
+      relays: [
+        { id: "r1", issue_id: "i1", stage: "coding", pending_b2_count: 0, pending_b2_decision: null, b1_decisions: [] },
+        { id: "r2", issue_id: "i2", stage: "reviewing", pending_b2_count: 0, pending_b2_decision: null, b1_decisions: [] },
+        { id: "r3", issue_id: "i3", stage: "approved", pending_b2_count: 0, pending_b2_decision: null, b1_decisions: [] },
+        { id: "r4", issue_id: "i4", stage: "failed", pending_b2_count: 0, pending_b2_decision: null, b1_decisions: [] },
+      ],
+    });
+    renderPanel("/acme/my-issues");
+
+    const badge = await screen.findByTestId("sidebar-relay-active-badge");
+    expect(badge).toHaveTextContent("2");
+    expect(screen.queryByTestId("sidebar-relay-b2-badge")).toBeNull();
+  });
+
+  it("prioritizes the B2 badge over the active count when B2 decisions are pending", async () => {
+    apiMock.listWorkspaceRelays.mockResolvedValue({
+      relays: [
+        { id: "r1", issue_id: "i1", stage: "coding", pending_b2_count: 0, pending_b2_decision: null, b1_decisions: [] },
+        { id: "r2", issue_id: "i2", stage: "b2_blocked", pending_b2_count: 3, pending_b2_decision: null, b1_decisions: [] },
+      ],
+    });
+    renderPanel("/acme/my-issues");
+
+    const badge = await screen.findByTestId("sidebar-relay-b2-badge");
+    expect(badge).toHaveTextContent("3");
+    expect(screen.queryByTestId("sidebar-relay-active-badge")).toBeNull();
   });
 });

@@ -19,7 +19,18 @@ import { inboxTabFromParam } from "../../inbox/components/inbox-view";
 import { IssueContextMenuProvider } from "../../issues/actions";
 import { useIssueViewActions } from "../../issue-views/use-view-actions";
 import { useT } from "../../i18n";
-import { PanelBody, PanelHeader, isPathWithin } from "../panel-nav";
+import { useWorkspaceRelayMap } from "../../issues/hooks/use-workspace-relays";
+import { AppLink } from "../../navigation";
+import { Workflow } from "@multica/ui/icons";
+import { cn } from "@multica/ui/lib/utils";
+import {
+  PANEL_ROW_CLASS,
+  PanelBody,
+  PanelHeader,
+  isPathWithin,
+  panelRowAnchor,
+  panelRowStateClass,
+} from "../panel-nav";
 import { INBOX_LIST, InboxSection, useInboxSectionRows } from "./inbox-section";
 import { PinnedSection, usePanelPins } from "./pinned-section";
 import { useKeptActiveItem } from "./sidebar-tree";
@@ -90,6 +101,58 @@ export function KeptRowsRelease() {
     wasOnInbox.current = onInbox;
   }, [wsId, issueId, projectId, inboxKey, onInbox, pageKey]);
   return null;
+}
+
+function RelayNavRow({ wsId, pathname }: { wsId: string; pathname: string }) {
+  const { i18n } = useT("layout");
+  const isZh = (i18n?.language ?? "en").toLowerCase().startsWith("zh");
+  const label = isZh ? "研发接力" : "Relay Center";
+  const p = useWorkspacePaths();
+  const href = p.relay();
+  const active = isPathWithin(pathname, href);
+  const { relays, b2BlockedCount } = useWorkspaceRelayMap(wsId);
+  const activeCount = useMemo(
+    () =>
+      relays.filter(
+        (relay) => relay.stage !== "approved" && relay.stage !== "failed",
+      ).length,
+    [relays],
+  );
+
+  return (
+    <div className="my-2">
+      <AppLink
+        href={href}
+        newTabTitle={label}
+        data-testid="sidebar-relay-link"
+        aria-current={active ? "page" : undefined}
+        {...panelRowAnchor(active)}
+        className={cn(
+          PANEL_ROW_CLASS,
+          panelRowStateClass(active),
+          "[&_svg:not([class*='size-'])]:size-4 [&_svg]:shrink-0",
+        )}
+      >
+        <Workflow aria-hidden />
+        <span className="min-w-0 flex-1 truncate">{label}</span>
+        {b2BlockedCount > 0 ? (
+          <span
+            data-testid="sidebar-relay-b2-badge"
+            className="shrink-0 rounded-full bg-destructive px-1.5 py-0.5 text-caption font-semibold leading-none tabular-nums text-destructive-foreground"
+          >
+            {b2BlockedCount}
+          </span>
+        ) : activeCount > 0 ? (
+          <span
+            data-testid="sidebar-relay-active-badge"
+            className="shrink-0 rounded-full bg-foreground/10 px-1.5 py-0.5 text-caption font-medium leading-none tabular-nums text-foreground"
+          >
+            {activeCount}
+          </span>
+        ) : null}
+      </AppLink>
+    </div>
+  );
 }
 
 export function WorkPanel() {
@@ -244,6 +307,8 @@ export function WorkPanel() {
             />
           )}
           {wsId && <AutoArchivePromptDialog wsId={wsId} active={!!inboxOpenKey} />}
+
+          {wsId && <RelayNavRow wsId={wsId} pathname={pathname} />}
 
           {wsId && (
             <ViewsSection

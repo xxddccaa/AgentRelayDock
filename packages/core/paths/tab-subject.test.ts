@@ -21,6 +21,7 @@ describe("parseTabSubject", () => {
     ["/acme/skills", { kind: "page", page: "skills" }],
     ["/acme/apps", { kind: "page", page: "apps" }],
     ["/acme/settings", { kind: "page", page: "settings" }],
+    ["/acme/relay", { kind: "relay" }],
     // Resource details
     ["/acme/issues/bug-1", { kind: "issue", id: "bug-1" }],
     ["/acme/projects/p1", { kind: "project", id: "p1" }],
@@ -100,6 +101,7 @@ describe("tabSubjectKey", () => {
     expect(tabSubjectKey({ kind: "myAgents" })).not.toBe(
       tabSubjectKey({ kind: "page", page: "myIssues" }),
     );
+    expect(tabSubjectKey({ kind: "relay" })).toBe("relay");
     expect(
       tabSubjectKey({ kind: "actor", actorType: "member", id: "m1" }),
     ).toBe("actor:member:m1");

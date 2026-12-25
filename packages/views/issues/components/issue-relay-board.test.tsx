@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -148,7 +148,10 @@ vi.mock("@multica/core/properties", () => ({
 vi.mock("@multica/core/paths", () => ({
   issueRouteRef: (issue: { id: string; identifier?: string | null }) =>
     issue.identifier || issue.id,
-  useWorkspacePaths: () => ({ issueDetail: (id: string) => `/acme/issues/${id}` }),
+  useWorkspacePaths: () => ({
+    issueDetail: (id: string) => `/acme/issues/${id}`,
+    relay: () => "/acme/relay",
+  }),
 }));
 
 const apiMocks = vi.hoisted(() => ({
@@ -286,8 +289,22 @@ vi.mock("../../i18n", async () => {
 
 vi.mock("../../navigation", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../navigation")>()),
-  AppLink: ({ children, href }: { children: ReactNode; href: string }) => (
-    <a href={href}>{children}</a>
+  AppLink: ({
+    children,
+    href,
+    onClick,
+    className,
+    "data-testid": testId,
+  }: {
+    children: ReactNode;
+    href: string;
+    onClick?: () => void;
+    className?: string;
+    "data-testid"?: string;
+  }) => (
+    <a href={href} onClick={onClick} className={className} data-testid={testId}>
+      {children}
+    </a>
   ),
 }));
 
@@ -1300,5 +1317,111 @@ describe("RelayMissionControlWall in overview dialog", () => {
     expect(screen.getByTestId("relay-mission-control-wall")).toBeInTheDocument();
     expect(screen.getByTestId("mission-station-i-mission-1")).toHaveTextContent("AGEN-52");
     expect(screen.getByRole("dialog").className).toContain("sm:max-w-5xl");
+  });
+});
+
+describe("RelayOverviewDialog open full page and list filters", () => {
+  it("renders an open-full-page link to /acme/relay and closes the dialog when clicked", () => {
+    relayState.relays = [relay({})];
+    const onOpenChange = vi.fn();
+
+    render(wrap(<RelayOverviewDialog open onOpenChange={onOpenChange} wsId="ws-1" />));
+    const link = screen.getByTestId("relay-overview-open-full-page");
+    expect(link).toHaveAttribute("href", "/acme/relay");
+    expect(link).toHaveTextContent("Open Full Page");
+
+    fireEvent.click(link);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("filters only the all-relays section by stage pill and keyword search", () => {
+    relayState.relays = [
+      relay({
+        id: "r-coding",
+        issue_id: "i-coding",
+        issue_identifier: "AGEN-10",
+        issue_title: "Build pipeline view",
+        stage: "coding",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+      }),
+      relay({
+        id: "r-b2",
+        issue_id: "i-b2",
+        issue_identifier: "AGEN-20",
+        issue_title: "Schema redline approval",
+        stage: "b2_blocked",
+        pending_b2_count: 1,
+        pending_b2_decision: decision({ id: "dec-b2" }),
+      }),
+      relay({
+        id: "r-delivery",
+        issue_id: "i-delivery",
+        issue_identifier: "AGEN-30",
+        issue_title: "Ready for delivery",
+        stage: "approved",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        delivery: delivery({ status: "pending_review" }),
+      }),
+      relay({
+        id: "r-delivered",
+        issue_id: "i-delivered",
+        issue_identifier: "AGEN-40",
+        issue_title: "Shipped feature",
+        stage: "approved",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        delivery: delivery({ status: "delivered" }),
+      }),
+      relay({
+        id: "r-failed",
+        issue_id: "i-failed",
+        issue_identifier: "AGEN-50",
+        issue_title: "Broken build retry",
+        stage: "failed",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+      }),
+    ];
+
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+    const allSection = () => screen.getByTestId("relay-overview-all-section");
+    const runIds = () =>
+      Array.from(allSection().querySelectorAll("[data-relay-overview-run]")).map((el) =>
+        el.getAttribute("data-relay-overview-run"),
+      );
+
+    expect(screen.getByTestId("relay-list-stage-filter")).toBeInTheDocument();
+    expect(runIds()).toEqual(["r-coding", "r-b2", "r-delivery", "r-delivered", "r-failed"]);
+
+    fireEvent.click(screen.getByTestId("relay-list-filter-active"));
+    expect(runIds()).toEqual(["r-coding", "r-b2"]);
+
+    fireEvent.click(screen.getByTestId("relay-list-filter-b2"));
+    expect(runIds()).toEqual(["r-b2"]);
+
+    fireEvent.click(screen.getByTestId("relay-list-filter-delivery"));
+    expect(runIds()).toEqual(["r-delivery"]);
+
+    fireEvent.click(screen.getByTestId("relay-list-filter-approved"));
+    expect(runIds()).toEqual(["r-delivery", "r-delivered"]);
+
+    fireEvent.click(screen.getByTestId("relay-list-filter-failed"));
+    expect(runIds()).toEqual(["r-failed"]);
+
+    fireEvent.click(screen.getByTestId("relay-list-filter-all"));
+    const search = screen.getByTestId("relay-list-search");
+    fireEvent.change(search, { target: { value: "agen-30" } });
+    expect(runIds()).toEqual(["r-delivery"]);
+
+    fireEvent.change(search, { target: { value: "REDLINE" } });
+    expect(runIds()).toEqual(["r-b2"]);
+
+    fireEvent.change(search, { target: { value: "nonexistent-query" } });
+    expect(runIds()).toEqual([]);
+    expect(allSection()).toHaveTextContent("No relays match the current filter.");
+    // The B2 section above remains unfiltered.
+    expect(screen.getByTestId("relay-overview-b2-section")).toHaveTextContent("AGEN-20");
   });
 });

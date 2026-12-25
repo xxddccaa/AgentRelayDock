@@ -119,7 +119,8 @@ describe("openLink", () => {
 
   it("prefixes the current slug on a slugless workspace path", () => {
     openLink("/issues/MUL-1", "acme", APP_ORIGIN);
-    expect(navigatedPaths()).toEqual(["/acme/issues/MUL-1"]);
+    openLink("/relay", "acme", APP_ORIGIN);
+    expect(navigatedPaths()).toEqual(["/acme/issues/MUL-1", "/acme/relay"]);
   });
 
   it("leaves a path that already carries a slug alone", () => {
