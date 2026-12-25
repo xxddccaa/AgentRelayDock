@@ -51,7 +51,7 @@ it("introduces Docs on an empty workspace and creates the first doc", async () =
 
   expect(screen.getByRole("heading", { level: 2, name: enDocs.intro.title })).toBeTruthy();
   expect(screen.getByRole("link", { name: "Read the docs" }).getAttribute("href"))
-    .toBe("https://multica.ai/docs/workspace-docs");
+    .toBe("https://github.com/xxddccaa/AgentRelayDock/blob/main/apps/docs/content/docs/workspace-docs.mdx");
 
   fireEvent.click(screen.getByRole("button", { name: "New doc" }));
   await waitFor(() => expect(push).toHaveBeenCalledWith("/docs/first"));
