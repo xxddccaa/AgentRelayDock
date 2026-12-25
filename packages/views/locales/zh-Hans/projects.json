@@ -193,7 +193,7 @@
     "mode_worktree_title": "并行运行",
     "mode_worktree_description": "多个运行同时进行，不改动你的工作副本。每次运行交回一个 agent/... 分支，由你审查后合并。",
     "mode_worktree_needs_git": "这个文件夹不是 git 仓库，无法并行运行。",
-    "mode_worktree_needs_server_upgrade": "Multica 服务端版本过旧，并行运行会退回到直接修改这个文件夹。请先升级服务端。",
+    "mode_worktree_needs_server_upgrade": "AgentRelayDock 服务端版本过旧，并行运行会退回到直接修改这个文件夹。请先升级服务端。",
     "local_worktree_unverified_hint": "并行运行要求目标电脑上的文件夹是 git 仓库。浏览器无法在保存前检查所填路径，守护进程会在任务运行时校验。",
     "mode_cancel": "取消",
     "mode_add": "添加文件夹",

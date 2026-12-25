@@ -8,9 +8,9 @@
     "agent_link_no_access": "你没有权限与该智能体聊天。"
   },
   "fab": {
-    "running": "Multica 正在工作...",
+    "running": "AgentRelayDock 正在工作...",
     "unread_other": "{{count}} 条未读对话",
-    "default": "问 Multica"
+    "default": "问 Dock"
   },
   "bar": {
     "history": "对话历史",

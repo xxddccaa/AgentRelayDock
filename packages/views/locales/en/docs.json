@@ -135,7 +135,7 @@
       "doc_title": "Onboarding checklist",
       "doc_meta": "Mia · edited 2 hours ago",
       "heading": "Week one",
-      "task_accounts": "Set up GitHub and Multica accounts",
+      "task_accounts": "Set up GitHub and AgentRelayDock accounts",
       "task_guide": "Read the engineering guide",
       "task_issue": "Pick up a first issue",
       "quote": "Before rolling back, stop the workers, then run migrate down.",

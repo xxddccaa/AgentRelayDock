@@ -170,7 +170,7 @@ describe("PullRequestsSection (MUL-7429)", () => {
     );
   });
 
-  it("explains a PR Multica has not received", async () => {
+  it("explains a PR AgentRelayDock has not received", async () => {
     apiMock.linkIssuePullRequest.mockRejectedValue(new ApiError("not found", 404, "Not Found"));
     renderSection();
     fireEvent.change(await screen.findByRole("textbox", { name: "Link pull request" }), {
@@ -178,7 +178,7 @@ describe("PullRequestsSection (MUL-7429)", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Link" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Multica hasn’t received this PR yet. Check that its repository is connected.",
+      "AgentRelayDock hasn’t received this PR yet. Check that its repository is connected.",
     );
   });
 

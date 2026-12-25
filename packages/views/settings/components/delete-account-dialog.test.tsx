@@ -204,7 +204,7 @@ describe("DeleteAccountDialog", () => {
     expect(screen.getByRole("link", { name: "Billing" })).toHaveAttribute("href", "/solo/settings?tab=billing");
     expect(
       screen.getByText(
-        "Couldn't check whether any of your workspace subscriptions still renews, and your account can't be deleted while one does. Cancel any that does in that workspace's Settings \u2192 Billing (one already set to cancel is fine), then check again. If the check keeps failing, email support@multica.ai.",
+        "Couldn't check whether any of your workspace subscriptions still renews, and your account can't be deleted while one does. Contact your instance administrator to check and cancel any renewing subscription (one already set to cancel is fine), then check again. If the check keeps failing, ask your instance administrator to investigate.",
       ),
     ).toBeInTheDocument();
     expect(screen.getByText("Something is blocking the deletion. Try again later.")).toBeInTheDocument();
@@ -414,7 +414,7 @@ describe("DeleteAccountDialog", () => {
     renderDialog();
 
     const texts = await screen.findAllByText(
-      "You pay for the subscription of a workspace you can't open anymore. Email support@multica.ai with its ID to cancel the subscription.",
+      "You pay for the subscription of a workspace you can't open anymore. Contact your instance administrator with its ID to cancel the subscription.",
     );
     expect(texts).toHaveLength(2);
     expect(screen.getByText("ws-gone")).toBeInTheDocument();

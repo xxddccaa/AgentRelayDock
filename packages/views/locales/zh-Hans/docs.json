@@ -134,7 +134,7 @@
       "doc_title": "新人上手清单",
       "doc_meta": "Mia · 编辑于 2 小时前",
       "heading": "第一周",
-      "task_accounts": "开通 GitHub 和 Multica 账号",
+      "task_accounts": "开通 GitHub 和 AgentRelayDock 账号",
       "task_guide": "读完工程规范",
       "task_issue": "领取第一个任务",
       "quote": "回滚时先停掉 worker，再执行 migrate down。",

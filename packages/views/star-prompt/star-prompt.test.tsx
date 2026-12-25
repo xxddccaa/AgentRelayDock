@@ -136,7 +136,7 @@ describe("StarPrompt", () => {
     await agentFinishesIssue();
 
     expect(await screen.findByText("Lambda has completed 4 issues")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Star Multica on GitHub" })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: "Star AgentRelayDock on GitHub" })).toHaveAttribute(
       "href",
       "https://github.com/multica-ai/multica",
     );
@@ -151,7 +151,7 @@ describe("StarPrompt", () => {
   it("retires the prompt when the user clicks through to GitHub", async () => {
     renderPrompt();
     await agentFinishesIssue();
-    fireEvent.click(await screen.findByRole("link", { name: "Star Multica on GitHub" }));
+    fireEvent.click(await screen.findByRole("link", { name: "Star AgentRelayDock on GitHub" }));
 
     expect(markStarPromptStarred).toHaveBeenCalledTimes(1);
     expect(screen.queryByText("Lambda has completed 4 issues")).not.toBeInTheDocument();
@@ -262,7 +262,7 @@ describe("StarPrompt with disabled source survey", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1000);
     });
-    expect(screen.queryByText("How did you hear about Multica?")).not.toBeInTheDocument();
+    expect(screen.queryByText("How did you hear about AgentRelayDock?")).not.toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(useSessionPromptStore.getState().surveyPending).toBe(false);
 
@@ -293,11 +293,11 @@ describe("StarPrompt for a workspace that finishes work in custom done statuses"
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1000);
     });
-    expect(screen.queryByText("How did you hear about Multica?")).not.toBeInTheDocument();
+    expect(screen.queryByText("How did you hear about AgentRelayDock?")).not.toBeInTheDocument();
 
     await agentFinishesIssue();
 
     expect(await screen.findByText("Lambda has completed 3 issues")).toBeInTheDocument();
-    expect(screen.queryByText("How did you hear about Multica?")).not.toBeInTheDocument();
+    expect(screen.queryByText("How did you hear about AgentRelayDock?")).not.toBeInTheDocument();
   });
 });

@@ -104,7 +104,7 @@ describe("AutopilotQuotaNotice", () => {
     );
 
     expect(screen.getByText(/limit of 100 autopilot runs/)).toBeInTheDocument();
-    expect(screen.getByText(/upgrades or buys more runs/)).toBeInTheDocument();
+    expect(screen.getByText(/an instance administrator adjusts the quota/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "View options" }));
     expect(onOpenRecovery).toHaveBeenCalledOnce();
   });
@@ -131,15 +131,15 @@ describe("AutopilotQuotaNotice", () => {
     const onOpenRecovery = vi.fn();
     renderNotice(<AutopilotQuotaNotice item={item()} onOpenRecovery={onOpenRecovery} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "Buy more runs" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Contact instance administrator" }));
     expect(screen.getByRole("dialog", { name: "Buy more autopilot runs" })).toBeInTheDocument();
     expect(onOpenRecovery).not.toHaveBeenCalled();
   });
 
   it.each([
-    ["free", null, "Ask a workspace owner or admin to upgrade the plan."],
-    ["pro", { purchasedRuns: 0 }, "Ask a workspace owner or admin to buy more runs or upgrade the plan."],
-    ["business", { purchasedRuns: 0 }, "Ask a workspace owner or admin to buy more runs."],
+    ["free", null, "Ask your instance administrator to adjust the quota."],
+    ["pro", { purchasedRuns: 0 }, "Ask your instance administrator to adjust the quota."],
+    ["business", { purchasedRuns: 0 }, "Ask your instance administrator to adjust the quota."],
   ])("tells a %s member who to ask, without a button", async (plan, autopilotAddon, text) => {
     billingState.summary = {
       availableActions: allowed(),
