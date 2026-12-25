@@ -616,9 +616,12 @@ done
 [ -f "$release_a/web/apps/web/public/x.txt" ] || fail "release web lacks public/"
 [ -f "$release_a/web/LICENSE" ] && [ -f "$release_a/web/NOTICE" ] || fail "release web lacks LICENSE/NOTICE"
 [ -f "$release_a/web/node_modules/dep.txt" ] || fail "release web lacks the traced node_modules"
-for flag in "-X main.commit=$short_a" "-X main.buildCommit=$commit_a" "-X main.version=" "-X main.date="; do
+version_a="$(manifest_value "$release_a" version)"
+[[ "$version_a" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-g[0-9a-f]+ ]] || fail "manifest version '$version_a' is not git-describe format"
+for flag in "-X main.commit=$short_a" "-X main.buildCommit=$commit_a" "-X main.version=$version_a" "-X main.date="; do
   grep -Fq -- "$flag" "$STUB_STATE/go.log" || fail "go build was not given $flag"
 done
+grep -Eq -- '-X main\.version=v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+-g[0-9a-f]+' "$STUB_STATE/go.log" || fail "go build main.version is not git-describe format"
 grep -Fq 'GOPROXY=off' "$STUB_STATE/go.log" || fail "go build was allowed to download modules"
 grep -Fq 'install --offline --frozen-lockfile' "$STUB_STATE/pnpm.log" || fail "web dependencies were not installed offline from the lockfile"
 grep -Fq 'STANDALONE=true' "$STUB_STATE/pnpm.log" || fail "web was not built with STANDALONE=true"

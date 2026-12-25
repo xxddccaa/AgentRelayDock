@@ -1272,7 +1272,7 @@ start_daemon() {
   # daemon registers, heartbeats, and then fails every task with
   # "fork/exec .../go-build.../exe/multica: no such file or directory".
   info "Building $MULTICA_BIN (a go run daemon would fail every task later)."
-  build_version="$(git -C "$REPO_ROOT" describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || printf 'dev')"
+  build_version="$(bash "$REPO_ROOT/scripts/build-version.sh" "$REPO_ROOT")"
   build_commit="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || printf 'unknown')"
   (cd "$REPO_ROOT/server" && go build -ldflags "-X main.version=$build_version -X main.buildCommit=$build_commit" -o bin/multica ./cmd/multica) || die "Failed to build the multica CLI."
   bin_hash="$(file_sha256 "$MULTICA_BIN")"

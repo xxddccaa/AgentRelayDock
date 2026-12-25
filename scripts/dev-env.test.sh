@@ -844,7 +844,7 @@ assert_start_daemon() (
   (start_daemon) > "$out" 2>&1 || status=$?
   [ "$status" = "$expected_status" ] || { sed 's/^/  /' "$out" >&2; fail "$case_name: start_daemon exited $status, want $expected_status"; }
   require_contains "$out" "$expected"
-  build_version="$(git -C "$root_dir" describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || printf 'dev')"
+  build_version="$(bash "$root_dir/scripts/build-version.sh" "$root_dir")"
   require_contains "$FAKE_DAEMON/build-args" "main.version=$build_version "
   case "$expected_record" in
     restarted) [ "$(cat "$(daemon_build_file)")" = "5002 $bin_hash" ] \

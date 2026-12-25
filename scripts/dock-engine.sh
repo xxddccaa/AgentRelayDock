@@ -484,7 +484,11 @@ cmd_release_build() {
 
   full="$(git -C "$source" rev-parse HEAD)"
   short="$(git -C "$source" rev-parse --short HEAD)"
-  version="$(git -C "$source" describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || printf 'dev')"
+  if [ -f "$source/scripts/build-version.sh" ]; then
+    version="$(bash "$source/scripts/build-version.sh" "$source")"
+  else
+    version="$(bash "$ENGINE_ROOT/scripts/build-version.sh" "$source")"
+  fi
   built_at="$(now_iso)"
   id="$(date -u +%Y%m%dT%H%M%SZ)-$short"
   final="$RELEASES_DIR/$id"
