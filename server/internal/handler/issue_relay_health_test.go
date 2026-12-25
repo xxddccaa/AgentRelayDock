@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -60,6 +62,209 @@ func TestRelayHealthCLIVersionState(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProbeLocalDockReleaseInfo(t *testing.T) {
+	t.Run("empty runtime home returns nil and omits json field", func(t *testing.T) {
+		got := probeLocalDockReleaseInfo("   ")
+		if got != nil {
+			t.Fatalf("probeLocalDockReleaseInfo(blank) = %+v, want nil", got)
+		}
+		raw, err := json.Marshal(WorkspaceRelayHealthResponse{
+			Runtimes:       []RelayHealthRuntime{},
+			DirectoryLocks: []RelayHealthDirectoryLock{},
+			ReleaseInfo:    got,
+		})
+		if err != nil {
+			t.Fatalf("marshal response: %v", err)
+		}
+		if strings.Contains(string(raw), "release_info") {
+			t.Fatalf("expected release_info omitted from %s", string(raw))
+		}
+	})
+
+	t.Run("missing current symlink returns nil and omits json field", func(t *testing.T) {
+		root := t.TempDir()
+		got := probeLocalDockReleaseInfo(root)
+		if got != nil {
+			t.Fatalf("probeLocalDockReleaseInfo(missing current) = %+v, want nil", got)
+		}
+		raw, err := json.Marshal(WorkspaceRelayHealthResponse{
+			Runtimes:       []RelayHealthRuntime{},
+			DirectoryLocks: []RelayHealthDirectoryLock{},
+			ReleaseInfo:    got,
+		})
+		if err != nil {
+			t.Fatalf("marshal response: %v", err)
+		}
+		if strings.Contains(string(raw), "release_info") {
+			t.Fatalf("expected release_info omitted from %s", string(raw))
+		}
+	})
+
+	t.Run("invalid dot symlink target returns nil", func(t *testing.T) {
+		root := t.TempDir()
+		releasesDir := filepath.Join(root, "releases")
+		if err := os.MkdirAll(releasesDir, 0o755); err != nil {
+			t.Fatalf("mkdir releases: %v", err)
+		}
+		if err := os.Symlink(".", filepath.Join(releasesDir, "current")); err != nil {
+			t.Fatalf("symlink current: %v", err)
+		}
+		if got := probeLocalDockReleaseInfo(root); got != nil {
+			t.Fatalf("probeLocalDockReleaseInfo(.) = %+v, want nil", got)
+		}
+	})
+
+	t.Run("full release info strips paths and manifest secrets and sorts sandboxes", func(t *testing.T) {
+		root := t.TempDir()
+		releasesDir := filepath.Join(root, "releases")
+		currentTarget := filepath.Join(releasesDir, "rel-20261225-02")
+		if err := os.MkdirAll(currentTarget, 0o755); err != nil {
+			t.Fatalf("mkdir current target: %v", err)
+		}
+		manifest := `{
+			"release_id": "rel-20261225-02",
+			"commit": "c11467f999999999999999999999999999999999",
+			"short_commit": "c11467f",
+			"source_dir": "/Users/alice/secret-source",
+			"lock_hash": "deadbeeflockhash"
+		}`
+		if err := os.WriteFile(filepath.Join(currentTarget, "manifest.json"), []byte(manifest), 0o600); err != nil {
+			t.Fatalf("write manifest: %v", err)
+		}
+		if err := os.Symlink(currentTarget, filepath.Join(releasesDir, "current")); err != nil {
+			t.Fatalf("symlink current: %v", err)
+		}
+		if err := os.Symlink("/Users/alice/releases/rel-20261225-01", filepath.Join(releasesDir, "previous")); err != nil {
+			t.Fatalf("symlink previous: %v", err)
+		}
+
+		wtDir := filepath.Join(root, "selfdev", "worktrees")
+		for _, sub := range []string{"w8-zebra", "w8-alpha", ".hidden-wt", "w8-mid"} {
+			if err := os.MkdirAll(filepath.Join(wtDir, sub), 0o755); err != nil {
+				t.Fatalf("mkdir worktree %s: %v", sub, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(wtDir, "not-a-dir.txt"), []byte("x"), 0o600); err != nil {
+			t.Fatalf("write file: %v", err)
+		}
+
+		got := probeLocalDockReleaseInfo(root)
+		if got == nil {
+			t.Fatal("probeLocalDockReleaseInfo() = nil, want non-nil")
+		}
+		if got.CurrentRelease != "rel-20261225-02" {
+			t.Fatalf("CurrentRelease = %q, want rel-20261225-02", got.CurrentRelease)
+		}
+		if got.PreviousRelease != "rel-20261225-01" {
+			t.Fatalf("PreviousRelease = %q, want rel-20261225-01", got.PreviousRelease)
+		}
+		if got.Commit != "c11467f" {
+			t.Fatalf("Commit = %q, want c11467f", got.Commit)
+		}
+		wantSandboxes := "w8-alpha,w8-mid,w8-zebra"
+		if strings.Join(got.ActiveSandboxes, ",") != wantSandboxes {
+			t.Fatalf("ActiveSandboxes = %v, want [%s]", got.ActiveSandboxes, wantSandboxes)
+		}
+
+		raw, err := json.Marshal(WorkspaceRelayHealthResponse{
+			Runtimes:       []RelayHealthRuntime{},
+			DirectoryLocks: []RelayHealthDirectoryLock{},
+			ReleaseInfo:    got,
+		})
+		if err != nil {
+			t.Fatalf("marshal response: %v", err)
+		}
+		body := string(raw)
+		for _, forbidden := range []string{"/Users/", root, "source_dir", "secret-source", "lock_hash", "deadbeeflockhash"} {
+			if strings.Contains(body, forbidden) {
+				t.Fatalf("release_info JSON leaked %q: %s", forbidden, body)
+			}
+		}
+	})
+
+	t.Run("falls back to commit when short_commit is blank", func(t *testing.T) {
+		root := t.TempDir()
+		releasesDir := filepath.Join(root, "releases")
+		currentTarget := filepath.Join(releasesDir, "rel-20261225-03")
+		if err := os.MkdirAll(currentTarget, 0o755); err != nil {
+			t.Fatalf("mkdir current target: %v", err)
+		}
+		manifest := `{"short_commit":"  ","commit":"abcdef1234567890"}`
+		if err := os.WriteFile(filepath.Join(currentTarget, "manifest.json"), []byte(manifest), 0o600); err != nil {
+			t.Fatalf("write manifest: %v", err)
+		}
+		if err := os.Symlink(currentTarget, filepath.Join(releasesDir, "current")); err != nil {
+			t.Fatalf("symlink current: %v", err)
+		}
+
+		got := probeLocalDockReleaseInfo(root)
+		if got == nil {
+			t.Fatal("probeLocalDockReleaseInfo() = nil, want non-nil")
+		}
+		if got.Commit != "abcdef1234567890" {
+			t.Fatalf("Commit = %q, want abcdef1234567890", got.Commit)
+		}
+		if got.ActiveSandboxes == nil || len(got.ActiveSandboxes) != 0 {
+			t.Fatalf("ActiveSandboxes = %#v, want non-nil empty slice", got.ActiveSandboxes)
+		}
+	})
+
+	t.Run("missing manifest previous and worktrees returns empty slice", func(t *testing.T) {
+		root := t.TempDir()
+		releasesDir := filepath.Join(root, "releases")
+		if err := os.MkdirAll(releasesDir, 0o755); err != nil {
+			t.Fatalf("mkdir releases: %v", err)
+		}
+		if err := os.Symlink(`C:\dock\releases\rel-win-01\`, filepath.Join(releasesDir, "current")); err != nil {
+			t.Fatalf("symlink current: %v", err)
+		}
+
+		got := probeLocalDockReleaseInfo(root)
+		if got == nil {
+			t.Fatal("probeLocalDockReleaseInfo() = nil, want non-nil")
+		}
+		if got.CurrentRelease != "rel-win-01" {
+			t.Fatalf("CurrentRelease = %q, want rel-win-01", got.CurrentRelease)
+		}
+		if got.PreviousRelease != "" {
+			t.Fatalf("PreviousRelease = %q, want empty", got.PreviousRelease)
+		}
+		if got.Commit != "" {
+			t.Fatalf("Commit = %q, want empty", got.Commit)
+		}
+		if got.ActiveSandboxes == nil || len(got.ActiveSandboxes) != 0 {
+			t.Fatalf("ActiveSandboxes = %#v, want non-nil empty slice", got.ActiveSandboxes)
+		}
+		raw, err := json.Marshal(got)
+		if err != nil {
+			t.Fatalf("marshal release info: %v", err)
+		}
+		if !strings.Contains(string(raw), `"active_sandboxes":[]`) {
+			t.Fatalf("expected empty active_sandboxes array in %s", string(raw))
+		}
+	})
+
+	t.Run("malformed manifest leaves commit empty", func(t *testing.T) {
+		root := t.TempDir()
+		releasesDir := filepath.Join(root, "releases")
+		currentTarget := filepath.Join(releasesDir, "rel-bad-manifest")
+		if err := os.MkdirAll(currentTarget, 0o755); err != nil {
+			t.Fatalf("mkdir current target: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(currentTarget, "manifest.json"), []byte("{not-json"), 0o600); err != nil {
+			t.Fatalf("write manifest: %v", err)
+		}
+		if err := os.Symlink(currentTarget, filepath.Join(releasesDir, "current")); err != nil {
+			t.Fatalf("symlink current: %v", err)
+		}
+
+		got := probeLocalDockReleaseInfo(root)
+		if got == nil || got.CurrentRelease != "rel-bad-manifest" || got.Commit != "" {
+			t.Fatalf("probeLocalDockReleaseInfo(malformed manifest) = %+v", got)
+		}
+	})
 }
 
 func TestWorkspaceRelayHealthReportsRuntimesLocksAndAlerts(t *testing.T) {

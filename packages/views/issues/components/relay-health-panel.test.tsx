@@ -335,4 +335,171 @@ describe("RelayHealthPanel", () => {
       );
     });
   });
+
+  it("hides release card when release_info is absent or null", () => {
+    const { rerender } = render(
+      wrap(<RelayHealthPanel health={makeHealth()} defaultExpanded />),
+    );
+    expect(screen.queryByTestId("relay-health-release-card")).not.toBeInTheDocument();
+
+    const withNull = {
+      ...makeHealth(),
+      release_info: null,
+    } as unknown as WorkspaceRelayHealth;
+    rerender(wrap(<RelayHealthPanel health={withNull} defaultExpanded />));
+    expect(screen.queryByTestId("relay-health-release-card")).not.toBeInTheDocument();
+  });
+
+  it("renders local release info with commit, previous release, and active sandboxes", () => {
+    const health = {
+      ...makeHealth(),
+      release_info: {
+        current_release: "rel-20261225-02",
+        previous_release: "rel-20261225-01",
+        commit: "c11467f",
+        active_sandboxes: ["w8-alpha", "w8-release-status-card"],
+      },
+    } as WorkspaceRelayHealth;
+
+    render(wrap(<RelayHealthPanel health={health} defaultExpanded />));
+
+    const card = screen.getByTestId("relay-health-release-card");
+    expect(card).toBeInTheDocument();
+    expect(screen.getByTestId("relay-health-current-release")).toHaveTextContent(
+      "rel-20261225-02",
+    );
+    expect(screen.getByTestId("relay-health-release-commit")).toHaveTextContent(
+      "c11467f",
+    );
+    expect(screen.getByTestId("relay-health-previous-release")).toHaveTextContent(
+      "rel-20261225-01",
+    );
+    expect(screen.getByTestId("relay-health-sandbox-count")).toHaveTextContent(
+      "Active Sandboxes (2)",
+    );
+    const items = screen.getAllByTestId("relay-health-sandbox-item");
+    expect(items.map((el) => el.textContent)).toEqual([
+      "w8-alpha",
+      "w8-release-status-card",
+    ]);
+  });
+
+  it("renders Chinese release card title and rollback copy label", () => {
+    i18nState.language = "zh-Hans";
+    const health = {
+      ...makeHealth(),
+      release_info: {
+        current_release: "rel-20261225-02",
+        active_sandboxes: [],
+      },
+    } as WorkspaceRelayHealth;
+
+    render(wrap(<RelayHealthPanel health={health} defaultExpanded />));
+
+    const card = screen.getByTestId("relay-health-release-card");
+    expect(card).toHaveTextContent("本地发行版与沙箱");
+    expect(screen.getByTestId("relay-health-copy-rollback")).toHaveTextContent(
+      "复制回滚命令",
+    );
+    expect(screen.getByTestId("relay-health-copy-status")).toHaveTextContent(
+      "复制状态命令",
+    );
+    expect(screen.getByTestId("relay-health-previous-release")).toHaveTextContent(
+      "无",
+    );
+    expect(screen.getByTestId("relay-health-sandboxes-empty")).toHaveTextContent(
+      "无活跃沙箱",
+    );
+  });
+
+  it("copies rollback and status commands with success toasts", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    setClipboard({ writeText });
+    const health = {
+      ...makeHealth(),
+      release_info: {
+        current_release: "rel-20261225-02",
+        active_sandboxes: ["w8-a"],
+      },
+    } as WorkspaceRelayHealth;
+
+    render(wrap(<RelayHealthPanel health={health} defaultExpanded />));
+
+    fireEvent.click(screen.getByTestId("relay-health-copy-rollback"));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(
+        "bash scripts/dock-engine.sh release rollback",
+      );
+    });
+    expect(toast.success).toHaveBeenCalledWith("Rollback command copied");
+
+    fireEvent.click(screen.getByTestId("relay-health-copy-status"));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(
+        "bash scripts/dock-engine.sh release status",
+      );
+    });
+    expect(toast.success).toHaveBeenCalledWith("Status command copied");
+  });
+
+  it("shows toast error when rollback or status copy fails or clipboard is unavailable", async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error("denied"));
+    setClipboard({ writeText });
+    const health = {
+      ...makeHealth(),
+      release_info: {
+        current_release: "rel-20261225-02",
+        active_sandboxes: [],
+      },
+    } as WorkspaceRelayHealth;
+
+    const { unmount } = render(
+      wrap(<RelayHealthPanel health={health} defaultExpanded />),
+    );
+    fireEvent.click(screen.getByTestId("relay-health-copy-rollback"));
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith(
+        "Failed to copy rollback command: denied",
+      );
+    });
+
+    setClipboard(undefined);
+    fireEvent.click(screen.getByTestId("relay-health-copy-status"));
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith(
+        "Clipboard is unavailable in this environment",
+      );
+    });
+    unmount();
+  });
+
+  it("sanitizes absolute paths and handles missing previous release and empty sandboxes", () => {
+    const health = {
+      ...makeHealth(),
+      release_info: {
+        current_release: "/Users/alice/dock/releases/rel-02",
+        previous_release: "/home/alice/dock/releases/rel-01",
+        commit: "C:\\secret\\repo\\manifest",
+        active_sandboxes: ["/Users/alice/selfdev/wt-1", "  ", "w8-safe"],
+      },
+    } as WorkspaceRelayHealth;
+
+    render(wrap(<RelayHealthPanel health={health} defaultExpanded />));
+
+    const cardText = screen.getByTestId("relay-health-release-card").textContent ?? "";
+    expect(cardText).not.toContain("/Users/alice");
+    expect(cardText).not.toContain("/home/alice");
+    expect(cardText).not.toContain("C:\\secret");
+    expect(screen.getByTestId("relay-health-current-release")).toHaveTextContent(
+      "[redacted-path]",
+    );
+    expect(screen.getByTestId("relay-health-previous-release")).toHaveTextContent(
+      "[redacted-path]",
+    );
+    expect(screen.getByTestId("relay-health-release-commit")).toHaveTextContent(
+      "[redacted-path]",
+    );
+    const items = screen.getAllByTestId("relay-health-sandbox-item");
+    expect(items.map((el) => el.textContent)).toEqual(["[redacted-path]", "w8-safe"]);
+  });
 });

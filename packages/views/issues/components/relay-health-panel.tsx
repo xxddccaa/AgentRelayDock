@@ -53,6 +53,36 @@ function sanitizeDiagText(value: string | null | undefined, fallback = "none"): 
   return redactAbsolutePath(trimmed);
 }
 
+interface LocalDockReleaseInfo {
+  current_release: string;
+  previous_release?: string;
+  commit?: string;
+  active_sandboxes?: string[];
+}
+
+const RELEASE_ROLLBACK_COMMAND = "bash scripts/dock-engine.sh release rollback";
+const RELEASE_STATUS_COMMAND = "bash scripts/dock-engine.sh release status";
+
+function readReleaseInfo(health: WorkspaceRelayHealth): LocalDockReleaseInfo | null {
+  const raw = (health as WorkspaceRelayHealth & { release_info?: unknown }).release_info;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const candidate = raw as Record<string, unknown>;
+  if (typeof candidate.current_release !== "string" || !candidate.current_release.trim()) {
+    return null;
+  }
+  return {
+    current_release: candidate.current_release,
+    previous_release:
+      typeof candidate.previous_release === "string" ? candidate.previous_release : undefined,
+    commit: typeof candidate.commit === "string" ? candidate.commit : undefined,
+    active_sandboxes: Array.isArray(candidate.active_sandboxes)
+      ? candidate.active_sandboxes.filter((item): item is string => typeof item === "string")
+      : undefined,
+  };
+}
+
 function buildHealthDiagnosticsSnapshot(health: WorkspaceRelayHealth): string {
   const { summary, runtimes, directory_locks: locks } = health;
   const lines: string[] = [
@@ -126,6 +156,35 @@ function getHealthCopy(isZh: boolean) {
         : `Upgrade daemon to at least v${min}`,
     cliMissingLabel: isZh ? "缺少版本·需升级" : "Missing · upgrade",
     cliTooOldLabel: isZh ? "需升级守护进程" : "Upgrade daemon",
+    releaseSection: isZh ? "本地发行版与沙箱" : "Local Release & Sandboxes",
+    releaseCurrent: isZh ? "当前版本" : "Current",
+    releasePrevious: isZh ? "上一版本" : "Previous",
+    releaseNone: isZh ? "无" : "none",
+    releaseSandboxes: (count: number) =>
+      isZh ? `活跃沙箱 (${count})` : `Active Sandboxes (${count})`,
+    releaseNoSandboxes: isZh ? "无活跃沙箱" : "No active sandboxes",
+    copyRollback: isZh ? "复制回滚命令" : "Copy rollback",
+    copyRollbackTitle: isZh
+      ? "复制发行版回滚命令"
+      : "Copy release rollback command",
+    copyRollbackSuccess: isZh
+      ? "已复制回滚命令"
+      : "Rollback command copied",
+    copyRollbackFailed: (detail: string) =>
+      isZh
+        ? `复制回滚命令失败${detail}`
+        : `Failed to copy rollback command${detail}`,
+    copyStatus: isZh ? "复制状态命令" : "Copy status",
+    copyStatusTitle: isZh
+      ? "复制发行版状态命令"
+      : "Copy release status command",
+    copyStatusSuccess: isZh
+      ? "已复制状态命令"
+      : "Status command copied",
+    copyStatusFailed: (detail: string) =>
+      isZh
+        ? `复制状态命令失败${detail}`
+        : `Failed to copy status command${detail}`,
   };
 }
 
@@ -147,9 +206,10 @@ export function RelayHealthPanel({
   const timeAgo = useTimeAgo();
   const paths = useWorkspacePaths();
   const [expanded, setExpanded] = useState(defaultExpanded);
-  const [copied, setCopied] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<"diag" | "rollback" | "status" | null>(null);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const { summary, runtimes, directory_locks: locks } = health;
+  const releaseInfo = readReleaseInfo(health);
   const dotClass = healthDotClass(health);
 
   useEffect(() => {
@@ -160,7 +220,12 @@ export function RelayHealthPanel({
     };
   }, []);
 
-  const handleCopyDiagnostics = async () => {
+  const copyText = async (
+    text: string,
+    key: "diag" | "rollback" | "status",
+    successMessage: string,
+    failedMessage: (detail: string) => string,
+  ) => {
     const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
     if (!clipboard || typeof clipboard.writeText !== "function") {
       toast.error(copy.clipboardUnavailable);
@@ -168,21 +233,45 @@ export function RelayHealthPanel({
     }
 
     try {
-      await clipboard.writeText(buildHealthDiagnosticsSnapshot(health));
-      setCopied(true);
+      await clipboard.writeText(text);
+      setCopiedKey(key);
       if (copiedTimerRef.current !== null) {
         clearTimeout(copiedTimerRef.current);
       }
       copiedTimerRef.current = setTimeout(() => {
-        setCopied(false);
+        setCopiedKey((current) => (current === key ? null : current));
         copiedTimerRef.current = null;
       }, 2000);
-      toast.success(copy.copySuccess);
+      toast.success(successMessage);
     } catch (error) {
       const detail = error instanceof Error && error.message ? `: ${error.message}` : "";
-      toast.error(copy.copyFailed(detail));
+      toast.error(failedMessage(detail));
     }
   };
+
+  const handleCopyDiagnostics = () =>
+    copyText(
+      buildHealthDiagnosticsSnapshot(health),
+      "diag",
+      copy.copySuccess,
+      copy.copyFailed,
+    );
+
+  const handleCopyRollback = () =>
+    copyText(
+      RELEASE_ROLLBACK_COMMAND,
+      "rollback",
+      copy.copyRollbackSuccess,
+      copy.copyRollbackFailed,
+    );
+
+  const handleCopyStatus = () =>
+    copyText(
+      RELEASE_STATUS_COMMAND,
+      "status",
+      copy.copyStatusSuccess,
+      copy.copyStatusFailed,
+    );
 
   return (
     <section
@@ -270,12 +359,12 @@ export function RelayHealthPanel({
             void handleCopyDiagnostics();
           }}
         >
-          {copied ? (
+          {copiedKey === "diag" ? (
             <Check className="size-3 text-success" aria-hidden />
           ) : (
             <Copy className="size-3" aria-hidden />
           )}
-          <span>{copied ? copy.copied : copy.copyDiag}</span>
+          <span>{copiedKey === "diag" ? copy.copied : copy.copyDiag}</span>
         </Button>
       </div>
 
@@ -284,6 +373,122 @@ export function RelayHealthPanel({
           className="min-w-0 space-y-3 border-t px-3 py-2.5 text-caption"
           data-testid="relay-health-details"
         >
+          {releaseInfo && (() => {
+            const currentRelease = sanitizeDiagText(releaseInfo.current_release, "");
+            const commit = sanitizeDiagText(releaseInfo.commit, "");
+            const previousRelease = sanitizeDiagText(
+              releaseInfo.previous_release,
+              copy.releaseNone,
+            );
+            const activeSandboxes = (releaseInfo.active_sandboxes ?? [])
+              .map((name) => sanitizeDiagText(name, ""))
+              .filter((name) => name.length > 0);
+            return (
+              <div
+                className="min-w-0 space-y-1.5 rounded border bg-background px-2 py-1.5"
+                data-testid="relay-health-release-card"
+              >
+                <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                  <h4 className="flex shrink-0 items-center gap-1.5 text-caption font-medium text-muted-foreground">
+                    <Shield className="size-3.5" aria-hidden />
+                    {copy.releaseSection}
+                  </h4>
+                  <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      className="shrink-0"
+                      data-testid="relay-health-copy-status"
+                      aria-label={copy.copyStatusTitle}
+                      title={copy.copyStatusTitle}
+                      onClick={() => {
+                        void handleCopyStatus();
+                      }}
+                    >
+                      {copiedKey === "status" ? (
+                        <Check className="size-3 text-success" aria-hidden />
+                      ) : (
+                        <Copy className="size-3" aria-hidden />
+                      )}
+                      <span>
+                        {copiedKey === "status" ? copy.copied : copy.copyStatus}
+                      </span>
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      className="shrink-0"
+                      data-testid="relay-health-copy-rollback"
+                      aria-label={copy.copyRollbackTitle}
+                      title={copy.copyRollbackTitle}
+                      onClick={() => {
+                        void handleCopyRollback();
+                      }}
+                    >
+                      {copiedKey === "rollback" ? (
+                        <Check className="size-3 text-success" aria-hidden />
+                      ) : (
+                        <Copy className="size-3" aria-hidden />
+                      )}
+                      <span>
+                        {copiedKey === "rollback" ? copy.copied : copy.copyRollback}
+                      </span>
+                    </Button>
+                  </div>
+                </div>
+                <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-muted-foreground">
+                  <span>{copy.releaseCurrent}:</span>
+                  <span
+                    className="inline-flex min-w-0 items-center gap-1 rounded bg-muted px-1.5 py-0.5 font-mono text-foreground"
+                    data-testid="relay-health-current-release"
+                  >
+                    <span className="truncate">{currentRelease}</span>
+                    {commit && (
+                      <span
+                        className="shrink-0 text-muted-foreground"
+                        data-testid="relay-health-release-commit"
+                      >
+                        {commit}
+                      </span>
+                    )}
+                  </span>
+                  <span>{copy.releasePrevious}:</span>
+                  <span
+                    className="min-w-0 truncate font-mono text-foreground"
+                    data-testid="relay-health-previous-release"
+                  >
+                    {previousRelease}
+                  </span>
+                </div>
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-muted-foreground">
+                  <span
+                    className="tabular-nums"
+                    data-testid="relay-health-sandbox-count"
+                  >
+                    {copy.releaseSandboxes(activeSandboxes.length)}:
+                  </span>
+                  {activeSandboxes.length === 0 ? (
+                    <span data-testid="relay-health-sandboxes-empty">
+                      {copy.releaseNoSandboxes}
+                    </span>
+                  ) : (
+                    activeSandboxes.map((name, idx) => (
+                      <span
+                        key={`${name}-${idx}`}
+                        className="min-w-0 truncate rounded border px-1.5 py-0.5 font-mono text-foreground"
+                        data-testid="relay-health-sandbox-item"
+                      >
+                        {name}
+                      </span>
+                    ))
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
           <div className="min-w-0 space-y-1.5" data-testid="relay-health-runtimes">
             <h4 className="flex items-center gap-1.5 text-caption font-medium text-muted-foreground">
               <Server className="size-3.5" aria-hidden />

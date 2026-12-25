@@ -7,6 +7,8 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -59,11 +61,21 @@ type RelayHealthSummary struct {
 	PendingB2Decisions    int64 `json:"pending_b2_decisions"`
 }
 
+// RelayHealthReleaseInfo reports read-only local Dock release and active
+// sandbox metadata with host paths and manifest internals stripped.
+type RelayHealthReleaseInfo struct {
+	CurrentRelease  string   `json:"current_release"`
+	PreviousRelease string   `json:"previous_release,omitempty"`
+	Commit          string   `json:"commit,omitempty"`
+	ActiveSandboxes []string `json:"active_sandboxes"`
+}
+
 // WorkspaceRelayHealthResponse is returned by GET /api/workspaces/{id}/relays/health.
 type WorkspaceRelayHealthResponse struct {
 	Runtimes       []RelayHealthRuntime       `json:"runtimes"`
 	DirectoryLocks []RelayHealthDirectoryLock `json:"directory_locks"`
 	Summary        RelayHealthSummary         `json:"summary"`
+	ReleaseInfo    *RelayHealthReleaseInfo    `json:"release_info,omitempty"`
 }
 
 type healthLocalDirInfo struct {
@@ -457,7 +469,91 @@ func (h *Handler) GetWorkspaceRelayHealth(w http.ResponseWriter, r *http.Request
 			OrphanedRelays:        counts.OrphanedRelays,
 			PendingB2Decisions:    counts.PendingB2Decisions,
 		},
+		ReleaseInfo: probeLocalDockReleaseInfo(resolveDockRuntimeHome()),
 	})
+}
+
+func resolveDockRuntimeHome() string {
+	if configured := strings.TrimSpace(os.Getenv("DOCK_RUNTIME_HOME")); configured != "" {
+		return configured
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	home = strings.TrimSpace(home)
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".local", "share", "agentrelaydock")
+}
+
+func releaseBasename(target string) string {
+	norm := strings.ReplaceAll(strings.TrimSpace(target), "\\", "/")
+	name := strings.TrimSpace(basename(norm))
+	if name == "" || name == "." || name == ".." || name == "/" {
+		return ""
+	}
+	return name
+}
+
+func probeLocalDockReleaseInfo(runtimeHome string) *RelayHealthReleaseInfo {
+	root := strings.TrimSpace(runtimeHome)
+	if root == "" {
+		return nil
+	}
+
+	currentTarget, err := os.Readlink(filepath.Join(root, "releases", "current"))
+	if err != nil {
+		return nil
+	}
+	currentRelease := releaseBasename(currentTarget)
+	if currentRelease == "" {
+		return nil
+	}
+
+	info := &RelayHealthReleaseInfo{
+		CurrentRelease:  currentRelease,
+		ActiveSandboxes: []string{},
+	}
+
+	if prevTarget, prevErr := os.Readlink(filepath.Join(root, "releases", "previous")); prevErr == nil {
+		if prevRelease := releaseBasename(prevTarget); prevRelease != "" {
+			info.PreviousRelease = prevRelease
+		}
+	}
+
+	// Only decode short_commit/commit so manifest fields like source_dir and
+	// lock_hash can never leak into the API response.
+	if manifestBytes, manErr := os.ReadFile(filepath.Join(root, "releases", "current", "manifest.json")); manErr == nil {
+		var manifest struct {
+			ShortCommit string `json:"short_commit"`
+			Commit      string `json:"commit"`
+		}
+		if jsonErr := json.Unmarshal(manifestBytes, &manifest); jsonErr == nil {
+			if short := strings.TrimSpace(manifest.ShortCommit); short != "" {
+				info.Commit = short
+			} else if full := strings.TrimSpace(manifest.Commit); full != "" {
+				info.Commit = full
+			}
+		}
+	}
+
+	if entries, dirErr := os.ReadDir(filepath.Join(root, "selfdev", "worktrees")); dirErr == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if strings.HasPrefix(name, ".") {
+				continue
+			}
+			info.ActiveSandboxes = append(info.ActiveSandboxes, name)
+		}
+		sort.Strings(info.ActiveSandboxes)
+	}
+
+	return info
 }
 
 func relayHealthCLIVersionState(version string) (bool, string) {
