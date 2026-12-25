@@ -5,13 +5,13 @@
 // point at a temporary directory and every address is a loopback mock.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { detectTechStack, recommendTestCommands, renderOnboardBrief } from "./dock-bridge.mjs";
+import { detectTechStack, recommendTestCommands, renderOnboardBrief, renderSshRuntimeArtifacts, validatePort, validateSshHost } from "./dock-bridge.mjs";
 
 const BRIDGE = join(dirname(fileURLToPath(import.meta.url)), "dock-bridge.mjs");
 const TOKEN = "tok_test_7f3a9c2e51d84b60";
@@ -2201,5 +2201,281 @@ describe("release-notes", () => {
       }
       assert.equal(mock.requests.length, 0);
     });
+  });
+});
+
+// ------------------------------------------------------------ ssh-runtime ---
+
+const EXPECTED_SSH_ARGS_PREFIX = [
+  "-NT",
+  "-o",
+  "ConnectTimeout=10",
+  "-o",
+  "ExitOnForwardFailure=yes",
+  "-o",
+  "ServerAliveInterval=15",
+  "-o",
+  "ServerAliveCountMax=3",
+  "-o",
+  "TCPKeepAlive=yes",
+  "-o",
+  "BatchMode=yes",
+  "-o",
+  "ControlMaster=no",
+  "-o",
+  "ControlPath=none",
+  "-o",
+  "ControlPersist=no",
+];
+const EXPECTED_SSH_FLAGS_STR = EXPECTED_SSH_ARGS_PREFIX.join(" ");
+
+describe("ssh-runtime", () => {
+  it("shows ssh-runtime in --help and validates sub-actions", async () => {
+    const help = await runBridge(["ssh-runtime", "--help"]);
+    assert.equal(help.code, 0, help.all);
+    assert.match(help.stdout, /ssh-runtime/);
+
+    for (const args of [
+      ["ssh-runtime"],
+      ["ssh-runtime", "unknown-action"],
+      ["ssh-runtime", "render", "extra"],
+    ]) {
+      const result = await runBridge(args);
+      assert.equal(result.code, 2, `${args.join(" ")}: ${result.all}`);
+    }
+  });
+
+  it("blocks SSH option injection, path traversal, and invalid hosts", async () => {
+    const badHosts = [
+      "-oProxyCommand=id",
+      "--bad",
+      "host;rm",
+      "host name",
+      "a/b",
+      "..",
+      ".",
+      "",
+      " example-gpu-box",
+      "host\"quote",
+      "host$HOME",
+    ];
+    for (const bad of badHosts) {
+      assert.throws(() => validateSshHost(bad), (err) => err?.code === 2, `validateSshHost(${JSON.stringify(bad)})`);
+    }
+
+    for (const bad of ["-oProxyCommand=id", "--bad", "host;rm", "host name", "a/b", "..", "."]) {
+      const result = await runBridge(["ssh-runtime", "render", `--host=${bad}`]);
+      assert.equal(result.code, 2, `render --host=${bad}: ${result.all}`);
+    }
+    const separateFlag = await runBridge(["ssh-runtime", "render", "--host", "-oProxyCommand=id"]);
+    assert.equal(separateFlag.code, 2, separateFlag.all);
+
+    const missingHost = await runBridge(["ssh-runtime", "render"]);
+    assert.equal(missingHost.code, 2, missingHost.all);
+  });
+
+  it("validates port boundaries and platform values", async () => {
+    assert.equal(validatePort(undefined, "local-port"), 18372);
+    assert.equal(validatePort("1", "local-port"), 1);
+    assert.equal(validatePort("65535", "remote-port"), 65535);
+
+    for (const bad of ["0", "65536", "-1", "abc", "18.5", ""]) {
+      assert.throws(() => validatePort(bad, "local-port"), (err) => err?.code === 2, `validatePort(${JSON.stringify(bad)})`);
+      const result = await runBridge(["ssh-runtime", "render", "--host", "example-gpu-box", `--local-port=${bad}`]);
+      assert.equal(result.code, 2, `local-port=${bad}: ${result.all}`);
+      const remoteResult = await runBridge(["ssh-runtime", "render", "--host", "example-gpu-box", `--remote-port=${bad}`]);
+      assert.equal(remoteResult.code, 2, `remote-port=${bad}: ${remoteResult.all}`);
+    }
+
+    const badPlatform = await runBridge(["ssh-runtime", "render", "--host", "example-gpu-box", "--platform", "win32"]);
+    assert.equal(badPlatform.code, 2, badPlatform.all);
+  });
+
+  it("renders valid macOS launchd plist and Linux systemd unit with required keepalive options", () => {
+    const darwin = renderSshRuntimeArtifacts({
+      host: "user@example-gpu-box",
+      localPort: "19001",
+      remotePort: "19002",
+      platform: "darwin",
+    });
+    assert.equal(darwin.platform, "darwin");
+    assert.deepEqual(darwin.config.ssh_args, [
+      ...EXPECTED_SSH_ARGS_PREFIX,
+      "-R",
+      "127.0.0.1:19002:127.0.0.1:19001",
+      "user@example-gpu-box",
+    ]);
+    assert.match(darwin.service_content, /^<\?xml version="1\.0" encoding="UTF-8"\?>/);
+    assert.match(darwin.service_content, /<key>RunAtLoad<\/key>\s*<true\/>/);
+    assert.match(darwin.service_content, /<key>KeepAlive<\/key>\s*<true\/>/);
+    assert.match(darwin.service_content, /<key>ThrottleInterval<\/key>\s*<integer>5<\/integer>/);
+    assert.match(darwin.service_content, /<string>\/usr\/bin\/ssh<\/string>/);
+    for (const arg of darwin.config.ssh_args) {
+      assert.ok(darwin.service_content.includes(`<string>${arg}</string>`), `missing plist arg: ${arg}`);
+    }
+
+    const linux = renderSshRuntimeArtifacts({
+      host: "remote-host",
+      localPort: "18372",
+      remotePort: "18372",
+      platform: "linux",
+    });
+    assert.equal(linux.platform, "linux");
+    assert.match(linux.service_content, /^Restart=always$/m);
+    assert.match(linux.service_content, /^RestartSec=5$/m);
+    assert.match(linux.service_content, /^Environment="AUTOSSH_GATETIME=0"$/m);
+    assert.ok(
+      linux.service_content.includes(
+        `ExecStart=/usr/bin/ssh ${EXPECTED_SSH_FLAGS_STR} -R 127.0.0.1:18372:127.0.0.1:18372 remote-host`,
+      ),
+      `unexpected ExecStart in:\n${linux.service_content}`,
+    );
+  });
+
+  it("renders a bash-valid manage.sh with ssh_retry (5x), actions, and container setsid fallback", () => {
+    const { manage_script: script } = renderSshRuntimeArtifacts({
+      host: "example-gpu-box",
+      localPort: "18372",
+      remotePort: "18372",
+      platform: "linux",
+    });
+    assert.match(script, /^#!\/usr\/bin\/env bash\nset -euo pipefail/m);
+    assert.match(script, /ssh_retry\(\)/);
+    assert.match(script, /max_attempts=5/);
+    for (const action of ["status", "verify", "start-remote", "stop-remote"]) {
+      assert.match(script, new RegExp(`\\b${action}\\)`), `missing action ${action}`);
+    }
+    assert.match(script, /systemctl --user/);
+    assert.match(script, /setsid .* <\/dev\/null >.* 2>&1 &/);
+
+    const tmp = mkdtempSync(join(tmpdir(), "dock-bridge-ssh-script-"));
+    try {
+      const scriptPath = join(tmp, "manage.sh");
+      writeFileSync(scriptPath, script, { mode: 0o755 });
+      execFileSync("bash", ["-n", scriptPath]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps render strictly pure without creating files or requiring profile/token", async () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), "dock-bridge-ssh-render-")));
+    try {
+      const emptyHome = join(tmp, "runtime-home");
+      const result = await runBridge(
+        ["ssh-runtime", "render", "--host", "example-gpu-box", "--platform", "linux", "--runtime-home", emptyHome, "--json"],
+        { env: cleanEnv({ DOCK_RUNTIME_HOME: emptyHome, DOCK_TOKEN: TOKEN }) },
+      );
+      assert.equal(result.code, 0, result.all);
+      assert.equal(existsSync(emptyHome), false, "render must not create runtime-home");
+      assert.doesNotMatch(result.all, new RegExp(TOKEN));
+      const payload = JSON.parse(result.stdout);
+      assert.equal(payload.host, "example-gpu-box");
+      assert.equal(payload.platform, "linux");
+      assert.equal(payload.local_port, 18372);
+      assert.equal(payload.remote_port, 18372);
+      assert.ok(payload.service_content.includes("Restart=always"));
+      assert.ok(payload.manage_script.includes("ssh_retry()"));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("completes init -> list -> remove lifecycle with strict permissions and zero secret leakage", async () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), "dock-bridge-ssh-life-")));
+    const env = cleanEnv({ DOCK_RUNTIME_HOME: tmp, DOCK_TOKEN: TOKEN });
+    try {
+      // List gracefully returns empty when ssh-runtimes/ does not exist yet.
+      const emptyList = await runBridge(["ssh-runtime", "list", "--runtime-home", tmp, "--json"], { env });
+      assert.equal(emptyList.code, 0, emptyList.all);
+      assert.deepEqual(JSON.parse(emptyList.stdout).runtimes, []);
+
+      // Init first host (darwin) and second host (linux).
+      const initOne = await runBridge(
+        [
+          "ssh-runtime",
+          "init",
+          "--host",
+          "example-gpu-box",
+          "--local-port",
+          "18429",
+          "--remote-port",
+          "18429",
+          "--platform",
+          "darwin",
+          "--runtime-home",
+          tmp,
+          "--json",
+        ],
+        { env },
+      );
+      assert.equal(initOne.code, 0, initOne.all);
+      assert.doesNotMatch(initOne.all, new RegExp(TOKEN));
+      const parsedOne = JSON.parse(initOne.stdout);
+      assert.equal(parsedOne.initialized, true);
+      assert.ok(Array.isArray(parsedOne.next_steps) && parsedOne.next_steps.length >= 2);
+
+      const rootDir = join(tmp, "ssh-runtimes");
+      const dirOne = join(rootDir, "example-gpu-box");
+      if (process.platform !== "win32") {
+        assert.equal(statSync(rootDir).mode & 0o777, 0o700);
+        assert.equal(statSync(dirOne).mode & 0o777, 0o700);
+        assert.equal(statSync(join(dirOne, "manage.sh")).mode & 0o777, 0o755);
+        assert.equal(statSync(join(dirOne, "config.json")).mode & 0o777, 0o600);
+      }
+      const configText = readFileSync(join(dirOne, "config.json"), "utf8");
+      assert.doesNotMatch(configText, new RegExp(TOKEN));
+      const configJson = JSON.parse(configText);
+      for (const forbidden of ["token", "secret", "password", "api_key", "database_url", "jwt_secret"]) {
+        assert.equal(Object.hasOwn(configJson, forbidden), false, `config.json must not include ${forbidden}`);
+      }
+
+      const initTwo = await runBridge(
+        ["ssh-runtime", "init", "--host", "remote-host", "--platform", "linux", "--runtime-home", tmp, "--json"],
+        { env },
+      );
+      assert.equal(initTwo.code, 0, initTwo.all);
+      assert.doesNotMatch(initTwo.all, new RegExp(TOKEN));
+
+      // List returns both hosts.
+      const populatedList = await runBridge(["ssh-runtime", "list", "--runtime-home", tmp, "--json"], { env });
+      assert.equal(populatedList.code, 0, populatedList.all);
+      assert.doesNotMatch(populatedList.all, new RegExp(TOKEN));
+      const names = JSON.parse(populatedList.stdout).runtimes.map((r) => r.host).sort();
+      assert.deepEqual(names, ["example-gpu-box", "remote-host"]);
+
+      // Remove only the first host; sibling remains intact.
+      const removeOne = await runBridge(
+        ["ssh-runtime", "remove", "--host", "example-gpu-box", "--runtime-home", tmp, "--json"],
+        { env },
+      );
+      assert.equal(removeOne.code, 0, removeOne.all);
+      assert.equal(JSON.parse(removeOne.stdout).removed, true);
+      assert.equal(existsSync(dirOne), false);
+      assert.equal(existsSync(join(rootDir, "remote-host")), true);
+
+      // Removing a missing host succeeds cleanly without touching siblings.
+      const removeMissing = await runBridge(
+        ["ssh-runtime", "remove", "--host", "example-gpu-box", "--runtime-home", tmp, "--json"],
+        { env },
+      );
+      assert.equal(removeMissing.code, 0, removeMissing.all);
+      assert.equal(JSON.parse(removeMissing.stdout).removed, false);
+      assert.equal(existsSync(join(rootDir, "remote-host")), true);
+
+      // Remove second host and confirm list is empty and rootDir still exists cleanly.
+      const removeTwo = await runBridge(
+        ["ssh-runtime", "remove", "--host", "remote-host", "--runtime-home", tmp, "--json"],
+        { env },
+      );
+      assert.equal(removeTwo.code, 0, removeTwo.all);
+      assert.deepEqual(readdirSync(rootDir), []);
+
+      const finalList = await runBridge(["ssh-runtime", "list", "--runtime-home", tmp, "--json"], { env });
+      assert.equal(finalList.code, 0, finalList.all);
+      assert.deepEqual(JSON.parse(finalList.stdout).runtimes, []);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

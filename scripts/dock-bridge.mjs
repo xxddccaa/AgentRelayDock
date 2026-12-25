@@ -23,7 +23,7 @@
 // or a log.
 
 import { execFile } from "node:child_process";
-import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -47,6 +47,10 @@ const MACOS_NOTIFY_TIMEOUT_MS = 5_000;
 const DEFAULT_DIGEST_SINCE = "12h";
 const RELEASE_NOTE_LANGS = new Set(["zh", "en"]);
 const RELEASE_NOTE_FORMATS = new Set(["changelog", "pr"]);
+const DEFAULT_SSH_RUNTIME_PORT = 18372;
+const SSH_RUNTIME_ACTIONS = new Set(["render", "init", "list", "remove"]);
+const SSH_RUNTIME_PLATFORMS = new Set(["darwin", "linux"]);
+const SSH_HOST_RE = /^[A-Za-z0-9._@-]+$/;
 const NO_RUN_GRACE_MS = 20_000;
 // "approve_as_is" is the value the server records for an accepted B2; both names are taken so a
 // copied relay record can be replayed as-is.
@@ -117,6 +121,7 @@ Commands:
   release-notes Generate redacted Changelog or GitHub PR notes from approved relay deliveries
   metrics       Show workspace-wide 8+2 observability totals
   resolve-b2  Record a human decision on a pending B2 red line
+  ssh-runtime Generate or manage offline SSH reverse-tunnel runtime bridge configs
 
 Options accepted by every command (give them after the command):
   --profile NAME       Profile under <runtime home>/profiles (default: the stable environment's)
@@ -141,6 +146,8 @@ release-notes [--since 12h] [--lang zh|en] [--format changelog|pr] [--json]
 metrics       [--json]
 resolve-b2  --issue REF --decision ID --choice OPTION_ID|${ACCEPT_AS_IS_CHOICES[0]} [--instruction TEXT]
             --confirm-human-approval
+ssh-runtime <render|init|list|remove> [--host SSH_HOST] [--local-port ${DEFAULT_SSH_RUNTIME_PORT}]
+            [--remote-port ${DEFAULT_SSH_RUNTIME_PORT}] [--platform darwin|linux] [--runtime-home DIR] [--json]
 
 Environment: DOCK_RUNTIME_HOME, DOCK_PROFILES_HOME, DOCK_DEV_HOME, DOCK_STABLE_ENV,
 DOCK_STABLE_DIR, DOCK_PROFILE, DOCK_API_URL, DOCK_TOKEN_FILE, DOCK_TOKEN, DOCK_WORKSPACE_ID,
@@ -202,6 +209,13 @@ const COMMAND_OPTIONS = {
     instruction: STRING,
     "confirm-human-approval": FLAG,
   },
+  "ssh-runtime": {
+    host: STRING,
+    "local-port": STRING,
+    "remote-port": STRING,
+    platform: STRING,
+    "runtime-home": STRING,
+  },
 };
 
 function parseCli(argv) {
@@ -216,8 +230,24 @@ function parseCli(argv) {
       allowPositionals: true,
       strict: true,
     });
+    if (command === "ssh-runtime") {
+      if (values.help) return { command, opts: values, positionals };
+      if (positionals.length === 0) {
+        throw new BridgeError("ssh-runtime requires an action: render, init, list, or remove", EXIT_USAGE);
+      }
+      if (positionals.length > 1) {
+        throw new BridgeError(`unexpected argument '${positionals[1]}'`, EXIT_USAGE);
+      }
+      if (!SSH_RUNTIME_ACTIONS.has(positionals[0])) {
+        throw new BridgeError(
+          `unknown ssh-runtime action '${positionals[0]}'; expected render, init, list, or remove`,
+          EXIT_USAGE,
+        );
+      }
+      return { command, opts: values, positionals };
+    }
     if (positionals.length > 0) throw new BridgeError(`unexpected argument '${positionals[0]}'`, EXIT_USAGE);
-    return { command, opts: values };
+    return { command, opts: values, positionals };
   } catch (error) {
     if (error instanceof BridgeError) throw error;
     throw new BridgeError(error.message, EXIT_USAGE);
@@ -2344,6 +2374,544 @@ async function cmdResolveB2({ client, opts }) {
   else print(`resolved ${decisionId} with ${choice}${run?.stage ? `; relay is now ${run.stage}, round ${run.round}` : ""}`);
 }
 
+// ------------------------------------------------------------ ssh-runtime ---
+
+function validateSshHost(raw) {
+  if (typeof raw !== "string" || raw.trim() === "") {
+    throw new BridgeError("--host is required", EXIT_USAGE);
+  }
+  const host = raw.trim();
+  // Reject leading '-' to block ssh option injection (e.g. -oProxyCommand=...),
+  // and reject '.' / '..' so the host maps safely to a direct child directory.
+  if (raw !== host || host.startsWith("-") || host === "." || host === ".." || !SSH_HOST_RE.test(host)) {
+    throw new BridgeError(
+      `invalid --host '${raw}'; expected [A-Za-z0-9._@-]+ without leading '-', '.', '..', or whitespace`,
+      EXIT_USAGE,
+    );
+  }
+  return host;
+}
+
+function validatePort(raw, name = "port") {
+  if (raw === undefined) return DEFAULT_SSH_RUNTIME_PORT;
+  const text = String(raw);
+  if (!/^[0-9]+$/.test(text)) {
+    throw new BridgeError(`--${name} must be an integer between 1 and 65535`, EXIT_USAGE);
+  }
+  const value = Number(text);
+  if (!Number.isInteger(value) || value < 1 || value > 65535) {
+    throw new BridgeError(`--${name} must be an integer between 1 and 65535`, EXIT_USAGE);
+  }
+  return value;
+}
+
+function resolveSshPlatform(raw) {
+  if (raw === undefined) return process.platform === "darwin" ? "darwin" : "linux";
+  if (typeof raw !== "string" || !SSH_RUNTIME_PLATFORMS.has(raw)) {
+    throw new BridgeError(`invalid --platform '${raw}'; expected darwin or linux`, EXIT_USAGE);
+  }
+  return raw;
+}
+
+function resolveSshRuntimeHome(opts, env) {
+  const override = opts["runtime-home"];
+  if (override !== undefined) {
+    if (typeof override !== "string" || override.trim() === "") {
+      throw new BridgeError("--runtime-home must not be empty", EXIT_USAGE);
+    }
+    return resolve(override.trim());
+  }
+  return resolve(runtimeHome(env));
+}
+
+function sshRuntimeHostDir(rootDir, host) {
+  const safeHost = validateSshHost(host);
+  const resolvedRoot = resolve(rootDir);
+  const targetDir = resolve(resolvedRoot, safeHost);
+  if (dirname(targetDir) !== resolvedRoot || basename(targetDir) !== safeHost) {
+    throw new BridgeError(`refusing unsafe ssh-runtime target path for host '${safeHost}'`, EXIT_USAGE);
+  }
+  return { safeHost, targetDir };
+}
+
+function buildSshTunnelArgs({ host, localPort, remotePort }) {
+  return [
+    "-NT",
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "ExitOnForwardFailure=yes",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=3",
+    "-o",
+    "TCPKeepAlive=yes",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ControlMaster=no",
+    "-o",
+    "ControlPath=none",
+    "-o",
+    "ControlPersist=no",
+    "-R",
+    `127.0.0.1:${remotePort}:127.0.0.1:${localPort}`,
+    host,
+  ];
+}
+
+function escapeXml(value) {
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function renderLaunchAgentPlist({ label, sshArgs, logDir }) {
+  const args = ["/usr/bin/ssh", ...sshArgs];
+  const programArgsXml = args.map((arg) => `    <string>${escapeXml(arg)}</string>`).join("\n");
+  const lines = [
+    `<?xml version="1.0" encoding="UTF-8"?>`,
+    `<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">`,
+    `<plist version="1.0">`,
+    `<dict>`,
+    `  <key>Label</key>`,
+    `  <string>${escapeXml(label)}</string>`,
+    `  <key>ProgramArguments</key>`,
+    `  <array>`,
+    programArgsXml,
+    `  </array>`,
+    `  <key>RunAtLoad</key>`,
+    `  <true/>`,
+    `  <key>KeepAlive</key>`,
+    `  <true/>`,
+    `  <key>ThrottleInterval</key>`,
+    `  <integer>5</integer>`,
+  ];
+  if (logDir) {
+    lines.push(
+      `  <key>StandardOutPath</key>`,
+      `  <string>${escapeXml(join(logDir, "tunnel.out.log"))}</string>`,
+      `  <key>StandardErrorPath</key>`,
+      `  <string>${escapeXml(join(logDir, "tunnel.err.log"))}</string>`,
+    );
+  }
+  lines.push(`</dict>`, `</plist>`, "");
+  return lines.join("\n");
+}
+
+function renderSystemdUnit({ host, sshArgs }) {
+  const execStart = ["/usr/bin/ssh", ...sshArgs].join(" ");
+  return [
+    "[Unit]",
+    `Description=AgentRelayDock SSH reverse tunnel for ${host}`,
+    "After=network-online.target",
+    "Wants=network-online.target",
+    "",
+    "[Service]",
+    "Type=simple",
+    'Environment="AUTOSSH_GATETIME=0"',
+    `ExecStart=${execStart}`,
+    "Restart=always",
+    "RestartSec=5",
+    "",
+    "[Install]",
+    "WantedBy=default.target",
+    "",
+  ].join("\n");
+}
+
+function renderManageScript({ host, localPort, remotePort, platform, label, serviceFile }) {
+  return `#!/usr/bin/env bash
+set -euo pipefail
+
+HOST='${host}'
+LOCAL_PORT='${localPort}'
+REMOTE_PORT='${remotePort}'
+PLATFORM='${platform}'
+SERVICE_LABEL='${label}'
+SERVICE_FILE='${serviceFile}'
+REMOTE_UNIT="\${REMOTE_UNIT:-agentrelaydock-daemon.service}"
+REMOTE_STATE_DIR="\${REMOTE_STATE_DIR:-\$HOME/.local/share/agentrelaydock/ssh-runtime-remote}"
+REMOTE_DAEMON_CMD="\${REMOTE_DAEMON_CMD:-multica daemon start}"
+REMOTE_DAEMON_LOG="\${REMOTE_DAEMON_LOG:-\$REMOTE_STATE_DIR/daemon.log}"
+REMOTE_DAEMON_PID="\${REMOTE_DAEMON_PID:-\$REMOTE_STATE_DIR/daemon.pid}"
+
+ssh_retry() {
+  local max_attempts=5
+  local attempt=1
+  while true; do
+    if ssh \\
+      -o ConnectTimeout=10 \\
+      -o BatchMode=yes \\
+      -o ControlMaster=no \\
+      -o ControlPath=none \\
+      -o ControlPersist=no \\
+      -- "$HOST" "$@"; then
+      return 0
+    fi
+    if [[ "$attempt" -ge "$max_attempts" ]]; then
+      echo "ssh_retry: command failed after \${max_attempts} attempts" >&2
+      return 1
+    fi
+    sleep "$attempt"
+    attempt=$((attempt + 1))
+  done
+}
+
+local_status() {
+  if [[ "$PLATFORM" == "darwin" ]]; then
+    if command -v launchctl >/dev/null 2>&1; then
+      launchctl print "gui/\$(id -u)/\$SERVICE_LABEL" 2>/dev/null || echo "launchd service not loaded: \$SERVICE_LABEL"
+    else
+      echo "launchctl unavailable"
+    fi
+  else
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl --user status "\$SERVICE_FILE" --no-pager || true
+    else
+      echo "systemctl unavailable"
+    fi
+  fi
+}
+
+cmd_status() {
+  echo "=== local tunnel (\$PLATFORM: \$SERVICE_LABEL) ==="
+  local_status
+  echo "=== remote runtime (\$HOST) ==="
+  ssh_retry bash -s -- "\$REMOTE_UNIT" "\$REMOTE_DAEMON_PID" <<'EOF'
+set -euo pipefail
+unit="$1"
+pid_file="$2"
+if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+  echo "mode=systemd-user"
+  systemctl --user status "$unit" --no-pager || true
+else
+  echo "mode=container-fallback"
+  if [[ -f "$pid_file" ]]; then
+    pid="$(cat "$pid_file")"
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "running pid=$pid"
+    else
+      echo "stale pid=$pid"
+    fi
+  else
+    echo "stopped (no pid file)"
+  fi
+fi
+EOF
+}
+
+cmd_verify() {
+  echo "Verifying remote loopback forward 127.0.0.1:\${REMOTE_PORT} -> local 127.0.0.1:\${LOCAL_PORT} on \${HOST}..."
+  ssh_retry bash -s -- "\$REMOTE_PORT" <<'EOF'
+set -euo pipefail
+port="$1"
+if command -v curl >/dev/null 2>&1; then
+  curl -fsS --max-time 5 "http://127.0.0.1:\${port}/health" >/dev/null
+  echo "ok (curl /health on 127.0.0.1:\${port})"
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -c 'import sys, urllib.request; urllib.request.urlopen("http://127.0.0.1:" + sys.argv[1] + "/health", timeout=5).read()' "$port" >/dev/null
+  echo "ok (python3 /health on 127.0.0.1:\${port})"
+else
+  echo "neither curl nor python3 available on remote host" >&2
+  exit 1
+fi
+EOF
+}
+
+cmd_start_remote() {
+  ssh_retry bash -s -- "\$REMOTE_UNIT" "\$REMOTE_STATE_DIR" "\$REMOTE_DAEMON_CMD" "\$REMOTE_DAEMON_LOG" "\$REMOTE_DAEMON_PID" <<'EOF'
+set -euo pipefail
+unit="$1"
+state_dir="$2"
+daemon_cmd="$3"
+log_file="$4"
+pid_file="$5"
+if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+  systemctl --user enable --now "$unit"
+  echo "started via systemd --user: $unit"
+else
+  mkdir -p "$state_dir"
+  if [[ -f "$pid_file" ]]; then
+    old_pid="$(cat "$pid_file")"
+    if kill -0 "$old_pid" 2>/dev/null; then
+      echo "already running pid=$old_pid"
+      exit 0
+    fi
+  fi
+  setsid sh -c "$daemon_cmd" </dev/null >"$log_file" 2>&1 &
+  echo $! >"$pid_file"
+  echo "started via setsid fallback pid=$(cat "$pid_file") log=$log_file"
+fi
+EOF
+}
+
+cmd_stop_remote() {
+  ssh_retry bash -s -- "\$REMOTE_UNIT" "\$REMOTE_DAEMON_PID" <<'EOF'
+set -euo pipefail
+unit="$1"
+pid_file="$2"
+if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+  systemctl --user stop "$unit" || true
+  echo "stopped via systemd --user: $unit"
+else
+  if [[ -f "$pid_file" ]]; then
+    pid="$(cat "$pid_file")"
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" || true
+      echo "stopped pid=$pid"
+    else
+      echo "not running (stale pid=$pid)"
+    fi
+    rm -f "$pid_file"
+  else
+    echo "already stopped (no pid file)"
+  fi
+fi
+EOF
+}
+
+case "\${1:-}" in
+  status) cmd_status ;;
+  verify) cmd_verify ;;
+  start-remote) cmd_start_remote ;;
+  stop-remote) cmd_stop_remote ;;
+  *)
+    echo "Usage: \$0 {status|verify|start-remote|stop-remote}" >&2
+    exit 2
+    ;;
+esac
+`;
+}
+
+function renderSshRuntimeArtifacts({
+  host,
+  localPort = DEFAULT_SSH_RUNTIME_PORT,
+  remotePort = DEFAULT_SSH_RUNTIME_PORT,
+  platform,
+  logDir = null,
+} = {}) {
+  const safeHost = validateSshHost(host);
+  const resolvedLocalPort = validatePort(localPort, "local-port");
+  const resolvedRemotePort = validatePort(remotePort, "remote-port");
+  const resolvedPlatform = resolveSshPlatform(platform);
+  const labelSuffix = safeHost.replace(/@/g, "-");
+  const label = `com.agentrelaydock.ssh-runtime.${labelSuffix}`;
+  const serviceFile =
+    resolvedPlatform === "darwin"
+      ? `${label}.plist`
+      : `agentrelaydock-ssh-runtime-${labelSuffix}.service`;
+  const sshArgs = buildSshTunnelArgs({
+    host: safeHost,
+    localPort: resolvedLocalPort,
+    remotePort: resolvedRemotePort,
+  });
+  const serviceContent =
+    resolvedPlatform === "darwin"
+      ? renderLaunchAgentPlist({ label, sshArgs, logDir })
+      : renderSystemdUnit({ host: safeHost, sshArgs });
+  const manageScript = renderManageScript({
+    host: safeHost,
+    localPort: resolvedLocalPort,
+    remotePort: resolvedRemotePort,
+    platform: resolvedPlatform,
+    label,
+    serviceFile,
+  });
+  const config = {
+    schema_version: 1,
+    host: safeHost,
+    local_port: resolvedLocalPort,
+    remote_port: resolvedRemotePort,
+    platform: resolvedPlatform,
+    service_label: label,
+    service_file: serviceFile,
+    manage_script: "manage.sh",
+    ssh_args: sshArgs,
+  };
+  return {
+    host: safeHost,
+    local_port: resolvedLocalPort,
+    remote_port: resolvedRemotePort,
+    platform: resolvedPlatform,
+    service_label: label,
+    service_file: serviceFile,
+    service_content: serviceContent,
+    manage_script: manageScript,
+    config,
+  };
+}
+
+function buildSshRuntimeNextSteps({ platform, servicePath, managePath, serviceFile }) {
+  if (platform === "darwin") {
+    return [
+      `mkdir -p "$HOME/Library/LaunchAgents" && cp "${servicePath}" "$HOME/Library/LaunchAgents/${serviceFile}"`,
+      `launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/${serviceFile}"`,
+      `"${managePath}" status`,
+      `"${managePath}" verify`,
+    ];
+  }
+  return [
+    `mkdir -p "$HOME/.config/systemd/user" && cp "${servicePath}" "$HOME/.config/systemd/user/${serviceFile}"`,
+    `systemctl --user daemon-reload && systemctl --user enable --now "${serviceFile}"`,
+    `"${managePath}" status`,
+    `"${managePath}" verify`,
+  ];
+}
+
+function readSshRuntimeMeta(hostName, dirPath) {
+  const configPath = join(dirPath, "config.json");
+  let parsed = null;
+  if (existsSync(configPath)) {
+    try {
+      parsed = JSON.parse(readFileSync(configPath, "utf8"));
+    } catch {
+      parsed = null;
+    }
+  }
+  return {
+    host: typeof parsed?.host === "string" ? parsed.host : hostName,
+    dir: dirPath,
+    local_port: typeof parsed?.local_port === "number" ? parsed.local_port : null,
+    remote_port: typeof parsed?.remote_port === "number" ? parsed.remote_port : null,
+    platform: typeof parsed?.platform === "string" ? parsed.platform : null,
+    service_label: typeof parsed?.service_label === "string" ? parsed.service_label : null,
+    service_file: typeof parsed?.service_file === "string" ? parsed.service_file : null,
+    manage_script: typeof parsed?.manage_script === "string" ? parsed.manage_script : null,
+    created_at: typeof parsed?.created_at === "string" ? parsed.created_at : null,
+  };
+}
+
+async function cmdSshRuntime({ opts, env, action }) {
+  // Register DOCK_TOKEN so redact() guards any echoed output even on offline paths.
+  const envToken = typeof env?.DOCK_TOKEN === "string" ? env.DOCK_TOKEN.trim() : "";
+  if (envToken) secrets.add(envToken);
+
+  const rootDir = join(resolveSshRuntimeHome(opts, env), "ssh-runtimes");
+
+  if (action === "render") {
+    const artifacts = renderSshRuntimeArtifacts({
+      host: opts.host,
+      localPort: opts["local-port"],
+      remotePort: opts["remote-port"],
+      platform: opts.platform,
+    });
+    if (opts.json) {
+      printJson(redactValue(artifacts));
+      return;
+    }
+    print(`# ${artifacts.platform}: ${artifacts.service_file}`);
+    print(artifacts.service_content.trimEnd());
+    print("");
+    print("# manage.sh");
+    print(artifacts.manage_script.trimEnd());
+    return;
+  }
+
+  if (action === "init") {
+    const safeHost = validateSshHost(opts.host);
+    const { targetDir } = sshRuntimeHostDir(rootDir, safeHost);
+    const artifacts = renderSshRuntimeArtifacts({
+      host: safeHost,
+      localPort: opts["local-port"],
+      remotePort: opts["remote-port"],
+      platform: opts.platform,
+      logDir: targetDir,
+    });
+
+    mkdirSync(rootDir, { recursive: true, mode: 0o700 });
+    chmodSync(rootDir, 0o700);
+    mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+    chmodSync(targetDir, 0o700);
+
+    const servicePath = join(targetDir, artifacts.service_file);
+    const managePath = join(targetDir, "manage.sh");
+    const configPath = join(targetDir, "config.json");
+    const configPayload = { ...artifacts.config, created_at: new Date().toISOString() };
+
+    writeFileSync(servicePath, artifacts.service_content, { encoding: "utf8", mode: 0o600 });
+    chmodSync(servicePath, 0o600);
+    writeFileSync(managePath, artifacts.manage_script, { encoding: "utf8", mode: 0o755 });
+    chmodSync(managePath, 0o755);
+    writeFileSync(configPath, `${JSON.stringify(configPayload, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+    chmodSync(configPath, 0o600);
+
+    const nextSteps = buildSshRuntimeNextSteps({
+      platform: artifacts.platform,
+      servicePath,
+      managePath,
+      serviceFile: artifacts.service_file,
+    });
+    const result = {
+      initialized: true,
+      dir: targetDir,
+      files: {
+        service: servicePath,
+        manage_script: managePath,
+        config: configPath,
+      },
+      config: configPayload,
+      next_steps: nextSteps,
+    };
+    if (opts.json) {
+      printJson(redactValue(result));
+      return;
+    }
+    print(`Initialized SSH runtime bridge for ${safeHost} in ${targetDir}`);
+    print(`  service: ${servicePath}`);
+    print(`  manage:  ${managePath}`);
+    print(`  config:  ${configPath}`);
+    print("Next steps:");
+    for (const step of nextSteps) print(`  ${step}`);
+    return;
+  }
+
+  if (action === "list") {
+    const runtimes = [];
+    if (existsSync(rootDir)) {
+      const entries = readdirSync(rootDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        runtimes.push(readSshRuntimeMeta(entry.name, join(rootDir, entry.name)));
+      }
+    }
+    if (opts.json) {
+      printJson(redactValue({ root_dir: rootDir, runtimes }));
+      return;
+    }
+    if (runtimes.length === 0) {
+      print("No SSH runtime bridges configured.");
+      return;
+    }
+    for (const rt of runtimes) {
+      const ports = rt.local_port && rt.remote_port ? `${rt.remote_port}->${rt.local_port}` : "unknown-ports";
+      print(`${rt.host}\t${rt.platform ?? "unknown"}\t${ports}\t${rt.dir}`);
+    }
+    return;
+  }
+
+  if (action === "remove") {
+    const { safeHost, targetDir } = sshRuntimeHostDir(rootDir, opts.host);
+    if (!existsSync(targetDir)) {
+      const missing = { removed: false, host: safeHost, dir: targetDir, message: `No ssh-runtime config found for '${safeHost}'` };
+      if (opts.json) printJson(redactValue(missing));
+      else print(missing.message);
+      return;
+    }
+    rmSync(targetDir, { recursive: true, force: false });
+    const removed = { removed: true, host: safeHost, dir: targetDir };
+    if (opts.json) printJson(redactValue(removed));
+    else print(`Removed SSH runtime bridge for ${safeHost} (${targetDir})`);
+    return;
+  }
+
+  throw new BridgeError(`unknown ssh-runtime action '${action}'`, EXIT_USAGE);
+}
+
 // ------------------------------------------------------------------- main ---
 
 const HANDLERS = {
@@ -2358,12 +2926,17 @@ const HANDLERS = {
   "release-notes": cmdReleaseNotes,
   metrics: cmdMetrics,
   "resolve-b2": cmdResolveB2,
+  "ssh-runtime": cmdSshRuntime,
 };
 
 async function main(argv, env) {
-  const { command, opts } = parseCli(argv);
+  const { command, opts, positionals } = parseCli(argv);
   if (command === "help" || opts.help) {
     print(USAGE.trimEnd());
+    return;
+  }
+  if (command === "ssh-runtime") {
+    await cmdSshRuntime({ opts, env, action: positionals[0] });
     return;
   }
   // The refusal comes before any credential is read or any request is made:
@@ -2390,4 +2963,13 @@ if (isDirectRun) {
   });
 }
 
-export { detectTechStack, normalizeReleaseNoteEntry, recommendTestCommands, renderOnboardBrief, renderReleaseNotes };
+export {
+  detectTechStack,
+  normalizeReleaseNoteEntry,
+  recommendTestCommands,
+  renderOnboardBrief,
+  renderReleaseNotes,
+  renderSshRuntimeArtifacts,
+  validatePort,
+  validateSshHost,
+};
