@@ -1726,7 +1726,19 @@ func (h *Handler) writeRelayDispatchError(w http.ResponseWriter, r *http.Request
 // race — the run advanced or was paused between the swap and the enqueue —
 // cancels the fresh task instead of leaving it to run unowned.
 func (h *Handler) dispatchRelayStage(ctx context.Context, issue db.Issue, run db.IssueRelayRun, role string, fresh bool, note string, actorUserID pgtype.UUID) (db.IssueRelayRun, error) {
-	task, err := h.TaskService.EnqueueRelayTask(ctx, issue, relayAgentForRole(run, role), fresh, note, actorUserID)
+	return h.dispatchRelayStageAt(ctx, issue, run, role, fresh, note, actorUserID, pgtype.Timestamptz{})
+}
+
+func (h *Handler) dispatchRelayStageAt(ctx context.Context, issue db.Issue, run db.IssueRelayRun, role string, fresh bool, note string, actorUserID pgtype.UUID, fireAt pgtype.Timestamptz) (db.IssueRelayRun, error) {
+	var (
+		task db.AgentTaskQueue
+		err  error
+	)
+	if fireAt.Valid {
+		task, err = h.TaskService.EnqueueRelayTaskDeferred(ctx, issue, relayAgentForRole(run, role), fresh, note, actorUserID, fireAt)
+	} else {
+		task, err = h.TaskService.EnqueueRelayTask(ctx, issue, relayAgentForRole(run, role), fresh, note, actorUserID)
+	}
 	if err != nil {
 		return run, err
 	}
@@ -2681,7 +2693,8 @@ func (h *Handler) tryRetryTransientRelayTask(ctx context.Context, task db.AgentT
 		return false
 	}
 	errText := relayTaskErrorText(task, rawOutput, failureReason)
-	if !issuerelay.IsTransientRelayTaskError(errText) {
+	class := issuerelay.ClassifyTransientError(errText)
+	if class.Kind == issuerelay.TransientErrorNone {
 		return false
 	}
 	role, fresh := issuerelay.ResumeStage(run.Stage, int(run.Round), int(run.MaxContextRounds))
@@ -2693,8 +2706,32 @@ func (h *Handler) tryRetryTransientRelayTask(ctx context.Context, task db.AgentT
 		return false
 	}
 
+	now := time.Now().UTC()
+	var resetAt time.Time
+	if class.Kind == issuerelay.TransientErrorRateLimit && task.RuntimeID.Valid {
+		resetAt = h.loadActiveRuntimeRateLimitResetAt(ctx, task.RuntimeID, now)
+	}
+	delay, withinCap := issuerelay.ComputeTransientRetryDelay(class, attempt, resetAt, now)
+	if !withinCap {
+		slog.Info("relay transient retry: cooldown exceeds max delay, escalating to human",
+			"relay_run_id", uuidToString(run.ID),
+			"task_id", uuidToString(task.ID),
+			"kind", class.Kind,
+			"retry_after", class.RetryAfter,
+			"rate_limit_resets_at", resetAt,
+		)
+		return false
+	}
+	fireAt := now.Add(delay).UTC()
+	fireAtParam := pgtype.Timestamptz{Time: fireAt, Valid: true}
+
+	backoffLabel := "网络退避"
+	if class.Kind == issuerelay.TransientErrorRateLimit {
+		backoffLabel = "429/配额冷却退避"
+	}
 	note := h.relayTransientRetryNote(ctx, task, run, role)
-	summary := fmt.Sprintf("检测到瞬时网络/限流抖动，已自动重试第 %d/%d 次，未消耗评审轮次", attempt, issuerelay.MaxTransientRelayRetries)
+	summary := fmt.Sprintf("检测到瞬时网络/限流抖动，已自动重试第 %d/%d 次，未消耗评审轮次（%s %s，预计 %s 恢复）",
+		attempt, issuerelay.MaxTransientRelayRetries, backoffLabel, delay.Round(time.Second), fireAt.Format(time.RFC3339))
 	claimed, err := h.Queries.AdvanceIssueRelayRunWithRevision(ctx, db.AdvanceIssueRelayRunWithRevisionParams{
 		ID:                  run.ID,
 		Revision:            run.Revision,
@@ -2742,7 +2779,7 @@ func (h *Handler) tryRetryTransientRelayTask(ctx context.Context, task db.AgentT
 		}
 		return true
 	}
-	dispatched, err := h.dispatchRelayStage(ctx, issue, claimed, role, fresh, note, claimed.CreatedByUserID)
+	dispatched, err := h.dispatchRelayStageAt(ctx, issue, claimed, role, fresh, note, claimed.CreatedByUserID, fireAtParam)
 	if err != nil {
 		slog.Warn("relay transient retry: dispatch failed", "relay_run_id", uuidToString(claimed.ID), "stage", claimed.Stage, "attempt", attempt, "error", err)
 		if errors.Is(err, errRelayRunMoved) {
@@ -2765,6 +2802,22 @@ func (h *Handler) tryRetryTransientRelayTask(ctx context.Context, task db.AgentT
 	h.postRelaySystemComment(ctx, issue, commentBody)
 	h.publishRelayUpdated(ctx, issue, dispatched)
 	return true
+}
+
+func (h *Handler) loadActiveRuntimeRateLimitResetAt(ctx context.Context, runtimeID pgtype.UUID, now time.Time) time.Time {
+	row, err := h.Queries.GetRuntimeRateLimit(ctx, runtimeID)
+	if err != nil {
+		if !isNotFound(err) {
+			slog.Warn("relay transient retry: load runtime rate limit failed", "runtime_id", uuidToString(runtimeID), "error", err)
+		}
+		return time.Time{}
+	}
+	var snap runtimeRateLimitSnapshot
+	if err := json.Unmarshal(row.Snapshot, &snap); err != nil {
+		slog.Warn("relay transient retry: decode runtime rate limit failed", "runtime_id", uuidToString(runtimeID), "error", err)
+		return time.Time{}
+	}
+	return activeRateLimitResetAt(snap, now)
 }
 
 func (h *Handler) relayTransientRetryNote(ctx context.Context, task db.AgentTaskQueue, run db.IssueRelayRun, role string) string {

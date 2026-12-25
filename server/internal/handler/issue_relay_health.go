@@ -23,15 +23,18 @@ import (
 
 // RelayHealthRuntime is one runtime row in the workspace Dock health summary.
 type RelayHealthRuntime struct {
-	ID              string  `json:"id"`
-	Name            string  `json:"name"`
-	Provider        string  `json:"provider"`
-	Status          string  `json:"status"`
-	CLIVersion      string  `json:"cli_version"`
-	CLIVersionOK    bool    `json:"cli_version_ok"`
-	CLIVersionState string  `json:"cli_version_state"`
-	LastSeenAt      *string `json:"last_seen_at"`
-	ActiveTaskCount int     `json:"active_task_count"`
+	ID                   string   `json:"id"`
+	Name                 string   `json:"name"`
+	Provider             string   `json:"provider"`
+	Status               string   `json:"status"`
+	CLIVersion           string   `json:"cli_version"`
+	CLIVersionOK         bool     `json:"cli_version_ok"`
+	CLIVersionState      string   `json:"cli_version_state"`
+	LastSeenAt           *string  `json:"last_seen_at"`
+	ActiveTaskCount      int      `json:"active_task_count"`
+	RateLimitStatus      string   `json:"rate_limit_status,omitempty"`
+	RateLimitUsedPercent *float64 `json:"rate_limit_used_percent,omitempty"`
+	RateLimitResetsAt    *string  `json:"rate_limit_resets_at,omitempty"`
 }
 
 // RelayHealthDirectoryLock describes active/queued tasks sharing a local
@@ -209,6 +212,17 @@ func (h *Handler) GetWorkspaceRelayHealth(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	runtimeIDs := make([]pgtype.UUID, len(runtimes))
+	for i, rt := range runtimes {
+		runtimeIDs[i] = rt.ID
+	}
+	rateLimits, err := h.queryRuntimeRateLimitSummaries(ctx, runtimeIDs, time.Now().UTC())
+	if err != nil {
+		slog.Warn("relay health: load rate limits failed", "workspace_id", workspaceID, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to load relay health")
+		return
+	}
+
 	runtimeResp := make([]RelayHealthRuntime, len(runtimes))
 	runtimeIndexByID := make(map[string]int, len(runtimes))
 	onlineRuntimes := 0
@@ -220,15 +234,19 @@ func (h *Handler) GetWorkspaceRelayHealth(w http.ResponseWriter, r *http.Request
 		}
 		cliVersion := readRuntimeCLIVersion(rt.Metadata)
 		cliVersionOK, cliVersionState := relayHealthCLIVersionState(cliVersion)
+		rl := rateLimits[rtID]
 		runtimeResp[i] = RelayHealthRuntime{
-			ID:              rtID,
-			Name:            name,
-			Provider:        rt.Provider,
-			Status:          rt.Status,
-			CLIVersion:      cliVersion,
-			CLIVersionOK:    cliVersionOK,
-			CLIVersionState: cliVersionState,
-			LastSeenAt:      timestampToPtr(rt.LastSeenAt),
+			ID:                   rtID,
+			Name:                 name,
+			Provider:             rt.Provider,
+			Status:               rt.Status,
+			CLIVersion:           cliVersion,
+			CLIVersionOK:         cliVersionOK,
+			CLIVersionState:      cliVersionState,
+			LastSeenAt:           timestampToPtr(rt.LastSeenAt),
+			RateLimitStatus:      rl.Status,
+			RateLimitUsedPercent: rl.UsedPercent,
+			RateLimitResetsAt:    rl.resetsAtPtr(),
 		}
 		runtimeIndexByID[rtID] = i
 		if rt.Status == "online" {

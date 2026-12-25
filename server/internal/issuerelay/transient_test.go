@@ -1,6 +1,9 @@
 package issuerelay
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestIsTransientRelayTaskError(t *testing.T) {
 	cases := []struct {
@@ -80,4 +83,147 @@ func TestIsTransientRelayTaskError(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClassifyTransientError(t *testing.T) {
+	cases := []struct {
+		name      string
+		msg       string
+		wantKind  TransientErrorKind
+		wantAfter time.Duration
+	}{
+		{
+			name:      "individual quota reached resets in 2h23m13s",
+			msg:       "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h23m13s.",
+			wantKind:  TransientErrorRateLimit,
+			wantAfter: 2*time.Hour + 23*time.Minute + 13*time.Second,
+		},
+		{
+			name:      "resets in 30s",
+			msg:       "429 Too Many Requests. Resets in 30s",
+			wantKind:  TransientErrorRateLimit,
+			wantAfter: 30 * time.Second,
+		},
+		{
+			name:      "resets in 2m5s",
+			msg:       "RESOURCE_EXHAUSTED: quota exceeded, resets in 2m5s",
+			wantKind:  TransientErrorRateLimit,
+			wantAfter: 2*time.Minute + 5*time.Second,
+		},
+		{
+			name:      "resets in 1h2m3s",
+			msg:       "rate limit reached; Resets in 1h2m3s",
+			wantKind:  TransientErrorRateLimit,
+			wantAfter: time.Hour + 2*time.Minute + 3*time.Second,
+		},
+		{
+			name:      "retry-after 45",
+			msg:       "HTTP 429 Too Many Requests; Retry-After: 45",
+			wantKind:  TransientErrorRateLimit,
+			wantAfter: 45 * time.Second,
+		},
+		{
+			name:      "retry-after 400 not treated as http 400",
+			msg:       "capacity exceeded; Retry-After: 400",
+			wantKind:  TransientErrorRateLimit,
+			wantAfter: 400 * time.Second,
+		},
+		{
+			name:      "huge duration does not overflow",
+			msg:       "quota reached; Resets in 99999999999999h",
+			wantKind:  TransientErrorRateLimit,
+			wantAfter: time.Duration(1<<63 - 1),
+		},
+		{
+			name:      "network jitter distinct from rate limit",
+			msg:       "read tcp 10.0.0.1:443: connection reset by peer",
+			wantKind:  TransientErrorNetwork,
+			wantAfter: 0,
+		},
+		{
+			name:      "502 bad gateway is network",
+			msg:       "502 Bad Gateway",
+			wantKind:  TransientErrorNetwork,
+			wantAfter: 0,
+		},
+		{
+			name:      "insufficient quota remains permanent",
+			msg:       "You exceeded your current quota, insufficient_quota: check your billing details",
+			wantKind:  TransientErrorNone,
+			wantAfter: 0,
+		},
+		{
+			name:      "syntax error with resets in remains permanent",
+			msg:       "SyntaxError: rate limit Resets in 30s",
+			wantKind:  TransientErrorNone,
+			wantAfter: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ClassifyTransientError(tc.msg)
+			if got.Kind != tc.wantKind || got.RetryAfter != tc.wantAfter {
+				t.Fatalf("ClassifyTransientError(%q) = %+v, want kind=%q after=%v",
+					tc.msg, got, tc.wantKind, tc.wantAfter)
+			}
+		})
+	}
+}
+
+func TestComputeTransientRetryDelay(t *testing.T) {
+	now := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+
+	t.Run("network exponential backoff", func(t *testing.T) {
+		class := TransientErrorClassification{Kind: TransientErrorNetwork}
+		for _, tc := range []struct {
+			attempt int
+			want    time.Duration
+		}{
+			{attempt: 1, want: 5 * time.Second},
+			{attempt: 2, want: 15 * time.Second},
+			{attempt: 3, want: 30 * time.Second},
+		} {
+			got, ok := ComputeTransientRetryDelay(class, tc.attempt, time.Time{}, now)
+			if !ok || got != tc.want {
+				t.Fatalf("attempt %d: got (%v, %v), want (%v, true)", tc.attempt, got, ok, tc.want)
+			}
+		}
+	})
+
+	t.Run("rate limit adds buffer and enforces bounds", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			after   time.Duration
+			resetAt time.Time
+			attempt int
+			want    time.Duration
+			wantOK  bool
+		}{
+			{name: "no hint uses exponential backoff", attempt: 2, want: 15 * time.Second, wantOK: true},
+			{name: "30s plus 3s buffer", after: 30 * time.Second, attempt: 1, want: 33 * time.Second, wantOK: true},
+			{name: "1s plus 3s clamped to min 5s", after: time.Second, attempt: 1, want: MinTransientRetryDelay, wantOK: true},
+			{name: "30m boundary capped at 30m", after: 30 * time.Minute, attempt: 1, want: MaxTransientRetryDelay, wantOK: true},
+			{name: "30m1s exceeds cap escalates", after: 30*time.Minute + time.Second, attempt: 1, want: 0, wantOK: false},
+			{name: "2h23m13s exceeds cap escalates", after: 2*time.Hour + 23*time.Minute + 13*time.Second, attempt: 1, want: 0, wantOK: false},
+			{name: "snapshot reset overrides shorter text", after: 30 * time.Second, resetAt: now.Add(5 * time.Minute), attempt: 1, want: 5*time.Minute + 3*time.Second, wantOK: true},
+			{name: "past snapshot reset ignored", after: 30 * time.Second, resetAt: now.Add(-5 * time.Minute), attempt: 1, want: 33 * time.Second, wantOK: true},
+			{name: "snapshot reset over 30m escalates", resetAt: now.Add(45 * time.Minute), attempt: 1, want: 0, wantOK: false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				class := TransientErrorClassification{Kind: TransientErrorRateLimit, RetryAfter: tc.after}
+				got, ok := ComputeTransientRetryDelay(class, tc.attempt, tc.resetAt, now)
+				if ok != tc.wantOK || got != tc.want {
+					t.Fatalf("got (%v, %v), want (%v, %v)", got, ok, tc.want, tc.wantOK)
+				}
+			})
+		}
+	})
+
+	t.Run("non-transient returns false", func(t *testing.T) {
+		if got, ok := ComputeTransientRetryDelay(TransientErrorClassification{}, 1, time.Time{}, now); ok || got != 0 {
+			t.Fatalf("got (%v, %v), want (0, false)", got, ok)
+		}
+	})
 }

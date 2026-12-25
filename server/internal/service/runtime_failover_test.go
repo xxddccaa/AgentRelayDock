@@ -130,3 +130,59 @@ func TestEvaluateRuntimeFailover_FallsBackToOtherProviderAndHandlesNoBackup(t *t
 		}
 	})
 }
+
+func TestEvaluateRuntimeFailover_RateLimitedAndHighWatermarkExcludedFromCandidates(t *testing.T) {
+	pct100 := 100.0
+	pct88 := 88.0
+	pct40 := 40.0
+	runtimes := []RuntimeHealthInput{
+		{ID: "rt-off", Name: "Alpha Offline", Provider: "claude", Status: "offline"},
+		{
+			ID:                   "rt-rej",
+			Name:                 "Beta Rejected",
+			Provider:             "claude",
+			Status:               "online",
+			RateLimitStatus:      "rejected",
+			RateLimitUsedPercent: &pct100,
+			RateLimitResetsAt:    "2026-12-26T02:00:00Z",
+			RateLimited:          true,
+		},
+		{
+			ID:                   "rt-high",
+			Name:                 "Gamma High",
+			Provider:             "claude",
+			Status:               "online",
+			RateLimitStatus:      "warning",
+			RateLimitUsedPercent: &pct88,
+			RateLimitResetsAt:    "2026-12-26T01:30:00Z",
+			RateLimitHighUsage:   true,
+		},
+		{
+			ID:                   "rt-ok",
+			Name:                 "Delta Healthy",
+			Provider:             "codex",
+			Status:               "online",
+			RateLimitStatus:      "allowed",
+			RateLimitUsedPercent: &pct40,
+		},
+	}
+
+	advisories := EvaluateRuntimeFailover(runtimes, nil, 3)
+	if len(advisories) != 3 {
+		t.Fatalf("expected 3 advisories (offline, rate_limited, rate_limit_high), got %d: %+v", len(advisories), advisories)
+	}
+	if advisories[0].Reason != RuntimeFailoverReasonOffline || advisories[1].Reason != RuntimeFailoverReasonRateLimited || advisories[2].Reason != RuntimeFailoverReasonRateLimitHigh {
+		t.Fatalf("unexpected advisory order/reasons: %+v", advisories)
+	}
+	for _, adv := range advisories {
+		if adv.Recommended == nil || adv.Recommended.ID != "rt-ok" || len(adv.Candidates) != 1 {
+			t.Fatalf("expected only healthy rt-ok as candidate for %s, got %+v", adv.RuntimeID, adv)
+		}
+	}
+	if advisories[1].RateLimitStatus != "rejected" || advisories[1].RateLimitResetsAt != "2026-12-26T02:00:00Z" || advisories[1].RateLimitUsedPercent == nil || *advisories[1].RateLimitUsedPercent != 100 {
+		t.Fatalf("rate_limited advisory missing metadata: %+v", advisories[1])
+	}
+	if advisories[2].RateLimitStatus != "warning" || advisories[2].RateLimitResetsAt != "2026-12-26T01:30:00Z" || advisories[2].RateLimitUsedPercent == nil || *advisories[2].RateLimitUsedPercent != 88 {
+		t.Fatalf("rate_limit_high advisory missing metadata: %+v", advisories[2])
+	}
+}

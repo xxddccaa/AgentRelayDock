@@ -1,14 +1,26 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
 
 	obsmetrics "github.com/multica-ai/multica/server/internal/metrics"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
+)
+
+const (
+	// taskUsageHourlyRollupAdvisoryLock matches the global lock key used by
+	// rollup_task_usage_hourly() and internal/taskusagebackfill.
+	taskUsageHourlyRollupAdvisoryLock int64 = 4246
+	pricingRollupTimeout                    = 3 * time.Second
 )
 
 type runtimeModelPricing struct {
@@ -35,6 +47,7 @@ func (h *Handler) manageRuntimeModelPricing(w http.ResponseWriter, r *http.Reque
 	}
 	var updated int64
 	var backfilledRows int64
+	var backfillAt time.Time
 	var err error
 	var pricing *runtimeModelPricing
 	if tool == "runtime_model_pricing_set" {
@@ -70,6 +83,9 @@ func (h *Handler) manageRuntimeModelPricing(w http.ResponseWriter, r *http.Reque
 			RuntimeID: runtime.ID, WorkspaceID: runtime.WorkspaceID, Model: model, Pricing: payload,
 		})
 		if err == nil && updated > 0 {
+			err = tx.QueryRow(r.Context(), `SELECT now()`).Scan(&backfillAt)
+		}
+		if err == nil && updated > 0 {
 			backfilledRows, err = qtx.BackfillTaskUsageCostByRuntimeModel(r.Context(), db.BackfillTaskUsageCostByRuntimeModelParams{
 				RuntimeID:      runtime.ID,
 				Model:          model,
@@ -97,9 +113,68 @@ func (h *Handler) manageRuntimeModelPricing(w http.ResponseWriter, r *http.Reque
 	}
 	resp := map[string]any{"runtime_id": uuidToString(runtime.ID), "model": model, "pricing": pricing}
 	if tool == "runtime_model_pricing_set" {
+		rollupRefreshed := false
+		if backfilledRows > 0 {
+			rollupRefreshed = h.refreshTaskUsageHourlyAfterPricingBackfill(r.Context(), runtime.ID, model, backfilledRows, backfillAt)
+		}
 		resp["backfilled_rows"] = backfilledRows
+		resp["rollup_refreshed"] = rollupRefreshed
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// refreshTaskUsageHourlyAfterPricingBackfill recomputes hourly buckets touched
+// by BackfillTaskUsageCostByRuntimeModel right after the pricing transaction
+// commits. It runs rollup_task_usage_hourly_window under advisory lock 4246
+// rather than rollup_task_usage_hourly(), because the cron entrypoint caps v_to
+// at now() - 5 minutes and would miss rows whose updated_at was just set to
+// now(), and it avoids advancing the cron watermark.
+func (h *Handler) refreshTaskUsageHourlyAfterPricingBackfill(
+	reqCtx context.Context,
+	runtimeID pgtype.UUID,
+	model string,
+	backfilledRows int64,
+	backfillAt time.Time,
+) bool {
+	rollupCtx, cancel := context.WithTimeout(context.WithoutCancel(reqCtx), pricingRollupTimeout)
+	defer cancel()
+
+	tx, err := h.TxStarter.Begin(rollupCtx)
+	if err != nil {
+		slog.Warn("runtime model pricing: begin rollup tx failed",
+			"runtime_id", uuidToString(runtimeID), "model", model, "backfilled_rows", backfilledRows, "error", err)
+		return false
+	}
+	defer tx.Rollback(rollupCtx)
+
+	var locked bool
+	if err := tx.QueryRow(rollupCtx, `SELECT pg_try_advisory_xact_lock($1)`, taskUsageHourlyRollupAdvisoryLock).Scan(&locked); err != nil {
+		slog.Warn("runtime model pricing: acquire rollup advisory lock failed",
+			"runtime_id", uuidToString(runtimeID), "model", model, "backfilled_rows", backfilledRows, "error", err)
+		return false
+	}
+	if !locked {
+		slog.Warn("runtime model pricing: rollup advisory lock busy, skipping immediate refresh",
+			"runtime_id", uuidToString(runtimeID), "model", model, "backfilled_rows", backfilledRows)
+		return false
+	}
+
+	windowFrom := backfillAt.Add(-time.Second)
+	var rolledUp int64
+	if err := tx.QueryRow(rollupCtx,
+		`SELECT rollup_task_usage_hourly_window($1::timestamptz, now() + interval '1 millisecond')`,
+		windowFrom,
+	).Scan(&rolledUp); err != nil {
+		slog.Warn("runtime model pricing: refresh hourly rollup failed",
+			"runtime_id", uuidToString(runtimeID), "model", model, "backfilled_rows", backfilledRows, "error", err)
+		return false
+	}
+	if err := tx.Commit(rollupCtx); err != nil {
+		slog.Warn("runtime model pricing: commit rollup tx failed",
+			"runtime_id", uuidToString(runtimeID), "model", model, "backfilled_rows", backfilledRows, "error", err)
+		return false
+	}
+	return true
 }
 
 func readRuntimeModelPricing(runtime db.AgentRuntime) map[string]*runtimeModelPricing {

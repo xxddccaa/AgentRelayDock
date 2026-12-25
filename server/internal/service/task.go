@@ -1344,6 +1344,13 @@ func (s *TaskService) EnqueueRelayTask(ctx context.Context, issue db.Issue, agen
 	return s.enqueueMentionTaskWithCommentPlan(ctx, issue, agentID, pgtype.UUID{}, nil, false, pgtype.UUID{}, forceFreshSession, handoffNote, actorUserID, pgtype.UUID{}, OriginRelayStage, false, false)
 }
 
+// EnqueueRelayTaskDeferred queues one step of an 8+2 relay in the 'deferred'
+// state until fireAt using CreateAgentTask's native fire_at support (without
+// setting channel_issue_media_pending).
+func (s *TaskService) EnqueueRelayTaskDeferred(ctx context.Context, issue db.Issue, agentID pgtype.UUID, forceFreshSession bool, handoffNote string, actorUserID pgtype.UUID, fireAt pgtype.Timestamptz) (db.AgentTaskQueue, error) {
+	return s.enqueueMentionTaskWithCommentPlanAt(ctx, issue, agentID, pgtype.UUID{}, nil, false, pgtype.UUID{}, forceFreshSession, handoffNote, actorUserID, pgtype.UUID{}, OriginRelayStage, false, false, fireAt)
+}
+
 // EnqueueRelayReleaseTask starts the first coding round of a relay the
 // dependency queue released. The relay already verified every direct
 // prerequisite (closed, or an approved prerequisite relay), so this path is
@@ -1590,6 +1597,10 @@ func (s *TaskService) enqueueMentionTask(ctx context.Context, issue db.Issue, ag
 }
 
 func (s *TaskService) enqueueMentionTaskWithCommentPlan(ctx context.Context, issue db.Issue, agentID pgtype.UUID, triggerCommentID pgtype.UUID, coalescedCommentIDs []pgtype.UUID, isLeader bool, squadID pgtype.UUID, forceFreshSession bool, handoffNote string, actorUserID pgtype.UUID, rerunOfTaskID pgtype.UUID, origin RunOrigin, freshRerun, workflowHandoff bool) (db.AgentTaskQueue, error) {
+	return s.enqueueMentionTaskWithCommentPlanAt(ctx, issue, agentID, triggerCommentID, coalescedCommentIDs, isLeader, squadID, forceFreshSession, handoffNote, actorUserID, rerunOfTaskID, origin, freshRerun, workflowHandoff, pgtype.Timestamptz{})
+}
+
+func (s *TaskService) enqueueMentionTaskWithCommentPlanAt(ctx context.Context, issue db.Issue, agentID pgtype.UUID, triggerCommentID pgtype.UUID, coalescedCommentIDs []pgtype.UUID, isLeader bool, squadID pgtype.UUID, forceFreshSession bool, handoffNote string, actorUserID pgtype.UUID, rerunOfTaskID pgtype.UUID, origin RunOrigin, freshRerun, workflowHandoff bool, fireAt pgtype.Timestamptz) (db.AgentTaskQueue, error) {
 	if err := guardIssueNotInTriage(ctx, s.Queries, issue.ID, origin); err != nil {
 		return db.AgentTaskQueue{}, err
 	}
@@ -1657,6 +1668,7 @@ func (s *TaskService) enqueueMentionTaskWithCommentPlan(ctx context.Context, iss
 		// Stamp the reviewed head so dedup can distinguish this run's target
 		// from a later request against a new HEAD (TEN-356).
 		HeadSha: headShaText(s.ResolveIssueReviewSHA(ctx, issue.ID)),
+		FireAt:  fireAt,
 	}
 	var task db.AgentTaskQueue
 	if workflowHandoff {
@@ -1682,6 +1694,12 @@ func (s *TaskService) enqueueMentionTaskWithCommentPlan(ctx context.Context, iss
 
 	slog.Info("mention task enqueued", "task_id", util.UUIDToString(task.ID), "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(agentID), "is_leader_task", isLeader)
 	s.RecordHumanDelegation(ctx, attr)
+	if fireAt.Valid {
+		// Deferred tasks stay inert until PromoteDueDeferredTasksForRuntimes
+		// promotes them after fire_at, which broadcasts EventTaskQueued and
+		// notifies the daemon.
+		return task, nil
+	}
 	if workflowHandoff {
 		// Publish the durable waiting task before promotion can publish queued
 		// or the daemon can claim it. Existing promotion handles occupied slots.

@@ -1330,6 +1330,7 @@ func TestManagementRuntimeModelPricingBackfillsZeroAndNullCosts(t *testing.T) {
 	if testHandler == nil || testPool == nil {
 		t.Skip("database not available")
 	}
+	lockRollupSingleton(t)
 	manager := createHandlerTestAgent(t, "Pricing backfill manager", nil)
 	worker := createHandlerTestAgent(t, "Pricing backfill worker", nil)
 	issue := dbfx.Issue(t, "Pricing backfill issue")
@@ -1404,13 +1405,17 @@ func TestManagementRuntimeModelPricingBackfillsZeroAndNullCosts(t *testing.T) {
 		t.Fatalf("runtime_model_pricing_set failed: %+v", mcpResp)
 	}
 	var setOut struct {
-		BackfilledRows int64 `json:"backfilled_rows"`
+		BackfilledRows  int64 `json:"backfilled_rows"`
+		RollupRefreshed bool  `json:"rollup_refreshed"`
 	}
 	if err := json.Unmarshal([]byte(mcpResp.Result.Content[0].Text), &setOut); err != nil {
 		t.Fatalf("decode set output: %v (%s)", err, mcpResp.Result.Content[0].Text)
 	}
 	if setOut.BackfilledRows != 2 {
 		t.Fatalf("backfilled_rows = %d, want 2", setOut.BackfilledRows)
+	}
+	if !setOut.RollupRefreshed {
+		t.Fatalf("rollup_refreshed = false, want true when backfilled_rows > 0")
 	}
 
 	readTicks := func(taskID string) *int64 {
@@ -1437,6 +1442,122 @@ func TestManagementRuntimeModelPricingBackfillsZeroAndNullCosts(t *testing.T) {
 	}
 	if got := readTicks(taskOtherRuntime); got != nil {
 		t.Fatalf("taskOtherRuntime cost_usd_ticks = %v, want nil", got)
+	}
+}
+
+func TestManagementRuntimeModelPricingRefreshesDashboardUsageImmediately(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	lockRollupSingleton(t)
+
+	manager := createHandlerTestAgent(t, "Pricing rollup manager", nil)
+	worker := createHandlerTestAgent(t, "Pricing rollup worker", nil)
+	issue := dbfx.Issue(t, "Pricing rollup issue")
+	runtime := dbfx.Runtime(t, "Pricing rollup runtime")
+	managerToken := managementTaskToken(t, manager, issue, testUserID)
+	grant := testutil.WithURLParams(newRequest(http.MethodPut, "/api/agents/"+manager+"/management", map[string]bool{"enabled": true}), "id", manager)
+	testutil.Call(t, testHandler.SetAgentManagement, grant).Want(http.StatusOK)
+
+	router := chi.NewRouter()
+	router.Use(middleware.Auth(testHandler.Queries, nil, nil))
+	router.Use(middleware.RequireWorkspaceRole(testHandler.Queries, "owner", "admin"))
+	router.Post("/api/management/mcp", testHandler.AgentManagementMCP)
+
+	callSet := func(model string) (int64, bool) {
+		t.Helper()
+		req := newRequest(http.MethodPost, "/api/management/mcp", map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{
+				"name": "runtime_model_pricing_set",
+				"arguments": map[string]any{
+					"runtime_id":  runtime,
+					"model":       model,
+					"input":       2.0,
+					"output":      10.0,
+					"cache_read":  0.2,
+					"cache_write": 2.0,
+					"source_url":  "https://example.com/pricing",
+				},
+			},
+		})
+		req.Header.Set("Authorization", "Bearer "+managerToken)
+		var mcpResp managementTestResponse
+		testutil.Call(t, router.ServeHTTP, req).Want(http.StatusOK).JSON(&mcpResp)
+		if mcpResp.Error != nil || mcpResp.Result.IsError || len(mcpResp.Result.Content) != 1 {
+			t.Fatalf("runtime_model_pricing_set failed: %+v", mcpResp)
+		}
+		var out struct {
+			BackfilledRows  int64 `json:"backfilled_rows"`
+			RollupRefreshed bool  `json:"rollup_refreshed"`
+		}
+		if err := json.Unmarshal([]byte(mcpResp.Result.Content[0].Text), &out); err != nil {
+			t.Fatalf("decode set output: %v (%s)", err, mcpResp.Result.Content[0].Text)
+		}
+		return out.BackfilledRows, out.RollupRefreshed
+	}
+
+	model := "pricing-instant-" + uuid.NewString()[:8]
+	taskID := dbfx.Task(t, worker, testutil.Cols{"runtime_id": runtime, "status": "completed", "issue_id": issue})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": taskID, "provider": "anthropic", "model": model,
+		"input_tokens": 100000, "output_tokens": 50000,
+	})
+
+	// 1) Backfill > 0 immediately refreshes task_usage_hourly so dashboard sees non-zero cost.
+	backfilled, refreshed := callSet(model)
+	if backfilled != 1 || !refreshed {
+		t.Fatalf("first set: backfilled=%d refreshed=%v, want 1 / true", backfilled, refreshed)
+	}
+	var daily []DashboardUsageDailyResponse
+	testutil.Call(t, testHandler.GetDashboardUsageDaily, newRequest(http.MethodGet, "/api/dashboard/usage/daily?days=2&tz=UTC", nil)).
+		Want(http.StatusOK).JSON(&daily)
+	var found *DashboardUsageDailyResponse
+	for i := range daily {
+		if daily[i].Model == model {
+			found = &daily[i]
+			break
+		}
+	}
+	// (100000*2 + 50000*10) * 1e4 = 700000 * 1e4 = 7_000_000_000
+	if found == nil {
+		t.Fatalf("GetDashboardUsageDaily missing model %q right after pricing set: %+v", model, daily)
+	}
+	if found.CostUSDTicks != 7_000_000_000 {
+		t.Fatalf("dashboard cost_usd_ticks = %d, want 7000000000", found.CostUSDTicks)
+	}
+	if found.UncostedInputTokens != 0 || found.UncostedOutputTokens != 0 {
+		t.Fatalf("dashboard uncosted tokens must be 0, got %+v", *found)
+	}
+
+	// 2) No uncosted rows left -> skips rollup and returns rollup_refreshed=false.
+	backfilled, refreshed = callSet(model)
+	if backfilled != 0 || refreshed {
+		t.Fatalf("second set: backfilled=%d refreshed=%v, want 0 / false", backfilled, refreshed)
+	}
+
+	// 3) Advisory lock contention -> still 200 OK with backfilled_rows=1 and rollup_refreshed=false.
+	busyModel := "pricing-lockbusy-" + uuid.NewString()[:8]
+	busyTask := dbfx.Task(t, worker, testutil.Cols{"runtime_id": runtime, "status": "completed", "issue_id": issue})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": busyTask, "provider": "anthropic", "model": busyModel,
+		"input_tokens": 50000,
+	})
+	lockConn, err := testPool.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("acquire lock conn: %v", err)
+	}
+	if _, err := lockConn.Exec(context.Background(), `SELECT pg_advisory_lock($1)`, taskUsageHourlyRollupAdvisoryLock); err != nil {
+		lockConn.Release()
+		t.Fatalf("hold advisory lock 4246: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, taskUsageHourlyRollupAdvisoryLock)
+		lockConn.Release()
+	})
+	backfilled, refreshed = callSet(busyModel)
+	if backfilled != 1 || refreshed {
+		t.Fatalf("lock-busy set: backfilled=%d refreshed=%v, want 1 / false", backfilled, refreshed)
 	}
 }
 

@@ -97,12 +97,22 @@ func (h *Handler) GetWorkspaceRuntimeFailoverAdvisory(w http.ResponseWriter, r *
 	}
 
 	runtimeIDs := make([]pgtype.UUID, 0, len(runtimes))
+	for _, rt := range runtimes {
+		runtimeIDs = append(runtimeIDs, rt.ID)
+	}
+	rateLimits, err := h.queryRuntimeRateLimitSummaries(ctx, runtimeIDs, time.Now().UTC())
+	if err != nil {
+		slog.Warn("runtime failover: query rate limits failed", "workspace_id", workspaceID, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to evaluate runtime failover advisory")
+		return
+	}
+
 	inputs := make([]service.RuntimeHealthInput, 0, len(runtimes))
 	onlineCount := 0
 	offlineCount := 0
 
 	for _, rt := range runtimes {
-		runtimeIDs = append(runtimeIDs, rt.ID)
+		rtID := uuidToString(rt.ID)
 		name := rt.Name
 		if rt.CustomName.Valid && strings.TrimSpace(rt.CustomName.String) != "" {
 			name = strings.TrimSpace(rt.CustomName.String)
@@ -114,11 +124,17 @@ func (h *Handler) GetWorkspaceRuntimeFailoverAdvisory(w http.ResponseWriter, r *
 		case "offline":
 			offlineCount++
 		}
+		rl := rateLimits[rtID]
 		inputs = append(inputs, service.RuntimeHealthInput{
-			ID:       uuidToString(rt.ID),
-			Name:     name,
-			Provider: rt.Provider,
-			Status:   status,
+			ID:                   rtID,
+			Name:                 name,
+			Provider:             rt.Provider,
+			Status:               status,
+			RateLimitStatus:      rl.Status,
+			RateLimitUsedPercent: rl.UsedPercent,
+			RateLimitResetsAt:    rl.resetsAtRFC3339(),
+			RateLimited:          rl.RateLimited,
+			RateLimitHighUsage:   rl.HighUsage,
 		})
 	}
 

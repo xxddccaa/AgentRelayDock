@@ -14,16 +14,23 @@ type RuntimeFailoverReason string
 
 const (
 	RuntimeFailoverReasonOffline             RuntimeFailoverReason = "runtime_offline"
+	RuntimeFailoverReasonRateLimited         RuntimeFailoverReason = "rate_limited"
 	RuntimeFailoverReasonConsecutiveFailures RuntimeFailoverReason = "consecutive_failures"
+	RuntimeFailoverReasonRateLimitHigh       RuntimeFailoverReason = "rate_limit_high"
 )
 
 // RuntimeHealthInput is the minimal visible runtime snapshot needed by
 // EvaluateRuntimeFailover.
 type RuntimeHealthInput struct {
-	ID       string
-	Name     string
-	Provider string
-	Status   string
+	ID                   string
+	Name                 string
+	Provider             string
+	Status               string
+	RateLimitStatus      string
+	RateLimitUsedPercent *float64
+	RateLimitResetsAt    string
+	RateLimited          bool
+	RateLimitHighUsage   bool
 }
 
 // RuntimeFailoverRecommendation describes one healthy backup candidate.
@@ -34,23 +41,28 @@ type RuntimeFailoverRecommendation struct {
 	SameProvider bool   `json:"same_provider"`
 }
 
-// RuntimeFailoverAdvisory captures a single runtime that is offline or hitting
-// consecutive task failures, together with ranked healthy backup candidates.
+// RuntimeFailoverAdvisory captures a single runtime that is offline, hitting
+// consecutive task failures, or rate-limited / at high quota watermark,
+// together with ranked healthy backup candidates.
 type RuntimeFailoverAdvisory struct {
-	RuntimeID           string                          `json:"runtime_id"`
-	RuntimeName         string                          `json:"runtime_name"`
-	Provider            string                          `json:"provider"`
-	Status              string                          `json:"status"`
-	Reason              RuntimeFailoverReason           `json:"reason"`
-	ConsecutiveFailures int                             `json:"consecutive_failures"`
-	Threshold           int                             `json:"threshold"`
-	Recommended         *RuntimeFailoverRecommendation  `json:"recommended"`
-	Candidates          []RuntimeFailoverRecommendation `json:"candidates"`
+	RuntimeID            string                          `json:"runtime_id"`
+	RuntimeName          string                          `json:"runtime_name"`
+	Provider             string                          `json:"provider"`
+	Status               string                          `json:"status"`
+	Reason               RuntimeFailoverReason           `json:"reason"`
+	ConsecutiveFailures  int                             `json:"consecutive_failures"`
+	Threshold            int                             `json:"threshold"`
+	RateLimitStatus      string                          `json:"rate_limit_status,omitempty"`
+	RateLimitUsedPercent *float64                        `json:"rate_limit_used_percent,omitempty"`
+	RateLimitResetsAt    string                          `json:"rate_limit_resets_at,omitempty"`
+	Recommended          *RuntimeFailoverRecommendation  `json:"recommended"`
+	Candidates           []RuntimeFailoverRecommendation `json:"candidates"`
 }
 
-// EvaluateRuntimeFailover inspects visible workspace runtimes and recent
-// consecutive failure counts, returning advisories for any runtime that is
-// offline or has reached threshold consecutive failures.
+// EvaluateRuntimeFailover inspects visible workspace runtimes, recent
+// consecutive failure counts, and optional rate-limit signals, returning
+// advisories for any runtime that is offline, rate-limited, has reached
+// threshold consecutive failures, or sits at high quota watermark.
 //
 // Candidates are drawn exclusively from the caller-supplied healthy online
 // runtimes (preserving visibility boundaries) and ranked same-provider first,
@@ -68,7 +80,7 @@ func EvaluateRuntimeFailover(
 	for _, rt := range runtimes {
 		status := strings.ToLower(strings.TrimSpace(rt.Status))
 		failures := failureCount(recentFailures, rt.ID)
-		if status == "online" && failures < threshold {
+		if status == "online" && failures < threshold && !rt.RateLimited && !rt.RateLimitHighUsage {
 			healthy = append(healthy, rt)
 		}
 	}
@@ -82,8 +94,12 @@ func EvaluateRuntimeFailover(
 		switch {
 		case status == "offline":
 			reason = RuntimeFailoverReasonOffline
+		case rt.RateLimited:
+			reason = RuntimeFailoverReasonRateLimited
 		case failures >= threshold:
 			reason = RuntimeFailoverReasonConsecutiveFailures
+		case rt.RateLimitHighUsage:
+			reason = RuntimeFailoverReasonRateLimitHigh
 		default:
 			continue
 		}
@@ -96,24 +112,24 @@ func EvaluateRuntimeFailover(
 		}
 
 		advisories = append(advisories, RuntimeFailoverAdvisory{
-			RuntimeID:           rt.ID,
-			RuntimeName:         rt.Name,
-			Provider:            rt.Provider,
-			Status:              status,
-			Reason:              reason,
-			ConsecutiveFailures: failures,
-			Threshold:           threshold,
-			Recommended:         recommended,
-			Candidates:          candidates,
+			RuntimeID:            rt.ID,
+			RuntimeName:          rt.Name,
+			Provider:             rt.Provider,
+			Status:               status,
+			Reason:               reason,
+			ConsecutiveFailures:  failures,
+			Threshold:            threshold,
+			RateLimitStatus:      rt.RateLimitStatus,
+			RateLimitUsedPercent: rt.RateLimitUsedPercent,
+			RateLimitResetsAt:    rt.RateLimitResetsAt,
+			Recommended:          recommended,
+			Candidates:           candidates,
 		})
 	}
 
 	slices.SortFunc(advisories, func(a, b RuntimeFailoverAdvisory) int {
 		if a.Reason != b.Reason {
-			if a.Reason == RuntimeFailoverReasonOffline {
-				return -1
-			}
-			return 1
+			return failoverReasonRank(a.Reason) - failoverReasonRank(b.Reason)
 		}
 		if a.ConsecutiveFailures != b.ConsecutiveFailures {
 			if a.ConsecutiveFailures > b.ConsecutiveFailures {
@@ -128,6 +144,21 @@ func EvaluateRuntimeFailover(
 	})
 
 	return advisories
+}
+
+func failoverReasonRank(reason RuntimeFailoverReason) int {
+	switch reason {
+	case RuntimeFailoverReasonOffline:
+		return 0
+	case RuntimeFailoverReasonRateLimited:
+		return 1
+	case RuntimeFailoverReasonConsecutiveFailures:
+		return 2
+	case RuntimeFailoverReasonRateLimitHigh:
+		return 3
+	default:
+		return 4
+	}
 }
 
 func failureCount(recentFailures map[string]int, runtimeID string) int {

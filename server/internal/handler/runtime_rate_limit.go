@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"math"
@@ -177,4 +178,191 @@ func (h *Handler) GetRuntimeRateLimits(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"rate_limits": json.RawMessage(row.Snapshot)})
+}
+
+const (
+	// runtimeRateLimitHighWatermarkPct marks an unexpired rate-limit window as
+	// near-exhausted for health reporting and failover backup filtering.
+	runtimeRateLimitHighWatermarkPct = 85.0
+
+	listRuntimeRateLimitsSQL = `
+SELECT runtime_id, snapshot, observed_at
+FROM runtime_rate_limit
+WHERE runtime_id = ANY($1::uuid[])
+`
+)
+
+type runtimeRateLimitSummary struct {
+	Status      string
+	UsedPercent *float64
+	ResetsAt    *time.Time
+	RateLimited bool
+	HighUsage   bool
+}
+
+func (s runtimeRateLimitSummary) resetsAtRFC3339() string {
+	if s.ResetsAt == nil {
+		return ""
+	}
+	return s.ResetsAt.UTC().Format(time.RFC3339)
+}
+
+func (s runtimeRateLimitSummary) resetsAtPtr() *string {
+	if s.ResetsAt == nil {
+		return nil
+	}
+	formatted := s.ResetsAt.UTC().Format(time.RFC3339)
+	return &formatted
+}
+
+// summarizeRuntimeRateLimit reduces a runtime's latest snapshot at now into
+// health/failover flags. Windows whose resets_at is in the past are ignored so
+// recovered runtimes stop appearing rejected or near-exhausted.
+func summarizeRuntimeRateLimit(snap runtimeRateLimitSnapshot, now time.Time) runtimeRateLimitSummary {
+	var (
+		hasWindowWithExpiry bool
+		hasUnexpiredWindow  bool
+		hasUnexpiredNonWarn bool
+		maxUsedPct          *float64
+		latestRejectedReset *time.Time
+		highUsageReset      *time.Time
+		highUsagePct        float64
+		anyReset            *time.Time
+		windowRejected      bool
+		windowHighUsage     bool
+	)
+
+	for _, w := range snap.Windows {
+		if w.ResetsAt != nil {
+			hasWindowWithExpiry = true
+			if !w.ResetsAt.After(now) {
+				continue
+			}
+		}
+		hasUnexpiredWindow = true
+
+		var resetCopy *time.Time
+		if w.ResetsAt != nil {
+			t := w.ResetsAt.UTC()
+			resetCopy = &t
+			if anyReset == nil || t.After(*anyReset) {
+				anyReset = resetCopy
+			}
+		}
+
+		if w.UsedPercent != nil {
+			v := *w.UsedPercent
+			if maxUsedPct == nil || v > *maxUsedPct {
+				val := v
+				maxUsedPct = &val
+			}
+			if v >= runtimeRateLimitHighWatermarkPct {
+				windowHighUsage = true
+				if highUsageReset == nil || v > highUsagePct || (v == highUsagePct && resetCopy != nil && (highUsageReset == nil || resetCopy.After(*highUsageReset))) {
+					if resetCopy != nil {
+						highUsageReset = resetCopy
+					}
+					highUsagePct = v
+				}
+			}
+		}
+
+		if w.Status == "rejected" {
+			windowRejected = true
+			hasUnexpiredNonWarn = true
+			if resetCopy != nil && (latestRejectedReset == nil || resetCopy.After(*latestRejectedReset)) {
+				latestRejectedReset = resetCopy
+			}
+		} else if w.Status == "" {
+			hasUnexpiredNonWarn = true
+		}
+	}
+
+	rateLimited := windowRejected || (snap.Status == "rejected" && (!hasWindowWithExpiry || (hasUnexpiredWindow && hasUnexpiredNonWarn)))
+
+	summary := runtimeRateLimitSummary{
+		UsedPercent: maxUsedPct,
+		RateLimited: rateLimited,
+		HighUsage:   windowHighUsage,
+	}
+
+	switch {
+	case rateLimited:
+		summary.Status = "rejected"
+		if latestRejectedReset != nil {
+			summary.ResetsAt = latestRejectedReset
+		} else {
+			summary.ResetsAt = anyReset
+		}
+	case windowHighUsage:
+		summary.Status = "warning"
+		if highUsageReset != nil {
+			summary.ResetsAt = highUsageReset
+		} else {
+			summary.ResetsAt = anyReset
+		}
+	case !hasWindowWithExpiry || hasUnexpiredWindow:
+		summary.Status = snap.Status
+		summary.ResetsAt = anyReset
+	}
+
+	return summary
+}
+
+// activeRateLimitResetAt returns the latest future reset time across windows
+// that are currently rejected or exhausted (used_percent >= 100), ignoring
+// healthy background windows such as a partially used weekly quota.
+func activeRateLimitResetAt(snap runtimeRateLimitSnapshot, now time.Time) time.Time {
+	var latest time.Time
+	for _, w := range snap.Windows {
+		if w.ResetsAt == nil || !w.ResetsAt.After(now) {
+			continue
+		}
+		exhausted := w.UsedPercent != nil && *w.UsedPercent >= 100
+		rejected := w.Status == "rejected" || (snap.Status == "rejected" && w.Status == "")
+		if !rejected && !exhausted {
+			continue
+		}
+		t := w.ResetsAt.UTC()
+		if t.After(latest) {
+			latest = t
+		}
+	}
+	return latest
+}
+
+func (h *Handler) queryRuntimeRateLimitSummaries(ctx context.Context, runtimeIDs []pgtype.UUID, now time.Time) (map[string]runtimeRateLimitSummary, error) {
+	out := make(map[string]runtimeRateLimitSummary)
+	if len(runtimeIDs) == 0 {
+		return out, nil
+	}
+	rows, err := h.DB.Query(ctx, listRuntimeRateLimitsSQL, runtimeIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			runtimeID  pgtype.UUID
+			raw        []byte
+			observedAt pgtype.Timestamptz
+		)
+		if err := rows.Scan(&runtimeID, &raw, &observedAt); err != nil {
+			return nil, err
+		}
+		var snap runtimeRateLimitSnapshot
+		if err := json.Unmarshal(raw, &snap); err != nil {
+			slog.Warn("decode runtime rate limit snapshot failed", "runtime_id", uuidToString(runtimeID), "error", err)
+			continue
+		}
+		if observedAt.Valid && snap.ObservedAt.IsZero() {
+			snap.ObservedAt = observedAt.Time
+		}
+		out[uuidToString(runtimeID)] = summarizeRuntimeRateLimit(snap, now)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

@@ -891,3 +891,59 @@ func TestWorkspaceRelayHealthSkipsWorktreeGroupsWithoutWaiters(t *testing.T) {
 		t.Fatalf("outsider summary = %+v, want active=1 waiting=0", health.Summary)
 	}
 }
+
+func TestWorkspaceRelayHealthRateLimitFieldsAndOmitEmpty(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	futureReset := now.Add(25 * time.Minute)
+
+	// f.runtimeID has no rate limit row -> fields must be omitted for API compatibility.
+	dbfx.Exec(t, `UPDATE agent_runtime SET owner_id = $2, visibility = 'public', status = 'online' WHERE id = $1`, f.runtimeID, testUserID)
+	limitedRT := dbfx.Runtime(t, "limited-rt", testutil.Cols{
+		"workspace_id": f.workspaceID,
+		"owner_id":     testUserID,
+		"provider":     "claude",
+		"status":       "online",
+		"visibility":   "public",
+	})
+	seedRuntimeRateLimit(t, limitedRT, f.workspaceID, runtimeRateLimitSnapshot{
+		Status:     "warning",
+		ObservedAt: now,
+		Windows: []runtimeRateLimitWindow{
+			{Kind: "session", UsedPercent: floatPtr(91), ResetsAt: &futureReset, Status: "warning"},
+		},
+	})
+
+	w := getWorkspaceRelayHealth(t, testUserID, f.workspaceID)
+	health := decodeWorkspaceRelayHealth(t, w)
+	var rawResp struct {
+		Runtimes []map[string]any `json:"runtimes"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &rawResp); err != nil {
+		t.Fatalf("decode raw health json: %v", err)
+	}
+	for _, rt := range rawResp.Runtimes {
+		if rt["id"] == f.runtimeID {
+			for _, field := range []string{"rate_limit_status", "rate_limit_used_percent", "rate_limit_resets_at"} {
+				if _, exists := rt[field]; exists {
+					t.Fatalf("expected %s omitted when runtime has no rate limit row: %+v", field, rt)
+				}
+			}
+		}
+	}
+	found := false
+	for _, rt := range health.Runtimes {
+		if rt.ID == limitedRT {
+			found = true
+			if rt.RateLimitStatus != "warning" || rt.RateLimitUsedPercent == nil || *rt.RateLimitUsedPercent != 91 || rt.RateLimitResetsAt == nil || *rt.RateLimitResetsAt != futureReset.Format(time.RFC3339) {
+				t.Fatalf("limited runtime health = %+v", rt)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("limited runtime %s missing from health response", limitedRT)
+	}
+}

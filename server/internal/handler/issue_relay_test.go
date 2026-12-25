@@ -166,7 +166,7 @@ func (f relayFixture) liveTasks(t *testing.T) int {
 	n := 0
 	for _, task := range f.tasks(t) {
 		switch task.Status {
-		case "queued", "dispatched", "running", "waiting_local_directory":
+		case "queued", "deferred", "dispatched", "running", "waiting_local_directory":
 			n++
 		}
 	}
