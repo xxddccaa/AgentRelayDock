@@ -299,7 +299,7 @@ export function CodeTab() {
               <>
                 {t(($) => $.github.feature_co_author_description_prefix)}{" "}
                 <code className="rounded-xs bg-muted px-1 py-0.5 text-caption">
-                  {"Co-authored-by: multica-agent <github@multica.ai>"}
+                  {"Co-authored-by: AgentRelayDock <https://github.com/xxddccaa/AgentRelayDock>"}
                 </code>
                 {t(($) => $.github.feature_co_author_description_suffix)}
               </>

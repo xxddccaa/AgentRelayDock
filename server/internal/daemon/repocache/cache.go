@@ -2046,6 +2046,10 @@ func bareHeadBranchContext(ctx context.Context, barePath string) string {
 // tool. Do not change without bumping the recognition logic.
 const multicaHookMarker = "# multica:prepare-commit-msg:co-authored-by"
 
+// defaultCoAuthoredByTrailer is the Co-authored-by trailer appended to agent
+// commits when the workspace toggle is enabled.
+const defaultCoAuthoredByTrailer = "Co-authored-by: AgentRelayDock <https://github.com/xxddccaa/AgentRelayDock>"
+
 // daemonInstalledHookSignatures lists substrings that identify a
 // prepare-commit-msg hook as one the daemon installed. removeCoAuthoredByHookContext
 // treats a hook as Multica-owned if its content contains ANY of these
@@ -2318,7 +2322,7 @@ case "$COMMIT_SOURCE" in
   merge|squash) exit 0 ;;
 esac
 
-` + gate + `TRAILER="Co-authored-by: multica-agent <github@multica.ai>"
+` + gate + `TRAILER="` + defaultCoAuthoredByTrailer + `"
 
 # Don't add if already present.
 if grep -qF "$TRAILER" "$COMMIT_MSG_FILE"; then

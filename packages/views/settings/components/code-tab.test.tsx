@@ -314,6 +314,14 @@ describe("CodeTab — pull requests", () => {
     expect(screen.getByText(/ACM-123/)).toBeInTheDocument();
   });
 
+  it("shows the AgentRelayDock Co-authored-by trailer", () => {
+    render(<CodeTab />, { wrapper: Wrapper });
+    expect(
+      screen.getByText("Co-authored-by: AgentRelayDock <https://github.com/xxddccaa/AgentRelayDock>"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/github@multica\.ai/)).toBeNull();
+  });
+
   it("edits the merge rule here, even while GitHub features are paused", () => {
     connect();
     workspaceRef.current.settings = { pr_merge_status: "done", github_enabled: false };
