@@ -1,5 +1,19 @@
 import type { ListWeixinInstallationsResponse, WeixinLogin } from "../types/weixin";
-import type { IssueRelayState, ResolveIssueRelayDecisionInput, SkipWorkspaceRelayQueueResponse, StartIssueRelayInput, UpdateIssueRelayCommandsInput, UpdateIssueRelayDeliveryInput, WorkspaceRelayAnalytics, WorkspaceRelayHealth, WorkspaceRelayMetrics, WorkspaceRelayQueueResponse, WorkspaceRelaysResponse } from "../types/relay";
+import type {
+  DispatchIssueRelayDualReviewInput,
+  DispatchIssueRelayDualReviewResponse,
+  IssueRelayState,
+  ResolveIssueRelayDecisionInput,
+  SkipWorkspaceRelayQueueResponse,
+  StartIssueRelayInput,
+  UpdateIssueRelayCommandsInput,
+  UpdateIssueRelayDeliveryInput,
+  WorkspaceRelayAnalytics,
+  WorkspaceRelayHealth,
+  WorkspaceRelayMetrics,
+  WorkspaceRelayQueueResponse,
+  WorkspaceRelaysResponse,
+} from "../types/relay";
 import type { AccountDeletionPreflight } from "../types/account-deletion";
 import { ListWeixinInstallationsSchema, WeixinLoginSchema, EMPTY_WEIXIN_INSTALLATIONS, INVALID_WEIXIN_LOGIN } from "../weixin/schema";
 import {
@@ -433,6 +447,8 @@ import {
   AgentTaskSchema,
   IssueRelayStateSchema,
   EMPTY_ISSUE_RELAY_STATE,
+  DispatchIssueRelayDualReviewResponseSchema,
+  EMPTY_DISPATCH_ISSUE_RELAY_DUAL_REVIEW_RESPONSE,
   WorkspaceRelaysResponseSchema,
   EMPTY_WORKSPACE_RELAYS_RESPONSE,
   WorkspaceRelayMetricsResponseSchema,
@@ -3914,6 +3930,22 @@ export class ApiClient {
     return parseWithFallback<IssueRelayState>(raw, IssueRelayStateSchema, EMPTY_ISSUE_RELAY_STATE, {
       endpoint: "POST /api/issues/:id/relay/delivery",
     });
+  }
+
+  async dispatchIssueRelayDualReview(
+    issueId: string,
+    body: DispatchIssueRelayDualReviewInput,
+  ): Promise<DispatchIssueRelayDualReviewResponse> {
+    const raw = await this.fetch<unknown>(`/api/issues/${issueId}/relay/dual-review`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    return parseWithFallback<DispatchIssueRelayDualReviewResponse>(
+      raw,
+      DispatchIssueRelayDualReviewResponseSchema,
+      EMPTY_DISPATCH_ISSUE_RELAY_DUAL_REVIEW_RESPONSE,
+      { endpoint: "POST /api/issues/:id/relay/dual-review" },
+    );
   }
 
   async getWorkspaceRelayAnalytics(workspaceId: string): Promise<WorkspaceRelayAnalytics> {

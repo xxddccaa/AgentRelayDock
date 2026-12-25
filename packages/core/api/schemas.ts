@@ -134,6 +134,7 @@ import type {
   WorkspaceMcpServer,
   AccountDeletionBlocker,
   AccountDeletionPreflight,
+  DispatchIssueRelayDualReviewResponse,
   IssueRelayState,
   WorkspaceRelaysResponse,
   WorkspaceRelayMetrics,
@@ -5640,6 +5641,20 @@ export const IssueRelayStateSchema = z.object({
 }).loose();
 
 export const EMPTY_ISSUE_RELAY_STATE: IssueRelayState = { run: null, decisions: [] };
+
+export const DispatchIssueRelayDualReviewResponseSchema = z.object({
+  task_id: z.string().default(""),
+  secondary_reviewer_agent_id: z.string().default(""),
+  primary_reviewer_agent_id: z.string().default(""),
+  issue_id: z.string().default(""),
+}).loose();
+
+export const EMPTY_DISPATCH_ISSUE_RELAY_DUAL_REVIEW_RESPONSE: DispatchIssueRelayDualReviewResponse = {
+  task_id: "",
+  secondary_reviewer_agent_id: "",
+  primary_reviewer_agent_id: "",
+  issue_id: "",
+};
 
 export const WorkspaceRelaySummarySchema = RelayRunSchema.extend({
   issue_identifier: z.string().default(""),

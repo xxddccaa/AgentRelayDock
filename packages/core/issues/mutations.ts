@@ -38,7 +38,14 @@ import {
   pruneDeletedIssueFromParentChildrenCaches,
 } from "./delete-cache";
 import { useWorkspaceId } from "../hooks";
-import type { IssueRelayState, ResolveIssueRelayDecisionInput, StartIssueRelayInput, UpdateIssueRelayCommandsInput, UpdateIssueRelayDeliveryInput } from "../types/relay";
+import type {
+  DispatchIssueRelayDualReviewInput,
+  IssueRelayState,
+  ResolveIssueRelayDecisionInput,
+  StartIssueRelayInput,
+  UpdateIssueRelayCommandsInput,
+  UpdateIssueRelayDeliveryInput,
+} from "../types/relay";
 import { refreshSubscribedIssues } from "./subscribed";
 import { getCurrentWsId } from "../platform/workspace-storage";
 import { useRecentContextStore } from "../chat/recent-context-store";
@@ -1435,6 +1442,20 @@ export function useUpdateIssueRelayCommands(issueId: string) {
 
 export function useUpdateIssueRelayDelivery(issueId: string) {
   return useIssueRelayWrite(issueId, (input: UpdateIssueRelayDeliveryInput) => api.updateIssueRelayDelivery(issueId, input));
+}
+
+// Separate from useIssueRelayWrite because the endpoint returns task dispatch
+// metadata rather than IssueRelayState and must not overwrite the relay cache.
+export function useDispatchIssueRelayDualReview(issueId: string) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (input: DispatchIssueRelayDualReviewInput) =>
+      api.dispatchIssueRelayDualReview(issueId, input),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: issueKeys.tasks(issueId) });
+      void client.invalidateQueries({ queryKey: issueKeys.relay(issueId) });
+    },
+  });
 }
 
 export interface BatchMarkRelaysDeliveredResult {

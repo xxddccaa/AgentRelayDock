@@ -16,7 +16,9 @@ import {
   Play,
   RotateCcw,
   Shield,
+  ShieldCheck,
   Sparkles,
+  Users,
   Workflow,
   XCircle,
 } from "@multica/ui/icons";
@@ -24,6 +26,7 @@ import type {
   Agent,
   AgentRuntime,
   AgentTask,
+  DispatchIssueRelayDualReviewInput,
   IssueBlocker,
   RelayDecision,
   RelayDelivery,
@@ -31,6 +34,7 @@ import type {
   ResolveIssueRelayDecisionInput,
 } from "@multica/core/types";
 import {
+  useDispatchIssueRelayDualReview,
   usePauseIssueRelay,
   useResolveIssueRelayDecision,
   useResumeIssueRelay,
@@ -39,6 +43,13 @@ import {
 import { useActorName } from "@multica/core/workspace/hooks";
 import { Button } from "@multica/ui/components/ui/button";
 import { Input } from "@multica/ui/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@multica/ui/components/ui/select";
 import { cn } from "@multica/ui/lib/utils";
 import { ActorAvatar } from "../../common/actor-avatar";
 import { useT } from "../../i18n";
@@ -82,10 +93,12 @@ export function IssueRelayPanel({ issueId, run, decisions, agents, runtimes = []
   /** Marks the workbench container when no P1 task body renders below it. */
   marker?: string;
 }) {
-  const { t } = useT("issues");
+  const { t, i18n } = useT("issues");
+  const isZh = (i18n?.language ?? "en").toLowerCase().startsWith("zh");
   const stageLabel = useStageLabel();
   const [reconfiguring, setReconfiguring] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [dualReviewOpen, setDualReviewOpen] = useState(false);
   // The server only sets this while the run is actually in the round-9 review;
   // deriving it from the round alone would show the pill during coding too.
   const fresh = run.force_fresh_session;
@@ -94,6 +107,17 @@ export function IssueRelayPanel({ issueId, run, decisions, agents, runtimes = []
   // A decision can only be resolved from stages the decision endpoint accepts;
   // showing Override anywhere else offers a guaranteed 409.
   const canResolveDecisions = ["coding", "b1_pending", "b2_blocked", "failed"].includes(run.stage);
+  const dualReviewCandidates = useMemo(
+    () => agents.filter(
+      (agent) =>
+        !agent.archived_at &&
+        Boolean(agent.runtime_id) &&
+        agent.id !== run.coder_agent_id &&
+        agent.id !== run.reviewer_agent_id,
+    ),
+    [agents, run.coder_agent_id, run.reviewer_agent_id],
+  );
+  const canDualReview = run.stage !== "queued_dependency" && dualReviewCandidates.length > 0;
 
   return (
     <section
@@ -132,8 +156,23 @@ export function IssueRelayPanel({ issueId, run, decisions, agents, runtimes = []
           <Workflow />{t(($) => $.relay.details_toggle)}
         </Button>
         <RelayActions issueId={issueId} run={run} hasPendingB2={pendingB2.length > 0}
+          canDualReview={canDualReview} dualReviewOpen={dualReviewOpen} dualReviewTriggerLabel={dualReviewCopy(isZh).trigger}
+          onToggleDualReview={() => setDualReviewOpen((v) => !v)}
           onReconfigure={() => setReconfiguring((v) => !v)} />
       </div>
+
+      {dualReviewOpen && canDualReview && (
+        <div className="min-w-0 border-t pt-2" data-relay-dual-review>
+          <DualReviewForm
+            issueId={issueId}
+            agents={agents}
+            runtimes={runtimes}
+            candidates={dualReviewCandidates}
+            isZh={isZh}
+            onDone={() => setDualReviewOpen(false)}
+          />
+        </div>
+      )}
 
       {detailsOpen && (
         <div className="min-w-0 border-t pt-2" data-relay-details>
@@ -562,11 +601,24 @@ function RelayAgent({ label, agentId, agents, runtimes }: {
   );
 }
 
-function RelayActions({ issueId, run, hasPendingB2, onReconfigure }: {
+function RelayActions({
+  issueId,
+  run,
+  hasPendingB2,
+  canDualReview,
+  dualReviewOpen,
+  dualReviewTriggerLabel,
+  onToggleDualReview,
+  onReconfigure,
+}: {
   issueId: string;
   run: RelayRun;
   /** A pending B2 owns the resume action; its card renders Approve & Resume. */
   hasPendingB2: boolean;
+  canDualReview: boolean;
+  dualReviewOpen: boolean;
+  dualReviewTriggerLabel: string;
+  onToggleDualReview: () => void;
   onReconfigure: () => void;
 }) {
   const { t } = useT("issues");
@@ -577,6 +629,19 @@ function RelayActions({ issueId, run, hasPendingB2, onReconfigure }: {
 
   return (
     <div className="ml-auto flex shrink-0 items-center gap-1" data-relay-actions>
+      {canDualReview && (
+        <Button
+          type="button"
+          size="xs"
+          variant={dualReviewOpen ? "secondary" : "outline"}
+          data-testid="relay-dual-review-trigger"
+          aria-expanded={dualReviewOpen}
+          onClick={onToggleDualReview}
+        >
+          <Users />
+          {dualReviewTriggerLabel}
+        </Button>
+      )}
       {isRelayActive(run.stage) && (
         <Button type="button" size="xs" variant="outline" disabled={busy}
           onClick={() => { pause.mutateAsync().then(undefined, fail); }}>
@@ -597,6 +662,148 @@ function RelayActions({ issueId, run, hasPendingB2, onReconfigure }: {
         </Button>
       )}
     </div>
+  );
+}
+
+const DUAL_REVIEW_NOTE_MAX_LENGTH = 1200;
+
+const DUAL_REVIEW_COPY = {
+  zh: {
+    trigger: "交叉会审",
+    title: "独立交叉会审",
+    reviewerLabel: "副评审智能体",
+    noteLabel: "重点审查关注点",
+    notePlaceholder: "输入重点审查关注点（可选）",
+    submit: "派发会审",
+    cancel: "取消",
+    successToast: "已派发交叉会审任务（独立干净会话）",
+    errorToast: "派发交叉会审失败",
+  },
+  en: {
+    trigger: "Dual Review",
+    title: "Independent Dual Review",
+    reviewerLabel: "Secondary reviewer",
+    noteLabel: "Dual review note",
+    notePlaceholder: "Review focus areas (optional)",
+    submit: "Request review",
+    cancel: "Cancel",
+    successToast: "Dual review dispatched in a fresh session",
+    errorToast: "Could not dispatch dual review",
+  },
+} as const;
+
+function dualReviewCopy(isZh: boolean) {
+  return isZh ? DUAL_REVIEW_COPY.zh : DUAL_REVIEW_COPY.en;
+}
+
+function DualReviewForm({
+  issueId,
+  agents,
+  runtimes,
+  candidates,
+  isZh,
+  onDone,
+}: {
+  issueId: string;
+  agents: readonly Agent[];
+  runtimes: readonly AgentRuntime[];
+  candidates: readonly Agent[];
+  isZh: boolean;
+  onDone: () => void;
+}) {
+  const copy = dualReviewCopy(isZh);
+  const dispatch = useDispatchIssueRelayDualReview(issueId);
+  const [secondaryId, setSecondaryId] = useState("");
+  const [note, setNote] = useState("");
+
+  const selectedId = candidates.some((agent) => agent.id === secondaryId)
+    ? secondaryId
+    : candidates[0]?.id ?? "";
+
+  const items = useMemo(
+    () => candidates.map((agent) => {
+      const meta = relayAgentMeta(agent.id, agents, runtimes);
+      return { value: agent.id, label: agent.name, hint: meta.summary || undefined };
+    }),
+    [agents, candidates, runtimes],
+  );
+
+  const submit = () => {
+    if (!selectedId || dispatch.isPending) return;
+    const trimmedNote = note.trim();
+    const body: DispatchIssueRelayDualReviewInput = trimmedNote
+      ? { secondary_reviewer_agent_id: selectedId, note: trimmedNote }
+      : { secondary_reviewer_agent_id: selectedId };
+    // Attach follow-up UI and toasts to the request promise so they still
+    // run if the panel unmounts before the dispatch settles.
+    dispatch.mutateAsync(body).then(
+      () => {
+        setNote("");
+        toast.success(copy.successToast);
+        onDone();
+      },
+      (error: unknown) => {
+        const message = error instanceof Error && error.message ? error.message : copy.errorToast;
+        toast.error(message);
+      },
+    );
+  };
+
+  return (
+    <form className="min-w-0 space-y-2" onSubmit={(event) => { event.preventDefault(); submit(); }}>
+      <div className="flex items-center gap-1.5 text-label font-medium">
+        <ShieldCheck aria-hidden className="size-4 shrink-0" />
+        <span>{copy.title}</span>
+      </div>
+      <div className="grid min-w-0 gap-2 sm:grid-cols-2">
+        <Select
+          items={items}
+          value={selectedId}
+          onValueChange={(next) => setSecondaryId(String(next))}
+          disabled={items.length === 0 || dispatch.isPending}
+        >
+          <SelectTrigger
+            size="sm"
+            className="w-full min-w-0"
+            aria-label={copy.reviewerLabel}
+          >
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent alignItemWithTrigger={false} align="start">
+            {items.map((item) => (
+              <SelectItem key={item.value} value={item.value} className="text-caption">
+                <span className="flex min-w-0 items-center justify-between gap-2">
+                  <span className="min-w-0 truncate">{item.label}</span>
+                  {item.hint && (
+                    <span className="shrink-0 font-mono text-caption text-muted-foreground">{item.hint}</span>
+                  )}
+                </span>
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <Input
+          className="h-8 min-w-0"
+          value={note}
+          maxLength={DUAL_REVIEW_NOTE_MAX_LENGTH}
+          disabled={dispatch.isPending}
+          onChange={(event) => setNote(event.target.value)}
+          aria-label={copy.noteLabel}
+          placeholder={copy.notePlaceholder}
+        />
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="submit" size="xs" disabled={!selectedId || dispatch.isPending}>
+          {dispatch.isPending
+            ? <Loader2 className="animate-spin motion-reduce:animate-none" />
+            : <ShieldCheck />}
+          {copy.submit}
+        </Button>
+        <Button type="button" size="xs" variant="ghost" onClick={onDone}>
+          {copy.cancel}
+        </Button>
+      </div>
+    </form>
   );
 }
 

@@ -242,6 +242,18 @@ export interface UpdateIssueRelayDeliveryInput {
   commit_sha?: string;
 }
 
+export interface DispatchIssueRelayDualReviewInput {
+  secondary_reviewer_agent_id: string;
+  note?: string;
+}
+
+export interface DispatchIssueRelayDualReviewResponse {
+  task_id: string;
+  secondary_reviewer_agent_id: string;
+  primary_reviewer_agent_id: string;
+  issue_id: string;
+}
+
 /**
  * One workspace board row: the relay run flattened at the top level, the issue
  * it works on, and the decisions the overview panel renders without a second
