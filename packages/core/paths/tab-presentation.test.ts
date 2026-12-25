@@ -35,7 +35,7 @@ describe("resolveTabPresentation — pages", () => {
   it("presents the standalone relay command center route", () => {
     expect(present("/acme/relay")).toEqual({
       visual: { kind: "icon", icon: "Workflow" },
-      title: { kind: "text", text: "Relay Center" },
+      title: { kind: "nav", navKey: "relay" },
     });
   });
 });

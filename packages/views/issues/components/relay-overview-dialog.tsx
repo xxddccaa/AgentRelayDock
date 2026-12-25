@@ -502,12 +502,14 @@ function OverviewSection({
   empty,
   testId,
   toolbar,
+  footer,
   children,
 }: {
   title: string;
   empty: string;
   testId: string;
   toolbar?: ReactNode;
+  footer?: ReactNode;
   children: ReactNode;
 }) {
   const hasChildren = Children.count(children) > 0;
@@ -520,6 +522,7 @@ function OverviewSection({
       ) : (
         <p className="text-caption text-muted-foreground">{empty}</p>
       )}
+      {footer}
     </section>
   );
 }
@@ -753,6 +756,16 @@ type RelayListStageFilter =
   | "approved"
   | "failed";
 
+const RELAY_LIST_PAGE_SIZE = 15;
+
+function isPriorityRelay(relay: WorkspaceRelaySummary): boolean {
+  return (
+    (relay.stage !== "approved" && relay.stage !== "failed") ||
+    relay.pending_b2_count > 0 ||
+    isPendingApprovedDelivery(relay)
+  );
+}
+
 function matchesRelayStageFilter(
   relay: WorkspaceRelaySummary,
   filter: RelayListStageFilter,
@@ -821,6 +834,7 @@ export function RelayCommandCenterBody({
 
   const [stageFilter, setStageFilter] = useState<RelayListStageFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
+  const [visibleCount, setVisibleCount] = useState(RELAY_LIST_PAGE_SIZE);
 
   const b2Relays = useMemo(
     () =>
@@ -838,18 +852,31 @@ export function RelayCommandCenterBody({
   );
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
-  const filteredRelays = useMemo(
-    () =>
-      relays.filter((relay) => {
-        if (!matchesRelayStageFilter(relay, stageFilter)) return false;
-        if (!normalizedQuery) return true;
-        return (
-          relay.issue_identifier.toLowerCase().includes(normalizedQuery) ||
-          relay.issue_title.toLowerCase().includes(normalizedQuery)
-        );
-      }),
-    [relays, stageFilter, normalizedQuery],
-  );
+  const { ordered: filteredRelays, priorityCount } = useMemo(() => {
+    const priority: WorkspaceRelaySummary[] = [];
+    const rest: WorkspaceRelaySummary[] = [];
+    for (const relay of relays) {
+      if (!matchesRelayStageFilter(relay, stageFilter)) continue;
+      if (
+        normalizedQuery &&
+        !relay.issue_identifier.toLowerCase().includes(normalizedQuery) &&
+        !relay.issue_title.toLowerCase().includes(normalizedQuery)
+      ) {
+        continue;
+      }
+      if (isPriorityRelay(relay)) {
+        priority.push(relay);
+      } else {
+        rest.push(relay);
+      }
+    }
+    return { ordered: [...priority, ...rest], priorityCount: priority.length };
+  }, [relays, stageFilter, normalizedQuery]);
+
+  // Keep every active, B2-blocked, or pending-delivery relay visible regardless of page size.
+  const effectiveLimit = Math.max(visibleCount, priorityCount);
+  const displayedRelays = filteredRelays.slice(0, effectiveLimit);
+  const remainingCount = filteredRelays.length - displayedRelays.length;
 
   const stageFilterOptions: ReadonlyArray<{
     id: RelayListStageFilter;
@@ -985,7 +1012,10 @@ export function RelayCommandCenterBody({
             variant={stageFilter === option.id ? "default" : "outline"}
             aria-pressed={stageFilter === option.id}
             data-testid={`relay-list-filter-${option.id}`}
-            onClick={() => setStageFilter(option.id)}
+            onClick={() => {
+              setStageFilter(option.id);
+              setVisibleCount(RELAY_LIST_PAGE_SIZE);
+            }}
           >
             {option.label}
           </Button>
@@ -994,7 +1024,10 @@ export function RelayCommandCenterBody({
       <Input
         type="search"
         value={searchQuery}
-        onChange={(event) => setSearchQuery(event.target.value)}
+        onChange={(event) => {
+          setSearchQuery(event.target.value);
+          setVisibleCount(RELAY_LIST_PAGE_SIZE);
+        }}
         placeholder={searchPlaceholder}
         aria-label={searchLabel}
         className="h-7 w-full sm:max-w-56"
@@ -1065,8 +1098,38 @@ export function RelayCommandCenterBody({
               }
               testId="relay-overview-all-section"
               toolbar={allSectionToolbar}
+              footer={
+                remainingCount > 0 ? (
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      data-testid="relay-list-show-more"
+                      onClick={() =>
+                        setVisibleCount(
+                          (prev) => Math.max(prev, priorityCount) + RELAY_LIST_PAGE_SIZE,
+                        )
+                      }
+                    >
+                      {isZh
+                        ? `显示更多（还有 ${remainingCount} 条）`
+                        : `Show more (${remainingCount} remaining)`}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      data-testid="relay-list-show-all"
+                      onClick={() => setVisibleCount(filteredRelays.length)}
+                    >
+                      {isZh ? "展开全部" : "Show all"}
+                    </Button>
+                  </div>
+                ) : undefined
+              }
             >
-              {filteredRelays.map((relay) => (
+              {displayedRelays.map((relay) => (
                 <div
                   key={relay.id}
                   className="flex min-w-0 items-center gap-2 rounded-md border px-2.5 py-2 text-caption"

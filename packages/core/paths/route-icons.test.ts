@@ -15,8 +15,8 @@ import {
 // entry.
 describe("workspace page coverage", () => {
   // `root` aliases `issues` (same segment) and is never rendered as its own
-  // nav item; `relay` is a standalone workspace route without a NavLabelKey;
-  // the parameterized detail routes are resources, not pages.
+  // nav item; `relay` is a standalone workspace route outside WORKSPACE_PAGES
+  // (with its own NavLabelKey); the parameterized detail routes are resources, not pages.
   const EXCLUDED_METHODS = new Set(["root", "relay"]);
   const KNOWN_SEGMENTS = new Set(
     (Object.keys(WORKSPACE_PAGES) as WorkspacePageKey[]).map(

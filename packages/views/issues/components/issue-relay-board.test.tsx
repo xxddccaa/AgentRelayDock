@@ -1423,5 +1423,178 @@ describe("RelayOverviewDialog open full page and list filters", () => {
     expect(allSection()).toHaveTextContent("No relays match the current filter.");
     // The B2 section above remains unfiltered.
     expect(screen.getByTestId("relay-overview-b2-section")).toHaveTextContent("AGEN-20");
+    expect(screen.queryByTestId("relay-list-show-more")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("relay-list-show-all")).not.toBeInTheDocument();
+  });
+
+  it("paginates relays past 15, keeps priority items pinned first, and expands incrementally", () => {
+    const completed = Array.from({ length: 18 }, (_, i) =>
+      relay({
+        id: `r-done-${i + 1}`,
+        issue_id: `i-done-${i + 1}`,
+        issue_identifier: `AGEN-${100 + i}`,
+        issue_title: `Completed relay ${i + 1}`,
+        stage: "approved",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        delivery: delivery({ status: "delivered" }),
+      }),
+    );
+    const active = relay({
+      id: "r-active-pin",
+      issue_id: "i-active-pin",
+      issue_identifier: "AGEN-201",
+      issue_title: "Active pinned relay",
+      stage: "coding",
+      pending_b2_count: 0,
+      pending_b2_decision: null,
+    });
+    const pendingDelivery = relay({
+      id: "r-delivery-pin",
+      issue_id: "i-delivery-pin",
+      issue_identifier: "AGEN-202",
+      issue_title: "Pending delivery pinned relay",
+      stage: "approved",
+      pending_b2_count: 0,
+      pending_b2_decision: null,
+      delivery: delivery({ status: "pending_review" }),
+    });
+    // Put priority relays after historical rows to verify stable priority reordering.
+    relayState.relays = [...completed, active, pendingDelivery];
+
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+    const runIds = () =>
+      Array.from(
+        screen.getByTestId("relay-overview-all-section").querySelectorAll("[data-relay-overview-run]"),
+      ).map((el) => el.getAttribute("data-relay-overview-run"));
+
+    const visibleBefore = runIds();
+    expect(visibleBefore).toHaveLength(15);
+    expect(visibleBefore.slice(0, 2)).toEqual(["r-active-pin", "r-delivery-pin"]);
+    expect(visibleBefore.slice(2)).toEqual(completed.slice(0, 13).map((r) => r.id));
+
+    expect(screen.getByTestId("relay-list-show-more")).toHaveTextContent(
+      "Show more (5 remaining)",
+    );
+    expect(screen.getByTestId("relay-list-show-all")).toHaveTextContent("Show all");
+
+    fireEvent.click(screen.getByTestId("relay-list-show-more"));
+    expect(runIds()).toHaveLength(20);
+    expect(screen.queryByTestId("relay-list-show-more")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("relay-list-show-all")).not.toBeInTheDocument();
+  });
+
+  it("expands all pages at once with Show all", () => {
+    relayState.relays = Array.from({ length: 35 }, (_, i) =>
+      relay({
+        id: `r-hist-${i + 1}`,
+        issue_id: `i-hist-${i + 1}`,
+        issue_identifier: `AGEN-${300 + i}`,
+        issue_title: `History relay ${i + 1}`,
+        stage: "approved",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        delivery: delivery({ status: "delivered" }),
+      }),
+    );
+
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+    const countRuns = () =>
+      screen.getByTestId("relay-overview-all-section").querySelectorAll("[data-relay-overview-run]")
+        .length;
+
+    expect(countRuns()).toBe(15);
+    expect(screen.getByTestId("relay-list-show-more")).toHaveTextContent(
+      "Show more (20 remaining)",
+    );
+
+    fireEvent.click(screen.getByTestId("relay-list-show-all"));
+    expect(countRuns()).toBe(35);
+    expect(screen.queryByTestId("relay-list-show-more")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("relay-list-show-all")).not.toBeInTheDocument();
+  });
+
+  it("never collapses priority relays when there are more than 15", () => {
+    const priority = Array.from({ length: 16 }, (_, i) =>
+      relay({
+        id: `r-prio-${i + 1}`,
+        issue_id: `i-prio-${i + 1}`,
+        issue_identifier: `AGEN-${400 + i}`,
+        issue_title: `Active relay ${i + 1}`,
+        stage: i === 0 ? "b2_blocked" : "coding",
+        pending_b2_count: i === 0 ? 1 : 0,
+        pending_b2_decision: i === 0 ? decision({ id: `dec-prio-${i}` }) : null,
+      }),
+    );
+    const completed = Array.from({ length: 2 }, (_, i) =>
+      relay({
+        id: `r-tail-${i + 1}`,
+        issue_id: `i-tail-${i + 1}`,
+        issue_identifier: `AGEN-${450 + i}`,
+        issue_title: `Completed tail ${i + 1}`,
+        stage: "failed",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+      }),
+    );
+    relayState.relays = [...completed, ...priority];
+
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+    const runIds = () =>
+      Array.from(
+        screen.getByTestId("relay-overview-all-section").querySelectorAll("[data-relay-overview-run]"),
+      ).map((el) => el.getAttribute("data-relay-overview-run"));
+
+    expect(runIds()).toEqual(priority.map((r) => r.id));
+    expect(screen.getByTestId("relay-list-show-more")).toHaveTextContent(
+      "Show more (2 remaining)",
+    );
+
+    fireEvent.click(screen.getByTestId("relay-list-show-more"));
+    expect(runIds()).toEqual([...priority, ...completed].map((r) => r.id));
+    expect(screen.queryByTestId("relay-list-show-more")).not.toBeInTheDocument();
+  });
+
+  it("resets pagination back to 15 when stage filter or search changes", () => {
+    relayState.relays = Array.from({ length: 20 }, (_, i) =>
+      relay({
+        id: `r-reset-${i + 1}`,
+        issue_id: `i-reset-${i + 1}`,
+        issue_identifier: `AGEN-${500 + i}`,
+        issue_title: `Reset relay ${i + 1}`,
+        stage: "approved",
+        pending_b2_count: 0,
+        pending_b2_decision: null,
+        delivery: delivery({ status: "delivered" }),
+      }),
+    );
+
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+    const countRuns = () =>
+      screen.getByTestId("relay-overview-all-section").querySelectorAll("[data-relay-overview-run]")
+        .length;
+
+    fireEvent.click(screen.getByTestId("relay-list-show-all"));
+    expect(countRuns()).toBe(20);
+
+    // Changing stage filter resets visibleCount.
+    fireEvent.click(screen.getByTestId("relay-list-filter-failed"));
+    fireEvent.click(screen.getByTestId("relay-list-filter-all"));
+    expect(countRuns()).toBe(15);
+    expect(screen.getByTestId("relay-list-show-more")).toHaveTextContent(
+      "Show more (5 remaining)",
+    );
+
+    // Changing search query also resets visibleCount.
+    fireEvent.click(screen.getByTestId("relay-list-show-all"));
+    expect(countRuns()).toBe(20);
+
+    const search = screen.getByTestId("relay-list-search");
+    fireEvent.change(search, { target: { value: "AGEN-500" } });
+    fireEvent.change(search, { target: { value: "" } });
+    expect(countRuns()).toBe(15);
+    expect(screen.getByTestId("relay-list-show-more")).toHaveTextContent(
+      "Show more (5 remaining)",
+    );
   });
 });

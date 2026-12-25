@@ -256,7 +256,7 @@ export function resolveTabPresentation(
     case "relay":
       return {
         visual: { kind: "icon", icon: "Workflow" },
-        title: { kind: "text", text: "Relay Center" },
+        title: { kind: "nav", navKey: "relay" },
       };
     case "unknown":
       return {

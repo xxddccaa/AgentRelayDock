@@ -61,7 +61,8 @@ export type NavLabelKey =
   | "docs"
   | "skills"
   | "apps"
-  | "settings";
+  | "settings"
+  | "relay";
 
 /** Stable identifier for each workspace navigation page. */
 export type WorkspacePageKey =
@@ -125,7 +126,7 @@ export function pageForSegment(segment: string): WorkspacePageKey | null {
   return PAGE_BY_SEGMENT[segment] ?? null;
 }
 
-/** Standalone workspace routes that carry a static icon without a NavLabelKey entry. */
+/** Standalone workspace routes outside WORKSPACE_PAGES that carry a static icon and NavLabelKey. */
 const STANDALONE_ROUTE_ICONS: Record<string, RouteIconName> = {
   relay: "Workflow",
 };
