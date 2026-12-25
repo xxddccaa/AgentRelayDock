@@ -25,7 +25,7 @@ const CODER = { id: "aaaaaaaa-0000-4000-8000-000000000002", name: "Relay Coder",
 const REVIEWER = { id: "aaaaaaaa-0000-4000-8000-000000000003", name: "Relay Reviewer", system_key: "relay_reviewer", runtime_bound: true };
 const LEAD = { id: "aaaaaaaa-0000-4000-8000-000000000004", name: "Relay Lead", system_key: "relay_lead", runtime_bound: true };
 const TEAM = [MANAGER, CODER, REVIEWER, LEAD];
-const RUNTIME = { id: "bbbbbbbb-0000-4000-8000-000000000001", status: "online", daemon_id: "daemon-1" };
+const RUNTIME = { id: "bbbbbbbb-0000-4000-8000-000000000001", status: "online", daemon_id: "daemon-1", metadata: { cli_version: "0.3.0" } };
 const B2_ID = "cccccccc-0000-4000-8000-000000000001";
 const B1_ID = "cccccccc-0000-4000-8000-000000000002";
 
@@ -209,6 +209,94 @@ describe("doctor", () => {
       assert.equal(status["relay team"], "warn");
       assert.equal(status.project, "warn");
       assert.equal(status.runtimes, "warn");
+    });
+  });
+
+  it("accepts valid semver and git-describe cli_version values on online local runtimes", async () => {
+    for (const version of ["0.3.0", "v0.5.0-68-gae72a6a"]) {
+      const routes = healthyRoutes({
+        "GET /api/runtimes": [{ ...RUNTIME, name: "mac-local", runtime_mode: "local", provider: "claude", metadata: { cli_version: version } }],
+      });
+      await withMock(routes, async (mock) => {
+        const result = await bridge(mock, "doctor", ["--json"]);
+        assert.equal(result.code, 0, result.all);
+        const report = JSON.parse(result.stdout);
+        const rtCheck = report.checks.find((c) => c.name === "runtimes");
+        assert.equal(rtCheck.status, "ok", version);
+        assert.equal(rtCheck.detail, "1 of 1 online", version);
+      });
+    }
+  });
+
+  it("warns without blocking later checks when an online local runtime reports a bare commit SHA", async () => {
+    const routes = healthyRoutes({
+      "GET /api/runtimes": [{ ...RUNTIME, name: "mac-local", runtime_mode: "local", provider: "claude", metadata: { cli_version: "474e42c" } }],
+    });
+    await withMock(routes, async (mock) => {
+      const result = await bridge(mock, "doctor", ["--json"]);
+      assert.equal(result.code, 0, result.all);
+      const report = JSON.parse(result.stdout);
+      assert.equal(report.ok, true);
+      const byName = Object.fromEntries(report.checks.map((c) => [c.name, c]));
+      assert.equal(byName.runtimes.status, "warn");
+      assert.match(byName.runtimes.detail, /mac-local/);
+      assert.match(byName.runtimes.detail, /474e42c/);
+      assert.match(byName.runtimes.detail, /bare commit SHA/i);
+      assert.match(byName.runtimes.detail, /git tags|0\.2\.21/i);
+      for (const name of ["relay team", "project", "relays"]) {
+        assert.equal(byName[name].status, "ok", `${name} should still run and pass`);
+      }
+    });
+  });
+
+  it("warns when an online local runtime reports an outdated cli_version below 0.2.21", async () => {
+    const routes = healthyRoutes({
+      "GET /api/runtimes": [{ ...RUNTIME, name: "old-daemon", metadata: { cli_version: "0.2.18" } }],
+    });
+    await withMock(routes, async (mock) => {
+      const result = await bridge(mock, "doctor", ["--json"]);
+      assert.equal(result.code, 0, result.all);
+      const report = JSON.parse(result.stdout);
+      const rtCheck = report.checks.find((c) => c.name === "runtimes");
+      assert.equal(rtCheck.status, "warn");
+      assert.match(rtCheck.detail, /old-daemon/);
+      assert.match(rtCheck.detail, /0\.2\.18/);
+      assert.match(rtCheck.detail, /0\.2\.21/);
+    });
+  });
+
+  it("warns when an online local runtime is missing metadata.cli_version", async () => {
+    for (const metadata of [undefined, {}, { cli_version: "" }]) {
+      const rt = { ...RUNTIME, name: "no-ver-rt" };
+      if (metadata === undefined) delete rt.metadata;
+      else rt.metadata = metadata;
+      await withMock(healthyRoutes({ "GET /api/runtimes": [rt] }), async (mock) => {
+        const result = await bridge(mock, "doctor", ["--json"]);
+        assert.equal(result.code, 0, result.all);
+        const report = JSON.parse(result.stdout);
+        const rtCheck = report.checks.find((c) => c.name === "runtimes");
+        assert.equal(rtCheck.status, "warn");
+        assert.match(rtCheck.detail, /no-ver-rt/);
+        assert.match(rtCheck.detail, /missing/);
+        assert.match(rtCheck.detail, /0\.2\.21/);
+      });
+    }
+  });
+
+  it("skips cli_version guard for non-local and qoder runtimes", async () => {
+    const routes = healthyRoutes({
+      "GET /api/runtimes": [
+        { ...RUNTIME, id: "bbbbbbbb-0000-4000-8000-000000000002", runtime_mode: "cloud", provider: "claude", metadata: {} },
+        { ...RUNTIME, id: "bbbbbbbb-0000-4000-8000-000000000003", runtime_mode: "local", provider: "qoder", metadata: {} },
+      ],
+    });
+    await withMock(routes, async (mock) => {
+      const result = await bridge(mock, "doctor", ["--json"]);
+      assert.equal(result.code, 0, result.all);
+      const report = JSON.parse(result.stdout);
+      const rtCheck = report.checks.find((c) => c.name === "runtimes");
+      assert.equal(rtCheck.status, "ok");
+      assert.equal(rtCheck.detail, "2 of 2 online");
     });
   });
 

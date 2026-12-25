@@ -36,6 +36,32 @@ func decodeWorkspaceRelayHealth(t *testing.T, w *httptest.ResponseRecorder) Work
 	return resp
 }
 
+func TestRelayHealthCLIVersionState(t *testing.T) {
+	tests := []struct {
+		name      string
+		version   string
+		wantOK    bool
+		wantState string
+	}{
+		{name: "git-describe dev build", version: "v0.5.0-68-gae72a6a", wantOK: true, wantState: "ok"},
+		{name: "semver above floor", version: "0.3.0", wantOK: true, wantState: "ok"},
+		{name: "semver at floor", version: "0.2.21", wantOK: true, wantState: "ok"},
+		{name: "semver below floor", version: "0.2.18", wantOK: false, wantState: "too_old"},
+		{name: "bare commit sha", version: "a39a4be", wantOK: false, wantState: "missing"},
+		{name: "empty version", version: "", wantOK: false, wantState: "missing"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotOK, gotState := relayHealthCLIVersionState(tc.version)
+			if gotOK != tc.wantOK || gotState != tc.wantState {
+				t.Fatalf("relayHealthCLIVersionState(%q) = (%v, %q), want (%v, %q)",
+					tc.version, gotOK, gotState, tc.wantOK, tc.wantState)
+			}
+		})
+	}
+}
+
 func TestWorkspaceRelayHealthReportsRuntimesLocksAndAlerts(t *testing.T) {
 	if testHandler == nil || testPool == nil {
 		t.Skip("database not available")
@@ -159,12 +185,12 @@ func TestWorkspaceRelayHealthReportsRuntimesLocksAndAlerts(t *testing.T) {
 		switch rt.ID {
 		case onlineRT:
 			sawOnline = true
-			if rt.CLIVersion != "0.5.3" || rt.Status != "online" || rt.ActiveTaskCount != 2 || rt.LastSeenAt == nil {
+			if rt.CLIVersion != "0.5.3" || !rt.CLIVersionOK || rt.CLIVersionState != "ok" || rt.Status != "online" || rt.ActiveTaskCount != 2 || rt.LastSeenAt == nil {
 				t.Fatalf("online runtime = %+v", rt)
 			}
 		case offlineRT:
 			sawOffline = true
-			if rt.CLIVersion != "0.4.9" || rt.Status != "offline" || rt.ActiveTaskCount != 0 {
+			if rt.CLIVersion != "0.4.9" || !rt.CLIVersionOK || rt.CLIVersionState != "ok" || rt.Status != "offline" || rt.ActiveTaskCount != 0 {
 				t.Fatalf("offline runtime = %+v", rt)
 			}
 		}

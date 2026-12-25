@@ -471,6 +471,32 @@ function findProject(projects, ref) {
 const listProjects = async (client) => list((await client.get("/api/projects"))?.projects);
 const shortId = (id) => String(id || "").slice(0, 8);
 
+// Mirrors MinQuickCreateCLIVersion and devDescribeRe in server/pkg/agent/version.go
+// so doctor catches untagged or outdated daemons before Quick Create fails.
+const MIN_QUICK_CREATE_CLI_VERSION = [0, 2, 21];
+const DEV_CLI_VERSION_RE = /^v?\d+\.\d+\.\d+-\d+-g[0-9a-fA-F]+/;
+const SEMVER_CLI_VERSION_RE = /v?(\d+)\.(\d+)\.(\d+)/;
+const BARE_COMMIT_SHA_RE = /^[0-9a-fA-F]{7,40}(?:-dirty)?$/;
+
+function inspectRuntimeCLIVersion(raw) {
+  const version = typeof raw === "string" ? raw.trim() : "";
+  if (!version) return { state: "missing", version: "" };
+  if (DEV_CLI_VERSION_RE.test(version)) return { state: "ok", version };
+  const match = SEMVER_CLI_VERSION_RE.exec(version);
+  if (!match) return { state: "missing", version };
+  const parsed = [Number(match[1]), Number(match[2]), Number(match[3])];
+  for (let i = 0; i < 3; i++) {
+    if (parsed[i] !== MIN_QUICK_CREATE_CLI_VERSION[i]) {
+      return { state: parsed[i] < MIN_QUICK_CREATE_CLI_VERSION[i] ? "too_old" : "ok", version };
+    }
+  }
+  return { state: "ok", version };
+}
+
+function runtimeDisplayLabel(runtime) {
+  return (typeof runtime?.custom_name === "string" && runtime.custom_name.trim()) || runtime?.name || shortId(runtime?.id);
+}
+
 // ----------------------------------------------------------------- doctor ---
 
 async function cmdDoctor({ client, opts }) {
@@ -508,9 +534,31 @@ async function cmdDoctor({ client, opts }) {
     await softCheck(add, "runtimes", async () => {
       const runtimes = list(await client.get("/api/runtimes"));
       const online = runtimes.filter((r) => r.status === "online");
-      return online.length
-        ? ["ok", `${online.length} of ${runtimes.length} online`]
-        : ["warn", `none of ${runtimes.length} runtimes is online; start the daemon`];
+      if (!online.length) return ["warn", `none of ${runtimes.length} runtimes is online; start the daemon`];
+      const issues = [];
+      for (const rt of online) {
+        const isLocal = !rt.runtime_mode || rt.runtime_mode === "local";
+        if (!isLocal || rt.provider === "qoder") continue;
+        const { state, version } = inspectRuntimeCLIVersion(rt.metadata?.cli_version);
+        if (state === "ok") continue;
+        const label = runtimeDisplayLabel(rt);
+        if (state === "too_old") {
+          issues.push(`${label}: cli_version=${version} (too_old, below 0.2.21)`);
+        } else if (!version) {
+          issues.push(`${label}: cli_version=missing`);
+        } else if (BARE_COMMIT_SHA_RE.test(version)) {
+          issues.push(`${label}: cli_version=${version} (missing: bare commit SHA, unparsable)`);
+        } else {
+          issues.push(`${label}: cli_version=${version} (missing: unparsable)`);
+        }
+      }
+      if (issues.length) {
+        return [
+          "warn",
+          `${online.length} of ${runtimes.length} online; incompatible CLI version: ${issues.join("; ")}. Rebuild daemon with git tags or upgrade multica CLI to >= 0.2.21 so Quick Create is not blocked`,
+        ];
+      }
+      return ["ok", `${online.length} of ${runtimes.length} online`];
     });
 
     await softCheck(add, "relay team", async () => {

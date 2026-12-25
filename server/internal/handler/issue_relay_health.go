@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"sort"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/service"
+	agentpkg "github.com/multica-ai/multica/server/pkg/agent"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
@@ -24,6 +26,8 @@ type RelayHealthRuntime struct {
 	Provider        string  `json:"provider"`
 	Status          string  `json:"status"`
 	CLIVersion      string  `json:"cli_version"`
+	CLIVersionOK    bool    `json:"cli_version_ok"`
+	CLIVersionState string  `json:"cli_version_state"`
 	LastSeenAt      *string `json:"last_seen_at"`
 	ActiveTaskCount int     `json:"active_task_count"`
 }
@@ -202,13 +206,17 @@ func (h *Handler) GetWorkspaceRelayHealth(w http.ResponseWriter, r *http.Request
 		if rt.CustomName.Valid && strings.TrimSpace(rt.CustomName.String) != "" {
 			name = strings.TrimSpace(rt.CustomName.String)
 		}
+		cliVersion := readRuntimeCLIVersion(rt.Metadata)
+		cliVersionOK, cliVersionState := relayHealthCLIVersionState(cliVersion)
 		runtimeResp[i] = RelayHealthRuntime{
-			ID:         rtID,
-			Name:       name,
-			Provider:   rt.Provider,
-			Status:     rt.Status,
-			CLIVersion: readRuntimeCLIVersion(rt.Metadata),
-			LastSeenAt: timestampToPtr(rt.LastSeenAt),
+			ID:              rtID,
+			Name:            name,
+			Provider:        rt.Provider,
+			Status:          rt.Status,
+			CLIVersion:      cliVersion,
+			CLIVersionOK:    cliVersionOK,
+			CLIVersionState: cliVersionState,
+			LastSeenAt:      timestampToPtr(rt.LastSeenAt),
 		}
 		runtimeIndexByID[rtID] = i
 		if rt.Status == "online" {
@@ -450,6 +458,19 @@ func (h *Handler) GetWorkspaceRelayHealth(w http.ResponseWriter, r *http.Request
 			PendingB2Decisions:    counts.PendingB2Decisions,
 		},
 	})
+}
+
+func relayHealthCLIVersionState(version string) (bool, string) {
+	// Reuse the Quick Create gate so health reporting and runtime enforcement
+	// cannot drift on dev-describe builds or minimum semver handling.
+	err := agentpkg.CheckMinCLIVersion(version)
+	if err == nil {
+		return true, "ok"
+	}
+	if errors.Is(err, agentpkg.ErrCLIVersionTooOld) {
+		return false, "too_old"
+	}
+	return false, "missing"
 }
 
 func cleanNormalizedPath(raw string) string {
