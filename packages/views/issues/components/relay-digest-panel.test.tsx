@@ -9,7 +9,9 @@ import type {
   WorkspaceRelaySummary,
 } from "@multica/core/types";
 import {
+  buildConciseDigestSummary,
   buildRelayDigestMarkdown,
+  computeDigestEfficiency,
   computeRelayDigest,
   filterRelaysByWindow,
   formatDigestCostUsd,
@@ -354,6 +356,184 @@ describe("relay digest pure helpers", () => {
     expect(zhMd).toContain("已签收");
     expect(zhMd).toContain("Unit test timeout");
   });
+
+  it("computes efficiency metrics across normal, zero-approved, null-metrics, zero-cost, and >3 high-rework cases", () => {
+    const digest7d = computeRelayDigest(sampleRelays, "7d", FIXED_NOW);
+    const metrics = makeMetrics(); // 24_500_000_000 ticks ($2.45)
+
+    // 7d has 2 approved relays (AGEN-11 round 2, AGEN-13 round 1) and 2 high-rework relays (AGEN-14 round 4, AGEN-12 round 3).
+    const eff = computeDigestEfficiency(digest7d, metrics);
+    expect(eff.avgCostUsdTicks).toBe(12_250_000_000);
+    expect(eff.firstPassApprovedCount).toBe(1);
+    expect(eff.firstPassRate).toBe(0.5);
+    expect(eff.avgApprovedRounds).toBe(1.5);
+    expect(eff.highReworkRelays.map((r) => r.issue_identifier)).toEqual([
+      "AGEN-14",
+      "AGEN-12",
+    ]);
+
+    // Zero approved relays -> null ratios and avg cost.
+    const emptyDigest = computeRelayDigest([], "24h", FIXED_NOW);
+    const emptyEff = computeDigestEfficiency(emptyDigest, metrics);
+    expect(emptyEff.avgCostUsdTicks).toBeNull();
+    expect(emptyEff.firstPassApprovedCount).toBe(0);
+    expect(emptyEff.firstPassRate).toBeNull();
+    expect(emptyEff.avgApprovedRounds).toBeNull();
+    expect(emptyEff.highReworkRelays).toEqual([]);
+
+    // Null metrics -> avgCostUsdTicks is null while round stats remain computed.
+    const nullMetricsEff = computeDigestEfficiency(digest7d, null);
+    expect(nullMetricsEff.avgCostUsdTicks).toBeNull();
+    expect(nullMetricsEff.firstPassApprovedCount).toBe(1);
+    expect(nullMetricsEff.firstPassRate).toBe(0.5);
+    expect(nullMetricsEff.avgApprovedRounds).toBe(1.5);
+
+    // Zero cost ticks -> avgCostUsdTicks is 0 (formats as "$0").
+    const zeroCostEff = computeDigestEfficiency(
+      digest7d,
+      makeMetrics({ total_cost_usd_ticks: 0 }),
+    );
+    expect(zeroCostEff.avgCostUsdTicks).toBe(0);
+    expect(formatDigestCostUsd(zeroCostEff.avgCostUsdTicks ?? -1)).toBe("$0");
+
+    // More than 3 relays with round >= 3 -> sorted by round desc, then updated_at desc, capped at 3.
+    const reworkRelays: WorkspaceRelaySummary[] = [
+      makeRelay({
+        id: "rw-3-old",
+        issue_identifier: "AGEN-51",
+        round: 3,
+        updated_at: "2026-12-24T10:00:00Z",
+      }),
+      makeRelay({
+        id: "rw-5",
+        issue_identifier: "AGEN-52",
+        round: 5,
+        updated_at: "2026-12-24T12:00:00Z",
+      }),
+      makeRelay({
+        id: "rw-3-new",
+        issue_identifier: "AGEN-53",
+        round: 3,
+        updated_at: "2026-12-25T01:00:00Z",
+      }),
+      makeRelay({
+        id: "rw-4",
+        issue_identifier: "AGEN-54",
+        round: 4,
+        updated_at: "2026-12-24T18:00:00Z",
+      }),
+      makeRelay({
+        id: "rw-2",
+        issue_identifier: "AGEN-55",
+        round: 2,
+        updated_at: "2026-12-25T01:30:00Z",
+      }),
+    ];
+    const reworkEff = computeDigestEfficiency(
+      computeRelayDigest(reworkRelays, "all", FIXED_NOW),
+      metrics,
+    );
+    expect(reworkEff.highReworkRelays.map((r) => r.issue_identifier)).toEqual([
+      "AGEN-52",
+      "AGEN-54",
+      "AGEN-53",
+    ]);
+  });
+
+  it("builds concise 5-8 line plain-text briefs for Chinese, English, empty, and crowded windows", () => {
+    const digest24h = computeRelayDigest(sampleRelays, "24h", FIXED_NOW);
+    const metrics = makeMetrics();
+
+    const enBrief = buildConciseDigestSummary({
+      digest: digest24h,
+      metrics,
+      locale: "en",
+      now: FIXED_NOW,
+    });
+    const enLines = enBrief.split("\n");
+    expect(enLines.length).toBeGreaterThanOrEqual(5);
+    expect(enLines.length).toBeLessThanOrEqual(8);
+    expect(enBrief).not.toMatch(/^#/m);
+    expect(enBrief).toContain("Last 24h");
+    expect(enBrief).toContain("Approved 2");
+    expect(enBrief).toContain("Reworked (R>1) 2");
+    expect(enBrief).toContain("B2 blocked 2");
+    expect(enBrief).toContain("$2.45 / 20.0K");
+    expect(enBrief).toContain("$1.23");
+    expect(enBrief).toContain("AGEN-11");
+    expect(enBrief).toContain("aaaaaaa");
+    expect(enBrief).toContain("AGEN-12 (R3/10)");
+
+    const zhBrief = buildConciseDigestSummary({
+      digest: digest24h,
+      metrics,
+      locale: "zh-Hans",
+      now: FIXED_NOW,
+    });
+    const zhLines = zhBrief.split("\n");
+    expect(zhLines.length).toBeGreaterThanOrEqual(5);
+    expect(zhLines.length).toBeLessThanOrEqual(8);
+    expect(zhBrief).not.toMatch(/^#/m);
+    expect(zhBrief).toContain("近 24 小时");
+    expect(zhBrief).toContain("通过 2");
+    expect(zhBrief).toContain("返工(R>1) 2");
+    expect(zhBrief).toContain("B2 阻塞 2");
+    expect(zhBrief).toContain("$2.45 / 20.0K");
+    expect(zhBrief).toContain("工作区累计");
+    expect(zhBrief).toContain("AGEN-11");
+    expect(zhBrief).toContain("高返工关注：AGEN-12 (R3/10)");
+
+    // Empty window with null metrics still produces 5-8 clean lines.
+    const emptyDigest = computeRelayDigest([], "12h", FIXED_NOW);
+    const emptyEn = buildConciseDigestSummary({
+      digest: emptyDigest,
+      metrics: null,
+      locale: "en",
+      now: FIXED_NOW,
+    });
+    const emptyEnLines = emptyEn.split("\n");
+    expect(emptyEnLines.length).toBeGreaterThanOrEqual(5);
+    expect(emptyEnLines.length).toBeLessThanOrEqual(8);
+    expect(emptyEn).toContain("Key deliveries: None");
+    expect(emptyEn).toContain("Last 12h");
+
+    const emptyZh = buildConciseDigestSummary({
+      digest: emptyDigest,
+      metrics: null,
+      locale: "zh-Hans",
+      now: FIXED_NOW,
+    });
+    expect(emptyZh.split("\n").length).toBeGreaterThanOrEqual(5);
+    expect(emptyZh.split("\n").length).toBeLessThanOrEqual(8);
+    expect(emptyZh).toContain("关键交付：无");
+
+    // Many approved + high rework relays are capped to stay within 5-8 lines.
+    const crowdedRelays = [
+      ...Array.from({ length: 5 }, (_, idx) =>
+        makeRelay({
+          id: `c-${idx}`,
+          issue_id: `ci-${idx}`,
+          issue_identifier: `AGEN-6${idx}`,
+          issue_title: `Crowded delivery ${idx}`,
+          stage: "approved",
+          round: idx === 0 ? 4 : 1,
+          updated_at: `2026-12-25T0${idx % 2}:00:00Z`,
+          delivery: makeDelivery({ commit_sha: `111111${idx}abcdef` }),
+        }),
+      ),
+    ];
+    const crowdedBrief = buildConciseDigestSummary({
+      digest: computeRelayDigest(crowdedRelays, "all", FIXED_NOW),
+      metrics,
+      locale: "en",
+      now: FIXED_NOW,
+    });
+    const crowdedLines = crowdedBrief.split("\n");
+    expect(crowdedLines.length).toBeGreaterThanOrEqual(5);
+    expect(crowdedLines.length).toBeLessThanOrEqual(8);
+    expect(crowdedBrief).toContain("All time");
+    expect(crowdedBrief).toContain("AGEN-60 (R4/10)");
+  });
 });
 
 describe("RelayDigestPanel interactions", () => {
@@ -622,6 +802,159 @@ describe("RelayDigestPanel interactions", () => {
     });
     await waitFor(() => {
       expect(toast.error).toHaveBeenCalledWith("复制发版日志失败");
+    });
+    consoleErrorSpy.mockRestore();
+  });
+
+  it("renders efficiency metrics row, updates with window switches, and links high-rework items", () => {
+    const relays: WorkspaceRelaySummary[] = [
+      makeRelay({
+        id: "r-1",
+        issue_id: "i-1",
+        issue_identifier: "AGEN-71",
+        issue_title: "First-pass delivery",
+        stage: "approved",
+        round: 1,
+        updated_at: "2026-12-25T01:00:00Z",
+      }),
+      makeRelay({
+        id: "r-2",
+        issue_id: "i-2",
+        issue_identifier: "AGEN-72",
+        issue_title: "Approved after rework",
+        stage: "approved",
+        round: 3,
+        updated_at: "2026-12-24T12:00:00Z",
+      }),
+      makeRelay({
+        id: "r-3",
+        issue_id: "i-3",
+        issue_identifier: "AGEN-73",
+        issue_title: "Older high-rework failure",
+        stage: "failed",
+        round: 5,
+        updated_at: "2026-12-20T00:00:00Z",
+      }),
+    ];
+
+    render(
+      <RelayDigestPanel
+        relays={relays}
+        metrics={makeMetrics({ total_cost_usd_ticks: 20_000_000_000 })}
+      />,
+    );
+
+    const effRow = screen.getByTestId("relay-digest-efficiency");
+    expect(effRow.querySelector('[data-digest-efficiency-stat="avg-cost"]')).toHaveTextContent(
+      "$1.00",
+    );
+    expect(effRow.querySelector('[data-digest-efficiency-stat="avg-cost"]')).toHaveTextContent(
+      "(workspace total)",
+    );
+    expect(
+      effRow.querySelector('[data-digest-efficiency-stat="first-pass-rate"]'),
+    ).toHaveTextContent("50%");
+    expect(effRow.querySelector('[data-digest-efficiency-stat="avg-rounds"]')).toHaveTextContent(
+      "2.0",
+    );
+    expect(effRow.querySelector('[data-digest-high-rework-item="i-2"]')).toHaveTextContent(
+      "AGEN-72",
+    );
+    expect(effRow.querySelector('[data-digest-high-rework-item="i-2"]')).toHaveTextContent(
+      "R3/10",
+    );
+    const reworkLink = effRow.querySelector(
+      '[data-digest-high-rework-item="i-2"] a',
+    ) as HTMLAnchorElement | null;
+    expect(reworkLink).toHaveAttribute("href", "/acme/issues/AGEN-72");
+    expect(effRow).not.toHaveTextContent("AGEN-73");
+
+    // Switching to 7d brings AGEN-73 (R5/10) to the top of high rework items.
+    fireEvent.click(screen.getByTestId("relay-digest-window-7d"));
+    const items7d = Array.from(effRow.querySelectorAll("[data-digest-high-rework-item]"));
+    expect(items7d.map((el) => el.getAttribute("data-digest-high-rework-item"))).toEqual([
+      "i-3",
+      "i-2",
+    ]);
+
+    // Switching to 12h leaves only AGEN-71 (round 1): 100% first-pass, avg 1.0, avg cost $2.00, no high rework.
+    fireEvent.click(screen.getByTestId("relay-digest-window-12h"));
+    expect(effRow.querySelector('[data-digest-efficiency-stat="avg-cost"]')).toHaveTextContent(
+      "$2.00",
+    );
+    expect(
+      effRow.querySelector('[data-digest-efficiency-stat="first-pass-rate"]'),
+    ).toHaveTextContent("100%");
+    expect(effRow.querySelector('[data-digest-efficiency-stat="avg-rounds"]')).toHaveTextContent(
+      "1.0",
+    );
+    expect(effRow.querySelectorAll("[data-digest-high-rework-item]")).toHaveLength(0);
+  });
+
+  it("copies concise brief to clipboard with success, failure, and Chinese localization", async () => {
+    const relays: WorkspaceRelaySummary[] = [
+      makeRelay({
+        id: "r-1",
+        issue_id: "i-1",
+        issue_identifier: "AGEN-80",
+        issue_title: "Ship concise brief",
+        stage: "approved",
+        round: 1,
+        updated_at: "2026-12-25T01:00:00Z",
+        delivery: makeDelivery({ commit_sha: "fedcba987654321" }),
+      }),
+    ];
+
+    const { unmount } = render(
+      <RelayDigestPanel relays={relays} metrics={makeMetrics()} />,
+    );
+
+    const briefBtn = screen.getByTestId("relay-digest-copy-brief");
+    expect(briefBtn).toHaveTextContent("Copy Brief");
+
+    await act(async () => {
+      fireEvent.click(briefBtn);
+    });
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledTimes(1);
+    });
+    const enCopied = writeText.mock.calls[0]?.[0] as string;
+    expect(enCopied).toContain("8+2 Relay Brief (Last 24h");
+    expect(enCopied).toContain("AGEN-80");
+    expect(enCopied).toContain("fedcba9");
+    expect(enCopied.split("\n").length).toBeGreaterThanOrEqual(5);
+    expect(enCopied.split("\n").length).toBeLessThanOrEqual(8);
+    expect(toast.success).toHaveBeenCalledWith("Brief copied to clipboard");
+    unmount();
+
+    // Chinese locale & clipboard failure path.
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    localeState.locale = "zh-Hans";
+    writeText.mockReset().mockResolvedValueOnce(undefined);
+
+    render(<RelayDigestPanel relays={relays} metrics={makeMetrics()} />);
+    const zhBriefBtn = screen.getByTestId("relay-digest-copy-brief");
+    expect(zhBriefBtn).toHaveTextContent("复制简版通知");
+    expect(screen.getByTestId("relay-digest-efficiency")).toHaveTextContent("单均费用");
+    expect(screen.getByTestId("relay-digest-efficiency")).toHaveTextContent("一次通过率");
+    expect(screen.getByTestId("relay-digest-efficiency")).toHaveTextContent("平均通过轮次");
+
+    await act(async () => {
+      fireEvent.click(zhBriefBtn);
+    });
+    await waitFor(() => {
+      expect(toast.success).toHaveBeenCalledWith("已复制简版通知");
+    });
+    const zhCopied = writeText.mock.calls[0]?.[0] as string;
+    expect(zhCopied).toContain("8+2 接力简报（近 24 小时");
+    expect(zhCopied).toContain("AGEN-80");
+
+    writeText.mockRejectedValueOnce(new Error("Clipboard denied"));
+    await act(async () => {
+      fireEvent.click(zhBriefBtn);
+    });
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith("复制简版通知失败");
     });
     consoleErrorSpy.mockRestore();
   });

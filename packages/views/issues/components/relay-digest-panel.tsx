@@ -52,6 +52,14 @@ export interface RelayDigestData {
   pausedCount: number;
 }
 
+export interface DigestEfficiencyMetrics {
+  avgCostUsdTicks: number | null;
+  firstPassApprovedCount: number;
+  firstPassRate: number | null;
+  avgApprovedRounds: number | null;
+  highReworkRelays: WorkspaceRelaySummary[];
+}
+
 function parseTimestampMs(value: string | null | undefined): number {
   if (!value) return Number.NaN;
   return Date.parse(value);
@@ -59,6 +67,20 @@ function parseTimestampMs(value: string | null | undefined): number {
 
 function sortByUpdatedDesc(relays: readonly WorkspaceRelaySummary[]): WorkspaceRelaySummary[] {
   return [...relays].sort((a, b) => {
+    const ta = parseTimestampMs(a.updated_at);
+    const tb = parseTimestampMs(b.updated_at);
+    if (Number.isNaN(ta) && Number.isNaN(tb)) return 0;
+    if (Number.isNaN(ta)) return 1;
+    if (Number.isNaN(tb)) return -1;
+    return tb - ta;
+  });
+}
+
+function sortByRoundDescThenUpdatedDesc(
+  relays: readonly WorkspaceRelaySummary[],
+): WorkspaceRelaySummary[] {
+  return [...relays].sort((a, b) => {
+    if (b.round !== a.round) return b.round - a.round;
     const ta = parseTimestampMs(a.updated_at);
     const tb = parseTimestampMs(b.updated_at);
     if (Number.isNaN(ta) && Number.isNaN(tb)) return 0;
@@ -331,6 +353,152 @@ export function buildRelayDigestMarkdown({
   return lines.join("\n");
 }
 
+function formatFirstPassRate(rate: number | null): string {
+  if (rate === null) return "—";
+  return `${Math.round(rate * 100)}%`;
+}
+
+function formatAvgApprovedRounds(rounds: number | null): string {
+  if (rounds === null) return "—";
+  return rounds.toFixed(1);
+}
+
+export function computeDigestEfficiency(
+  digest: RelayDigestData,
+  metrics: WorkspaceRelayMetrics | null,
+): DigestEfficiencyMetrics {
+  const avgCostUsdTicks =
+    metrics !== null && digest.approvedCount > 0
+      ? metrics.total_cost_usd_ticks / digest.approvedCount
+      : null;
+  const firstPassApprovedCount = digest.approvedRelays.filter(
+    (relay) => relay.round === 1,
+  ).length;
+  const firstPassRate =
+    digest.approvedCount > 0
+      ? firstPassApprovedCount / digest.approvedCount
+      : null;
+  const totalApprovedRounds = digest.approvedRelays.reduce(
+    (sum, relay) => sum + relay.round,
+    0,
+  );
+  const avgApprovedRounds =
+    digest.approvedCount > 0 ? totalApprovedRounds / digest.approvedCount : null;
+  const highReworkRelays = sortByRoundDescThenUpdatedDesc(
+    digest.filteredRelays.filter((relay) => relay.round >= 3),
+  ).slice(0, 3);
+
+  return {
+    avgCostUsdTicks,
+    firstPassApprovedCount,
+    firstPassRate,
+    avgApprovedRounds,
+    highReworkRelays,
+  };
+}
+
+function formatBriefTimestamp(now: Date): string {
+  return `${now.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+}
+
+export function buildConciseDigestSummary({
+  digest,
+  metrics,
+  locale,
+  now = new Date(),
+}: {
+  digest: RelayDigestData;
+  metrics: WorkspaceRelayMetrics | null;
+  locale: string;
+  now?: Date;
+}): string {
+  const isZh = locale.toLowerCase().startsWith("zh");
+  const windowLabel = windowDisplayText(digest.window, isZh);
+  const timestamp = formatBriefTimestamp(now);
+  const efficiency = computeDigestEfficiency(digest, metrics);
+
+  const avgCostText =
+    efficiency.avgCostUsdTicks !== null
+      ? formatDigestCostUsd(efficiency.avgCostUsdTicks)
+      : "—";
+  const firstPassText = formatFirstPassRate(efficiency.firstPassRate);
+  const avgRoundsText = formatAvgApprovedRounds(efficiency.avgApprovedRounds);
+  const totalCost = metrics
+    ? formatDigestCostUsd(metrics.total_cost_usd_ticks)
+    : null;
+  const totalTokens = metrics
+    ? formatDigestTokens(metrics.total_input_tokens + metrics.total_output_tokens)
+    : null;
+
+  const lines: string[] = [];
+
+  if (isZh) {
+    lines.push(`8+2 接力简报（${windowLabel} · ${timestamp}）`);
+    lines.push(
+      `汇总：通过 ${digest.approvedCount} · 返工(R>1) ${digest.reworkedCount} · B2 阻塞 ${digest.pendingB2Count} · 待签收 ${digest.pendingDeliveryCount} · 失败 ${digest.failedCount}`,
+    );
+    if (totalCost !== null && totalTokens !== null) {
+      const scopeHint = digest.window !== "all" ? "工作区累计，" : "";
+      lines.push(
+        `费用：${totalCost} / ${totalTokens}（${scopeHint}单均 ${avgCostText}）`,
+      );
+    } else {
+      lines.push(`费用：—（单均 ${avgCostText}）`);
+    }
+    lines.push(`效率：一次通过率 ${firstPassText} · 平均通过轮次 ${avgRoundsText}`);
+
+    if (digest.approvedRelays.length === 0) {
+      lines.push("关键交付：无");
+    } else {
+      for (const relay of digest.approvedRelays.slice(0, 3)) {
+        const sha = shortCommitSha(relay.delivery?.commit_sha) || "无提交";
+        lines.push(`交付：${relay.issue_identifier} ${relay.issue_title} (${sha})`);
+      }
+    }
+
+    if (efficiency.highReworkRelays.length > 0) {
+      const reworkItems = efficiency.highReworkRelays
+        .map((relay) => `${relay.issue_identifier} (R${relay.round}/${relay.max_total_rounds})`)
+        .join("、");
+      lines.push(`高返工关注：${reworkItems}`);
+    }
+
+    return lines.join("\n");
+  }
+
+  lines.push(`8+2 Relay Brief (${windowLabel} · ${timestamp})`);
+  lines.push(
+    `Summary: Approved ${digest.approvedCount} · Reworked (R>1) ${digest.reworkedCount} · B2 blocked ${digest.pendingB2Count} · Pending sign-off ${digest.pendingDeliveryCount} · Failed ${digest.failedCount}`,
+  );
+  if (totalCost !== null && totalTokens !== null) {
+    const scopeHint = digest.window !== "all" ? "workspace total, " : "";
+    lines.push(
+      `Cost: ${totalCost} / ${totalTokens} (${scopeHint}avg ${avgCostText}/approved)`,
+    );
+  } else {
+    lines.push(`Cost: — (avg ${avgCostText}/approved)`);
+  }
+  lines.push(`Efficiency: First-pass rate ${firstPassText} · Avg rounds ${avgRoundsText}`);
+
+  if (digest.approvedRelays.length === 0) {
+    lines.push("Key deliveries: None");
+  } else {
+    for (const relay of digest.approvedRelays.slice(0, 3)) {
+      const sha = shortCommitSha(relay.delivery?.commit_sha) || "no-commit";
+      lines.push(`Delivered: ${relay.issue_identifier} ${relay.issue_title} (${sha})`);
+    }
+  }
+
+  if (efficiency.highReworkRelays.length > 0) {
+    const reworkItems = efficiency.highReworkRelays
+      .map((relay) => `${relay.issue_identifier} (R${relay.round}/${relay.max_total_rounds})`)
+      .join(", ");
+    lines.push(`High rework: ${reworkItems}`);
+  }
+
+  return lines.join("\n");
+}
+
 function deliveryBadgeClass(status: string | undefined): string {
   if (status === "delivered") {
     return "border-success/40 bg-success/10 text-success";
@@ -358,20 +526,26 @@ export function RelayDigestPanel({
 }) {
   const { t } = useT("issues");
   const locale = useLocale();
+  const isZh = locale.toLowerCase().startsWith("zh");
   const paths = useWorkspacePaths();
   const [window, setWindow] = useState<DigestWindow>(defaultWindow);
   const [copied, setCopied] = useState(false);
+  const [briefCopied, setBriefCopied] = useState(false);
   const [showReleaseNotes, setShowReleaseNotes] = useState(false);
   const [releaseNotesFormat, setReleaseNotesFormat] =
     useState<ReleaseNotesFormat>("changelog");
   const [releaseNotesCopied, setReleaseNotesCopied] = useState(false);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const briefResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const releaseNotesResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     return () => {
       if (resetTimerRef.current !== null) {
         clearTimeout(resetTimerRef.current);
+      }
+      if (briefResetTimerRef.current !== null) {
+        clearTimeout(briefResetTimerRef.current);
       }
       if (releaseNotesResetTimerRef.current !== null) {
         clearTimeout(releaseNotesResetTimerRef.current);
@@ -382,6 +556,10 @@ export function RelayDigestPanel({
   const digest = useMemo(
     () => computeRelayDigest(relays, window),
     [relays, window],
+  );
+  const efficiency = useMemo(
+    () => computeDigestEfficiency(digest, metrics),
+    [digest, metrics],
   );
 
   const windowLabel = (value: DigestWindow): string => {
@@ -420,6 +598,26 @@ export function RelayDigestPanel({
       }),
     [digest.approvedRelays, releaseNotesFormat, locale, currentWindowLabel],
   );
+
+  const handleCopyBrief = async () => {
+    const summary = buildConciseDigestSummary({
+      digest,
+      metrics,
+      locale,
+    });
+    try {
+      await navigator.clipboard.writeText(summary);
+      setBriefCopied(true);
+      if (briefResetTimerRef.current !== null) {
+        clearTimeout(briefResetTimerRef.current);
+      }
+      briefResetTimerRef.current = setTimeout(() => setBriefCopied(false), 1800);
+      toast.success(isZh ? "已复制简版通知" : "Brief copied to clipboard");
+    } catch (error) {
+      console.error("copy relay brief failed", error);
+      toast.error(isZh ? "复制简版通知失败" : "Could not copy brief");
+    }
+  };
 
   const handleCopyMarkdown = async () => {
     const markdown = buildRelayDigestMarkdown({
@@ -469,6 +667,12 @@ export function RelayDigestPanel({
   const totalCost = metrics
     ? formatDigestCostUsd(metrics.total_cost_usd_ticks)
     : "—";
+  const avgCostText =
+    efficiency.avgCostUsdTicks !== null
+      ? formatDigestCostUsd(efficiency.avgCostUsdTicks)
+      : "—";
+  const firstPassText = formatFirstPassRate(efficiency.firstPassRate);
+  const avgRoundsText = formatAvgApprovedRounds(efficiency.avgApprovedRounds);
 
   return (
     <div className="min-w-0 space-y-4" data-testid="relay-digest-panel">
@@ -505,6 +709,21 @@ export function RelayDigestPanel({
           >
             <FileText className="size-3.5" aria-hidden />
             {t(($) => $.relay.overview.digest.release_notes.toggle)}
+          </Button>
+
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            data-testid="relay-digest-copy-brief"
+            onClick={handleCopyBrief}
+          >
+            {briefCopied ? (
+              <Check className="size-3.5 text-success" />
+            ) : (
+              <Copy className="size-3.5" />
+            )}
+            {isZh ? "复制简版通知" : "Copy Brief"}
           </Button>
 
           <Button
@@ -693,6 +912,86 @@ export function RelayDigestPanel({
             </p>
           )}
         </div>
+      </section>
+
+      <section
+        className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2 rounded-md border bg-background/60 px-3 py-2 text-caption"
+        data-testid="relay-digest-efficiency"
+      >
+        <div
+          className="flex items-baseline gap-1.5"
+          data-digest-efficiency-stat="avg-cost"
+        >
+          <span className="text-muted-foreground">
+            {isZh ? "单均费用" : "Avg cost/approved"}
+          </span>
+          <span className="font-mono text-label font-semibold text-foreground tabular-nums">
+            {avgCostText}
+          </span>
+          {window !== "all" && efficiency.avgCostUsdTicks !== null && (
+            <span className="text-muted-foreground">
+              {isZh ? "(工作区累计)" : "(workspace total)"}
+            </span>
+          )}
+        </div>
+
+        <div
+          className="flex items-baseline gap-1.5"
+          data-digest-efficiency-stat="first-pass-rate"
+        >
+          <span className="text-muted-foreground">
+            {isZh ? "一次通过率" : "First-pass rate"}
+          </span>
+          <span className="font-mono text-label font-semibold text-foreground tabular-nums">
+            {firstPassText}
+          </span>
+        </div>
+
+        <div
+          className="flex items-baseline gap-1.5"
+          data-digest-efficiency-stat="avg-rounds"
+        >
+          <span className="text-muted-foreground">
+            {isZh ? "平均通过轮次" : "Avg rounds"}
+          </span>
+          <span className="font-mono text-label font-semibold text-foreground tabular-nums">
+            {avgRoundsText}
+          </span>
+        </div>
+
+        {efficiency.highReworkRelays.length > 0 && (
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:ml-auto">
+            <span className="inline-flex items-center gap-1 text-warning">
+              <AlertTriangle className="size-3 shrink-0" aria-hidden />
+              <span>{isZh ? "高返工 (R≥3)" : "High rework (R≥3)"}</span>
+            </span>
+            {efficiency.highReworkRelays.map((relay) => (
+              <span
+                key={relay.id}
+                className="inline-flex items-center gap-1 rounded-full border border-warning/40 bg-warning/5 px-1.5 py-0.5 font-mono text-caption text-foreground tabular-nums"
+                data-digest-high-rework-item={relay.issue_id}
+              >
+                <AppLink
+                  href={paths.issueDetail(
+                    issueRouteRef({
+                      id: relay.issue_id,
+                      identifier: relay.issue_identifier,
+                    }),
+                  )}
+                  className="hover:underline"
+                >
+                  {relay.issue_identifier}
+                </AppLink>
+                <span className="text-warning">
+                  {t(($) => $.relay.overview.round_badge, {
+                    round: relay.round,
+                    total: relay.max_total_rounds,
+                  })}
+                </span>
+              </span>
+            ))}
+          </div>
+        )}
       </section>
 
       <section
