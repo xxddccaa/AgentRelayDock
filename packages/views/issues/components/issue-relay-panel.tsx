@@ -53,7 +53,11 @@ import {
 import { cn } from "@multica/ui/lib/utils";
 import { ActorAvatar } from "../../common/actor-avatar";
 import { useT } from "../../i18n";
-import { IssueRelayDetails } from "./issue-relay-details";
+import {
+  DeliverySummary,
+  IssueRelayDetails,
+  buildDeliverySummaryMarkdown,
+} from "./issue-relay-details";
 import {
   parseDiffStatFiles,
   relayAgentMeta,
@@ -161,16 +165,24 @@ export function IssueRelayPanel({ issueId, run, decisions, agents, runtimes = []
           onReconfigure={() => setReconfiguring((v) => !v)} />
       </div>
 
-      {dualReviewOpen && canDualReview && (
-        <div className="min-w-0 border-t pt-2" data-relay-dual-review>
-          <DualReviewForm
-            issueId={issueId}
-            agents={agents}
-            runtimes={runtimes}
-            candidates={dualReviewCandidates}
-            isZh={isZh}
-            onDone={() => setDualReviewOpen(false)}
-          />
+      {dualReviewOpen && (
+        <div
+          className="min-w-0 rounded-md border bg-background/80 p-3 shadow-xs"
+          data-testid="relay-dual-review-panel"
+          data-relay-dual-review
+        >
+          {dualReviewCandidates.length > 0 ? (
+            <DualReviewForm
+              issueId={issueId}
+              agents={agents}
+              runtimes={runtimes}
+              candidates={dualReviewCandidates}
+              isZh={isZh}
+              onDone={() => setDualReviewOpen(false)}
+            />
+          ) : (
+            <DualReviewEmptyState isZh={isZh} onDone={() => setDualReviewOpen(false)} />
+          )}
         </div>
       )}
 
@@ -229,7 +241,7 @@ export function IssueRelayPanel({ issueId, run, decisions, agents, runtimes = []
         </div>
       )}
 
-      {run.delivery && <DeliveryCard issueId={issueId} delivery={run.delivery} />}
+      {run.delivery && <DeliveryCard issueId={issueId} run={run} delivery={run.delivery} />}
 
       {pendingB2.map((decision) => (
         <B2DecisionCard key={decision.id} issueId={issueId} decision={decision} />
@@ -240,12 +252,17 @@ export function IssueRelayPanel({ issueId, run, decisions, agents, runtimes = []
 }
 
 /** The structured Git handoff an approved run carries; a person signs it off. */
-function DeliveryCard({ issueId, delivery }: { issueId: string; delivery: RelayDelivery }) {
-  const { t } = useT("issues");
+function DeliveryCard({ issueId, run, delivery }: { issueId: string; run: RelayRun; delivery: RelayDelivery }) {
+  const { t, i18n } = useT("issues");
+  const isZh = (i18n?.language ?? "en").toLowerCase().startsWith("zh");
+  const stageLabel = useStageLabel();
   const { getActorName } = useActorName();
   const update = useUpdateIssueRelayDelivery(issueId);
   const [note, setNote] = useState("");
+  const [summaryOpen, setSummaryOpen] = useState(false);
   const pendingReview = delivery.status === "pending_review";
+  const isDelivered = run.stage === "approved" && delivery.status === "delivered";
+  const deliveredCopy = isZh ? DELIVERED_UX_COPY.zh : DELIVERED_UX_COPY.en;
   const statusLabel = delivery.status === "delivered"
     ? t(($) => $.relay.delivery.delivered_badge)
     : delivery.status === "dismissed"
@@ -255,6 +272,16 @@ function DeliveryCard({ issueId, delivery }: { issueId: string; delivery: RelayD
   const confirmerName = delivery.delivered_by_user_id
     ? getActorName("member", delivery.delivered_by_user_id)
     : null;
+  const copySummary = async () => {
+    const markdown = buildDeliverySummaryMarkdown(run, delivery, stageLabel(run.stage), isZh);
+    try {
+      await navigator.clipboard.writeText(markdown);
+      toast.success(t(($) => $.relay.details.delivery_copied));
+    } catch (error) {
+      console.error("copy delivery summary failed", error);
+      toast.error(t(($) => $.relay.details.delivery_copy_failed));
+    }
+  };
   const settle = (action: "mark_delivered" | "dismiss") => {
     if (update.isPending) return;
     update.mutateAsync({ action, note: note.trim() || undefined }).then(
@@ -275,7 +302,35 @@ function DeliveryCard({ issueId, delivery }: { issueId: string; delivery: RelayD
           )}>
           {statusLabel}
         </span>
+        {isDelivered && (
+          <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1">
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              data-testid="relay-delivered-copy-summary"
+              onClick={() => void copySummary()}
+            >
+              <Copy />
+              {deliveredCopy.copySummary}
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant={summaryOpen ? "secondary" : "outline"}
+              data-testid="relay-delivered-expand"
+              aria-expanded={summaryOpen}
+              onClick={() => setSummaryOpen((value) => !value)}
+            >
+              {summaryOpen ? <ChevronDown /> : <ChevronRight />}
+              {summaryOpen ? deliveredCopy.collapse : deliveredCopy.expand}
+            </Button>
+          </div>
+        )}
       </div>
+      {isDelivered && summaryOpen && (
+        <DeliverySummary run={run} delivery={delivery} />
+      )}
       <dl className="grid min-w-0 gap-x-3 gap-y-1 text-caption sm:grid-cols-2">
         <DeliveryField label={t(($) => $.relay.delivery.branch_label)} value={delivery.branch} mono />
         <DeliveryField label={t(($) => $.relay.delivery.commit_label)} value={shortCommit} mono
@@ -667,6 +722,19 @@ function RelayActions({
 
 const DUAL_REVIEW_NOTE_MAX_LENGTH = 1200;
 
+const DELIVERED_UX_COPY = {
+  zh: {
+    expand: "展开交付与 Diff",
+    collapse: "收起交付与 Diff",
+    copySummary: "复制交付摘要",
+  },
+  en: {
+    expand: "View Delivery & Diff",
+    collapse: "Hide Delivery & Diff",
+    copySummary: "Copy Delivery",
+  },
+} as const;
+
 const DUAL_REVIEW_COPY = {
   zh: {
     trigger: "交叉会审",
@@ -676,6 +744,7 @@ const DUAL_REVIEW_COPY = {
     notePlaceholder: "输入重点审查关注点（可选）",
     submit: "派发会审",
     cancel: "取消",
+    noCandidates: "当前没有可用的第三位副评审智能体（需未归档且已绑定运行环境）。",
     successToast: "已派发交叉会审任务（独立干净会话）",
     errorToast: "派发交叉会审失败",
   },
@@ -687,6 +756,7 @@ const DUAL_REVIEW_COPY = {
     notePlaceholder: "Review focus areas (optional)",
     submit: "Request review",
     cancel: "Cancel",
+    noCandidates: "No eligible third agent is available for dual review (must be active and bound to a runtime).",
     successToast: "Dual review dispatched in a fresh session",
     errorToast: "Could not dispatch dual review",
   },
@@ -694,6 +764,24 @@ const DUAL_REVIEW_COPY = {
 
 function dualReviewCopy(isZh: boolean) {
   return isZh ? DUAL_REVIEW_COPY.zh : DUAL_REVIEW_COPY.en;
+}
+
+function DualReviewEmptyState({ isZh, onDone }: { isZh: boolean; onDone: () => void }) {
+  const copy = dualReviewCopy(isZh);
+  return (
+    <div className="min-w-0 space-y-2">
+      <div className="flex items-center gap-1.5 text-label font-medium">
+        <ShieldCheck aria-hidden className="size-4 shrink-0" />
+        <span>{copy.title}</span>
+      </div>
+      <p className="text-caption text-muted-foreground">{copy.noCandidates}</p>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button type="button" size="xs" variant="ghost" onClick={onDone}>
+          {copy.cancel}
+        </Button>
+      </div>
+    </div>
+  );
 }
 
 function DualReviewForm({

@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RelayDelivery, RelayRun } from "@multica/core/types";
 import { IssueRelayDetails } from "./issue-relay-details";
+import { IssueRelayPanel } from "./issue-relay-panel";
 
 const { toastMock, i18nState } = vi.hoisted(() => ({
   toastMock: { success: vi.fn(), error: vi.fn() },
@@ -9,6 +10,8 @@ const { toastMock, i18nState } = vi.hoisted(() => ({
 }));
 
 vi.mock("sonner", () => ({ toast: toastMock }));
+
+vi.mock("../../common/actor-avatar", () => ({ ActorAvatar: () => <span /> }));
 
 vi.mock("@multica/core/workspace/hooks", () => ({
   useActorName: () => ({
@@ -18,6 +21,26 @@ vi.mock("@multica/core/workspace/hooks", () => ({
 
 vi.mock("@multica/core/issues/mutations", () => ({
   useUpdateIssueRelayCommands: () => ({
+    isPending: false,
+    mutateAsync: vi.fn().mockResolvedValue(undefined),
+  }),
+  usePauseIssueRelay: () => ({
+    isPending: false,
+    mutateAsync: vi.fn().mockResolvedValue(undefined),
+  }),
+  useResumeIssueRelay: () => ({
+    isPending: false,
+    mutateAsync: vi.fn().mockResolvedValue(undefined),
+  }),
+  useResolveIssueRelayDecision: () => ({
+    isPending: false,
+    mutateAsync: vi.fn().mockResolvedValue(undefined),
+  }),
+  useUpdateIssueRelayDelivery: () => ({
+    isPending: false,
+    mutateAsync: vi.fn().mockResolvedValue(undefined),
+  }),
+  useDispatchIssueRelayDualReview: () => ({
     isPending: false,
     mutateAsync: vi.fn().mockResolvedValue(undefined),
   }),
@@ -279,5 +302,99 @@ describe("IssueRelayDetails delivery summary & diff jump", () => {
 
     expect(screen.getByTestId("relay-delivery-copy-summary")).toHaveTextContent("复制交付摘要");
     expect(screen.getByTestId("relay-delivery-diff-toggle")).toHaveTextContent("展开 Unified Diff");
+  });
+});
+
+describe("IssueRelayPanel delivered summary expand & quick copy", () => {
+  it("expands DeliverySummary and diff jump bar from a collapsed delivered run while keeping badge and note visible", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+
+    const run = makeRun({
+      stage: "approved",
+      delivery: makeDelivery({
+        status: "delivered",
+        delivered_by_user_id: "user-1",
+        delivered_at: "2026-12-25T02:00:00Z",
+        note: "Shipped cleanly",
+        diff_preview: MULTI_FILE_DIFF,
+      }),
+    });
+
+    render(
+      <IssueRelayPanel
+        issueId="issue-1"
+        run={run}
+        decisions={[]}
+        agents={[]}
+        runtimes={[]}
+      />,
+    );
+
+    const card = screen.getByTestId("relay-delivery-card");
+    expect(document.querySelector("[data-relay-details]")).toBeNull();
+    expect(within(card).getByText("Delivered")).toBeInTheDocument();
+    expect(within(card).getByTestId("relay-delivery-note")).toHaveTextContent("Shipped cleanly");
+
+    const expandBtn = within(card).getByTestId("relay-delivered-expand");
+    expect(expandBtn).toBeInTheDocument();
+    expect(expandBtn).toHaveAttribute("aria-expanded", "false");
+    expect(expandBtn).toHaveTextContent("View Delivery & Diff");
+    expect(screen.queryByTestId("relay-delivery-copy-summary")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("relay-diff-file-jump")).not.toBeInTheDocument();
+
+    // Quick copy from the compact header bar works even before expanding.
+    fireEvent.click(within(card).getByTestId("relay-delivered-copy-summary"));
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    const headerCopied = writeText.mock.calls[0]![0] as string;
+    expect(headerCopied).toContain("selfdev/r2-analytics-and-workbench");
+    expect(headerCopied).toContain("abc123def4567890");
+    expect(headerCopied).not.toContain("/Users/alice/");
+    expect(headerCopied).not.toContain("/home/bob/");
+    expect(toastMock.success).toHaveBeenCalledWith("Delivery summary copied");
+
+    // Expand full DeliverySummary directly from the delivered card.
+    fireEvent.click(expandBtn);
+    expect(expandBtn).toHaveAttribute("aria-expanded", "true");
+    expect(expandBtn).toHaveTextContent("Hide Delivery & Diff");
+    expect(within(card).getByText("Delivered")).toBeInTheDocument();
+    expect(within(card).getByTestId("relay-delivery-note")).toHaveTextContent("Shipped cleanly");
+    expect(screen.getAllByTestId("relay-delivery-copy-summary")).toHaveLength(1);
+    expect(screen.getByTestId("relay-diff-file-jump")).toBeInTheDocument();
+    expect(screen.getByTestId("relay-delivery-diff-toggle")).toBeInTheDocument();
+
+    // Expanded DeliverySummary copy button also copies sanitized markdown.
+    fireEvent.click(screen.getByTestId("relay-delivery-copy-summary"));
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+    expect(writeText.mock.calls[1]![0]).toBe(headerCopied);
+  });
+
+  it("renders Chinese copy for delivered expand and quick-copy controls", () => {
+    i18nState.language = "zh-Hans";
+    const run = makeRun({
+      stage: "approved",
+      delivery: makeDelivery({
+        status: "delivered",
+        delivered_by_user_id: "user-1",
+        delivered_at: "2026-12-25T02:00:00Z",
+        diff_preview: MULTI_FILE_DIFF,
+      }),
+    });
+
+    render(
+      <IssueRelayPanel
+        issueId="issue-1"
+        run={run}
+        decisions={[]}
+        agents={[]}
+        runtimes={[]}
+      />,
+    );
+
+    const expandBtn = screen.getByTestId("relay-delivered-expand");
+    expect(expandBtn).toHaveTextContent("展开交付与 Diff");
+    expect(screen.getByTestId("relay-delivered-copy-summary")).toHaveTextContent("复制交付摘要");
+    fireEvent.click(expandBtn);
+    expect(expandBtn).toHaveTextContent("收起交付与 Diff");
   });
 });

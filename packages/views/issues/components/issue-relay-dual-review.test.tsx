@@ -367,4 +367,82 @@ describe("IssueRelayPanel dual review trigger", () => {
       expect(toast.success).toHaveBeenCalledWith("已派发交叉会审任务（独立干净会话）");
     });
   });
+
+  it("opens the bordered dual-review panel on approved delivered runs while details remain collapsed", async () => {
+    const user = userEvent.setup();
+    setup({
+      run: makeRun({
+        stage: "approved",
+        delivery: {
+          status: "delivered",
+          commit_sha: "abc123def4567890",
+          branch: "selfdev/r3-dual-review-and-delivery-ux",
+          diff_stat: "a.ts | 2 +-\n1 file changed, 1 insertion(+), 1 deletion(-)",
+          dirty_files: [],
+          test_summary: "Focused tests PASS",
+          note: "Verified",
+          delivered_by_user_id: "user-1",
+          delivered_at: "2026-12-25T02:00:00Z",
+        },
+      }),
+    });
+
+    const detailsToggle = document.querySelector("[data-relay-details-toggle]") as HTMLElement;
+    expect(detailsToggle).toHaveAttribute("aria-expanded", "false");
+    expect(document.querySelector("[data-relay-details]")).toBeNull();
+
+    await user.click(screen.getByTestId("relay-dual-review-trigger"));
+
+    const panel = screen.getByTestId("relay-dual-review-panel");
+    expect(panel).toBeInTheDocument();
+    expect(panel).toHaveClass("border");
+    expect(panel).toHaveAttribute("data-relay-dual-review");
+    expect(within(panel).getByRole("combobox", { name: "Secondary reviewer" })).toBeInTheDocument();
+    expect(within(panel).getByRole("textbox", { name: "Dual review note" })).toBeInTheDocument();
+    expect(within(panel).getByRole("button", { name: "Request review" })).toBeInTheDocument();
+    expect(within(panel).getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    expect(detailsToggle).toHaveAttribute("aria-expanded", "false");
+    expect(document.querySelector("[data-relay-details]")).toBeNull();
+  });
+
+  it("keeps the panel visible with an empty-state notice and cancel button when candidates disappear", async () => {
+    const user = userEvent.setup();
+    const run = makeRun();
+    const runtimes = [
+      makeRuntime({ id: "runtime-1", provider: "claude" }),
+      makeRuntime({ id: "runtime-2", provider: "codex" }),
+    ];
+    const coder = makeAgent({ id: "agent-coder", name: "Coder" });
+    const reviewer = makeAgent({ id: "agent-reviewer", name: "Primary Reviewer" });
+    const lead = makeAgent({ id: "agent-lead", name: "Lead Reviewer", runtime_id: "runtime-2", model: "opus" });
+
+    const { rerender, client } = setup({ run, agents: [coder, reviewer, lead], runtimes });
+
+    await user.click(screen.getByTestId("relay-dual-review-trigger"));
+    expect(screen.getByTestId("relay-dual-review-panel")).toBeInTheDocument();
+
+    rerender(
+      <TooltipProvider>
+        <QueryClientProvider client={client}>
+          <IssueRelayPanel
+            issueId="issue-1"
+            run={run}
+            decisions={[]}
+            agents={[coder, reviewer]}
+            runtimes={runtimes}
+          />
+        </QueryClientProvider>
+      </TooltipProvider>,
+    );
+
+    const panel = screen.getByTestId("relay-dual-review-panel");
+    expect(panel).toBeInTheDocument();
+    expect(
+      within(panel).getByText(/No eligible third agent is available for dual review/i),
+    ).toBeInTheDocument();
+    expect(within(panel).queryByRole("combobox")).not.toBeInTheDocument();
+
+    await user.click(within(panel).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByTestId("relay-dual-review-panel")).not.toBeInTheDocument();
+  });
 });

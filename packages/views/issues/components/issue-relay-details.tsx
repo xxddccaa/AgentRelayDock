@@ -788,7 +788,7 @@ const DIFF_LINE_CLASS: Record<DiffLineKind, string> = {
   context: "text-foreground",
 };
 
-function buildDeliverySummaryMarkdown(
+export function buildDeliverySummaryMarkdown(
   run: RelayRun,
   delivery: RelayDelivery,
   stageText: string,
@@ -845,7 +845,7 @@ function buildDeliverySummaryMarkdown(
   return lines.join("\n");
 }
 
-function DeliverySummary({ run, delivery }: { run: RelayRun; delivery: RelayDelivery }) {
+export function DeliverySummary({ run, delivery }: { run: RelayRun; delivery: RelayDelivery }) {
   const { t, i18n } = useT("issues");
   const isZh = (i18n?.language ?? "en").toLowerCase().startsWith("zh");
   const stageLabel = useStageLabel();
