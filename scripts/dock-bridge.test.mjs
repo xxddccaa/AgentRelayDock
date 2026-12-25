@@ -2346,6 +2346,7 @@ describe("ssh-runtime", () => {
       assert.match(script, new RegExp(`\\b${action}\\)`), `missing action ${action}`);
     }
     assert.match(script, /systemctl --user/);
+    assert.match(script, /systemctl --user show-environment/);
     assert.match(script, /setsid .* <\/dev\/null >.* 2>&1 &/);
 
     const tmp = mkdtempSync(join(tmpdir(), "dock-bridge-ssh-script-"));
@@ -2353,6 +2354,190 @@ describe("ssh-runtime", () => {
       const scriptPath = join(tmp, "manage.sh");
       writeFileSync(scriptPath, script, { mode: 0o755 });
       execFileSync("bash", ["-n", scriptPath]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("replays buffered script on retry, quotes remote args, expands remote HOME, and handles degraded systemd", async () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), "dock-bridge-ssh-fake-")));
+    try {
+      const localBin = join(tmp, "local-bin");
+      const remoteBin = join(tmp, "remote-bin");
+      const localHome = join(tmp, "local-home");
+      const remoteHome = join(tmp, "remote-home");
+      const workDir = join(tmp, "cwd");
+      const captureDir = join(tmp, "capture");
+      for (const dir of [localBin, remoteBin, localHome, remoteHome, workDir, captureDir]) {
+        mkdirSync(dir, { recursive: true });
+      }
+
+      const { manage_script: script } = renderSshRuntimeArtifacts({
+        host: "example-gpu-box",
+        localPort: "18372",
+        remotePort: "18372",
+        platform: "darwin",
+      });
+      const scriptPath = join(tmp, "manage.sh");
+      writeFileSync(scriptPath, script, { mode: 0o755 });
+
+      const fakeLaunchctl = join(localBin, "launchctl");
+      writeFileSync(fakeLaunchctl, "#!/usr/bin/env bash\necho fake-launchctl\n", { mode: 0o755 });
+
+      // 1) Retry preserves the full script across attempts (pipe-backed heredoc regression).
+      const retryAttemptFile = join(captureDir, "attempt");
+      const retrySsh = join(localBin, "ssh");
+      writeFileSync(
+        retrySsh,
+        `#!/usr/bin/env bash
+set -euo pipefail
+count=0
+if [[ -f "${retryAttemptFile}" ]]; then
+  count="$(cat "${retryAttemptFile}")"
+fi
+count=$((count + 1))
+echo "$count" > "${retryAttemptFile}"
+cat > "${captureDir}/stdin-$count"
+if [[ "$count" -eq 1 ]]; then
+  exit 255
+fi
+exit 0
+`,
+        { mode: 0o755 },
+      );
+
+      const retryRes = await new Promise((resolve, reject) => {
+        const child = spawn(scriptPath, ["verify"], {
+          cwd: workDir,
+          env: { PATH: `${localBin}:/usr/bin:/bin`, HOME: localHome },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d) => (stdout += d));
+        child.stderr.on("data", (d) => (stderr += d));
+        child.on("error", reject);
+        child.on("close", (code) => resolve({ code, stdout, stderr }));
+      });
+      assert.equal(retryRes.code, 0, retryRes.stderr);
+      assert.equal(readFileSync(retryAttemptFile, "utf8").trim(), "2");
+      const stdin1 = readFileSync(join(captureDir, "stdin-1"), "utf8");
+      const stdin2 = readFileSync(join(captureDir, "stdin-2"), "utf8");
+      assert.ok(stdin1.length > 0, "attempt 1 must receive remote script");
+      assert.equal(stdin2, stdin1, "attempt 2 must receive the identical buffered script");
+
+      // 2) start-remote quotes "multica daemon start" as a single $3 and expands remote $HOME.
+      const setsidLog = join(captureDir, "setsid-args.txt");
+      const joinedCmdLog = join(captureDir, "joined-cmd.txt");
+      const fakeSetsid = join(remoteBin, "setsid");
+      writeFileSync(
+        fakeSetsid,
+        `#!/usr/bin/env bash
+printf '%s\\n' "$@" > "${setsidLog}"
+`,
+        { mode: 0o755 },
+      );
+
+      // Mimic OpenSSH: concatenate args after "-- <host>" with spaces for remote sh -c.
+      writeFileSync(
+        retrySsh,
+        `#!/usr/bin/env bash
+set -euo pipefail
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "--" ]]; then
+    shift
+    shift
+    break
+  fi
+  shift
+done
+remote_cmd="$*"
+printf '%s\\n' "$remote_cmd" > "${joinedCmdLog}"
+env -i HOME="$FAKE_REMOTE_HOME" PATH="$FAKE_REMOTE_PATH" sh -c "$remote_cmd"
+`,
+        { mode: 0o755 },
+      );
+
+      const startRes = await new Promise((resolve, reject) => {
+        const child = spawn(scriptPath, ["start-remote"], {
+          cwd: workDir,
+          env: {
+            PATH: `${localBin}:/usr/bin:/bin`,
+            HOME: localHome,
+            FAKE_REMOTE_HOME: remoteHome,
+            FAKE_REMOTE_PATH: `${remoteBin}:/usr/bin:/bin`,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d) => (stdout += d));
+        child.stderr.on("data", (d) => (stderr += d));
+        child.on("error", reject);
+        child.on("close", (code) => resolve({ code, stdout, stderr }));
+      });
+      assert.equal(startRes.code, 0, `${startRes.stdout}\n${startRes.stderr}`);
+      const expectedRemoteStateDir = join(remoteHome, ".local/share/agentrelaydock/ssh-runtime-remote");
+      assert.ok(startRes.stdout.includes("started via setsid fallback"), startRes.stdout);
+      assert.ok(startRes.stdout.includes(`log=${join(expectedRemoteStateDir, "daemon.log")}`), startRes.stdout);
+      assert.equal(startRes.stdout.includes(localHome), false, `must not leak local HOME: ${startRes.stdout}`);
+      assert.equal(existsSync(join(expectedRemoteStateDir, "daemon.pid")), true);
+      assert.equal(existsSync(join(localHome, ".local/share/agentrelaydock")), false);
+      assert.deepEqual(readdirSync(workDir), [], "must not create stray files like 'daemon' or 'start'");
+      const joinedCmd = readFileSync(joinedCmdLog, "utf8");
+      assert.equal(joinedCmd.includes(localHome), false, `remote command must not contain local HOME: ${joinedCmd}`);
+
+      const deadline = Date.now() + 2000;
+      while (!existsSync(setsidLog) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(existsSync(setsidLog), true, "fake setsid must have been invoked");
+      const setsidArgs = readFileSync(setsidLog, "utf8").trimEnd().split("\n");
+      assert.deepEqual(setsidArgs, ["sh", "-c", "multica daemon start"]);
+
+      // 3) Degraded systemd --user (show-environment=0, status=1) stays in systemd-user mode.
+      const fakeSystemctl = join(remoteBin, "systemctl");
+      writeFileSync(
+        fakeSystemctl,
+        `#!/usr/bin/env bash
+if [[ "\${1:-}" == "--user" && "\${2:-}" == "show-environment" ]]; then
+  exit 0
+fi
+if [[ "\${1:-}" == "--user" && "\${2:-}" == "status" ]]; then
+  exit 1
+fi
+exit 0
+`,
+        { mode: 0o755 },
+      );
+
+      for (const [action, expected] of [
+        ["status", "mode=systemd-user"],
+        ["start-remote", "started via systemd --user:"],
+        ["stop-remote", "stopped via systemd --user:"],
+      ]) {
+        const res = await new Promise((resolve, reject) => {
+          const child = spawn(scriptPath, [action], {
+            cwd: workDir,
+            env: {
+              PATH: `${localBin}:/usr/bin:/bin`,
+              HOME: localHome,
+              FAKE_REMOTE_HOME: remoteHome,
+              FAKE_REMOTE_PATH: `${remoteBin}:/usr/bin:/bin`,
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          let stdout = "";
+          let stderr = "";
+          child.stdout.on("data", (d) => (stdout += d));
+          child.stderr.on("data", (d) => (stderr += d));
+          child.on("error", reject);
+          child.on("close", (code) => resolve({ code, stdout, stderr }));
+        });
+        assert.equal(res.code, 0, `${action}: ${res.stdout}\n${res.stderr}`);
+        assert.ok(res.stdout.includes(expected), `${action} expected '${expected}' in:\n${res.stdout}`);
+        assert.equal(res.stdout.includes("container-fallback"), false, `${action} misrouted to fallback:\n${res.stdout}`);
+      }
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

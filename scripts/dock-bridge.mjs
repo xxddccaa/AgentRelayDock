@@ -2535,22 +2535,31 @@ PLATFORM='${platform}'
 SERVICE_LABEL='${label}'
 SERVICE_FILE='${serviceFile}'
 REMOTE_UNIT="\${REMOTE_UNIT:-agentrelaydock-daemon.service}"
-REMOTE_STATE_DIR="\${REMOTE_STATE_DIR:-\$HOME/.local/share/agentrelaydock/ssh-runtime-remote}"
+REMOTE_STATE_DIR="\${REMOTE_STATE_DIR:-}"
 REMOTE_DAEMON_CMD="\${REMOTE_DAEMON_CMD:-multica daemon start}"
-REMOTE_DAEMON_LOG="\${REMOTE_DAEMON_LOG:-\$REMOTE_STATE_DIR/daemon.log}"
-REMOTE_DAEMON_PID="\${REMOTE_DAEMON_PID:-\$REMOTE_STATE_DIR/daemon.pid}"
+REMOTE_DAEMON_LOG="\${REMOTE_DAEMON_LOG:-}"
+REMOTE_DAEMON_PID="\${REMOTE_DAEMON_PID:-}"
 
 ssh_retry() {
+  local remote_script="$1"
+  shift
+  local quoted_args=()
+  local arg
+  for arg in "$@"; do
+    quoted_args+=("\$(printf '%q' "$arg")")
+  done
   local max_attempts=5
   local attempt=1
   while true; do
-    if ssh \\
+    # Replay the buffered script on a fresh pipe per attempt; bash 5.1+ backs
+    # small heredocs with pipes, so retrying a raw heredoc would feed EOF.
+    if printf '%s' "$remote_script" | ssh \\
       -o ConnectTimeout=10 \\
       -o BatchMode=yes \\
       -o ControlMaster=no \\
       -o ControlPath=none \\
       -o ControlPersist=no \\
-      -- "$HOST" "$@"; then
+      -- "$HOST" bash -s -- \${quoted_args[@]+"\${quoted_args[@]}"}; then
       return 0
     fi
     if [[ "$attempt" -ge "$max_attempts" ]]; then
@@ -2582,11 +2591,14 @@ cmd_status() {
   echo "=== local tunnel (\$PLATFORM: \$SERVICE_LABEL) ==="
   local_status
   echo "=== remote runtime (\$HOST) ==="
-  ssh_retry bash -s -- "\$REMOTE_UNIT" "\$REMOTE_DAEMON_PID" <<'EOF'
+  local script
+  IFS= read -r -d '' script <<'EOF' || true
 set -euo pipefail
 unit="$1"
-pid_file="$2"
-if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+state_dir="\${2:-\$HOME/.local/share/agentrelaydock/ssh-runtime-remote}"
+pid_file="\${3:-\$state_dir/daemon.pid}"
+# show-environment probes the user bus even when the manager state is degraded.
+if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
   echo "mode=systemd-user"
   systemctl --user status "$unit" --no-pager || true
 else
@@ -2603,11 +2615,13 @@ else
   fi
 fi
 EOF
+  ssh_retry "$script" "\$REMOTE_UNIT" "\$REMOTE_STATE_DIR" "\$REMOTE_DAEMON_PID"
 }
 
 cmd_verify() {
   echo "Verifying remote loopback forward 127.0.0.1:\${REMOTE_PORT} -> local 127.0.0.1:\${LOCAL_PORT} on \${HOST}..."
-  ssh_retry bash -s -- "\$REMOTE_PORT" <<'EOF'
+  local script
+  IFS= read -r -d '' script <<'EOF' || true
 set -euo pipefail
 port="$1"
 if command -v curl >/dev/null 2>&1; then
@@ -2621,17 +2635,19 @@ else
   exit 1
 fi
 EOF
+  ssh_retry "$script" "\$REMOTE_PORT"
 }
 
 cmd_start_remote() {
-  ssh_retry bash -s -- "\$REMOTE_UNIT" "\$REMOTE_STATE_DIR" "\$REMOTE_DAEMON_CMD" "\$REMOTE_DAEMON_LOG" "\$REMOTE_DAEMON_PID" <<'EOF'
+  local script
+  IFS= read -r -d '' script <<'EOF' || true
 set -euo pipefail
 unit="$1"
-state_dir="$2"
+state_dir="\${2:-\$HOME/.local/share/agentrelaydock/ssh-runtime-remote}"
 daemon_cmd="$3"
-log_file="$4"
-pid_file="$5"
-if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+log_file="\${4:-\$state_dir/daemon.log}"
+pid_file="\${5:-\$state_dir/daemon.pid}"
+if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
   systemctl --user enable --now "$unit"
   echo "started via systemd --user: $unit"
 else
@@ -2648,14 +2664,17 @@ else
   echo "started via setsid fallback pid=$(cat "$pid_file") log=$log_file"
 fi
 EOF
+  ssh_retry "$script" "\$REMOTE_UNIT" "\$REMOTE_STATE_DIR" "\$REMOTE_DAEMON_CMD" "\$REMOTE_DAEMON_LOG" "\$REMOTE_DAEMON_PID"
 }
 
 cmd_stop_remote() {
-  ssh_retry bash -s -- "\$REMOTE_UNIT" "\$REMOTE_DAEMON_PID" <<'EOF'
+  local script
+  IFS= read -r -d '' script <<'EOF' || true
 set -euo pipefail
 unit="$1"
-pid_file="$2"
-if command -v systemctl >/dev/null 2>&1 && systemctl --user status >/dev/null 2>&1; then
+state_dir="\${2:-\$HOME/.local/share/agentrelaydock/ssh-runtime-remote}"
+pid_file="\${3:-\$state_dir/daemon.pid}"
+if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
   systemctl --user stop "$unit" || true
   echo "stopped via systemd --user: $unit"
 else
@@ -2673,6 +2692,7 @@ else
   fi
 fi
 EOF
+  ssh_retry "$script" "\$REMOTE_UNIT" "\$REMOTE_STATE_DIR" "\$REMOTE_DAEMON_PID"
 }
 
 case "\${1:-}" in
