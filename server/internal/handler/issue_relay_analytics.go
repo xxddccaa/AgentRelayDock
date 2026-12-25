@@ -3,6 +3,7 @@ package handler
 import (
 	"log/slog"
 	"net/http"
+	"sort"
 
 	"github.com/multica-ai/multica/server/internal/service"
 )
@@ -36,17 +37,31 @@ type RelayDailyTrendPoint struct {
 	FailedCount    int64  `json:"failed_count"`
 }
 
+// RelayModelEfficiencyRow aggregates cost and efficiency metrics for one
+// (provider, model, role) combination across visible relay tasks.
+type RelayModelEfficiencyRow struct {
+	Provider           string  `json:"provider"`
+	Model              string  `json:"model"`
+	Role               string  `json:"role"`
+	TaskCount          int64   `json:"task_count"`
+	FirstPassRate      float64 `json:"first_pass_rate"`
+	AvgDurationSeconds float64 `json:"avg_duration_seconds"`
+	TotalCostUSDTicks  int64   `json:"total_cost_usd_ticks"`
+	AvgCostUSDTicks    int64   `json:"avg_cost_usd_ticks"`
+}
+
 // WorkspaceRelayAnalytics is returned by GET /api/workspaces/{id}/relays/analytics.
 // FirstPassRate is a ratio in [0, 1] (0 when no visible run is approved).
 type WorkspaceRelayAnalytics struct {
-	FirstPassRate     float64                `json:"first_pass_rate"`
-	AvgRoundsApproved float64                `json:"avg_rounds_approved"`
-	MultiRoundRuns    int64                  `json:"multi_round_runs"`
-	FailedRuns        int64                  `json:"failed_runs"`
-	B2BlockedRuns     int64                  `json:"b2_blocked_runs"`
-	RevisionBreakdown RelayRevisionBreakdown `json:"revision_breakdown"`
-	ReworkHotspots    []RelayReworkHotspot   `json:"rework_hotspots"`
-	DailyTrend        []RelayDailyTrendPoint `json:"daily_trend"`
+	FirstPassRate     float64                   `json:"first_pass_rate"`
+	AvgRoundsApproved float64                   `json:"avg_rounds_approved"`
+	MultiRoundRuns    int64                     `json:"multi_round_runs"`
+	FailedRuns        int64                     `json:"failed_runs"`
+	B2BlockedRuns     int64                     `json:"b2_blocked_runs"`
+	RevisionBreakdown RelayRevisionBreakdown    `json:"revision_breakdown"`
+	ReworkHotspots    []RelayReworkHotspot      `json:"rework_hotspots"`
+	DailyTrend        []RelayDailyTrendPoint    `json:"daily_trend"`
+	ModelEfficiency   []RelayModelEfficiencyRow `json:"model_efficiency"`
 }
 
 const workspaceRelayAnalyticsSummarySQL = `
@@ -183,6 +198,140 @@ LEFT JOIN run_days rd ON rd.day = d.day
 ORDER BY d.day ASC
 `
 
+// workspaceRelayAnalyticsModelEfficiencySQL aggregates relay task usage by
+// (provider, model, role) and splits reported cost from NULL-cost token
+// buckets per runtime model_pricing override. Keeping task/run stats in
+// dedicated CTEs prevents multiple task_usage or model_pricing rows from
+// multiplying task counts, durations, or run approval ratios.
+const workspaceRelayAnalyticsModelEfficiencySQL = `
+WITH visible_runs AS (
+    SELECT r.id AS relay_run_id,
+           r.issue_id,
+           r.stage,
+           r.round,
+           r.coder_agent_id,
+           r.reviewer_agent_id,
+           r.lead_agent_id,
+           r.updated_at
+    FROM issue_relay_run r
+    JOIN issue i ON i.id = r.issue_id
+    WHERE r.workspace_id = $1
+      AND ($2::uuid[] IS NULL OR NOT (COALESCE(i.project_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY($2::uuid[])))
+),
+task_rows AS (
+    SELECT DISTINCT ON (t.id)
+        t.id AS task_id,
+        t.issue_id,
+        t.runtime_id,
+        t.started_at,
+        t.completed_at,
+        CASE
+            WHEN t.agent_id = r.coder_agent_id THEN 'coder'
+            WHEN t.agent_id = r.reviewer_agent_id THEN 'reviewer'
+            WHEN r.lead_agent_id IS NOT NULL AND t.agent_id = r.lead_agent_id THEN 'lead'
+            ELSE 'other'
+        END AS role
+    FROM agent_task_queue t
+    JOIN visible_runs r ON r.issue_id = t.issue_id
+    ORDER BY t.id, r.updated_at DESC, r.relay_run_id ASC
+),
+task_usage_rows AS (
+    SELECT
+        tu.provider,
+        tu.model,
+        tr.role,
+        tr.task_id,
+        tr.issue_id,
+        tr.started_at,
+        tr.completed_at,
+        COALESCE(ar.model_pricing, '{}'::jsonb) AS model_pricing,
+        tu.cost_usd_ticks,
+        GREATEST(tu.input_tokens, 0)::bigint AS input_tokens,
+        GREATEST(tu.output_tokens, 0)::bigint AS output_tokens,
+        GREATEST(tu.cache_read_tokens, 0)::bigint AS cache_read_tokens,
+        GREATEST(tu.cache_write_tokens, 0)::bigint AS cache_write_tokens
+    FROM task_usage tu
+    JOIN task_rows tr ON tr.task_id = tu.task_id
+    LEFT JOIN agent_runtime ar ON ar.id = tr.runtime_id
+),
+group_task_stats AS (
+    SELECT
+        provider,
+        model,
+        role,
+        COUNT(DISTINCT task_id)::bigint AS task_count,
+        COALESCE(
+            AVG(GREATEST(EXTRACT(EPOCH FROM (completed_at - started_at)), 0))
+            FILTER (WHERE started_at IS NOT NULL AND completed_at IS NOT NULL),
+            0
+        )::double precision AS avg_duration_seconds
+    FROM (
+        SELECT DISTINCT provider, model, role, task_id, started_at, completed_at
+        FROM task_usage_rows
+    ) dt
+    GROUP BY provider, model, role
+),
+group_run_stats AS (
+    SELECT
+        g.provider,
+        g.model,
+        g.role,
+        COUNT(DISTINCT r.relay_run_id) FILTER (WHERE r.stage = 'approved')::bigint AS approved_runs,
+        COUNT(DISTINCT r.relay_run_id) FILTER (WHERE r.stage = 'approved' AND r.round = 1)::bigint AS first_pass_runs
+    FROM (
+        SELECT DISTINCT provider, model, role, issue_id
+        FROM task_usage_rows
+    ) g
+    JOIN visible_runs r ON r.issue_id = g.issue_id
+    GROUP BY g.provider, g.model, g.role
+),
+group_cost_buckets AS (
+    SELECT
+        provider,
+        model,
+        role,
+        model_pricing,
+        COALESCE(SUM(cost_usd_ticks) FILTER (WHERE cost_usd_ticks IS NOT NULL), 0)::bigint AS reported_cost_usd_ticks,
+        COALESCE(SUM(input_tokens) FILTER (WHERE cost_usd_ticks IS NULL), 0)::bigint AS uncosted_input_tokens,
+        COALESCE(SUM(output_tokens) FILTER (WHERE cost_usd_ticks IS NULL), 0)::bigint AS uncosted_output_tokens,
+        COALESCE(SUM(cache_read_tokens) FILTER (WHERE cost_usd_ticks IS NULL), 0)::bigint AS uncosted_cache_read_tokens,
+        COALESCE(SUM(cache_write_tokens) FILTER (WHERE cost_usd_ticks IS NULL), 0)::bigint AS uncosted_cache_write_tokens
+    FROM task_usage_rows
+    GROUP BY provider, model, role, model_pricing
+)
+SELECT
+    c.provider,
+    c.model,
+    c.role,
+    ts.task_count,
+    COALESCE(rs.approved_runs, 0)::bigint AS approved_runs,
+    COALESCE(rs.first_pass_runs, 0)::bigint AS first_pass_runs,
+    ts.avg_duration_seconds,
+    c.model_pricing,
+    c.reported_cost_usd_ticks,
+    c.uncosted_input_tokens,
+    c.uncosted_output_tokens,
+    c.uncosted_cache_read_tokens,
+    c.uncosted_cache_write_tokens
+FROM group_cost_buckets c
+JOIN group_task_stats ts
+  ON ts.provider = c.provider AND ts.model = c.model AND ts.role = c.role
+LEFT JOIN group_run_stats rs
+  ON rs.provider = c.provider AND rs.model = c.model AND rs.role = c.role
+`
+
+type modelEfficiencyKey struct {
+	provider string
+	model    string
+	role     string
+}
+
+type modelEfficiencyAccum struct {
+	row           RelayModelEfficiencyRow
+	approvedRuns  int64
+	firstPassRuns int64
+}
+
 // GetWorkspaceRelayAnalytics returns failure attribution, rework hotspots, and
 // a 14-day UTC trend across visible workspace relays. Private projects the
 // caller has not joined are excluded with the same predicate as the relay
@@ -215,6 +364,7 @@ func (h *Handler) GetWorkspaceRelayAnalytics(w http.ResponseWriter, r *http.Requ
 	)
 	resp.ReworkHotspots = []RelayReworkHotspot{}
 	resp.DailyTrend = []RelayDailyTrendPoint{}
+	resp.ModelEfficiency = []RelayModelEfficiencyRow{}
 
 	err := h.DB.QueryRow(ctx, workspaceRelayAnalyticsSummarySQL, wsUUID, hiddenParam).Scan(
 		&approvedRuns,
@@ -300,6 +450,112 @@ func (h *Handler) GetWorkspaceRelayAnalytics(w http.ResponseWriter, r *http.Requ
 		slog.Warn("iterate workspace relay analytics trend failed", "workspace_id", workspaceID, "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to load relay analytics")
 		return
+	}
+
+	effRows, err := h.DB.Query(ctx, workspaceRelayAnalyticsModelEfficiencySQL, wsUUID, hiddenParam)
+	if err != nil {
+		slog.Warn("get workspace relay analytics model efficiency failed", "workspace_id", workspaceID, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to load relay analytics")
+		return
+	}
+	defer effRows.Close()
+
+	accByKey := make(map[modelEfficiencyKey]*modelEfficiencyAccum)
+	for effRows.Next() {
+		var (
+			provider                string
+			model                   string
+			role                    string
+			taskCount               int64
+			approvedRuns            int64
+			firstPassRuns           int64
+			avgDurationSeconds      float64
+			modelPricing            []byte
+			reportedCostTicks       int64
+			uncostedInputTokens     int64
+			uncostedOutputTokens    int64
+			uncostedCacheReadTokens int64
+			uncostedCacheWrite      int64
+		)
+		if err := effRows.Scan(
+			&provider,
+			&model,
+			&role,
+			&taskCount,
+			&approvedRuns,
+			&firstPassRuns,
+			&avgDurationSeconds,
+			&modelPricing,
+			&reportedCostTicks,
+			&uncostedInputTokens,
+			&uncostedOutputTokens,
+			&uncostedCacheReadTokens,
+			&uncostedCacheWrite,
+		); err != nil {
+			slog.Warn("scan workspace relay analytics model efficiency failed", "workspace_id", workspaceID, "error", err)
+			writeError(w, http.StatusInternalServerError, "failed to load relay analytics")
+			return
+		}
+		key := modelEfficiencyKey{provider: provider, model: model, role: role}
+		acc, exists := accByKey[key]
+		if !exists {
+			acc = &modelEfficiencyAccum{
+				row: RelayModelEfficiencyRow{
+					Provider:           provider,
+					Model:              model,
+					Role:               role,
+					TaskCount:          taskCount,
+					AvgDurationSeconds: avgDurationSeconds,
+				},
+				approvedRuns:  approvedRuns,
+				firstPassRuns: firstPassRuns,
+			}
+			accByKey[key] = acc
+		}
+		acc.row.TotalCostUSDTicks += reportedCostTicks + estimateUncostedTaskUsageTicks(
+			provider,
+			model,
+			modelPricing,
+			uncostedInputTokens,
+			uncostedOutputTokens,
+			uncostedCacheReadTokens,
+			uncostedCacheWrite,
+		)
+	}
+	if err := effRows.Err(); err != nil {
+		slog.Warn("iterate workspace relay analytics model efficiency failed", "workspace_id", workspaceID, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to load relay analytics")
+		return
+	}
+
+	if len(accByKey) > 0 {
+		resp.ModelEfficiency = make([]RelayModelEfficiencyRow, 0, len(accByKey))
+		for _, acc := range accByKey {
+			row := acc.row
+			if acc.approvedRuns > 0 {
+				row.FirstPassRate = float64(acc.firstPassRuns) / float64(acc.approvedRuns)
+			}
+			if row.TaskCount > 0 {
+				row.AvgCostUSDTicks = row.TotalCostUSDTicks / row.TaskCount
+			}
+			resp.ModelEfficiency = append(resp.ModelEfficiency, row)
+		}
+		sort.Slice(resp.ModelEfficiency, func(i, j int) bool {
+			a, b := resp.ModelEfficiency[i], resp.ModelEfficiency[j]
+			if a.TotalCostUSDTicks != b.TotalCostUSDTicks {
+				return a.TotalCostUSDTicks > b.TotalCostUSDTicks
+			}
+			if a.TaskCount != b.TaskCount {
+				return a.TaskCount > b.TaskCount
+			}
+			if a.Provider != b.Provider {
+				return a.Provider < b.Provider
+			}
+			if a.Model != b.Model {
+				return a.Model < b.Model
+			}
+			return a.Role < b.Role
+		})
 	}
 
 	writeJSON(w, http.StatusOK, resp)

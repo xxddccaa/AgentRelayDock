@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/multica-ai/multica/server/internal/issuerelay"
+	obsmetrics "github.com/multica-ai/multica/server/internal/metrics"
 	"github.com/multica-ai/multica/server/internal/projectaccess"
 	"github.com/multica-ai/multica/server/internal/testutil"
 )
@@ -85,6 +86,9 @@ func TestWorkspaceRelayAnalyticsEmptyWorkspace(t *testing.T) {
 	}
 	if got.ReworkHotspots == nil || len(got.ReworkHotspots) != 0 {
 		t.Fatalf("empty rework hotspots = %#v, want empty non-nil slice", got.ReworkHotspots)
+	}
+	if got.ModelEfficiency == nil || len(got.ModelEfficiency) != 0 {
+		t.Fatalf("empty model efficiency = %#v, want empty non-nil slice", got.ModelEfficiency)
 	}
 	if len(got.DailyTrend) != 14 {
 		t.Fatalf("empty daily trend len = %d, want 14", len(got.DailyTrend))
@@ -282,5 +286,207 @@ func TestWorkspaceRelayAnalyticsBlocksNonWorkspaceMembers(t *testing.T) {
 	}
 	if w := getWorkspaceRelayAnalytics(t, testUserID, uuid.NewString()); w.Code != http.StatusNotFound {
 		t.Fatalf("missing workspace analytics access = %d %s, want 404", w.Code, w.Body.String())
+	}
+}
+
+func TestWorkspaceRelayAnalyticsModelEfficiency(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	outsider := createPlainMember(t, "ws-relay-eff-outsider-"+uuid.NewString()+"@example.test")
+	dbfx.Member(t, f.workspaceID, outsider, "member")
+
+	otherAgent := dbfx.Agent(t, "other-agent", f.runtimeID, testutil.Cols{"workspace_id": f.workspaceID})
+	privateProject := dbfx.Project(t, "secret efficiency project", testutil.Cols{
+		"workspace_id": f.workspaceID,
+		"visibility":   projectaccess.VisibilityPrivate,
+	})
+	dbfx.InsertNoID(t, "project_member", testutil.Cols{
+		"workspace_id": f.workspaceID,
+		"project_id":   privateProject,
+		"user_id":      testUserID,
+	}, "project_id = $1 AND user_id = $2", privateProject, testUserID)
+
+	now := time.Now().UTC()
+	firstPassIssue := dbfx.Issue(t, "eff first pass", testutil.Cols{"workspace_id": f.workspaceID, "status": "done"})
+	multiApprovedIssue := dbfx.Issue(t, "eff multi approved", testutil.Cols{"workspace_id": f.workspaceID, "status": "done"})
+	secretIssue := dbfx.Issue(t, "eff secret", testutil.Cols{"workspace_id": f.workspaceID, "project_id": privateProject})
+
+	insertAnalyticsRelayRun(t, f, firstPassIssue, issuerelay.StageApproved, 1, now)
+	insertAnalyticsRelayRun(t, f, multiApprovedIssue, issuerelay.StageApproved, 3, now)
+	insertAnalyticsRelayRun(t, f, secretIssue, issuerelay.StageApproved, 1, now)
+
+	// Coder tasks: t1 (explicit cost 1e9, 60s), t2 (NULL cost estimated via catalog, 120s),
+	// t3 (explicit cost 0 preserved, missing completed_at so excluded from avg duration).
+	// t1 also has a second provider/model usage row to ensure task_count is distinct per group.
+	coderTask1 := dbfx.Task(t, f.coderID, testutil.Cols{
+		"runtime_id":   f.runtimeID,
+		"issue_id":     firstPassIssue,
+		"status":       "completed",
+		"started_at":   now.Add(-60 * time.Second),
+		"completed_at": now,
+	})
+	coderTask2 := dbfx.Task(t, f.coderID, testutil.Cols{
+		"runtime_id":   f.runtimeID,
+		"issue_id":     multiApprovedIssue,
+		"status":       "completed",
+		"started_at":   now.Add(-120 * time.Second),
+		"completed_at": now,
+	})
+	coderTask3 := dbfx.Task(t, f.coderID, testutil.Cols{
+		"runtime_id": f.runtimeID,
+		"issue_id":   multiApprovedIssue,
+		"status":     "running",
+		"started_at": now.Add(-10 * time.Second),
+	})
+	reviewerTask := dbfx.Task(t, f.reviewerID, testutil.Cols{
+		"runtime_id":   f.runtimeID,
+		"issue_id":     firstPassIssue,
+		"status":       "completed",
+		"started_at":   now.Add(-40 * time.Second),
+		"completed_at": now,
+	})
+	leadTask := dbfx.Task(t, f.leadID, testutil.Cols{
+		"runtime_id":   f.runtimeID,
+		"issue_id":     multiApprovedIssue,
+		"status":       "completed",
+		"started_at":   now.Add(-30 * time.Second),
+		"completed_at": now,
+	})
+	otherTask := dbfx.Task(t, otherAgent, testutil.Cols{
+		"runtime_id":   f.runtimeID,
+		"issue_id":     firstPassIssue,
+		"status":       "completed",
+		"started_at":   now.Add(-20 * time.Second),
+		"completed_at": now,
+	})
+	secretTask := dbfx.Task(t, f.coderID, testutil.Cols{
+		"runtime_id":   f.runtimeID,
+		"issue_id":     secretIssue,
+		"status":       "completed",
+		"started_at":   now.Add(-500 * time.Second),
+		"completed_at": now,
+	})
+
+	estimatedTicks, ok := obsmetrics.EstimateCostUSDTicks("anthropic", "claude-sonnet-5", 100_000, 10_000, 0, 0)
+	if !ok || estimatedTicks <= 0 {
+		t.Fatalf("expected catalog estimate for anthropic/claude-sonnet-5, got (%d, %v)", estimatedTicks, ok)
+	}
+
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": coderTask1, "provider": "anthropic", "model": "claude-sonnet-5",
+		"input_tokens": 1000, "output_tokens": 100, "cost_usd_ticks": 1_000_000_000,
+	})
+	// Second usage row on coderTask1 with a different provider/model.
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": coderTask1, "provider": "openai", "model": "gpt-5.4",
+		"input_tokens": 1000, "output_tokens": 100, "cost_usd_ticks": 2_000_000_000,
+	})
+	// NULL cost row must be estimated via obsmetrics.EstimateCostUSDTicks.
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": coderTask2, "provider": "anthropic", "model": "claude-sonnet-5",
+		"input_tokens": 100_000, "output_tokens": 10_000,
+	})
+	// Explicit 0 cost must remain 0 and not be re-estimated.
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": coderTask3, "provider": "anthropic", "model": "claude-sonnet-5",
+		"input_tokens": 500_000, "output_tokens": 50_000, "cost_usd_ticks": 0,
+	})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": reviewerTask, "provider": "openai", "model": "gpt-5.4",
+		"input_tokens": 2000, "output_tokens": 500, "cost_usd_ticks": 500_000_000,
+	})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": leadTask, "provider": "google", "model": "gemini-3-flash",
+		"input_tokens": 500, "output_tokens": 50, "cost_usd_ticks": 200_000_000,
+	})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": otherTask, "provider": "google", "model": "gemini-3-flash",
+		"input_tokens": 100, "output_tokens": 10, "cost_usd_ticks": 100_000_000,
+	})
+	dbfx.Insert(t, "task_usage", testutil.Cols{
+		"task_id": secretTask, "provider": "anthropic", "model": "claude-sonnet-5",
+		"input_tokens": 1000, "output_tokens": 100, "cost_usd_ticks": 9_000_000_000,
+	})
+
+	outsiderGot := decodeWorkspaceRelayAnalytics(t, getWorkspaceRelayAnalytics(t, outsider, f.workspaceID))
+	if len(outsiderGot.ModelEfficiency) != 5 {
+		t.Fatalf("outsider model_efficiency len = %d (%+v), want 5", len(outsiderGot.ModelEfficiency), outsiderGot.ModelEfficiency)
+	}
+	wantCoderTotal := int64(1_000_000_000) + estimatedTicks
+	want := []RelayModelEfficiencyRow{
+		{
+			Provider:           "anthropic",
+			Model:              "claude-sonnet-5",
+			Role:               "coder",
+			TaskCount:          3,
+			FirstPassRate:      0.5,
+			AvgDurationSeconds: 90,
+			TotalCostUSDTicks:  wantCoderTotal,
+			AvgCostUSDTicks:    wantCoderTotal / 3,
+		},
+		{
+			Provider:           "openai",
+			Model:              "gpt-5.4",
+			Role:               "coder",
+			TaskCount:          1,
+			FirstPassRate:      1,
+			AvgDurationSeconds: 60,
+			TotalCostUSDTicks:  2_000_000_000,
+			AvgCostUSDTicks:    2_000_000_000,
+		},
+		{
+			Provider:           "openai",
+			Model:              "gpt-5.4",
+			Role:               "reviewer",
+			TaskCount:          1,
+			FirstPassRate:      1,
+			AvgDurationSeconds: 40,
+			TotalCostUSDTicks:  500_000_000,
+			AvgCostUSDTicks:    500_000_000,
+		},
+		{
+			Provider:           "google",
+			Model:              "gemini-3-flash",
+			Role:               "lead",
+			TaskCount:          1,
+			FirstPassRate:      0,
+			AvgDurationSeconds: 30,
+			TotalCostUSDTicks:  200_000_000,
+			AvgCostUSDTicks:    200_000_000,
+		},
+		{
+			Provider:           "google",
+			Model:              "gemini-3-flash",
+			Role:               "other",
+			TaskCount:          1,
+			FirstPassRate:      1,
+			AvgDurationSeconds: 20,
+			TotalCostUSDTicks:  100_000_000,
+			AvgCostUSDTicks:    100_000_000,
+		},
+	}
+	for i, w := range want {
+		gotRow := outsiderGot.ModelEfficiency[i]
+		if gotRow.Provider != w.Provider || gotRow.Model != w.Model || gotRow.Role != w.Role ||
+			gotRow.TaskCount != w.TaskCount ||
+			math.Abs(gotRow.FirstPassRate-w.FirstPassRate) > 1e-6 ||
+			math.Abs(gotRow.AvgDurationSeconds-w.AvgDurationSeconds) > 1e-6 ||
+			gotRow.TotalCostUSDTicks != w.TotalCostUSDTicks ||
+			gotRow.AvgCostUSDTicks != w.AvgCostUSDTicks {
+			t.Fatalf("outsider row[%d] = %+v, want %+v", i, gotRow, w)
+		}
+	}
+
+	// Project member sees the private project's task folded into anthropic/claude-sonnet-5/coder.
+	memberGot := decodeWorkspaceRelayAnalytics(t, getWorkspaceRelayAnalytics(t, testUserID, f.workspaceID))
+	memberCoder := memberGot.ModelEfficiency[0]
+	wantMemberTotal := wantCoderTotal + 9_000_000_000
+	if memberCoder.Provider != "anthropic" || memberCoder.Model != "claude-sonnet-5" || memberCoder.Role != "coder" ||
+		memberCoder.TaskCount != 4 ||
+		memberCoder.TotalCostUSDTicks != wantMemberTotal ||
+		memberCoder.AvgCostUSDTicks != wantMemberTotal/4 {
+		t.Fatalf("member coder row = %+v, want task_count=4 total=%d avg=%d", memberCoder, wantMemberTotal, wantMemberTotal/4)
 	}
 }

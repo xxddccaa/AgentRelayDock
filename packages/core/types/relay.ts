@@ -142,6 +142,18 @@ export interface RelayDailyTrendPoint {
   failed_count: number;
 }
 
+/** Cost and efficiency summary for one (provider, model, role) group. */
+export interface RelayModelEfficiencyRow {
+  provider: string;
+  model: string;
+  role: string;
+  task_count: number;
+  first_pass_rate: number;
+  avg_duration_seconds: number;
+  total_cost_usd_ticks: number;
+  avg_cost_usd_ticks: number;
+}
+
 /**
  * Workspace-wide 8+2 quality review analytics. `first_pass_rate` is a ratio in
  * [0, 1] (0 when no visible run is approved).
@@ -155,6 +167,7 @@ export interface WorkspaceRelayAnalytics {
   revision_breakdown: RelayRevisionBreakdown;
   rework_hotspots: RelayReworkHotspot[];
   daily_trend: RelayDailyTrendPoint[];
+  model_efficiency?: RelayModelEfficiencyRow[];
 }
 
 export interface RelayDecision {

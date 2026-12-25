@@ -4196,6 +4196,7 @@ describe("ApiClient 8+2 relay", () => {
           failed_count: 0,
         },
       ],
+      model_efficiency: [],
     });
   });
 

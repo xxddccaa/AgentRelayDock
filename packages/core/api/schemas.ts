@@ -5741,6 +5741,17 @@ export const RelayDailyTrendPointSchema = z.object({
   failed_count: z.number().int().nonnegative().default(0),
 }).loose();
 
+export const RelayModelEfficiencyRowSchema = z.object({
+  provider: z.string().default(""),
+  model: z.string().default(""),
+  role: z.string().default("other"),
+  task_count: z.number().int().nonnegative().default(0),
+  first_pass_rate: z.number().nonnegative().default(0),
+  avg_duration_seconds: z.number().nonnegative().default(0),
+  total_cost_usd_ticks: z.number().nonnegative().default(0),
+  avg_cost_usd_ticks: z.number().nonnegative().default(0),
+}).loose();
+
 export const EMPTY_WORKSPACE_RELAY_ANALYTICS: WorkspaceRelayAnalytics = {
   first_pass_rate: 0,
   avg_rounds_approved: 0,
@@ -5755,6 +5766,7 @@ export const EMPTY_WORKSPACE_RELAY_ANALYTICS: WorkspaceRelayAnalytics = {
   },
   rework_hotspots: [],
   daily_trend: [],
+  model_efficiency: [],
 };
 
 export const WorkspaceRelayAnalyticsSchema = z.object({
@@ -5768,6 +5780,7 @@ export const WorkspaceRelayAnalyticsSchema = z.object({
   })),
   rework_hotspots: z.array(RelayReworkHotspotSchema).default([]),
   daily_trend: z.array(RelayDailyTrendPointSchema).default([]),
+  model_efficiency: z.array(RelayModelEfficiencyRowSchema).default([]),
 }).loose();
 
 export const RelayHealthRuntimeSchema = z.object({

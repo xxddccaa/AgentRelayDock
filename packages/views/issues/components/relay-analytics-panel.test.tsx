@@ -348,4 +348,152 @@ describe("RelayAnalyticsPanel", () => {
       "No hotspot issues match this filter",
     );
   });
+
+  it("hides the model efficiency table when missing or empty", () => {
+    analyticsHookState.analytics = {
+      ...emptyAnalytics(),
+      failed_runs: 1,
+    };
+    const { rerender } = render(wrap(<RelayAnalyticsPanel wsId="ws-1" />));
+    expect(screen.getByTestId("relay-analytics-panel")).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("relay-analytics-model-efficiency"),
+    ).not.toBeInTheDocument();
+
+    analyticsHookState.analytics = {
+      ...emptyAnalytics(),
+      failed_runs: 1,
+      model_efficiency: [],
+    };
+    rerender(wrap(<RelayAnalyticsPanel wsId="ws-1" />));
+    expect(screen.getByTestId("relay-analytics-panel")).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("relay-analytics-model-efficiency"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("renders model efficiency rows when it is the only data present and supports header sorting", () => {
+    analyticsHookState.analytics = {
+      ...emptyAnalytics(),
+      model_efficiency: [
+        {
+          provider: "anthropic",
+          model: "claude-sonnet-5",
+          role: "coder",
+          task_count: 5,
+          first_pass_rate: 0.8,
+          avg_duration_seconds: 95,
+          total_cost_usd_ticks: 25_000_000_000,
+          avg_cost_usd_ticks: 5_000_000_000,
+        },
+        {
+          provider: "openai",
+          model: "gpt-5.4",
+          role: "reviewer",
+          task_count: 2,
+          first_pass_rate: 0.5,
+          avg_duration_seconds: 240,
+          total_cost_usd_ticks: 24_000_000_000,
+          avg_cost_usd_ticks: 12_000_000_000,
+        },
+        {
+          provider: "google",
+          model: "gemini-3-flash",
+          role: "lead",
+          task_count: 9,
+          first_pass_rate: 0,
+          avg_duration_seconds: 30,
+          total_cost_usd_ticks: 500_000_000,
+          avg_cost_usd_ticks: 55_555_555,
+        },
+      ],
+    };
+
+    render(wrap(<RelayAnalyticsPanel wsId="ws-1" />));
+
+    const section = screen.getByTestId("relay-analytics-model-efficiency");
+    expect(section).toBeInTheDocument();
+    expect(screen.queryByTestId("relay-analytics-empty")).not.toBeInTheDocument();
+    expect(section).toHaveTextContent("3 rows");
+
+    const rowIds = () =>
+      Array.from(section.querySelectorAll("tbody tr")).map((tr) =>
+        tr.getAttribute("data-testid"),
+      );
+
+    // Default sort: avg_cost_usd_ticks DESC
+    const avgCostBtn = screen.getByTestId("relay-analytics-eff-sort-avg_cost_usd_ticks");
+    const avgDurationBtn = screen.getByTestId(
+      "relay-analytics-eff-sort-avg_duration_seconds",
+    );
+    const taskCountBtn = screen.getByTestId("relay-analytics-eff-sort-task_count");
+
+    expect(avgCostBtn.closest("th")).toHaveAttribute("aria-sort", "descending");
+    expect(avgDurationBtn.closest("th")).toHaveAttribute("aria-sort", "none");
+    expect(taskCountBtn.closest("th")).toHaveAttribute("aria-sort", "none");
+    expect(rowIds()).toEqual([
+      "relay-analytics-eff-row-openai:gpt-5.4:reviewer",
+      "relay-analytics-eff-row-anthropic:claude-sonnet-5:coder",
+      "relay-analytics-eff-row-google:gemini-3-flash:lead",
+    ]);
+
+    const coderRow = screen.getByTestId(
+      "relay-analytics-eff-row-anthropic:claude-sonnet-5:coder",
+    );
+    expect(coderRow).toHaveTextContent("anthropic / claude-sonnet-5");
+    expect(coderRow).toHaveTextContent("Coder");
+    expect(coderRow).toHaveTextContent("5");
+    expect(coderRow).toHaveTextContent("80%");
+    expect(coderRow).toHaveTextContent("1m 35s");
+    expect(coderRow).toHaveTextContent("$2.50");
+    expect(coderRow).toHaveTextContent("$0.50");
+
+    const leadRow = screen.getByTestId("relay-analytics-eff-row-google:gemini-3-flash:lead");
+    expect(leadRow).toHaveTextContent("$0.0056");
+    expect(leadRow).toHaveTextContent("30s");
+
+    // Toggle Avg Cost -> ascending
+    fireEvent.click(avgCostBtn);
+    expect(avgCostBtn.closest("th")).toHaveAttribute("aria-sort", "ascending");
+    expect(rowIds()).toEqual([
+      "relay-analytics-eff-row-google:gemini-3-flash:lead",
+      "relay-analytics-eff-row-anthropic:claude-sonnet-5:coder",
+      "relay-analytics-eff-row-openai:gpt-5.4:reviewer",
+    ]);
+
+    // Switch to Avg Duration -> descending, then toggle -> ascending
+    fireEvent.click(avgDurationBtn);
+    expect(avgDurationBtn.closest("th")).toHaveAttribute("aria-sort", "descending");
+    expect(avgCostBtn.closest("th")).toHaveAttribute("aria-sort", "none");
+    expect(rowIds()).toEqual([
+      "relay-analytics-eff-row-openai:gpt-5.4:reviewer",
+      "relay-analytics-eff-row-anthropic:claude-sonnet-5:coder",
+      "relay-analytics-eff-row-google:gemini-3-flash:lead",
+    ]);
+
+    fireEvent.click(avgDurationBtn);
+    expect(avgDurationBtn.closest("th")).toHaveAttribute("aria-sort", "ascending");
+    expect(rowIds()).toEqual([
+      "relay-analytics-eff-row-google:gemini-3-flash:lead",
+      "relay-analytics-eff-row-anthropic:claude-sonnet-5:coder",
+      "relay-analytics-eff-row-openai:gpt-5.4:reviewer",
+    ]);
+
+    // Switch to Tasks -> descending, then toggle -> ascending
+    fireEvent.click(taskCountBtn);
+    expect(taskCountBtn.closest("th")).toHaveAttribute("aria-sort", "descending");
+    expect(rowIds()).toEqual([
+      "relay-analytics-eff-row-google:gemini-3-flash:lead",
+      "relay-analytics-eff-row-anthropic:claude-sonnet-5:coder",
+      "relay-analytics-eff-row-openai:gpt-5.4:reviewer",
+    ]);
+
+    fireEvent.click(taskCountBtn);
+    expect(taskCountBtn.closest("th")).toHaveAttribute("aria-sort", "ascending");
+    expect(rowIds()).toEqual([
+      "relay-analytics-eff-row-openai:gpt-5.4:reviewer",
+      "relay-analytics-eff-row-anthropic:claude-sonnet-5:coder",
+      "relay-analytics-eff-row-google:gemini-3-flash:lead",
+    ]);
+  });
 });

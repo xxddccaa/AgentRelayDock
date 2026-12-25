@@ -2,19 +2,86 @@
 
 import { useState } from "react";
 import { issueRouteRef, useWorkspacePaths } from "@multica/core/paths";
-import type { RelayStage, WorkspaceRelayAnalytics } from "@multica/core/types";
+import type {
+  RelayModelEfficiencyRow,
+  RelayStage,
+  WorkspaceRelayAnalytics,
+} from "@multica/core/types";
 import { Button } from "@multica/ui/components/ui/button";
-import { AlertTriangle, BarChart3, Loader2 } from "@multica/ui/icons";
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  BarChart3,
+  Loader2,
+} from "@multica/ui/icons";
 import { AppLink } from "../../navigation";
 import { useT } from "../../i18n";
 import { useWorkspaceRelayAnalytics } from "../hooks/use-workspace-relays";
 
 type TrendRange = "7d" | "14d";
 type HotspotFilter = "all" | "open" | "approved";
+type EfficiencySortKey =
+  | "avg_cost_usd_ticks"
+  | "avg_duration_seconds"
+  | "task_count";
+type SortDirection = "asc" | "desc";
 
 function formatPercent(ratio: number): string {
   if (!Number.isFinite(ratio) || ratio < 0) return "0%";
   return `${Math.round(Math.min(ratio, 1) * 100)}%`;
+}
+
+function formatCostUsd(ticks: number): string {
+  if (!Number.isFinite(ticks) || ticks <= 0) return "$0.00";
+  const usd = ticks / 1e10;
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(2)}`;
+}
+
+function formatDurationSeconds(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "—";
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  if (seconds < 3600) {
+    const mins = Math.floor(seconds / 60);
+    const secs = Math.round(seconds % 60);
+    return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  }
+  return `${(seconds / 3600).toFixed(1)}h`;
+}
+
+function roleLabelForLanguage(role: string, isZh: boolean): string {
+  switch (role) {
+    case "coder":
+      return isZh ? "开发" : "Coder";
+    case "reviewer":
+      return isZh ? "评审" : "Reviewer";
+    case "lead":
+      return isZh ? "队长" : "Lead";
+    case "other":
+      return isZh ? "其他" : "Other";
+    default:
+      return role;
+  }
+}
+
+function sortModelEfficiency(
+  rows: RelayModelEfficiencyRow[],
+  key: EfficiencySortKey,
+  dir: SortDirection,
+): RelayModelEfficiencyRow[] {
+  const factor = dir === "asc" ? 1 : -1;
+  return [...rows].sort((a, b) => {
+    const diff = a[key] - b[key];
+    if (diff !== 0) return diff * factor;
+    if (a.total_cost_usd_ticks !== b.total_cost_usd_ticks) {
+      return b.total_cost_usd_ticks - a.total_cost_usd_ticks;
+    }
+    if (a.provider !== b.provider) return a.provider.localeCompare(b.provider);
+    if (a.model !== b.model) return a.model.localeCompare(b.model);
+    return a.role.localeCompare(b.role);
+  });
 }
 
 function formatShortDate(isoDate: string): string {
@@ -51,7 +118,8 @@ function hasAnyAnalyticsData(analytics: WorkspaceRelayAnalytics): boolean {
     analytics.b2_blocked_runs > 0 ||
     breakdownTotal > 0 ||
     analytics.rework_hotspots.length > 0 ||
-    trendTotal > 0
+    trendTotal > 0 ||
+    (analytics.model_efficiency?.length ?? 0) > 0
   );
 }
 
@@ -67,6 +135,18 @@ export function RelayAnalyticsPanel({ wsId }: { wsId: string }) {
   const { analytics, isLoading, isError, refetch } = useWorkspaceRelayAnalytics(wsId);
   const [trendRange, setTrendRange] = useState<TrendRange>("14d");
   const [hotspotFilter, setHotspotFilter] = useState<HotspotFilter>("all");
+  const [efficiencySort, setEfficiencySort] = useState<{
+    key: EfficiencySortKey;
+    dir: SortDirection;
+  }>({ key: "avg_cost_usd_ticks", dir: "desc" });
+
+  const handleEfficiencySort = (key: EfficiencySortKey) => {
+    setEfficiencySort((prev) =>
+      prev.key === key
+        ? { key, dir: prev.dir === "desc" ? "asc" : "desc" }
+        : { key, dir: "desc" },
+    );
+  };
 
   const stageLabel = (stage: RelayStage | string): string => {
     switch (stage) {
@@ -189,6 +269,41 @@ export function RelayAnalyticsPanel({ wsId }: { wsId: string }) {
       : hotspotFilter === "approved"
         ? analytics.rework_hotspots.filter((item) => item.stage === "approved")
         : analytics.rework_hotspots.filter((item) => item.stage !== "approved");
+
+  const modelEfficiencyRows = sortModelEfficiency(
+    analytics.model_efficiency ?? [],
+    efficiencySort.key,
+    efficiencySort.dir,
+  );
+  const efficiencyTitle = isZh
+    ? "模型 × 角色效能对比"
+    : "Model × Role efficiency";
+  const colModelLabel = isZh ? "模型" : "Provider / Model";
+  const colRoleLabel = isZh ? "角色" : "Role";
+  const colTasksLabel = isZh ? "任务数" : "Tasks";
+  const colFirstPassLabel = isZh ? "一次通过率" : "First-pass";
+  const colAvgDurationLabel = isZh ? "平均耗时" : "Avg duration";
+  const colTotalCostLabel = isZh ? "总费用" : "Total cost";
+  const colAvgCostLabel = isZh ? "单均费用" : "Avg cost";
+  const ariaSortFor = (key: EfficiencySortKey): "ascending" | "descending" | "none" =>
+    efficiencySort.key === key
+      ? efficiencySort.dir === "asc"
+        ? "ascending"
+        : "descending"
+      : "none";
+  const renderSortIcon = (key: EfficiencySortKey) => {
+    if (efficiencySort.key !== key) {
+      return <ArrowUpDown className="size-3 shrink-0 opacity-50" aria-hidden />;
+    }
+    return efficiencySort.dir === "asc" ? (
+      <ArrowUp className="size-3 shrink-0" aria-hidden />
+    ) : (
+      <ArrowDown className="size-3 shrink-0" aria-hidden />
+    );
+  };
+  const efficiencyRowCountLabel = isZh
+    ? `${modelEfficiencyRows.length} 组`
+    : `${modelEfficiencyRows.length} rows`;
 
   const summaryTiles = [
     {
@@ -414,6 +529,124 @@ export function RelayAnalyticsPanel({ wsId }: { wsId: string }) {
           </div>
         )}
       </section>
+
+      {modelEfficiencyRows.length > 0 && (
+        <section
+          className="min-w-0 space-y-2 rounded-md border bg-background/60 p-3"
+          data-testid="relay-analytics-model-efficiency"
+        >
+          <div className="flex min-w-0 items-center justify-between gap-2">
+            <h3 className="text-label font-medium">{efficiencyTitle}</h3>
+            <span className="shrink-0 font-mono text-caption text-muted-foreground tabular-nums">
+              {efficiencyRowCountLabel}
+            </span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[540px] border-collapse text-left text-caption">
+              <thead>
+                <tr className="border-b text-muted-foreground">
+                  <th scope="col" className="py-1.5 pr-3 font-medium">
+                    {colModelLabel}
+                  </th>
+                  <th scope="col" className="py-1.5 pr-3 font-medium">
+                    {colRoleLabel}
+                  </th>
+                  <th
+                    scope="col"
+                    className="py-1.5 pr-3 text-right font-medium"
+                    aria-sort={ariaSortFor("task_count")}
+                  >
+                    <button
+                      type="button"
+                      className="inline-flex items-center justify-end gap-1 rounded-sm hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      data-testid="relay-analytics-eff-sort-task_count"
+                      onClick={() => handleEfficiencySort("task_count")}
+                    >
+                      <span>{colTasksLabel}</span>
+                      {renderSortIcon("task_count")}
+                    </button>
+                  </th>
+                  <th scope="col" className="py-1.5 pr-3 text-right font-medium">
+                    {colFirstPassLabel}
+                  </th>
+                  <th
+                    scope="col"
+                    className="py-1.5 pr-3 text-right font-medium"
+                    aria-sort={ariaSortFor("avg_duration_seconds")}
+                  >
+                    <button
+                      type="button"
+                      className="inline-flex items-center justify-end gap-1 rounded-sm hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      data-testid="relay-analytics-eff-sort-avg_duration_seconds"
+                      onClick={() => handleEfficiencySort("avg_duration_seconds")}
+                    >
+                      <span>{colAvgDurationLabel}</span>
+                      {renderSortIcon("avg_duration_seconds")}
+                    </button>
+                  </th>
+                  <th scope="col" className="py-1.5 pr-3 text-right font-medium">
+                    {colTotalCostLabel}
+                  </th>
+                  <th
+                    scope="col"
+                    className="py-1.5 text-right font-medium"
+                    aria-sort={ariaSortFor("avg_cost_usd_ticks")}
+                  >
+                    <button
+                      type="button"
+                      className="inline-flex items-center justify-end gap-1 rounded-sm hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      data-testid="relay-analytics-eff-sort-avg_cost_usd_ticks"
+                      onClick={() => handleEfficiencySort("avg_cost_usd_ticks")}
+                    >
+                      <span>{colAvgCostLabel}</span>
+                      {renderSortIcon("avg_cost_usd_ticks")}
+                    </button>
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/60">
+                {modelEfficiencyRows.map((row) => {
+                  const rowKey = `${row.provider}:${row.model}:${row.role}`;
+                  const displayRole = roleLabelForLanguage(row.role, isZh);
+                  const modelText = row.provider
+                    ? `${row.provider} / ${row.model}`
+                    : row.model;
+                  return (
+                    <tr
+                      key={rowKey}
+                      data-testid={`relay-analytics-eff-row-${rowKey}`}
+                    >
+                      <td className="max-w-[220px] truncate py-1.5 pr-3 font-mono text-foreground">
+                        {modelText}
+                      </td>
+                      <td className="py-1.5 pr-3">
+                        <span className="inline-flex rounded-full border border-border bg-muted/40 px-1.5 py-0.5 text-caption text-muted-foreground">
+                          {displayRole}
+                        </span>
+                      </td>
+                      <td className="py-1.5 pr-3 text-right font-mono tabular-nums">
+                        {row.task_count}
+                      </td>
+                      <td className="py-1.5 pr-3 text-right font-mono text-success tabular-nums">
+                        {formatPercent(row.first_pass_rate)}
+                      </td>
+                      <td className="py-1.5 pr-3 text-right font-mono tabular-nums text-muted-foreground">
+                        {formatDurationSeconds(row.avg_duration_seconds)}
+                      </td>
+                      <td className="py-1.5 pr-3 text-right font-mono tabular-nums">
+                        {formatCostUsd(row.total_cost_usd_ticks)}
+                      </td>
+                      <td className="py-1.5 text-right font-mono tabular-nums font-medium">
+                        {formatCostUsd(row.avg_cost_usd_ticks)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       <section className="min-w-0 space-y-2" data-testid="relay-analytics-hotspots">
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
