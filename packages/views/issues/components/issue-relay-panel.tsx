@@ -53,6 +53,7 @@ import {
 import { cn } from "@multica/ui/lib/utils";
 import { ActorAvatar } from "../../common/actor-avatar";
 import { useT } from "../../i18n";
+import { IssueRelayCostMeter } from "./issue-relay-cost-meter";
 import {
   DeliverySummary,
   IssueRelayDetails,
@@ -83,8 +84,10 @@ function optionText(option: { id: string; label: string }): string {
   return option.label ? `${option.id} — ${option.label}` : option.id;
 }
 
-export function IssueRelayPanel({ issueId, run, decisions, agents, runtimes = [], tasks = [], blockers = [], marker }: {
+export function IssueRelayPanel({ issueId, wsId, run, decisions, agents, runtimes = [], tasks = [], blockers = [], marker }: {
   issueId: string;
+  /** Optional workspace id used to read guardrail budget settings when available. */
+  wsId?: string;
   run: RelayRun;
   decisions: RelayDecision[];
   agents: Agent[];
@@ -159,6 +162,7 @@ export function IssueRelayPanel({ issueId, run, decisions, agents, runtimes = []
           {detailsOpen ? <ChevronDown /> : <ChevronRight />}
           <Workflow />{t(($) => $.relay.details_toggle)}
         </Button>
+        <IssueRelayCostMeter issueId={issueId} wsId={wsId} tasks={tasks} run={run} />
         <RelayActions issueId={issueId} run={run} hasPendingB2={pendingB2.length > 0}
           canDualReview={canDualReview} dualReviewOpen={dualReviewOpen} dualReviewTriggerLabel={dualReviewCopy(isZh).trigger}
           onToggleDualReview={() => setDualReviewOpen((v) => !v)}
