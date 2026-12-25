@@ -11,7 +11,7 @@ import {
 
 /**
  * Full-width workspace 8+2 Relay Command Center (`/{ws}/relay`).
- * Syncs the active view mode with `?view=list|pipeline|queue|digest|analytics|mission`.
+ * Syncs the active view mode with `?view=list|pipeline|queue|digest|analytics|mission|manager`.
  */
 export function RelayCommandCenterPage() {
   const wsId = useWorkspaceId();

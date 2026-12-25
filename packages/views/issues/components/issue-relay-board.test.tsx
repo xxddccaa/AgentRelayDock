@@ -1597,4 +1597,18 @@ describe("RelayOverviewDialog open full page and list filters", () => {
       "Show more (5 remaining)",
     );
   });
+
+  it("switches to the manager console view and renders safely with empty query mocks", () => {
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+
+    const managerTab = screen.getByTestId("relay-overview-view-manager");
+    expect(managerTab).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.click(managerTab);
+
+    expect(managerTab).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("relay-manager-console")).toBeInTheDocument();
+    expect(screen.getByTestId("manager-console-agent-missing")).toBeInTheDocument();
+    expect(screen.getByTestId("manager-console-submit")).toBeDisabled();
+  });
 });

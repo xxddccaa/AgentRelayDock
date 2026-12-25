@@ -37,6 +37,7 @@ import {
 import {
   AlertTriangle,
   BarChart3,
+  Bot,
   Check,
   CheckCheck,
   List,
@@ -55,6 +56,7 @@ import { IssueRelayBadge } from "./issue-relay-badge";
 import { RelayAnalyticsPanel } from "./relay-analytics-panel";
 import { RelayDigestPanel } from "./relay-digest-panel";
 import { RelayHealthPanel } from "./relay-health-panel";
+import { RelayManagerConsole } from "./relay-manager-console";
 import { RelayMissionControlWall } from "./relay-mission-control-wall";
 import { RelayPipelineGraph } from "./relay-pipeline-graph";
 import { RelayQueuePanel } from "./relay-queue-panel";
@@ -729,7 +731,8 @@ export type RelayCommandCenterView =
   | "queue"
   | "digest"
   | "analytics"
-  | "mission";
+  | "mission"
+  | "manager";
 
 const RELAY_COMMAND_CENTER_VIEW_SET = new Set<string>([
   "list",
@@ -738,6 +741,7 @@ const RELAY_COMMAND_CENTER_VIEW_SET = new Set<string>([
   "digest",
   "analytics",
   "mission",
+  "manager",
 ]);
 
 export function parseRelayCommandCenterView(
@@ -889,6 +893,7 @@ export function RelayCommandCenterBody({
     { id: "approved", label: isZh ? "已通过" : "Approved" },
     { id: "failed", label: isZh ? "失败" : "Failed" },
   ];
+  const managerViewLabel = isZh ? "管理 AI" : "Manager";
 
   const headerInner = (
     <>
@@ -973,6 +978,17 @@ export function RelayCommandCenterBody({
             >
               <Monitor className="size-3.5" />
               {t(($) => $.relay.overview.view.mission)}
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant={viewMode === "manager" ? "default" : "ghost"}
+              aria-pressed={viewMode === "manager"}
+              data-testid="relay-overview-view-manager"
+              onClick={() => setViewMode("manager")}
+            >
+              <Bot className="size-3.5" />
+              {managerViewLabel}
             </Button>
           </div>
           {mode === "dialog" && (
@@ -1062,6 +1078,8 @@ export function RelayCommandCenterBody({
           <RelayAnalyticsPanel wsId={wsId} />
         ) : viewMode === "mission" ? (
           <RelayMissionControlWall wsId={wsId} />
+        ) : viewMode === "manager" ? (
+          <RelayManagerConsole wsId={wsId} />
         ) : (
           <>
             {health && <RelayHealthPanel health={health} />}
@@ -1201,7 +1219,9 @@ export function RelayOverviewDialog({
             ? "max-h-[90%] sm:max-w-5xl"
             : viewMode === "pipeline"
               ? "max-h-[85%] sm:max-w-4xl"
-              : viewMode === "digest" || viewMode === "analytics"
+              : viewMode === "digest" ||
+                  viewMode === "analytics" ||
+                  viewMode === "manager"
                 ? "max-h-[85%] sm:max-w-3xl"
                 : "max-h-[85%] sm:max-w-2xl"
         }`}
