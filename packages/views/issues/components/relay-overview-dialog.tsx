@@ -965,12 +965,16 @@ export function RelayCommandCenterBody({
     </>
   );
 
+  const filterGroupLabel = isZh ? "按阶段筛选接力" : "Filter relays by stage";
+  const searchPlaceholder = isZh ? "搜索编号或标题…" : "Search identifier or title…";
+  const searchLabel = isZh ? "搜索接力" : "Search relays";
+
   const allSectionToolbar = (
     <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
       <div
         className="flex min-w-0 flex-wrap items-center gap-1"
         role="group"
-        aria-label={isZh ? "按阶段筛选接力" : "Filter relays by stage"}
+        aria-label={filterGroupLabel}
         data-testid="relay-list-stage-filter"
       >
         {stageFilterOptions.map((option) => (
@@ -991,8 +995,8 @@ export function RelayCommandCenterBody({
         type="search"
         value={searchQuery}
         onChange={(event) => setSearchQuery(event.target.value)}
-        placeholder={isZh ? "搜索编号或标题…" : "Search identifier or title…"}
-        aria-label={isZh ? "搜索接力" : "Search relays"}
+        placeholder={searchPlaceholder}
+        aria-label={searchLabel}
         className="h-7 w-full sm:max-w-56"
         data-testid="relay-list-search"
       />
