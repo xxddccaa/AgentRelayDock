@@ -410,6 +410,7 @@ func TestWorkspaceRelayMetricsEstimatesUncostedUsage(t *testing.T) {
 	insertMetricRelayRun(t, f, secretIssue, issuerelay.StageCoding, 1, 8)
 
 	builtinTask := dbfx.Task(t, f.coderID, testutil.Cols{"runtime_id": f.runtimeID, "issue_id": publicIssue, "status": "completed"})
+	zeroCostTask := dbfx.Task(t, f.coderID, testutil.Cols{"runtime_id": f.runtimeID, "issue_id": publicIssue, "status": "completed"})
 	customTask := dbfx.Task(t, f.coderID, testutil.Cols{"runtime_id": customRuntime, "issue_id": publicIssue, "status": "completed"})
 	secretTask := dbfx.Task(t, f.coderID, testutil.Cols{"runtime_id": f.runtimeID, "issue_id": secretIssue, "status": "completed"})
 
@@ -420,7 +421,7 @@ func TestWorkspaceRelayMetricsEstimatesUncostedUsage(t *testing.T) {
 		"input_tokens": 100, "output_tokens": 10, "cost_usd_ticks": 1000,
 	})
 	dbfx.Insert(t, "task_usage", testutil.Cols{
-		"task_id": builtinTask, "provider": "antigravity", "model": "gemini-helium-high",
+		"task_id": zeroCostTask, "provider": "antigravity", "model": "gemini-helium-high",
 		"input_tokens": 100_000, "cost_usd_ticks": 0,
 	})
 	dbfx.Insert(t, "task_usage", testutil.Cols{
