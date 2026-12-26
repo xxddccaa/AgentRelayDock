@@ -446,6 +446,10 @@ func (h *Handler) ListWorkspaceRelays(w http.ResponseWriter, r *http.Request) {
 			if d.Status != issuerelay.StatusPending {
 				continue
 			}
+			if isClosedIssueStatus(summary.IssueStatus) &&
+				(summary.Stage == issuerelay.StagePaused || summary.Stage == issuerelay.StageApproved) {
+				continue
+			}
 			summary.PendingB2Count++
 			if summary.PendingB2Decision == nil {
 				summary.PendingB2Decision = &decision

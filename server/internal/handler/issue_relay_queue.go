@@ -81,6 +81,10 @@ func isRelayQueueActiveHead(stage string) bool {
 	}
 }
 
+func isClosedIssueStatus(status string) bool {
+	return status == "done" || status == "cancelled"
+}
+
 func isRelayQueueReorderable(stage string) bool {
 	switch stage {
 	case issuerelay.StageQueuedDependency, issuerelay.StagePaused, issuerelay.StageFailed:
@@ -134,6 +138,9 @@ func (h *Handler) buildWorkspaceRelayQueue(
 	allIssueIDs := make([]pgtype.UUID, 0, len(runs))
 	for _, row := range runs {
 		if row.IssueRelayRun.Stage == issuerelay.StageApproved {
+			continue
+		}
+		if isClosedIssueStatus(row.IssueStatus) && !isRelayQueueActiveHead(row.IssueRelayRun.Stage) {
 			continue
 		}
 		activeRows = append(activeRows, row)

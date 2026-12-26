@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -454,5 +455,80 @@ func TestIssueRelayQueueSkipIgnoresHiddenPrivateDependents(t *testing.T) {
 		testWorkspaceID, hiddenDep.issueID, target.issueID).Scan(&blockerCount)
 	if blockerCount != 1 {
 		t.Fatalf("hidden dependent blocker edge removed: count=%d, want 1", blockerCount)
+	}
+}
+
+func TestIssueRelayQueueExcludesClosedNonActiveRuns(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	now := time.Now().UTC().Add(-time.Hour)
+
+	closedStages := []struct {
+		issueStatus string
+		runStage    string
+	}{
+		{"done", issuerelay.StagePaused},
+		{"cancelled", issuerelay.StagePaused},
+		{"done", issuerelay.StageFailed},
+		{"cancelled", issuerelay.StageB2Blocked},
+		{"done", issuerelay.StageQueuedDependency},
+		{"cancelled", issuerelay.StageQueuedDependency},
+	}
+	excluded := make(map[string]struct{}, len(closedStages))
+	for i, tc := range closedStages {
+		issueID := dbfx.Issue(t, "queue closed "+tc.issueStatus+" "+tc.runStage, testutil.Cols{
+			"workspace_id": f.workspaceID,
+			"status":       tc.issueStatus,
+		})
+		runID := insertWorkspaceRelayRun(t, f, issueID, tc.runStage, now.Add(time.Duration(i)*time.Minute))
+		if tc.runStage == issuerelay.StagePaused || tc.runStage == issuerelay.StageB2Blocked {
+			insertWorkspaceRelayDecision(t, f, issueID, runID, issuerelay.DecisionB2, issuerelay.StatusPending, "closed redline", now)
+		}
+		excluded[issueID] = struct{}{}
+	}
+
+	doneCoding := dbfx.Issue(t, "queue done coding active head", testutil.Cols{"workspace_id": f.workspaceID, "status": "done"})
+	cancelledReviewing := dbfx.Issue(t, "queue cancelled reviewing active head", testutil.Cols{"workspace_id": f.workspaceID, "status": "cancelled"})
+	openPaused := dbfx.Issue(t, "queue open paused", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	openB2 := dbfx.Issue(t, "queue open b2", testutil.Cols{"workspace_id": f.workspaceID, "status": "todo"})
+	openQueued := dbfx.Issue(t, "queue open queued", testutil.Cols{"workspace_id": f.workspaceID, "status": "todo"})
+
+	insertWorkspaceRelayRun(t, f, doneCoding, issuerelay.StageCoding, now)
+	insertWorkspaceRelayRun(t, f, cancelledReviewing, issuerelay.StageReviewing, now)
+	insertWorkspaceRelayRun(t, f, openPaused, issuerelay.StagePaused, now)
+	openB2Run := insertWorkspaceRelayRun(t, f, openB2, issuerelay.StageB2Blocked, now)
+	insertWorkspaceRelayRun(t, f, openQueued, issuerelay.StageQueuedDependency, now)
+	insertWorkspaceRelayDecision(t, f, openB2, openB2Run, issuerelay.DecisionB2, issuerelay.StatusPending, "open redline", now)
+
+	got := getRelayQueueForTest(t, f.workspaceID, "")
+	wantPresent := map[string]bool{
+		doneCoding:         true,
+		cancelledReviewing: true,
+		openPaused:         true,
+		openB2:             true,
+		openQueued:         true,
+	}
+	if len(got.Items) != len(wantPresent) {
+		t.Fatalf("queue items = %d (%v), want %d active/open rows", len(got.Items), queueIssueIDs(got.Items), len(wantPresent))
+	}
+	for _, item := range got.Items {
+		if _, skip := excluded[item.IssueID]; skip {
+			t.Fatalf("closed non-active relay leaked into queue: %+v", item)
+		}
+		if !wantPresent[item.IssueID] {
+			t.Fatalf("unexpected relay in queue: %+v", item)
+		}
+		switch item.IssueID {
+		case doneCoding:
+			if item.IssueStatus != "done" || item.Stage != issuerelay.StageCoding {
+				t.Fatalf("closed active head = %+v, want done coding head retained", item)
+			}
+		case cancelledReviewing:
+			if item.IssueStatus != "cancelled" || item.Stage != issuerelay.StageReviewing {
+				t.Fatalf("closed active head = %+v, want cancelled reviewing head retained", item)
+			}
+		}
 	}
 }

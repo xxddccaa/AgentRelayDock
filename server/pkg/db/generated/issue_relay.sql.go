@@ -652,7 +652,7 @@ func (q *Queries) GetLatestPendingIssueRelayDecision(ctx context.Context, relayR
 
 const getWorkspaceRelayHealthCounts = `-- name: GetWorkspaceRelayHealthCounts :one
 WITH visible_runs AS (
-    SELECT r.id, r.stage, r.active_task_id, r.updated_at
+    SELECT r.id, r.stage, r.active_task_id, r.updated_at, i.status AS issue_status
     FROM issue_relay_run r
     JOIN issue i ON i.id = r.issue_id
     WHERE r.workspace_id = $2
@@ -686,6 +686,8 @@ SELECT
         JOIN visible_runs r ON r.id = d.relay_run_id
         WHERE LOWER(d.category) = 'b2'
           AND d.status = 'pending'
+          AND r.stage <> 'approved'
+          AND r.issue_status NOT IN ('done', 'cancelled')
     )::bigint AS pending_b2_decisions
 `
 
@@ -712,7 +714,8 @@ func (q *Queries) GetWorkspaceRelayHealthCounts(ctx context.Context, arg GetWork
 const getWorkspaceRelayMetrics = `-- name: GetWorkspaceRelayMetrics :one
 WITH visible_runs AS (
     SELECT r.id, r.issue_id, r.stage, r.round, r.max_context_rounds,
-           r.coder_agent_id, r.reviewer_agent_id, r.lead_agent_id
+           r.coder_agent_id, r.reviewer_agent_id, r.lead_agent_id,
+           i.status AS issue_status
     FROM issue_relay_run r
     JOIN issue i ON i.id = r.issue_id
     WHERE r.workspace_id = $1
@@ -738,7 +741,8 @@ decision_stats AS (
         COUNT(*) FILTER (WHERE LOWER(d.category) = 'b1')::bigint AS b1_total,
         COUNT(*) FILTER (WHERE LOWER(d.category) = 'b1' AND d.status = 'overridden')::bigint AS b1_overridden,
         COUNT(*) FILTER (WHERE LOWER(d.category) = 'b2')::bigint AS b2_total,
-        COUNT(*) FILTER (WHERE LOWER(d.category) = 'b2' AND d.status = 'pending')::bigint AS b2_pending
+        COUNT(*) FILTER (WHERE LOWER(d.category) = 'b2' AND d.status = 'pending'
+            AND r.stage <> 'approved' AND r.issue_status NOT IN ('done', 'cancelled'))::bigint AS b2_pending
     FROM issue_relay_decision d
     JOIN visible_runs r ON r.id = d.relay_run_id
 ),

@@ -80,12 +80,13 @@ func TestWorkspaceRelayMetricsAggregatesRunsDecisionsTasksAndUsage(t *testing.T)
 	insertMetricRelayRun(t, f, pausedIssue, issuerelay.StagePaused, 2, 8)
 	insertMetricRelayRun(t, f, queuedIssue, issuerelay.StageQueuedDependency, 1, 8)
 
-	// The rescue run carries the B1 trail and a pending B2; the blocked run
-	// carries a settled B2. b2_total counts both, b2_pending only the open one.
+	// The rescue run carries the B1 trail and a settled B2 (approved history);
+	// the blocked run carries the open B2. b2_total counts both, b2_pending
+	// counts only the open decision on a non-approved run.
 	insertWorkspaceRelayDecision(t, f, rescueIssue, rescueRun, issuerelay.DecisionB1, issuerelay.StatusResolved, "lead call", now)
 	insertWorkspaceRelayDecision(t, f, rescueIssue, rescueRun, issuerelay.DecisionB1, issuerelay.StatusOverridden, "human override", now)
-	insertWorkspaceRelayDecision(t, f, rescueIssue, rescueRun, issuerelay.DecisionB2, issuerelay.StatusPending, "open red line", now)
-	insertWorkspaceRelayDecision(t, f, blockedIssue, blockedRun, issuerelay.DecisionB2, issuerelay.StatusResolved, "settled red line", now)
+	insertWorkspaceRelayDecision(t, f, rescueIssue, rescueRun, issuerelay.DecisionB2, issuerelay.StatusResolved, "settled red line", now)
+	insertWorkspaceRelayDecision(t, f, blockedIssue, blockedRun, issuerelay.DecisionB2, issuerelay.StatusPending, "open red line", now)
 
 	for _, submission := range []struct {
 		issueID, runID, stage string
@@ -200,10 +201,13 @@ func TestWorkspaceRelayMetricsHidesPrivateProjectsFromNonMembers(t *testing.T) {
 	}, "project_id = $1 AND user_id = $2", project, testUserID)
 
 	secretIssue := dbfx.Issue(t, "secret metrics issue", testutil.Cols{"workspace_id": f.workspaceID, "project_id": project})
+	secretB2Issue := dbfx.Issue(t, "secret metrics b2 issue", testutil.Cols{"workspace_id": f.workspaceID, "project_id": project})
 	publicIssue := dbfx.Issue(t, "public metrics issue", testutil.Cols{"workspace_id": f.workspaceID})
 	secretRun := insertMetricRelayRun(t, f, secretIssue, issuerelay.StageApproved, 1, 8)
+	secretB2Run := insertMetricRelayRun(t, f, secretB2Issue, issuerelay.StageB2Blocked, 2, 8)
 	insertMetricRelayRun(t, f, publicIssue, issuerelay.StageCoding, 1, 8)
-	insertWorkspaceRelayDecision(t, f, secretIssue, secretRun, issuerelay.DecisionB2, issuerelay.StatusPending, "secret red line", time.Now().UTC())
+	insertWorkspaceRelayDecision(t, f, secretIssue, secretRun, issuerelay.DecisionB2, issuerelay.StatusResolved, "secret settled red line", time.Now().UTC())
+	insertWorkspaceRelayDecision(t, f, secretB2Issue, secretB2Run, issuerelay.DecisionB2, issuerelay.StatusPending, "secret red line", time.Now().UTC())
 	dbfx.Task(t, f.coderID, testutil.Cols{
 		"runtime_id":   f.runtimeID,
 		"issue_id":     secretIssue,
@@ -219,7 +223,7 @@ func TestWorkspaceRelayMetricsHidesPrivateProjectsFromNonMembers(t *testing.T) {
 	}
 
 	memberMetrics := decodeWorkspaceRelayMetrics(t, getWorkspaceRelayMetrics(t, testUserID, f.workspaceID))
-	if memberMetrics.TotalRuns != 2 || memberMetrics.ApprovedRuns != 1 ||
+	if memberMetrics.TotalRuns != 3 || memberMetrics.ApprovedRuns != 1 ||
 		memberMetrics.B2Pending != 1 || memberMetrics.TotalRelayTasks != 1 {
 		t.Fatalf("member metrics = %+v, want the private run included", memberMetrics)
 	}
@@ -557,5 +561,48 @@ func TestWorkspaceRelayMetricsSinceWindow(t *testing.T) {
 	}
 	if all.TotalCostUsdTicks != 95_000+2*builtinTicks {
 		t.Fatalf("all-time cost ticks = %d, want %d", all.TotalCostUsdTicks, 95_000+2*builtinTicks)
+	}
+}
+
+func TestWorkspaceRelayMetricsExcludesClosedAndApprovedPendingB2(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	now := time.Now().UTC().Add(-time.Hour)
+
+	donePaused := dbfx.Issue(t, "metrics done paused", testutil.Cols{"workspace_id": f.workspaceID, "status": "done"})
+	cancelledPaused := dbfx.Issue(t, "metrics cancelled paused", testutil.Cols{"workspace_id": f.workspaceID, "status": "cancelled"})
+	doneApproved := dbfx.Issue(t, "metrics done approved", testutil.Cols{"workspace_id": f.workspaceID, "status": "done"})
+	cancelledApproved := dbfx.Issue(t, "metrics cancelled approved", testutil.Cols{"workspace_id": f.workspaceID, "status": "cancelled"})
+	openBlocked := dbfx.Issue(t, "metrics open blocked", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	openPaused := dbfx.Issue(t, "metrics open paused", testutil.Cols{"workspace_id": f.workspaceID, "status": "todo"})
+	openApproved := dbfx.Issue(t, "metrics open approved", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+
+	donePausedRun := insertMetricRelayRun(t, f, donePaused, issuerelay.StagePaused, 2, 8)
+	cancelledPausedRun := insertMetricRelayRun(t, f, cancelledPaused, issuerelay.StagePaused, 2, 8)
+	doneApprovedRun := insertMetricRelayRun(t, f, doneApproved, issuerelay.StageApproved, 3, 8)
+	cancelledApprovedRun := insertMetricRelayRun(t, f, cancelledApproved, issuerelay.StageApproved, 1, 8)
+	openBlockedRun := insertMetricRelayRun(t, f, openBlocked, issuerelay.StageB2Blocked, 2, 8)
+	openPausedRun := insertMetricRelayRun(t, f, openPaused, issuerelay.StagePaused, 2, 8)
+	openApprovedRun := insertMetricRelayRun(t, f, openApproved, issuerelay.StageApproved, 1, 8)
+
+	insertWorkspaceRelayDecision(t, f, donePaused, donePausedRun, issuerelay.DecisionB2, issuerelay.StatusPending, "done paused open b2", now)
+	insertWorkspaceRelayDecision(t, f, cancelledPaused, cancelledPausedRun, issuerelay.DecisionB2, issuerelay.StatusPending, "cancelled paused open b2", now)
+	insertWorkspaceRelayDecision(t, f, doneApproved, doneApprovedRun, issuerelay.DecisionB2, issuerelay.StatusPending, "done approved open b2", now)
+	insertWorkspaceRelayDecision(t, f, cancelledApproved, cancelledApprovedRun, issuerelay.DecisionB2, issuerelay.StatusResolved, "cancelled approved settled b2", now)
+	insertWorkspaceRelayDecision(t, f, openBlocked, openBlockedRun, issuerelay.DecisionB2, issuerelay.StatusPending, "open blocked b2", now)
+	insertWorkspaceRelayDecision(t, f, openPaused, openPausedRun, issuerelay.DecisionB2, issuerelay.StatusPending, "open paused b2", now)
+	insertWorkspaceRelayDecision(t, f, openApproved, openApprovedRun, issuerelay.DecisionB2, issuerelay.StatusPending, "open approved b2", now)
+
+	metrics := decodeWorkspaceRelayMetrics(t, getWorkspaceRelayMetrics(t, testUserID, f.workspaceID))
+	if metrics.TotalRuns != 7 || metrics.ApprovedRuns != 3 {
+		t.Fatalf("run metrics = %+v, want 7 total / 3 approved with closed history preserved", metrics)
+	}
+	if metrics.B2Total != 7 {
+		t.Fatalf("b2_total = %d, want 7 (closed and approved history preserved)", metrics.B2Total)
+	}
+	if metrics.B2Pending != 2 {
+		t.Fatalf("b2_pending = %d, want 2 (only open non-approved pending B2 decisions)", metrics.B2Pending)
 	}
 }

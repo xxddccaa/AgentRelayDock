@@ -1428,6 +1428,79 @@ describe("RelayOverviewDialog open full page and list filters", () => {
     expect(screen.queryByTestId("relay-list-show-all")).not.toBeInTheDocument();
   });
 
+  it("excludes closed paused relays from B2 alerts, the b2 filter, and priority pinning", () => {
+    const closedDonePaused = relay({
+      id: "r-closed-done-paused",
+      issue_id: "i-closed-done-paused",
+      issue_identifier: "AGEN-810",
+      issue_title: "Closed done relay with stale B2",
+      issue_status: "done",
+      stage: "paused",
+      pending_b2_count: 1,
+      pending_b2_decision: decision({ id: "dec-closed-done" }),
+    });
+    const closedCancelledPaused = relay({
+      id: "r-closed-cancelled-paused",
+      issue_id: "i-closed-cancelled-paused",
+      issue_identifier: "AGEN-811",
+      issue_title: "Closed cancelled relay with stale B2",
+      issue_status: "cancelled",
+      stage: "paused",
+      pending_b2_count: 1,
+      pending_b2_decision: decision({ id: "dec-closed-cancelled" }),
+    });
+    const deliveredApproved = relay({
+      id: "r-delivered-approved",
+      issue_id: "i-delivered-approved",
+      issue_identifier: "AGEN-813",
+      issue_title: "Delivered approved relay",
+      issue_status: "done",
+      stage: "approved",
+      pending_b2_count: 0,
+      pending_b2_decision: null,
+      delivery: delivery({ status: "delivered" }),
+    });
+    const openB2 = relay({
+      id: "r-open-b2",
+      issue_id: "i-open-b2",
+      issue_identifier: "AGEN-812",
+      issue_title: "Open relay waiting on B2",
+      issue_status: "in_progress",
+      stage: "b2_blocked",
+      pending_b2_count: 1,
+      pending_b2_decision: decision({ id: "dec-open-b2" }),
+    });
+
+    relayState.relays = [closedDonePaused, closedCancelledPaused, deliveredApproved, openB2];
+    render(wrap(<RelayOverviewDialog open onOpenChange={() => {}} wsId="ws-1" />));
+
+    const b2Section = screen.getByTestId("relay-overview-b2-section");
+    const b2Items = Array.from(
+      b2Section.querySelectorAll("[data-relay-overview-b2-item]"),
+    ).map((el) => el.getAttribute("data-relay-overview-b2-item"));
+    expect(b2Items).toEqual(["i-open-b2"]);
+    expect(b2Section).toHaveTextContent("AGEN-812");
+    expect(b2Section).not.toHaveTextContent("AGEN-810");
+    expect(b2Section).not.toHaveTextContent("AGEN-811");
+
+    const allSection = () => screen.getByTestId("relay-overview-all-section");
+    const runIds = () =>
+      Array.from(allSection().querySelectorAll("[data-relay-overview-run]")).map((el) =>
+        el.getAttribute("data-relay-overview-run"),
+      );
+
+    // Only the open B2 relay is pinned ahead of the rest; closed paused rows keep their input order.
+    expect(runIds()).toEqual([
+      "r-open-b2",
+      "r-closed-done-paused",
+      "r-closed-cancelled-paused",
+      "r-delivered-approved",
+    ]);
+
+    fireEvent.click(screen.getByTestId("relay-list-filter-b2"));
+    expect(runIds()).toEqual(["r-open-b2"]);
+  });
+
   it("paginates relays past 15, keeps priority items pinned first, and expands incrementally", () => {
     const completed = Array.from({ length: 18 }, (_, i) =>
       relay({

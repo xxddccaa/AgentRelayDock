@@ -1075,3 +1075,34 @@ func TestGetWorkspaceRelayHealthConcurrencyAndDaemonCap(t *testing.T) {
 		t.Fatalf("missing expected runtimes in health response: sawCapped=%v sawLegacy=%v", sawCapped, sawLegacy)
 	}
 }
+
+func TestWorkspaceRelayHealthExcludesClosedPausedPendingB2(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	now := time.Now().UTC().Add(-time.Hour)
+
+	donePaused := dbfx.Issue(t, "health done paused", testutil.Cols{"workspace_id": f.workspaceID, "status": "done"})
+	cancelledPaused := dbfx.Issue(t, "health cancelled paused", testutil.Cols{"workspace_id": f.workspaceID, "status": "cancelled"})
+	openBlocked := dbfx.Issue(t, "health open blocked", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+	openPaused := dbfx.Issue(t, "health open paused", testutil.Cols{"workspace_id": f.workspaceID, "status": "todo"})
+
+	donePausedRun := insertMetricRelayRun(t, f, donePaused, issuerelay.StagePaused, 2, 8)
+	cancelledPausedRun := insertMetricRelayRun(t, f, cancelledPaused, issuerelay.StagePaused, 2, 8)
+	openBlockedRun := insertMetricRelayRun(t, f, openBlocked, issuerelay.StageB2Blocked, 2, 8)
+	openPausedRun := insertMetricRelayRun(t, f, openPaused, issuerelay.StagePaused, 2, 8)
+
+	insertWorkspaceRelayDecision(t, f, donePaused, donePausedRun, issuerelay.DecisionB2, issuerelay.StatusPending, "done paused redline", now)
+	insertWorkspaceRelayDecision(t, f, cancelledPaused, cancelledPausedRun, issuerelay.DecisionB2, issuerelay.StatusPending, "cancelled paused redline", now)
+	insertWorkspaceRelayDecision(t, f, openBlocked, openBlockedRun, issuerelay.DecisionB2, issuerelay.StatusPending, "open blocked redline", now)
+	insertWorkspaceRelayDecision(t, f, openPaused, openPausedRun, issuerelay.DecisionB2, issuerelay.StatusPending, "open paused redline", now)
+
+	health := decodeWorkspaceRelayHealth(t, getWorkspaceRelayHealth(t, testUserID, f.workspaceID))
+	if health.Summary.PendingB2Decisions != 2 {
+		t.Fatalf("pending_b2_decisions = %d, want 2 (closed paused excluded, open pending B2 kept)", health.Summary.PendingB2Decisions)
+	}
+	if health.Summary.OrphanedRelays != 0 {
+		t.Fatalf("orphaned_relays = %d, want 0", health.Summary.OrphanedRelays)
+	}
+}

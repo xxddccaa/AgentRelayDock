@@ -774,7 +774,24 @@ const RELAY_LIST_PAGE_SIZE = 15;
 const RELAY_PROJECT_FILTER_ALL = "all";
 const RELAY_PROJECT_FILTER_NONE = "__none__";
 
+function isClosedPausedRelay(relay: WorkspaceRelaySummary): boolean {
+  return (
+    relay.stage === "paused" &&
+    (relay.issue_status === "done" || relay.issue_status === "cancelled")
+  );
+}
+
+function isActionableB2Relay(relay: WorkspaceRelaySummary): boolean {
+  return (
+    (relay.stage === "b2_blocked" || relay.pending_b2_count > 0) &&
+    !isClosedPausedRelay(relay)
+  );
+}
+
 function isPriorityRelay(relay: WorkspaceRelaySummary): boolean {
+  if (isClosedPausedRelay(relay)) {
+    return false;
+  }
   return (
     (relay.stage !== "approved" && relay.stage !== "failed") ||
     relay.pending_b2_count > 0 ||
@@ -792,7 +809,7 @@ function matchesRelayStageFilter(
     case "active":
       return relay.stage !== "approved" && relay.stage !== "failed";
     case "b2":
-      return relay.stage === "b2_blocked" || relay.pending_b2_count > 0;
+      return isActionableB2Relay(relay);
     case "delivery":
       return isPendingApprovedDelivery(relay);
     case "approved":
@@ -965,10 +982,7 @@ export function RelayCommandCenterBody({
   );
 
   const b2Relays = useMemo(
-    () =>
-      relays.filter(
-        (relay) => relay.stage === "b2_blocked" || relay.pending_b2_count > 0,
-      ),
+    () => relays.filter(isActionableB2Relay),
     [relays],
   );
   const b1Rows = useMemo(

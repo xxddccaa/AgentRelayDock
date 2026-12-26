@@ -2914,3 +2914,81 @@ func TestIssueRelayTransientIgnoresUnrelatedTaskFromSameAgent(t *testing.T) {
 		t.Fatalf("unrelated manual task must not count against relay retries; comments = %v", comments)
 	}
 }
+
+func TestListWorkspaceRelays_ExcludesClosedPausedPendingB2FromBoard(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newWorkspaceRelayFixture(t)
+	base := time.Now().UTC().Add(-time.Hour)
+
+	donePaused := dbfx.Issue(t, "board done paused", testutil.Cols{"workspace_id": f.workspaceID, "status": "done"})
+	cancelledPaused := dbfx.Issue(t, "board cancelled paused", testutil.Cols{"workspace_id": f.workspaceID, "status": "cancelled"})
+	doneApproved := dbfx.Issue(t, "board done approved", testutil.Cols{"workspace_id": f.workspaceID, "status": "done"})
+	doneCoding := dbfx.Issue(t, "board done coding", testutil.Cols{"workspace_id": f.workspaceID, "status": "done"})
+	openB2 := dbfx.Issue(t, "board open b2", testutil.Cols{"workspace_id": f.workspaceID, "status": "in_progress"})
+
+	donePausedRun := insertWorkspaceRelayRun(t, f, donePaused, issuerelay.StagePaused, base.Add(time.Minute))
+	cancelledPausedRun := insertWorkspaceRelayRun(t, f, cancelledPaused, issuerelay.StagePaused, base.Add(2*time.Minute))
+	doneApprovedRun := insertWorkspaceRelayRun(t, f, doneApproved, issuerelay.StageApproved, base.Add(3*time.Minute))
+	doneCodingRun := insertWorkspaceRelayRun(t, f, doneCoding, issuerelay.StageCoding, base.Add(4*time.Minute))
+	openB2Run := insertWorkspaceRelayRun(t, f, openB2, issuerelay.StageB2Blocked, base.Add(5*time.Minute))
+
+	insertWorkspaceRelayDecision(t, f, donePaused, donePausedRun, issuerelay.DecisionB2, issuerelay.StatusPending, "done paused historical redline", base.Add(time.Minute))
+	insertWorkspaceRelayDecision(t, f, donePaused, donePausedRun, issuerelay.DecisionB1, issuerelay.StatusResolved, "done paused historical lead call", base.Add(2*time.Minute))
+	insertWorkspaceRelayDecision(t, f, cancelledPaused, cancelledPausedRun, issuerelay.DecisionB2, issuerelay.StatusPending, "cancelled paused historical redline", base.Add(time.Minute))
+	insertWorkspaceRelayDecision(t, f, doneApproved, doneApprovedRun, issuerelay.DecisionB2, issuerelay.StatusPending, "done approved historical redline", base.Add(time.Minute))
+	insertWorkspaceRelayDecision(t, f, doneCoding, doneCodingRun, issuerelay.DecisionB2, issuerelay.StatusPending, "done coding active redline", base.Add(time.Minute))
+	insertWorkspaceRelayDecision(t, f, openB2, openB2Run, issuerelay.DecisionB2, issuerelay.StatusPending, "open active redline", base.Add(time.Minute))
+
+	relays := decodeWorkspaceRelays(t, listWorkspaceRelays(t, testUserID, f.workspaceID, ""))
+
+	for _, tc := range []struct {
+		name  string
+		runID string
+	}{
+		{"done paused", donePausedRun},
+		{"cancelled paused", cancelledPausedRun},
+		{"done approved", doneApprovedRun},
+	} {
+		summary := relaySummaryByRunID(t, relays, tc.runID)
+		if summary.PendingB2Count != 0 || summary.PendingB2Decision != nil {
+			t.Fatalf("%s board summary keeps pending B2: count=%d decision=%+v", tc.name, summary.PendingB2Count, summary.PendingB2Decision)
+		}
+	}
+
+	doneCodingSummary := relaySummaryByRunID(t, relays, doneCodingRun)
+	if doneCodingSummary.PendingB2Count != 1 || doneCodingSummary.PendingB2Decision == nil || doneCodingSummary.PendingB2Decision.Title != "done coding active redline" {
+		t.Fatalf("closed active head lost its pending B2: %+v", doneCodingSummary)
+	}
+	openB2Summary := relaySummaryByRunID(t, relays, openB2Run)
+	if openB2Summary.PendingB2Count != 1 || openB2Summary.PendingB2Decision == nil || openB2Summary.PendingB2Decision.Title != "open active redline" {
+		t.Fatalf("open issue active B2 = count %d decision %+v", openB2Summary.PendingB2Count, openB2Summary.PendingB2Decision)
+	}
+
+	donePausedSummary := relaySummaryByRunID(t, relays, donePausedRun)
+	if len(donePausedSummary.B1Decisions) != 1 || donePausedSummary.B1Decisions[0].Title != "done paused historical lead call" {
+		t.Fatalf("done paused B1 decisions = %+v, want history preserved", donePausedSummary.B1Decisions)
+	}
+
+	req := relayURLParam("GET", nil, map[string]string{"id": donePaused})
+	req.Header.Set("X-Workspace-ID", f.workspaceID)
+	w := httptest.NewRecorder()
+	testHandler.GetIssueRelay(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("get done paused relay: %d %s", w.Code, w.Body.String())
+	}
+	var single relayCallResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &single); err != nil {
+		t.Fatalf("decode done paused relay: %v", err)
+	}
+	var pendingTitle string
+	for _, d := range single.Decisions {
+		if d.Category == issuerelay.DecisionB2 && d.Status == issuerelay.StatusPending {
+			pendingTitle = d.Title
+		}
+	}
+	if pendingTitle != "done paused historical redline" {
+		t.Fatalf("single issue relay decisions = %+v, want historical pending B2 kept", single.Decisions)
+	}
+}
