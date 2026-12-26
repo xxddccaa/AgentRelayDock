@@ -533,11 +533,14 @@ WHERE runtime_id = @runtime_id
 RETURNING *;
 
 -- name: DeleteAgentRuntime :exec
--- runtime_rate_limit has no FK; its row goes with the runtime.
+-- runtime_rate_limit and workspace_model_profile have no FK; their rows go with the runtime.
 WITH deleted_rate_limit AS (
     DELETE FROM runtime_rate_limit WHERE runtime_id = $1
+),
+deleted_model_profiles AS (
+    DELETE FROM workspace_model_profile WHERE runtime_id = $1
 )
-DELETE FROM agent_runtime WHERE id = $1;
+DELETE FROM agent_runtime WHERE agent_runtime.id = $1;
 
 -- name: DeleteSystemAgentsByRuntime :exec
 -- System agents are invisible execution infrastructure (for example the Agent

@@ -138,6 +138,41 @@ func (q *Queries) ListWorkspaceModelProfiles(ctx context.Context, arg ListWorksp
 	return items, nil
 }
 
+const lockAgentRuntimeForModelProfileUpsert = `-- name: LockAgentRuntimeForModelProfileUpsert :one
+SELECT id FROM agent_runtime
+WHERE id = $1 AND workspace_id = $2
+FOR KEY SHARE
+`
+
+type LockAgentRuntimeForModelProfileUpsertParams struct {
+	ID          pgtype.UUID `json:"id"`
+	WorkspaceID pgtype.UUID `json:"workspace_id"`
+}
+
+// Runtime teardown and legacy merge lock the runtime FOR UPDATE. Holding this
+// shared lock until commit makes that lock wait and then sweep the profile, or
+// makes this lookup wake to a deleted runtime and answer 404.
+func (q *Queries) LockAgentRuntimeForModelProfileUpsert(ctx context.Context, arg LockAgentRuntimeForModelProfileUpsertParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, lockAgentRuntimeForModelProfileUpsert, arg.ID, arg.WorkspaceID)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
+const lockWorkspaceForModelProfileUpsert = `-- name: LockWorkspaceForModelProfileUpsert :one
+SELECT id FROM workspace WHERE id = $1 FOR KEY SHARE
+`
+
+// Shared lock held until commit: profile writers do not block each other, but a
+// workspace teardown holding FOR UPDATE either commits first (no row here, 404)
+// or waits and sweeps the profile this transaction writes.
+func (q *Queries) LockWorkspaceForModelProfileUpsert(ctx context.Context, id pgtype.UUID) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, lockWorkspaceForModelProfileUpsert, id)
+	var id_2 pgtype.UUID
+	err := row.Scan(&id_2)
+	return id_2, err
+}
+
 const upsertWorkspaceModelProfile = `-- name: UpsertWorkspaceModelProfile :one
 INSERT INTO workspace_model_profile (
     id, workspace_id, runtime_id, model, speed_tier, speed_note, reasoning_tier,

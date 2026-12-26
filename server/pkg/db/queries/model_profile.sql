@@ -65,3 +65,17 @@ WHERE workspace_id = sqlc.arg('workspace_id')
 -- name: DeleteModelProfilesByRuntime :exec
 DELETE FROM workspace_model_profile
 WHERE runtime_id = $1;
+
+-- name: LockWorkspaceForModelProfileUpsert :one
+-- Shared lock held until commit: profile writers do not block each other, but a
+-- workspace teardown holding FOR UPDATE either commits first (no row here, 404)
+-- or waits and sweeps the profile this transaction writes.
+SELECT id FROM workspace WHERE id = $1 FOR KEY SHARE;
+
+-- name: LockAgentRuntimeForModelProfileUpsert :one
+-- Runtime teardown and legacy merge lock the runtime FOR UPDATE. Holding this
+-- shared lock until commit makes that lock wait and then sweep the profile, or
+-- makes this lookup wake to a deleted runtime and answer 404.
+SELECT id FROM agent_runtime
+WHERE id = $1 AND workspace_id = $2
+FOR KEY SHARE;

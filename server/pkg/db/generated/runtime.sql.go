@@ -435,11 +435,14 @@ func (q *Queries) CountUndrainedTasksByRuntimeOrAgent(ctx context.Context, arg C
 const deleteAgentRuntime = `-- name: DeleteAgentRuntime :exec
 WITH deleted_rate_limit AS (
     DELETE FROM runtime_rate_limit WHERE runtime_id = $1
+),
+deleted_model_profiles AS (
+    DELETE FROM workspace_model_profile WHERE runtime_id = $1
 )
-DELETE FROM agent_runtime WHERE id = $1
+DELETE FROM agent_runtime WHERE agent_runtime.id = $1
 `
 
-// runtime_rate_limit has no FK; its row goes with the runtime.
+// runtime_rate_limit and workspace_model_profile have no FK; their rows go with the runtime.
 func (q *Queries) DeleteAgentRuntime(ctx context.Context, id pgtype.UUID) error {
 	_, err := q.db.Exec(ctx, deleteAgentRuntime, id)
 	return err

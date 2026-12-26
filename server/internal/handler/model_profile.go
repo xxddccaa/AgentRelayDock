@@ -67,20 +67,20 @@ type ModelProfileResponse struct {
 }
 
 type modelProfileUpsertRequest struct {
-	RuntimeID              string   `json:"runtime_id"`
-	Model                  string   `json:"model"`
-	SpeedTier              string   `json:"speed_tier"`
-	SpeedNote              string   `json:"speed_note"`
-	ReasoningTier          string   `json:"reasoning_tier"`
-	BestRoles              []string `json:"best_roles"`
-	Personality            string   `json:"personality"`
-	Strengths              string   `json:"strengths"`
-	Weaknesses             string   `json:"weaknesses"`
-	QuotaNote              string   `json:"quota_note"`
-	AvoidByDefault         bool     `json:"avoid_by_default"`
-	Priority               *int32   `json:"priority"`
-	SteerAfterToolCalls    *int32   `json:"steer_after_tool_calls"`
-	EscalateAfterToolCalls *int32   `json:"escalate_after_tool_calls"`
+	RuntimeID              json.RawMessage `json:"runtime_id"`
+	Model                  string          `json:"model"`
+	SpeedTier              string          `json:"speed_tier"`
+	SpeedNote              string          `json:"speed_note"`
+	ReasoningTier          string          `json:"reasoning_tier"`
+	BestRoles              []string        `json:"best_roles"`
+	Personality            string          `json:"personality"`
+	Strengths              string          `json:"strengths"`
+	Weaknesses             string          `json:"weaknesses"`
+	QuotaNote              string          `json:"quota_note"`
+	AvoidByDefault         bool            `json:"avoid_by_default"`
+	Priority               *int32          `json:"priority"`
+	SteerAfterToolCalls    *int32          `json:"steer_after_tool_calls"`
+	EscalateAfterToolCalls *int32          `json:"escalate_after_tool_calls"`
 }
 
 type modelProfileValues struct {
@@ -136,6 +136,7 @@ func validModelProfileModelID(model string) bool {
 	return model != "" &&
 		strings.TrimSpace(model) == model &&
 		!strings.ContainsRune(model, 0) &&
+		utf8.ValidString(model) &&
 		utf8.RuneCountInString(model) <= modelProfileMaxModelLen
 }
 
@@ -166,11 +167,7 @@ func normalizeModelProfileBestRoles(roles []string) ([]string, string) {
 }
 
 func parseModelProfileRuntimeID(raw string) (pgtype.UUID, string) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return pgtype.UUID{}, ""
-	}
-	parsed, err := util.ParseUUID(raw)
+	parsed, err := util.ParseUUID(strings.TrimSpace(raw))
 	if err != nil {
 		return pgtype.UUID{}, "invalid runtime_id"
 	}
@@ -323,23 +320,19 @@ func (h *Handler) UpsertWorkspaceModelProfile(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	runtimeUUID, runtimeErr := parseModelProfileRuntimeID(req.RuntimeID)
-	if runtimeErr != "" {
-		writeError(w, http.StatusBadRequest, runtimeErr)
-		return
-	}
-	if runtimeUUID.Valid {
-		if _, err := h.Queries.GetAgentRuntimeForWorkspace(r.Context(), db.GetAgentRuntimeForWorkspaceParams{
-			ID: runtimeUUID, WorkspaceID: wsUUID,
-		}); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				writeError(w, http.StatusNotFound, "runtime not found")
-				return
-			}
-			slog.Warn("load model profile runtime failed", "workspace_id", workspaceID, "runtime_id", uuidToString(runtimeUUID), "error", err)
-			writeError(w, http.StatusInternalServerError, "failed to load runtime")
+	var runtimeUUID pgtype.UUID
+	if len(req.RuntimeID) > 0 {
+		var rawRuntimeID string
+		if json.Unmarshal(req.RuntimeID, &rawRuntimeID) != nil {
+			writeError(w, http.StatusBadRequest, "invalid runtime_id")
 			return
 		}
+		parsed, runtimeErr := parseModelProfileRuntimeID(rawRuntimeID)
+		if runtimeErr != "" {
+			writeError(w, http.StatusBadRequest, runtimeErr)
+			return
+		}
+		runtimeUUID = parsed
 	}
 	values, validationErr := validateModelProfileFields(req)
 	if validationErr != "" {
@@ -351,7 +344,36 @@ func (h *Handler) UpsertWorkspaceModelProfile(w http.ResponseWriter, r *http.Req
 	if parsed, err := util.ParseUUID(actorID); err == nil {
 		actorUUID = parsed
 	}
-	row, err := h.Queries.UpsertWorkspaceModelProfile(r.Context(), db.UpsertWorkspaceModelProfileParams{
+	tx, err := h.TxStarter.Begin(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to start transaction")
+		return
+	}
+	defer tx.Rollback(r.Context())
+	qtx := h.Queries.WithTx(tx)
+	if _, err := qtx.LockWorkspaceForModelProfileUpsert(r.Context(), wsUUID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "workspace not found")
+			return
+		}
+		slog.Warn("lock workspace for model profile upsert failed", "workspace_id", workspaceID, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to lock workspace")
+		return
+	}
+	if runtimeUUID.Valid {
+		if _, err := qtx.LockAgentRuntimeForModelProfileUpsert(r.Context(), db.LockAgentRuntimeForModelProfileUpsertParams{
+			ID: runtimeUUID, WorkspaceID: wsUUID,
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "runtime not found")
+				return
+			}
+			slog.Warn("lock runtime for model profile upsert failed", "workspace_id", workspaceID, "runtime_id", uuidToString(runtimeUUID), "error", err)
+			writeError(w, http.StatusInternalServerError, "failed to lock runtime")
+			return
+		}
+	}
+	row, err := qtx.UpsertWorkspaceModelProfile(r.Context(), db.UpsertWorkspaceModelProfileParams{
 		ID:                     dbid.NewV7(),
 		WorkspaceID:            wsUUID,
 		RuntimeID:              runtimeUUID,
@@ -376,6 +398,11 @@ func (h *Handler) UpsertWorkspaceModelProfile(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusInternalServerError, "failed to save model profile")
 		return
 	}
+	if err := tx.Commit(r.Context()); err != nil {
+		slog.Warn("commit workspace model profile upsert failed", "workspace_id", workspaceID, "model", values.model, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to save model profile")
+		return
+	}
 	writeJSON(w, http.StatusOK, modelProfileToResponse(row, actsAsAgent(r, actorType)))
 }
 
@@ -384,10 +411,18 @@ func parseModelProfileDeleteQuery(r *http.Request) (model string, hasModel bool,
 	if err != nil {
 		return "", false, pgtype.UUID{}, false, "invalid query string"
 	}
+	for key := range query {
+		if key != "model" && key != "runtime_id" {
+			return "", false, pgtype.UUID{}, false, "invalid query string"
+		}
+	}
 	models, hasModelKey := query["model"]
 	runtimes, hasRuntimeKey := query["runtime_id"]
 	if !hasModelKey && !hasRuntimeKey {
 		return "", false, pgtype.UUID{}, false, ""
+	}
+	if !hasModelKey {
+		return "", false, pgtype.UUID{}, false, "invalid model ID"
 	}
 	if len(models) != 1 || !validModelProfileModelID(models[0]) {
 		return "", false, pgtype.UUID{}, false, "invalid model ID"
@@ -410,30 +445,60 @@ func parseModelProfileDeleteBody(r *http.Request) (model string, hasModel bool, 
 	if r.Body == nil {
 		return "", false, pgtype.UUID{}, false, ""
 	}
-	var body map[string]json.RawMessage
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		if errors.Is(err, io.EOF) {
-			return "", false, pgtype.UUID{}, false, ""
-		}
+	dec := json.NewDecoder(r.Body)
+	token, err := dec.Token()
+	if errors.Is(err, io.EOF) {
+		return "", false, pgtype.UUID{}, false, ""
+	}
+	if err != nil {
 		return "", false, pgtype.UUID{}, false, "invalid request body"
 	}
-	if raw, found := body["model"]; found {
-		var value string
-		if json.Unmarshal(raw, &value) != nil || !validModelProfileModelID(value) {
-			return "", false, pgtype.UUID{}, false, "invalid model ID"
-		}
-		model, hasModel = value, true
+	if delim, ok := token.(json.Delim); !ok || delim != '{' {
+		return "", false, pgtype.UUID{}, false, "invalid request body"
 	}
-	if raw, found := body["runtime_id"]; found {
-		var value string
-		if json.Unmarshal(raw, &value) != nil {
-			return "", false, pgtype.UUID{}, false, "invalid runtime_id"
+	seen := map[string]bool{}
+	for dec.More() {
+		keyToken, err := dec.Token()
+		if err != nil {
+			return "", false, pgtype.UUID{}, false, "invalid request body"
 		}
-		parsed, runtimeErr := parseModelProfileRuntimeID(value)
-		if runtimeErr != "" || !parsed.Valid {
-			return "", false, pgtype.UUID{}, false, "invalid runtime_id"
+		key, ok := keyToken.(string)
+		if !ok || (key != "model" && key != "runtime_id") || seen[key] {
+			return "", false, pgtype.UUID{}, false, "invalid request body"
 		}
-		runtimeUUID, hasRuntime = parsed, true
+		seen[key] = true
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return "", false, pgtype.UUID{}, false, "invalid request body"
+		}
+		switch key {
+		case "model":
+			var value string
+			if json.Unmarshal(raw, &value) != nil || !validModelProfileModelID(value) {
+				return "", false, pgtype.UUID{}, false, "invalid model ID"
+			}
+			model, hasModel = value, true
+		case "runtime_id":
+			var value string
+			if json.Unmarshal(raw, &value) != nil {
+				return "", false, pgtype.UUID{}, false, "invalid runtime_id"
+			}
+			parsed, runtimeErr := parseModelProfileRuntimeID(value)
+			if runtimeErr != "" {
+				return "", false, pgtype.UUID{}, false, runtimeErr
+			}
+			runtimeUUID, hasRuntime = parsed, true
+		}
+	}
+	closing, err := dec.Token()
+	if err != nil {
+		return "", false, pgtype.UUID{}, false, "invalid request body"
+	}
+	if delim, ok := closing.(json.Delim); !ok || delim != '}' {
+		return "", false, pgtype.UUID{}, false, "invalid request body"
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return "", false, pgtype.UUID{}, false, "invalid request body"
 	}
 	return model, hasModel, runtimeUUID, hasRuntime, ""
 }
