@@ -282,6 +282,10 @@ export function ChatInput({
   const setInputDraftAttachments = useChatStore((s) => s.setInputDraftAttachments);
   const clearInputDraft = useChatStore((s) => s.clearInputDraft);
   const [isEmpty, setIsEmpty] = useState(!inputDraft.trim());
+  // While browsing history, the editor's controlled value must follow the
+  // recalled entry rather than the persisted draft: ArrowUp may flush typing
+  // into the draft store, and that prop update must not clobber the recall.
+  const [historyDisplay, setHistoryDisplay] = useState<string | null>(null);
   // `isEmpty` tracks the LIVE editor, which the persisted draft lags by a
   // debounce, so the send affordance cannot be derived from `inputDraft` alone.
   // But `isEmpty` is never re-derived when the composer switches draft slots
@@ -379,6 +383,7 @@ export function ChatInput({
     draftStashRef.current = null;
     lastAppliedHistoryRef.current = null;
     historyOwnerRef.current = null;
+    setHistoryDisplay(null);
   }, []);
 
   const commitLiveEdit = useCallback(
@@ -407,6 +412,7 @@ export function ChatInput({
 
   const applyHistoryContent = useCallback((next: string) => {
     lastAppliedHistoryRef.current = next;
+    setHistoryDisplay(historyOwnerRef.current !== null ? next : null);
     editorRef.current?.adoptContent(next);
     editorRef.current?.focus("end");
     setIsEmpty(!next.trim());
@@ -694,6 +700,7 @@ export function ChatInput({
       return;
     }
     appliedRestoreIdRef.current = restoreDraftRequest.id;
+    resetHistoryNavigation();
     setInputDraft(draftKey, restoreDraftRequest.content);
     // Restores carry completed server rows — stage them as uploaded entries.
     setInputDraftAttachments(
@@ -707,6 +714,7 @@ export function ChatInput({
     inputDraft,
     draftUploads,
     onRestoreDraftApplied,
+    resetHistoryNavigation,
     restoreDraftRequest,
     setInputDraft,
     setInputDraftAttachments,
@@ -1189,7 +1197,7 @@ export function ChatInput({
             // intentionally tracks neither the session nor the agent.
             key={editorKey}
             ref={editorRef}
-            value={inputDraft}
+            value={historyDisplay ?? inputDraft}
             placeholder={placeholder}
             onUpdate={(md) => {
               // The LOADED key, not the selected one: while an upload pins the

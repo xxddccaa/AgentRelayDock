@@ -343,6 +343,55 @@ describe("ChatInput workspace input history", () => {
     expect(editor().value).toBe("unsent draft");
   });
 
+  it("keeps a history recall visible after flushing typing and restores the flushed draft on ArrowDown", () => {
+    useChatStore.setState({ inputHistory: ["older history"] });
+    renderInput();
+
+    editorState.deferUpdates = true;
+    fireEvent.change(editor(), { target: { value: "fresh draft" } });
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBeUndefined();
+
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("older history");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("fresh draft");
+
+    expect(pressHistoryKey("ArrowDown")).toBe(false);
+    expect(editor().value).toBe("fresh draft");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("fresh draft");
+    expect(pressHistoryKey("ArrowDown")).toBe(true);
+    expect(editor().value).toBe("fresh draft");
+  });
+
+  it("ends history browsing when a failed-send restore is applied", async () => {
+    useChatStore.setState({ inputHistory: ["recalled history"] });
+    const onSend = vi.fn<ChatInputOnSend>(async () => true);
+    const onRestoreDraftApplied = vi.fn();
+    const { rerender } = renderInput({ onSend });
+
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("recalled history");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBeUndefined();
+
+    rerender(
+      <I18nProvider locale="en" resources={TEST_RESOURCES}>
+        <ChatInput
+          onSend={onSend}
+          agentName="Multica"
+          restoreDraftRequest={{ id: "restore-1", content: "restored failed send" }}
+          onRestoreDraftApplied={onRestoreDraftApplied}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => expect(editor().value).toBe("restored failed send"));
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("restored failed send");
+    expect(onRestoreDraftApplied).toHaveBeenCalledTimes(1);
+
+    expect(pressHistoryKey("ArrowDown")).toBe(true);
+    expect(editor().value).toBe("restored failed send");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("restored failed send");
+  });
+
   it("exits history browsing when the user edits the recalled text", async () => {
     useChatStore.setState({ inputHistory: ["newer", "older"] });
     renderInput();
