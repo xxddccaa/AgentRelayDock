@@ -413,7 +413,7 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 			// The tool schema types best_roles as a string, so the array arrives
 			// JSON-encoded; the handler reads a real JSON array.
 			var roles []string
-			if json.Unmarshal([]byte(managementString(args, "best_roles")), &roles) != nil {
+			if json.Unmarshal([]byte(managementString(args, "best_roles")), &roles) != nil || roles == nil {
 				return managementToolRefusal(`best_roles must be a JSON array of role names encoded as a string, for example ["coding","audit"]`)
 			}
 			raw, err := json.Marshal(roles)

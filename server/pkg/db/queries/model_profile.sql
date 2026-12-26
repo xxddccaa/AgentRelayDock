@@ -61,3 +61,7 @@ DELETE FROM workspace_model_profile
 WHERE workspace_id = sqlc.arg('workspace_id')
   AND runtime_id IS NOT DISTINCT FROM sqlc.narg('runtime_id')::uuid
   AND model = sqlc.arg('model');
+
+-- name: DeleteModelProfilesByRuntime :exec
+DELETE FROM workspace_model_profile
+WHERE runtime_id = $1;

@@ -25,7 +25,7 @@ var workspaceDeletionManifest = map[string]workspaceDeleteAction{
 	"agent_builder_draft":                workspaceDelete,
 	"agent_invocation_target":            workspaceDelete,
 	"agent_runtime":                      workspaceDelete,
-	"data_encryption_key":                   workspaceDeleteKeep, // Global data keys, not workspace-owned.
+	"data_encryption_key":                workspaceDeleteKeep, // Global data keys, not workspace-owned.
 	"agent_skill":                        workspaceDelete,
 	"agent_task_queue":                   workspaceDelete,
 	"agent_to_label":                     workspaceDelete,
@@ -194,6 +194,7 @@ var workspaceDeletionManifest = map[string]workspaceDeleteAction{
 	"workspace_app_setting":              workspaceDelete,
 	"app_tool_class_override":            workspaceDelete,
 	"workspace":                          workspaceDelete,
+	"workspace_model_profile":            workspaceDelete,
 	"workspace_invitation":               workspaceDelete,
 	"workspace_share_link":               workspaceDelete,
 }

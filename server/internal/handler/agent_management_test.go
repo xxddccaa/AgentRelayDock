@@ -1847,6 +1847,14 @@ func TestAgentManagementModelProfileTools(t *testing.T) {
 	if got := strings.Join(generic.BestRoles, ","); got != "coding,audit" {
 		t.Fatalf("best_roles = %q, want deduplicated coding,audit", got)
 	}
+	if generic.QuotaNote != "" {
+		t.Fatalf("MCP upsert response must hide quota_note: %+v", generic)
+	}
+	var storedQuotaNote string
+	dbfx.QueryRow(t, `SELECT quota_note FROM workspace_model_profile WHERE workspace_id = $1 AND model = $2 AND runtime_id IS NULL`, testWorkspaceID, model).Scan(&storedQuotaNote)
+	if storedQuotaNote != "private quota note" {
+		t.Fatalf("MCP upsert stored quota_note = %q, want private quota note", storedQuotaNote)
+	}
 	if generic.UpdatedByActorType == nil || *generic.UpdatedByActorType != "agent" ||
 		generic.UpdatedByActorID == nil || *generic.UpdatedByActorID != manager {
 		t.Fatalf("MCP upsert did not record the calling agent as actor: %+v", generic)
@@ -1872,6 +1880,14 @@ func TestAgentManagementModelProfileTools(t *testing.T) {
 	if lowered.Priority != -50 {
 		t.Fatalf("negative priority = %d, want -50", lowered.Priority)
 	}
+	var emptyRoles ModelProfileResponse
+	emptyRolesOutput := client.success("model_profile_upsert", map[string]any{"model": otherModel, "best_roles": "[]"})
+	if err := json.Unmarshal([]byte(emptyRolesOutput), &emptyRoles); err != nil {
+		t.Fatalf("decode empty best_roles profile: %v (%s)", err, emptyRolesOutput)
+	}
+	if len(emptyRoles.BestRoles) != 0 {
+		t.Fatalf("best_roles = %v, want []", emptyRoles.BestRoles)
+	}
 
 	listed := client.success("model_profile_list", map[string]string{"model": model})
 	var profiles []ModelProfileResponse
@@ -1880,6 +1896,11 @@ func TestAgentManagementModelProfileTools(t *testing.T) {
 	}
 	if len(profiles) != 2 || profiles[0].ID != override.ID || profiles[1].ID != generic.ID {
 		t.Fatalf("model_profile_list = %+v, want runtime override before workspace-wide profile", profiles)
+	}
+	for _, profile := range profiles {
+		if profile.QuotaNote != "" {
+			t.Fatalf("MCP list leaked quota_note: %+v", profile)
+		}
 	}
 	runtimeListed := client.success("model_profile_list", map[string]string{"runtime_id": runtimeID})
 	if err := json.Unmarshal([]byte(runtimeListed), &profiles); err != nil {
@@ -1898,8 +1919,13 @@ func TestAgentManagementModelProfileTools(t *testing.T) {
 	client.refusedWith("model_profile_upsert", map[string]any{"model": model, "steer_after_tool_calls": 40, "escalate_after_tool_calls": 40}, "escalate_after_tool_calls")
 	client.rejected("model_profile_upsert", map[string]any{"speed_tier": "fast"})
 	client.rejected("model_profile_upsert", map[string]any{"model": model, "priority": "high"})
+	client.refusedWith("model_profile_upsert", map[string]any{"model": model, "best_roles": "null"}, "best_roles must be a JSON array")
 	client.refusedWith("model_profile_upsert", map[string]any{"model": model, "best_roles": "coding"}, "best_roles must be a JSON array")
 	client.rejected("model_profile_delete", map[string]any{})
+	client.refusedWith("model_profile_delete", map[string]any{"model": model, "runtime_id": ""}, "invalid runtime_id")
+	if got := client.success("model_profile_list", map[string]string{"model": model}); !strings.Contains(got, generic.ID) || !strings.Contains(got, override.ID) {
+		t.Fatalf("rejected runtime_id delete changed profiles: %s", got)
+	}
 
 	client.success("model_profile_delete", map[string]any{"model": model, "runtime_id": runtimeID})
 	if got := client.success("model_profile_list", map[string]string{"runtime_id": runtimeID}); strings.TrimSpace(got) != "[]" {

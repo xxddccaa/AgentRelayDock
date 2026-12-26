@@ -3,11 +3,13 @@ package handler
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 
+	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
@@ -186,6 +188,14 @@ func TestWorkspaceModelProfilePermissionsAndQuotaNote(t *testing.T) {
 	if len(memberList) != 1 || memberList[0].QuotaNote != "" || memberList[0].Personality != "Concise implementer" {
 		t.Fatalf("member list must hide quota_note and keep other fields: %+v", memberList)
 	}
+	machineListReq := newRequest(http.MethodGet, "/api/model-profiles?model="+model, nil)
+	machineListReq.Header.Set("X-Actor-Source", "task_token")
+	machineListReq.Header.Set("X-Agent-ID", uuid.NewString())
+	var machineList []ModelProfileResponse
+	testutil.Call(t, testHandler.ListWorkspaceModelProfiles, machineListReq).Want(http.StatusOK).JSON(&machineList)
+	if len(machineList) != 1 || machineList[0].QuotaNote != "" || machineList[0].Personality != "Concise implementer" {
+		t.Fatalf("machine credential list must hide quota_note and keep other fields: %+v", machineList)
+	}
 
 	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequestAs(memberID, http.MethodPut, "/api/model-profiles", map[string]any{
 		"model": model, "personality": "member overwrite",
@@ -197,6 +207,20 @@ func TestWorkspaceModelProfilePermissionsAndQuotaNote(t *testing.T) {
 	after := listModelProfiles(t, testUserID, "?model="+model)
 	if len(after) != 1 || after[0].Personality != "Concise implementer" {
 		t.Fatalf("member write attempts changed the profile: %+v", after)
+	}
+	machineUpsertReq := newRequest(http.MethodPut, "/api/model-profiles", map[string]any{
+		"model": model, "personality": "Machine update", "quota_note": "machine supplied quota",
+	})
+	machineUpsertReq.Header.Set("X-Actor-Source", "task_token")
+	machineUpsertReq.Header.Set("X-Agent-ID", uuid.NewString())
+	var machineUpsert ModelProfileResponse
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, machineUpsertReq).Want(http.StatusOK).JSON(&machineUpsert)
+	if machineUpsert.QuotaNote != "" || machineUpsert.Personality != "Machine update" {
+		t.Fatalf("machine credential upsert response must hide quota_note: %+v", machineUpsert)
+	}
+	machineAfter := listModelProfiles(t, testUserID, "?model="+model)
+	if len(machineAfter) != 1 || machineAfter[0].QuotaNote != "machine supplied quota" {
+		t.Fatalf("human owner should still see stored quota_note after machine upsert: %+v", machineAfter)
 	}
 	testutil.Call(t, testHandler.ListWorkspaceModelProfiles, newRequestAs(testUserID, http.MethodGet, "/api/model-profiles?runtime_id=not-a-uuid", nil)).Want(http.StatusBadRequest)
 }
@@ -221,6 +245,11 @@ func TestWorkspaceModelProfileValidation(t *testing.T) {
 		{"bad reasoning tier", map[string]any{"model": model, "reasoning_tier": "extreme"}},
 		{"unknown role", map[string]any{"model": model, "best_roles": []string{"coding", "ops"}}},
 		{"empty role", map[string]any{"model": model, "best_roles": []string{""}}},
+		{"nul speed note", map[string]any{"model": model, "speed_note": "fast\x00lane"}},
+		{"nul personality", map[string]any{"model": model, "personality": "concise\x00"}},
+		{"nul strengths", map[string]any{"model": model, "strengths": "quick\x00"}},
+		{"nul weaknesses", map[string]any{"model": model, "weaknesses": "shallow\x00"}},
+		{"nul quota note", map[string]any{"model": model, "quota_note": "private\x00"}},
 		{"long speed note", map[string]any{"model": model, "speed_note": long(201)}},
 		{"long personality", map[string]any{"model": model, "personality": long(1001)}},
 		{"long strengths", map[string]any{"model": model, "strengths": long(1001)}},
@@ -246,6 +275,14 @@ func TestWorkspaceModelProfileValidation(t *testing.T) {
 		"X-User-ID", testUserID, "X-Workspace-ID", testWorkspaceID,
 	)
 	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, malformed).Want(http.StatusBadRequest)
+	for _, rawQuery := range []string{
+		"model=example%00coder",
+		"model=" + model + "&runtime_id=%ZZ",
+	} {
+		req := newRequest(http.MethodGet, "/api/model-profiles", nil)
+		req.URL.RawQuery = rawQuery
+		testutil.Call(t, testHandler.ListWorkspaceModelProfiles, req).Want(http.StatusBadRequest)
+	}
 	var count int
 	dbfx.QueryRow(t, `SELECT count(*) FROM workspace_model_profile WHERE workspace_id = $1 AND model = $2`, testWorkspaceID, model).Scan(&count)
 	if count != 0 {
@@ -311,6 +348,38 @@ func TestWorkspaceModelProfileRuntimeOwnershipAndDelete(t *testing.T) {
 	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", map[string]any{"model": model})).Want(http.StatusOK).JSON(&generic)
 	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", map[string]any{"model": model, "runtime_id": runtimeID})).Want(http.StatusOK).JSON(&override)
 
+	invalidDeletes := []struct {
+		name     string
+		rawQuery string
+		body     any
+	}{
+		{"malformed query escape", "model=" + model + "&runtime_id=%ZZ", nil},
+		{"empty runtime query scope", "model=" + model + "&runtime_id=", nil},
+		{"invalid runtime query scope", "model=" + model + "&runtime_id=bad", nil},
+		{"runtime query without model", "runtime_id=" + runtimeID, nil},
+		{"duplicate model query", "model=" + model + "&model=" + model, nil},
+		{"empty runtime body scope", "", map[string]any{"model": model, "runtime_id": ""}},
+		{"null runtime body scope", "", map[string]any{"model": model, "runtime_id": nil}},
+		{"conflicting model scopes", "model=" + model, map[string]any{"model": "example-other-coder"}},
+		{"conflicting runtime scopes", "model=" + model + "&runtime_id=" + runtimeID, map[string]any{"model": model, "runtime_id": uuid.NewString()}},
+		{"runtime body against generic query", "model=" + model, map[string]any{"model": model, "runtime_id": runtimeID}},
+	}
+	for _, tc := range invalidDeletes {
+		t.Run("reject "+tc.name, func(t *testing.T) {
+			req := newRequest(http.MethodDelete, "/api/model-profiles", tc.body)
+			req.URL.RawQuery = tc.rawQuery
+			testutil.Call(t, testHandler.DeleteWorkspaceModelProfile, req).Want(http.StatusBadRequest)
+			remaining := listModelProfiles(t, testUserID, "?model="+model)
+			found := map[string]bool{}
+			for _, profile := range remaining {
+				found[profile.ID] = true
+			}
+			if len(remaining) != 2 || !found[generic.ID] || !found[override.ID] {
+				t.Fatalf("rejected delete %q changed profiles: %+v", tc.name, remaining)
+			}
+		})
+	}
+
 	testutil.Call(t, testHandler.DeleteWorkspaceModelProfile, newRequest(http.MethodDelete, "/api/model-profiles?model="+model+"&runtime_id="+runtimeID, nil)).Want(http.StatusOK)
 	if got := listModelProfiles(t, testUserID, "?runtime_id="+runtimeID); len(got) != 0 {
 		t.Fatalf("runtime profile survived delete: %+v", got)
@@ -331,4 +400,90 @@ func TestWorkspaceModelProfileRuntimeOwnershipAndDelete(t *testing.T) {
 	testutil.Call(t, testHandler.DeleteWorkspaceModelProfile, newRequest(http.MethodDelete, "/api/model-profiles?model="+model+"&runtime_id=bad", nil)).Want(http.StatusBadRequest)
 	testutil.Call(t, testHandler.DeleteWorkspaceModelProfile, newRequest(http.MethodDelete, "/api/model-profiles", nil)).Want(http.StatusBadRequest)
 	testutil.Call(t, testHandler.DeleteWorkspaceModelProfile, newRequest(http.MethodDelete, "/api/model-profiles", map[string]any{"model": " padded "})).Want(http.StatusBadRequest)
+}
+
+func TestWorkspaceModelProfileDeletedWithWorkspace(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	wsID := createDeleteLockTestWorkspace(t, "handler-tests-model-profile-cleanup-"+uuid.NewString()[:8])
+	const model = "example-workspace-cleanup-coder"
+
+	req := newRequest(http.MethodPut, "/api/model-profiles", map[string]any{
+		"model": model, "personality": "Workspace-private profile", "quota_note": "private workspace quota note",
+	})
+	req.Header.Set("X-Workspace-ID", wsID)
+	var created ModelProfileResponse
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, req).Want(http.StatusOK).JSON(&created)
+	if created.ID == "" {
+		t.Fatal("workspace profile was not created")
+	}
+	if got := dbfx.Count(t, `SELECT count(*) FROM workspace_model_profile WHERE workspace_id = $1`, wsID); got != 1 {
+		t.Fatalf("workspace has %d model profiles before deletion, want 1", got)
+	}
+
+	w := httptest.NewRecorder()
+	delReq := withURLParam(newRequest(http.MethodDelete, "/api/workspaces/"+wsID, nil), "id", wsID)
+	testHandler.DeleteWorkspace(w, delReq)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("DeleteWorkspace: expected 204, got %d: %s", w.Code, w.Body.String())
+	}
+	if got := dbfx.Count(t, `SELECT count(*) FROM workspace_model_profile WHERE workspace_id = $1`, wsID); got != 0 {
+		t.Fatalf("workspace deletion left %d model profiles behind", got)
+	}
+}
+
+func TestWorkspaceModelProfileDeletedWithRuntimeTeardown(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	const model = "example-runtime-teardown-coder"
+	cleanupModelProfileTestModels(t, model)
+	runtimeID := dbfx.Runtime(t, "Model profile teardown runtime")
+	otherRuntimeID := dbfx.Runtime(t, "Model profile teardown other runtime")
+
+	var generic, runtimeProfile, otherProfile ModelProfileResponse
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", map[string]any{
+		"model": model, "personality": "Workspace-wide",
+	})).Want(http.StatusOK).JSON(&generic)
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", map[string]any{
+		"model": model, "runtime_id": runtimeID, "quota_note": "runtime-private quota",
+	})).Want(http.StatusOK).JSON(&runtimeProfile)
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", map[string]any{
+		"model": model, "runtime_id": otherRuntimeID,
+	})).Want(http.StatusOK).JSON(&otherProfile)
+
+	tx, err := testPool.Begin(t.Context())
+	if err != nil {
+		t.Fatalf("begin teardown transaction: %v", err)
+	}
+	defer tx.Rollback(t.Context())
+	qtx := testHandler.Queries.WithTx(tx)
+	if _, err := service.TeardownRuntime(t.Context(), qtx, parseUUID(runtimeID), service.RuntimeTeardownOptions{CancelNonTerminalTasks: true}); err != nil {
+		t.Fatalf("TeardownRuntime: %v", err)
+	}
+	if err := qtx.DeleteAgentRuntime(t.Context(), parseUUID(runtimeID)); err != nil {
+		t.Fatalf("DeleteAgentRuntime: %v", err)
+	}
+	if err := tx.Commit(t.Context()); err != nil {
+		t.Fatalf("commit teardown transaction: %v", err)
+	}
+
+	if got := dbfx.Count(t, `SELECT count(*) FROM workspace_model_profile WHERE workspace_id = $1 AND runtime_id = $2`, testWorkspaceID, runtimeID); got != 0 {
+		t.Fatalf("runtime teardown left %d runtime-scoped model profiles", got)
+	}
+	if got := dbfx.Count(t, `SELECT count(*) FROM agent_runtime WHERE id = $1`, runtimeID); got != 0 {
+		t.Fatalf("runtime teardown left %d runtime rows", got)
+	}
+	remaining := listModelProfiles(t, testUserID, "?model="+model)
+	found := map[string]bool{}
+	for _, profile := range remaining {
+		found[profile.ID] = true
+	}
+	if len(remaining) != 2 || !found[generic.ID] || !found[otherProfile.ID] || found[runtimeProfile.ID] {
+		t.Fatalf("profiles after runtime teardown = %+v, want workspace-wide and other-runtime profiles", remaining)
+	}
+	if got := listModelProfiles(t, testUserID, "?runtime_id="+runtimeID); len(got) != 0 {
+		t.Fatalf("deleted runtime filter returned profiles: %+v", got)
+	}
 }

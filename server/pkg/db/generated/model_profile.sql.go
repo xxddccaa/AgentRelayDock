@@ -11,6 +11,16 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const deleteModelProfilesByRuntime = `-- name: DeleteModelProfilesByRuntime :exec
+DELETE FROM workspace_model_profile
+WHERE runtime_id = $1
+`
+
+func (q *Queries) DeleteModelProfilesByRuntime(ctx context.Context, runtimeID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, deleteModelProfilesByRuntime, runtimeID)
+	return err
+}
+
 const deleteWorkspaceModelProfile = `-- name: DeleteWorkspaceModelProfile :execrows
 DELETE FROM workspace_model_profile
 WHERE workspace_id = $1

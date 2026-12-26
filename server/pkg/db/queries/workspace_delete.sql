@@ -819,6 +819,9 @@ deleted_runtime_rate_limits AS (
 deleted_profiles AS (
     DELETE FROM runtime_profile WHERE runtime_profile.workspace_id = $1
 ),
+deleted_model_profiles AS (
+    DELETE FROM workspace_model_profile WHERE workspace_model_profile.workspace_id = $1
+),
 deleted_project_members AS (
     DELETE FROM project_member WHERE project_member.workspace_id = $1
 ),

@@ -6,6 +6,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -39,8 +41,8 @@ var (
 )
 
 // ModelProfileResponse is the model personality profile clients render.
-// QuotaNote is blanked for plain members because it may carry private quota
-// policy notes.
+// QuotaNote is blanked for plain members and machine credentials because it
+// may carry private quota policy notes.
 type ModelProfileResponse struct {
 	ID                     string   `json:"id"`
 	WorkspaceID            string   `json:"workspace_id"`
@@ -137,6 +139,16 @@ func validModelProfileModelID(model string) bool {
 		utf8.RuneCountInString(model) <= modelProfileMaxModelLen
 }
 
+func validateModelProfileText(field, value string, maxLen int) string {
+	if strings.ContainsRune(value, 0) {
+		return field + " must not contain NUL characters"
+	}
+	if utf8.RuneCountInString(value) > maxLen {
+		return field + " must be at most " + strconv.Itoa(maxLen) + " characters"
+	}
+	return ""
+}
+
 func normalizeModelProfileBestRoles(roles []string) ([]string, string) {
 	out := make([]string, 0, len(roles))
 	seen := make(map[string]bool, len(roles))
@@ -180,20 +192,20 @@ func validateModelProfileFields(req modelProfileUpsertRequest) (modelProfileValu
 	if roleErr != "" {
 		return out, roleErr
 	}
-	if utf8.RuneCountInString(req.SpeedNote) > modelProfileMaxSpeedNoteLen {
-		return out, "speed_note must be at most 200 characters"
+	if err := validateModelProfileText("speed_note", req.SpeedNote, modelProfileMaxSpeedNoteLen); err != "" {
+		return out, err
 	}
-	if utf8.RuneCountInString(req.Personality) > modelProfileMaxTextLen {
-		return out, "personality must be at most 1000 characters"
+	if err := validateModelProfileText("personality", req.Personality, modelProfileMaxTextLen); err != "" {
+		return out, err
 	}
-	if utf8.RuneCountInString(req.Strengths) > modelProfileMaxTextLen {
-		return out, "strengths must be at most 1000 characters"
+	if err := validateModelProfileText("strengths", req.Strengths, modelProfileMaxTextLen); err != "" {
+		return out, err
 	}
-	if utf8.RuneCountInString(req.Weaknesses) > modelProfileMaxTextLen {
-		return out, "weaknesses must be at most 1000 characters"
+	if err := validateModelProfileText("weaknesses", req.Weaknesses, modelProfileMaxTextLen); err != "" {
+		return out, err
 	}
-	if utf8.RuneCountInString(req.QuotaNote) > modelProfileMaxQuotaNoteLen {
-		return out, "quota_note must be at most 500 characters"
+	if err := validateModelProfileText("quota_note", req.QuotaNote, modelProfileMaxQuotaNoteLen); err != "" {
+		return out, err
 	}
 	priority := int32(0)
 	if req.Priority != nil {
@@ -247,16 +259,37 @@ func (h *Handler) ListWorkspaceModelProfiles(w http.ResponseWriter, r *http.Requ
 	if !ok {
 		return
 	}
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid query string")
+		return
+	}
 	params := db.ListWorkspaceModelProfilesParams{WorkspaceID: wsUUID}
-	if rawRuntimeID := strings.TrimSpace(r.URL.Query().Get("runtime_id")); rawRuntimeID != "" {
-		runtimeUUID, ok := parseUUIDOrBadRequest(w, rawRuntimeID, "runtime_id")
-		if !ok {
+	if runtimeValues, found := query["runtime_id"]; found {
+		if len(runtimeValues) != 1 {
+			writeError(w, http.StatusBadRequest, "invalid runtime_id")
 			return
 		}
-		params.RuntimeID = runtimeUUID
+		if rawRuntimeID := strings.TrimSpace(runtimeValues[0]); rawRuntimeID != "" {
+			runtimeUUID, ok := parseUUIDOrBadRequest(w, rawRuntimeID, "runtime_id")
+			if !ok {
+				return
+			}
+			params.RuntimeID = runtimeUUID
+		}
 	}
-	if model := strings.TrimSpace(r.URL.Query().Get("model")); model != "" {
-		params.Model = pgtype.Text{String: model, Valid: true}
+	if modelValues, found := query["model"]; found {
+		if len(modelValues) != 1 {
+			writeError(w, http.StatusBadRequest, "invalid model ID")
+			return
+		}
+		if model := modelValues[0]; model != "" {
+			if !validModelProfileModelID(model) {
+				writeError(w, http.StatusBadRequest, "invalid model ID")
+				return
+			}
+			params.Model = pgtype.Text{String: model, Valid: true}
+		}
 	}
 	rows, err := h.Queries.ListWorkspaceModelProfiles(r.Context(), params)
 	if err != nil {
@@ -264,7 +297,8 @@ func (h *Handler) ListWorkspaceModelProfiles(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, "failed to list model profiles")
 		return
 	}
-	hideQuotaNote := member.Role != "owner" && member.Role != "admin"
+	actorType, _ := h.resolveActor(r, requestUserID(r), workspaceID)
+	hideQuotaNote := member.Role != "owner" && member.Role != "admin" || actsAsAgent(r, actorType)
 	out := make([]ModelProfileResponse, 0, len(rows))
 	for _, row := range rows {
 		out = append(out, modelProfileToResponse(row, hideQuotaNote))
@@ -342,7 +376,66 @@ func (h *Handler) UpsertWorkspaceModelProfile(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusInternalServerError, "failed to save model profile")
 		return
 	}
-	writeJSON(w, http.StatusOK, modelProfileToResponse(row, false))
+	writeJSON(w, http.StatusOK, modelProfileToResponse(row, actsAsAgent(r, actorType)))
+}
+
+func parseModelProfileDeleteQuery(r *http.Request) (model string, hasModel bool, runtimeUUID pgtype.UUID, hasRuntime bool, errMsg string) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return "", false, pgtype.UUID{}, false, "invalid query string"
+	}
+	models, hasModelKey := query["model"]
+	runtimes, hasRuntimeKey := query["runtime_id"]
+	if !hasModelKey && !hasRuntimeKey {
+		return "", false, pgtype.UUID{}, false, ""
+	}
+	if len(models) != 1 || !validModelProfileModelID(models[0]) {
+		return "", false, pgtype.UUID{}, false, "invalid model ID"
+	}
+	model, hasModel = models[0], true
+	if hasRuntimeKey {
+		if len(runtimes) != 1 {
+			return "", false, pgtype.UUID{}, false, "invalid runtime_id"
+		}
+		parsed, runtimeErr := parseModelProfileRuntimeID(runtimes[0])
+		if runtimeErr != "" || !parsed.Valid {
+			return "", false, pgtype.UUID{}, false, "invalid runtime_id"
+		}
+		runtimeUUID, hasRuntime = parsed, true
+	}
+	return model, hasModel, runtimeUUID, hasRuntime, ""
+}
+
+func parseModelProfileDeleteBody(r *http.Request) (model string, hasModel bool, runtimeUUID pgtype.UUID, hasRuntime bool, errMsg string) {
+	if r.Body == nil {
+		return "", false, pgtype.UUID{}, false, ""
+	}
+	var body map[string]json.RawMessage
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if errors.Is(err, io.EOF) {
+			return "", false, pgtype.UUID{}, false, ""
+		}
+		return "", false, pgtype.UUID{}, false, "invalid request body"
+	}
+	if raw, found := body["model"]; found {
+		var value string
+		if json.Unmarshal(raw, &value) != nil || !validModelProfileModelID(value) {
+			return "", false, pgtype.UUID{}, false, "invalid model ID"
+		}
+		model, hasModel = value, true
+	}
+	if raw, found := body["runtime_id"]; found {
+		var value string
+		if json.Unmarshal(raw, &value) != nil {
+			return "", false, pgtype.UUID{}, false, "invalid runtime_id"
+		}
+		parsed, runtimeErr := parseModelProfileRuntimeID(value)
+		if runtimeErr != "" || !parsed.Valid {
+			return "", false, pgtype.UUID{}, false, "invalid runtime_id"
+		}
+		runtimeUUID, hasRuntime = parsed, true
+	}
+	return model, hasModel, runtimeUUID, hasRuntime, ""
 }
 
 // DeleteWorkspaceModelProfile removes the profile matching the exact scope.
@@ -356,35 +449,46 @@ func (h *Handler) DeleteWorkspaceModelProfile(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
-	var req struct {
-		Model     string `json:"model"`
-		RuntimeID string `json:"runtime_id"`
+	queryModel, queryHasModel, queryRuntime, queryHasRuntime, queryErr := parseModelProfileDeleteQuery(r)
+	if queryErr != "" {
+		writeError(w, http.StatusBadRequest, queryErr)
+		return
 	}
-	if rawModel := r.URL.Query().Get("model"); rawModel != "" {
-		req.Model = rawModel
-		req.RuntimeID = r.URL.Query().Get("runtime_id")
-	} else if r.Body != nil {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
-			writeError(w, http.StatusBadRequest, "invalid request body")
+	bodyModel, bodyHasModel, bodyRuntime, bodyHasRuntime, bodyErr := parseModelProfileDeleteBody(r)
+	if bodyErr != "" {
+		writeError(w, http.StatusBadRequest, bodyErr)
+		return
+	}
+	var model string
+	runtimeUUID := pgtype.UUID{}
+	if queryHasModel {
+		if bodyHasModel && bodyModel != queryModel {
+			writeError(w, http.StatusBadRequest, "conflicting model scope")
 			return
 		}
-	}
-	if !validModelProfileModelID(req.Model) {
-		writeError(w, http.StatusBadRequest, "invalid model ID")
-		return
-	}
-	runtimeUUID, runtimeErr := parseModelProfileRuntimeID(req.RuntimeID)
-	if runtimeErr != "" {
-		writeError(w, http.StatusBadRequest, runtimeErr)
-		return
+		if bodyHasRuntime && (!queryHasRuntime || bodyRuntime != queryRuntime) {
+			writeError(w, http.StatusBadRequest, "conflicting runtime_id scope")
+			return
+		}
+		model = queryModel
+		runtimeUUID = queryRuntime
+	} else {
+		if !bodyHasModel {
+			writeError(w, http.StatusBadRequest, "invalid model ID")
+			return
+		}
+		model = bodyModel
+		if bodyHasRuntime {
+			runtimeUUID = bodyRuntime
+		}
 	}
 	deleted, err := h.Queries.DeleteWorkspaceModelProfile(r.Context(), db.DeleteWorkspaceModelProfileParams{
 		WorkspaceID: wsUUID,
 		RuntimeID:   runtimeUUID,
-		Model:       req.Model,
+		Model:       model,
 	})
 	if err != nil {
-		slog.Warn("delete workspace model profile failed", "workspace_id", workspaceID, "model", req.Model, "error", err)
+		slog.Warn("delete workspace model profile failed", "workspace_id", workspaceID, "model", model, "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to delete model profile")
 		return
 	}
@@ -394,7 +498,7 @@ func (h *Handler) DeleteWorkspaceModelProfile(w http.ResponseWriter, r *http.Req
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deleted":    true,
-		"model":      req.Model,
+		"model":      model,
 		"runtime_id": uuidToPtr(runtimeUUID),
 	})
 }

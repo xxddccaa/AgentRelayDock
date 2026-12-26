@@ -146,6 +146,9 @@ func TeardownRuntime(ctx context.Context, qtx *db.Queries, runtimeID pgtype.UUID
 	if remaining != 0 {
 		return out, fmt.Errorf("task history still references runtime after detach: %d", remaining)
 	}
+	if err := qtx.DeleteModelProfilesByRuntime(ctx, runtimeID); err != nil {
+		return out, fmt.Errorf("clean up model profiles: %w", err)
+	}
 
 	// These tables intentionally lack agent foreign keys, so they must be
 	// pruned before the system-agent rows disappear.
