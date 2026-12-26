@@ -2218,27 +2218,28 @@ describe("computeCostInWindow", () => {
     vi.setSystemTime(new Date("2026-05-19T23:00:00Z"));
     const rows = [
       priced("2026-05-13", 1_000_000), // before window — excluded
-      priced("2026-05-14", 1_000_000), // window start — included
-      priced("2026-05-19", 1_000_000), // included
-      priced("2026-05-20", 1_000_000), // today — included
-      priced("2026-05-21", 1_000_000), // after window — excluded
+      priced("2026-05-14", 2_000_000), // window start — included
+      priced("2026-05-19", 3_000_000), // included
+      priced("2026-05-20", 4_000_000), // today — included
+      priced("2026-05-21", 5_000_000), // after window — excluded
     ];
-    expect(computeCostInWindow(rows, 7, "Asia/Shanghai")).toBeCloseTo(9, 5);
+    expect(computeCostInWindow(rows, 7, "Asia/Shanghai")).toBeCloseTo(27, 5);
   });
 
   it("offsetDays shifts the window back to the prior period", () => {
     // today = 2026-05-20; offsetDays=7, daysBack=7 → prior window [05-07, 05-13],
     // adjacent to and non-overlapping with the current window [05-14, 05-20].
+    // Distinct amounts make any boundary swap change the prior-window total.
     vi.setSystemTime(new Date("2026-05-20T12:00:00Z"));
     const rows = [
       priced("2026-05-06", 1_000_000), // before prior window — excluded
-      priced("2026-05-07", 1_000_000), // prior window start — included
-      priced("2026-05-12", 1_000_000), // included
-      priced("2026-05-13", 1_000_000), // prior window end — included
-      priced("2026-05-14", 1_000_000), // current window start — excluded from prior
+      priced("2026-05-07", 2_000_000), // prior window start — included
+      priced("2026-05-12", 3_000_000), // included
+      priced("2026-05-13", 4_000_000), // prior window end — included
+      priced("2026-05-14", 5_000_000), // current window start — excluded from prior
     ];
-    expect(computeCostInWindow(rows, 7, "UTC", 7)).toBeCloseTo(9, 5);
-    expect(computeCostInWindow(rows, 7, "UTC")).toBeCloseTo(3, 5);
+    expect(computeCostInWindow(rows, 7, "UTC", 7)).toBeCloseTo(27, 5);
+    expect(computeCostInWindow(rows, 7, "UTC")).toBeCloseTo(15, 5);
   });
 
   it("reads 'today' in the supplied tz, not the host clock", () => {
@@ -2282,16 +2283,17 @@ describe("computeCostInWindow", () => {
   it("matches sliceWindow totals for current and prior windows in UTC and non-UTC timezones", () => {
     // 2026-05-20 12:00 UTC is also 2026-05-20 in Asia/Shanghai, so the same
     // multi-day batch includes today and every window edge in both timezones.
+    // Distinct amounts make any off-by-one boundary shift break exact parity.
     vi.setSystemTime(new Date("2026-05-20T12:00:00Z"));
     const rows = [
       priced("2026-05-05", 1_000_000), // outside both windows
-      priced("2026-05-06", 1_000_000), // outside both windows
-      priced("2026-05-07", 1_000_000), // previous window start
-      priced("2026-05-12", 1_000_000), // inside previous window
-      priced("2026-05-13", 1_000_000), // previous window end
-      priced("2026-05-14", 1_000_000), // current window start
-      priced("2026-05-19", 1_000_000), // inside current window
-      priced("2026-05-20", 1_000_000), // today / current window end
+      priced("2026-05-06", 2_000_000), // outside both windows
+      priced("2026-05-07", 3_000_000), // previous window start
+      priced("2026-05-12", 4_000_000), // inside previous window
+      priced("2026-05-13", 5_000_000), // previous window end
+      priced("2026-05-14", 6_000_000), // current window start
+      priced("2026-05-19", 7_000_000), // inside current window
+      priced("2026-05-20", 8_000_000), // today / current window end
     ];
     const sumCost = (items: readonly RuntimeUsage[]) =>
       items.reduce((total, r) => total + estimateCost(r), 0);
