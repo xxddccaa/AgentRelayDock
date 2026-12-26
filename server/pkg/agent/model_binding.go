@@ -81,12 +81,47 @@ func opencodeModelFlagValues(args []string) []string {
 				if i+1 >= len(args) {
 					continue
 				}
+				next := unshellQuoteArg(args[i+1])
+				if !opencodeShortNextEligible(next) {
+					continue
+				}
 				i++
-				value = unshellQuoteArg(args[i])
+				value = next
 			}
 			out = append(out, "model="+canonicalModelValue(value))
-		case strings.HasPrefix(arg, "-m") && !strings.HasPrefix(arg, "--") && len(arg) > 2:
-			out = append(out, "model="+canonicalModelValue(strings.TrimPrefix(arg[2:], "=")))
+		case strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) >= 3:
+			token := parseOpenCodeShortToken(arg, opencodeBlockedArgs)
+			if !token.matched {
+				// Preserve the historical attached short spelling for tokens
+				// that are not legal yargs short-option groups.
+				if strings.HasPrefix(arg, "-m") {
+					out = append(out, "model="+canonicalModelValue(strings.TrimPrefix(arg[2:], "=")))
+				}
+				continue
+			}
+			for _, item := range token.items {
+				if item.letter != 'm' || item.blocked {
+					continue
+				}
+				switch item.valueSource {
+				case opencodeShortValueInline:
+					if item.value != "" {
+						out = append(out, "model="+canonicalModelValue(item.value))
+					}
+				case opencodeShortValueNext:
+					if !item.final || i+1 >= len(args) {
+						continue
+					}
+					next := unshellQuoteArg(args[i+1])
+					if !opencodeShortNextEligible(next) {
+						continue
+					}
+					i++
+					if next != "" {
+						out = append(out, "model="+canonicalModelValue(next))
+					}
+				}
+			}
 		}
 	}
 	return out
@@ -110,24 +145,61 @@ func codexModelConfigValues(args []string) []string {
 	return out
 }
 
+// CodexModelOverrides is the effective model binding selected by known Codex
+// launch arguments. The daemon combines it with config.toml defaults in launch
+// order so overridden file defaults neither hide a real model change nor cause
+// a false retirement.
+type CodexModelOverrides struct {
+	Model         string
+	ModelProvider string
+	Profile       string
+}
+
+// CodexModelArgumentOverrides scans argument regions in launch order (runtime
+// launch prefix, daemon extra args, agent custom_args). Codex's model and
+// model_provider config overrides are last-wins, so later regions supersede
+// earlier ones. Config values are consumed before checking model/profile flags
+// so a value such as `-c -p=ignored` cannot be mistaken for a selector.
+func CodexModelArgumentOverrides(argSets ...[]string) CodexModelOverrides {
+	var overrides CodexModelOverrides
+	for _, args := range argSets {
+		for i := 0; i < len(args); {
+			if configArg, ok := parseCodexConfigArg(args, i); ok {
+				i = configArg.next
+				key, rawValue, ok := splitCodexConfigAssignment(configArg.value)
+				if !ok {
+					continue
+				}
+				switch key {
+				case "model":
+					overrides.Model = canonicalModelValue(rawValue)
+				case "model_provider":
+					overrides.ModelProvider = canonicalModelValue(rawValue)
+				case "profile":
+					overrides.Profile = canonicalModelValue(rawValue)
+				}
+				continue
+			}
+			if value, next, ok := matchCodexOption(args, i, "-m", "--model"); ok {
+				overrides.Model = canonicalModelValue(value)
+				i = next
+				continue
+			}
+			if value, next, ok := matchCodexOption(args, i, "-p", "--profile"); ok {
+				overrides.Profile = canonicalModelValue(value)
+				i = next
+				continue
+			}
+			i++
+		}
+	}
+	return overrides
+}
+
 // CodexProfileArg returns the profile selected by the last -p/--profile option
 // in args, accepting Codex's separate, =value, and attached short spellings.
 func CodexProfileArg(args []string) string {
-	profile := ""
-	for i := 0; i < len(args); {
-		if _, next, ok := matchCodexOption(args, i, "-c", "--config"); ok {
-			i = next
-			continue
-		}
-		value, next, ok := matchCodexOption(args, i, "-p", "--profile")
-		if !ok {
-			i++
-			continue
-		}
-		profile = value
-		i = next
-	}
-	return profile
+	return CodexModelArgumentOverrides(args).Profile
 }
 
 type codexConfigArg struct {

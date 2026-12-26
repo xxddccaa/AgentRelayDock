@@ -1847,6 +1847,7 @@ func TestOpenCodeFreshLaunchStripsEquivalentSessionSelectors(t *testing.T) {
 
 	backend, err := New("opencode", Config{
 		ExecutablePath: fakePath,
+		LaunchPrefix:   []string{"-ic", "-ics", "old-prefix-group"},
 		Logger:         slog.Default(),
 		Env:            map[string]string{"OPENCODE_ARGS_FILE": argsFile},
 	})
@@ -1861,6 +1862,10 @@ func TestOpenCodeFreshLaunchStripsEquivalentSessionSelectors(t *testing.T) {
 		CustomArgs: []string{
 			"--continue",
 			"-c",
+			"-ic",
+			"-ci",
+			"-ics", "old-group",
+			"-ics=old-group-inline",
 			"--session", "old-session",
 			"--session=old-inline",
 			"-sold-attached",
@@ -1883,9 +1888,16 @@ func TestOpenCodeFreshLaunchStripsEquivalentSessionSelectors(t *testing.T) {
 	args := strings.Split(strings.TrimSpace(string(data)), "\n")
 	for _, arg := range args {
 		switch arg {
-		case "--continue", "-c", "--session", "-s", "old-session", "old-inline", "old-attached", "-sold-attached":
+		case "--continue", "-c", "--session", "-s", "old-session", "old-inline", "old-attached", "-sold-attached",
+			"old-group", "old-group-inline", "old-prefix-group":
 			t.Fatalf("fresh opencode launch kept session selector/value %q: %v", arg, args)
 		}
+		if len(arg) >= 2 && arg[0] == '-' && arg[1] != '-' && (strings.ContainsRune(arg, 'c') || strings.ContainsRune(arg, 's')) {
+			t.Fatalf("fresh opencode launch kept grouped session selector %q: %v", arg, args)
+		}
+	}
+	if !containsString(args, "-i") {
+		t.Fatalf("fresh opencode launch dropped non-conflicting grouped option: %v", args)
 	}
 	if !containsAdjacent(args, "--keep", "value") {
 		t.Fatalf("unrelated custom arg was dropped: %v", args)

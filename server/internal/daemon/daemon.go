@@ -9633,7 +9633,8 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// backend the turn expected continuity.
 	resumeExpected := task.PriorSessionID != ""
 	sessionModelBinding, xdcodeModelBinding, bindingErr := resolveSessionModelBinding(
-		ctx, provider, catalogCmd, env.CodexHome, model, openclawModelOverride, customArgs, taskLog)
+		ctx, provider, catalogCmd, env.CodexHome, model, openclawModelOverride,
+		profileFixedArgs, extraArgs, customArgs, taskLog)
 	if bindingErr != nil {
 		return TaskResult{}, fmt.Errorf("resolve session model binding: %w", bindingErr)
 	}

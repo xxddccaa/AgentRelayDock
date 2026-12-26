@@ -19,6 +19,16 @@ import (
 
 const fakeXdcodeAppServerScript = `#!/bin/sh
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --version|models|app-server) break ;;
+    -c|--config|-m|--model|-p|--profile)
+      shift
+      [ "$#" -gt 0 ] && shift
+      ;;
+    *) shift ;;
+  esac
+done
 case "$1" in
 --version)
   printf '%s\n' 'xdcode 1.0.0'
@@ -274,6 +284,115 @@ func (f *xdcodeResumeFixture) followUpTask(id string) Task {
 	task.PriorWorkDir = f.seedResult.WorkDir
 	task.Agent = &AgentData{ID: "agent-xdcode", Name: "xdcode-agent", Model: "shared-id"}
 	return task
+}
+
+type codexDefaultBindingFixture struct {
+	daemon          *Daemon
+	provider        string
+	bin             string
+	sharedHome      string
+	nextSessionPath string
+	logPath         string
+	seedTask        Task
+	seedResult      TaskResult
+	logger          *slog.Logger
+}
+
+func newCodexDefaultBindingFixture(t *testing.T, provider string, setup func(d *Daemon, bin string, seedTask *Task)) *codexDefaultBindingFixture {
+	t.Helper()
+	sharedHome := t.TempDir()
+	t.Setenv("CODEX_HOME", sharedHome)
+	t.Setenv("XDCODE_HOME", sharedHome)
+	writeTestTextFile(t, filepath.Join(sharedHome, "config.toml"), "model = \"model-a\"\nmodel_provider = \"provider-a\"\n")
+
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "fake-"+provider)
+	writeTestExecutable(t, bin, []byte(fakeXdcodeAppServerScript))
+	nextSessionPath := filepath.Join(dir, "next-session-id")
+	logPath := filepath.Join(dir, "app-server.log")
+	writeTestTextFile(t, nextSessionPath, "thread-seed")
+
+	d := newModelBindingTestDaemon(t, provider, bin)
+	seedTask := Task{
+		ID: "task-binding-seed-" + provider, WorkspaceID: "ws-binding-" + provider,
+		RuntimeID: "rt-" + provider, IssueID: "issue-binding-" + provider,
+		AgentID: "agent-binding-" + provider, AuthToken: "mat_binding_test",
+		Agent: &AgentData{ID: "agent-binding-" + provider, Name: provider + "-agent"},
+	}
+	if setup != nil {
+		setup(d, bin, &seedTask)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	seed, err := d.runTask(context.Background(), seedTask, provider, 0, logger)
+	if err != nil {
+		t.Fatalf("seed runTask: %v", err)
+	}
+	if seed.Status != "completed" || seed.SessionID != "thread-seed" || seed.RetiredSessionID != "" || seed.WorkDir == "" {
+		t.Fatalf("seed result = %+v, want completed thread-seed", seed)
+	}
+	return &codexDefaultBindingFixture{
+		daemon: d, provider: provider, bin: bin, sharedHome: sharedHome,
+		nextSessionPath: nextSessionPath, logPath: logPath,
+		seedTask: seedTask, seedResult: seed, logger: logger,
+	}
+}
+
+func (f *codexDefaultBindingFixture) taskFor(id string, prior TaskResult) Task {
+	task := f.seedTask
+	task.ID = id
+	task.PriorSessionID = prior.SessionID
+	task.PriorWorkDir = prior.WorkDir
+	agentCopy := *f.seedTask.Agent
+	agentCopy.CustomArgs = append([]string(nil), f.seedTask.Agent.CustomArgs...)
+	task.Agent = &agentCopy
+	return task
+}
+
+func (f *codexDefaultBindingFixture) runTask(t *testing.T, task Task) TaskResult {
+	t.Helper()
+	result, err := f.daemon.runTask(context.Background(), task, f.provider, 0, f.logger)
+	if err != nil {
+		t.Fatalf("runTask(%s): %v", task.ID, err)
+	}
+	return result
+}
+
+func (f *codexDefaultBindingFixture) requireFingerprint(t *testing.T, sessionID, defaultModel, defaultProvider string) {
+	t.Helper()
+	fingerprint, ok, err := f.daemon.sessionModelFingerprints.lookup(f.daemon.cfg.WorkspacesRoot, f.provider, sessionID)
+	if err != nil || !ok || fingerprint.ResolvedModel != "" || fingerprint.DefaultModel != defaultModel ||
+		fingerprint.DefaultModelProvider != defaultProvider || fingerprint.CustomArgsDigest != "" {
+		t.Fatalf("fingerprint %s = (%+v, %v, %v), want default binding %s/%s without raw custom digest",
+			sessionID, fingerprint, ok, err, defaultModel, defaultProvider)
+	}
+}
+
+func (f *codexDefaultBindingFixture) requireResumed(t *testing.T, result TaskResult, sessionID string) {
+	t.Helper()
+	if result.Status != "completed" || result.SessionID != sessionID || result.RetiredSessionID != "" {
+		t.Fatalf("result = %+v, want resumed %s", result, sessionID)
+	}
+	logs := readTestTextFile(t, f.logPath)
+	if !strings.Contains(logs, `"method":"thread/resume"`) || !strings.Contains(logs, `"threadId":"`+sessionID+`"`) {
+		t.Fatalf("launch did not resume %s: %s", sessionID, logs)
+	}
+	if strings.Contains(logs, `"method":"thread/start"`) || strings.Contains(logs, "Session Continuity Notice") {
+		t.Fatalf("resumed launch unexpectedly started fresh or reported lost continuity: %s", logs)
+	}
+}
+
+func (f *codexDefaultBindingFixture) requireRetired(t *testing.T, result TaskResult, retiredID, freshID string) {
+	t.Helper()
+	if result.Status != "completed" || result.SessionID != freshID || result.RetiredSessionID != retiredID {
+		t.Fatalf("result = %+v, want fresh %s retiring %s", result, freshID, retiredID)
+	}
+	logs := readTestTextFile(t, f.logPath)
+	if strings.Contains(logs, `"method":"thread/resume"`) || strings.Contains(logs, `"threadId":"`+retiredID+`"`) {
+		t.Fatalf("retired session %s was sent to app-server: %s", retiredID, logs)
+	}
+	if !strings.Contains(logs, `"method":"thread/start"`) || !strings.Contains(logs, "Session Continuity Notice") {
+		t.Fatalf("retired launch did not start fresh with continuity notice: %s", logs)
+	}
 }
 
 func TestRunTaskXdcodeModelBindingResumeGate(t *testing.T) {
@@ -540,6 +659,141 @@ func TestRunTaskDefaultConfigModelBindingResumeGate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunTaskCodexExtraArgsModelBindingResumeGate(t *testing.T) {
+	applyCodexArgs := func(t *testing.T, raw string) []string {
+		t.Helper()
+		t.Setenv("MULTICA_CODEX_ARGS", raw)
+		args, err := shellArgsFromEnv("MULTICA_CODEX_ARGS")
+		if err != nil {
+			t.Fatalf("parse MULTICA_CODEX_ARGS: %v", err)
+		}
+		return args
+	}
+
+	f := newCodexDefaultBindingFixture(t, "codex", func(d *Daemon, _ string, _ *Task) {
+		d.cfg.CodexArgs = applyCodexArgs(t, `-c 'model="extra-a"' -c 'model_provider="extra-provider-a"'`)
+	})
+	f.requireFingerprint(t, "thread-seed", "extra-a", "extra-provider-a")
+
+	// Only the supported MULTICA_CODEX_ARGS model default changes; agent.model stays empty.
+	f.daemon.cfg.CodexArgs = applyCodexArgs(t, `-c 'model="extra-b"' -c 'model_provider="extra-provider-a"'`)
+	writeTestTextFile(t, f.nextSessionPath, "thread-extra-model")
+	removeTestFile(t, f.logPath)
+	modelChanged := f.runTask(t, f.taskFor("task-extra-model", f.seedResult))
+	f.requireRetired(t, modelChanged, "thread-seed", "thread-extra-model")
+	f.requireFingerprint(t, "thread-extra-model", "extra-b", "extra-provider-a")
+
+	// Attached short spellings are valid Codex -c syntax; a provider-only change
+	// through them must also retire the prior thread.
+	f.daemon.cfg.CodexArgs = applyCodexArgs(t, `-cmodel=extra-b -cmodel_provider=extra-provider-b`)
+	writeTestTextFile(t, f.nextSessionPath, "thread-extra-provider")
+	removeTestFile(t, f.logPath)
+	providerChanged := f.runTask(t, f.taskFor("task-extra-provider", modelChanged))
+	f.requireRetired(t, providerChanged, "thread-extra-model", "thread-extra-provider")
+	f.requireFingerprint(t, "thread-extra-provider", "extra-b", "extra-provider-b")
+}
+
+func TestRunTaskCodexCustomArgsOverrideConfigDefaultResumeGate(t *testing.T) {
+	f := newCodexDefaultBindingFixture(t, "codex", func(_ *Daemon, _ string, seedTask *Task) {
+		seedTask.Agent.CustomArgs = []string{"-c", `model="custom-model"`, "-c", `model_provider="custom-provider"`}
+	})
+	f.requireFingerprint(t, "thread-seed", "custom-model", "custom-provider")
+
+	// Only the config defaults shadowed by unchanged custom_args change; the
+	// effective binding is identical, so the prior thread must resume.
+	writeTestTextFile(t, filepath.Join(f.sharedHome, "config.toml"), "model = \"model-b\"\nmodel_provider = \"provider-b\"\n")
+	removeTestFile(t, f.logPath)
+	resumed := f.runTask(t, f.taskFor("task-custom-config-changed", f.seedResult))
+	f.requireResumed(t, resumed, "thread-seed")
+
+	// Changing the custom_args override itself still retires the prior thread.
+	writeTestTextFile(t, f.nextSessionPath, "thread-custom-changed")
+	removeTestFile(t, f.logPath)
+	changedTask := f.taskFor("task-custom-model-changed", f.seedResult)
+	changedTask.Agent.CustomArgs = []string{"-c", `model="custom-model-2"`, "-c", `model_provider="custom-provider"`}
+	changed := f.runTask(t, changedTask)
+	f.requireRetired(t, changed, "thread-seed", "thread-custom-changed")
+	f.requireFingerprint(t, "thread-custom-changed", "custom-model-2", "custom-provider")
+}
+
+func TestRunTaskCodexLaunchPrefixModelBindingResumeGate(t *testing.T) {
+	const (
+		runtimeID = "rt-codex-profile"
+		profileID = "prof-codex"
+	)
+	setProfile := func(d *Daemon, bin string, fixedArgs []string) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.runtimeIndex[runtimeID] = Runtime{ID: runtimeID, Provider: "codex", ProfileID: profileID}
+		if d.profileLaunchSpecs == nil {
+			d.profileLaunchSpecs = make(map[string]profileLaunchSpec)
+		}
+		d.profileLaunchSpecs[profileID] = profileLaunchSpec{
+			path: bin, version: "1.0.0", fixedArgs: append([]string(nil), fixedArgs...),
+		}
+	}
+	f := newCodexDefaultBindingFixture(t, "codex", func(d *Daemon, bin string, seedTask *Task) {
+		setProfile(d, bin, []string{"-c", `model="prefix-a"`, "-c", `model_provider="prefix-provider"`})
+		seedTask.RuntimeID = runtimeID
+	})
+	f.requireFingerprint(t, "thread-seed", "prefix-a", "prefix-provider")
+
+	// The launch prefix owns the binding; changing only the config defaults it
+	// shadows must keep the prior thread resumable.
+	writeTestTextFile(t, filepath.Join(f.sharedHome, "config.toml"), "model = \"model-b\"\nmodel_provider = \"provider-b\"\n")
+	removeTestFile(t, f.logPath)
+	resumed := f.runTask(t, f.taskFor("task-prefix-config-changed", f.seedResult))
+	f.requireResumed(t, resumed, "thread-seed")
+
+	// Changing the launch prefix model override retires the prior thread.
+	setProfile(f.daemon, f.bin, []string{"-c", `model="prefix-b"`, "-c", `model_provider="prefix-provider"`})
+	writeTestTextFile(t, f.nextSessionPath, "thread-prefix-changed")
+	removeTestFile(t, f.logPath)
+	changed := f.runTask(t, f.taskFor("task-prefix-model-changed", f.seedResult))
+	f.requireRetired(t, changed, "thread-seed", "thread-prefix-changed")
+	f.requireFingerprint(t, "thread-prefix-changed", "prefix-b", "prefix-provider")
+}
+
+func TestRunTaskCodexLaunchArgumentPrecedenceModelBinding(t *testing.T) {
+	const (
+		runtimeID = "rt-codex-profile"
+		profileID = "prof-codex"
+	)
+	setProfile := func(d *Daemon, bin string, fixedArgs []string) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.runtimeIndex[runtimeID] = Runtime{ID: runtimeID, Provider: "codex", ProfileID: profileID}
+		d.profileLaunchSpecs = map[string]profileLaunchSpec{
+			profileID: {path: bin, version: "1.0.0", fixedArgs: append([]string(nil), fixedArgs...)},
+		}
+	}
+	f := newCodexDefaultBindingFixture(t, "codex", func(d *Daemon, bin string, seedTask *Task) {
+		d.cfg.CodexArgs = []string{"-c", `model="extra-a"`, "-c", `model_provider="extra-provider"`}
+		setProfile(d, bin, []string{"-c", `model="prefix-a"`, "-c", `model_provider="prefix-provider"`})
+		seedTask.RuntimeID = runtimeID
+		seedTask.Agent.CustomArgs = []string{"-c", `model="custom-model"`, "-c", `model_provider="custom-provider"`}
+	})
+	f.requireFingerprint(t, "thread-seed", "custom-model", "custom-provider")
+
+	// Later launch regions win: after the seed both the prefix and
+	// MULTICA_CODEX_ARGS change, but unchanged custom_args stays authoritative.
+	f.daemon.cfg.CodexArgs = []string{"-c", `model="extra-b"`, "-c", `model_provider="extra-provider-b"`}
+	setProfile(f.daemon, f.bin, []string{"-c", `model="prefix-b"`, "-c", `model_provider="prefix-provider-b"`})
+	removeTestFile(t, f.logPath)
+	resumed := f.runTask(t, f.taskFor("task-precedence-resume", f.seedResult))
+	f.requireResumed(t, resumed, "thread-seed")
+
+	// Removing the higher-priority custom override exposes MULTICA_CODEX_ARGS,
+	// which overrides the launch prefix and therefore retires the prior thread.
+	writeTestTextFile(t, f.nextSessionPath, "thread-precedence-changed")
+	removeTestFile(t, f.logPath)
+	changedTask := f.taskFor("task-precedence-changed", f.seedResult)
+	changedTask.Agent.CustomArgs = nil
+	changed := f.runTask(t, changedTask)
+	f.requireRetired(t, changed, "thread-seed", "thread-precedence-changed")
+	f.requireFingerprint(t, "thread-precedence-changed", "extra-b", "extra-provider-b")
 }
 
 func TestRunTaskXdcodeCatalogProbeFailureNeverResumesPriorThread(t *testing.T) {

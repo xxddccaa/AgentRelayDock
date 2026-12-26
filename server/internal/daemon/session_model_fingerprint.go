@@ -151,21 +151,31 @@ func resolveSessionModelBinding(
 	codexHome string,
 	model string,
 	openclawModelOverride string,
+	prefixArgs []string,
+	extraArgs []string,
 	customArgs []string,
 	taskLog *slog.Logger,
 ) (sessionModelFingerprint, *agent.XdcodeModelBinding, error) {
-	binding := sessionModelFingerprint{
-		Provider:              provider,
-		ResolvedModel:         model,
-		OpenclawModelOverride: openclawModelOverride,
-		CustomArgsDigest:      agent.ModelCustomArgsDigest(provider, customArgs, model != ""),
-	}
 	family := provider
 	if resolved, ok := agent.RuntimeProtocolFamily(provider); ok {
 		family = resolved
 	}
+	binding := sessionModelFingerprint{
+		Provider:              provider,
+		ResolvedModel:         model,
+		OpenclawModelOverride: openclawModelOverride,
+	}
+	// Codex's effective default model/provider is normalized below from the
+	// config file and every launch argument region, so hashing raw custom_args
+	// as well would double-count values that launch precedence already
+	// overrode (and would falsely retire a session when only an overridden
+	// default changes).
+	if family != "codex" {
+		binding.CustomArgsDigest = agent.ModelCustomArgsDigest(provider, customArgs, model != "")
+	}
 	if family == "codex" && !(provider == "xdcode" && model != "") {
-		defaultModel, defaultModelProvider, err := readCodexConfigDefaultBinding(codexHome, customArgs)
+		defaultModel, defaultModelProvider, err := readEffectiveCodexModelBinding(
+			codexHome, prefixArgs, extraArgs, customArgs, model != "")
 		if err != nil {
 			if taskLog != nil {
 				taskLog.Warn("codex config default model binding unavailable; refusing to start or resume with an unverified model mapping",
@@ -255,29 +265,51 @@ type codexProfileModelDefaults struct {
 }
 
 // readCodexConfigDefaultBinding extracts the default model and provider that
-// the task-local Codex config.toml actually applies when no explicit model is
-// set. Only the two binding fields leave this function; the rest of the config
-// (and any credentials in it) is never persisted.
+// the task-local Codex config.toml and custom_args actually apply when no
+// explicit model is set. It is the compatibility wrapper for callers that only
+// have custom_args; launch paths use readEffectiveCodexModelBinding so runtime
+// prefix and daemon ExtraArgs participate in the same precedence.
 func readCodexConfigDefaultBinding(codexHome string, customArgs []string) (model, modelProvider string, err error) {
+	return readEffectiveCodexModelBinding(codexHome, nil, nil, customArgs, false)
+}
+
+func readCodexConfigModelDefaults(codexHome string) (codexConfigModelDefaults, error) {
+	var cfg codexConfigModelDefaults
 	codexHome = strings.TrimSpace(codexHome)
 	if codexHome == "" {
-		return "", "", nil
+		return cfg, nil
 	}
 	path := filepath.Join(codexHome, "config.toml")
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return "", "", nil
+		return cfg, nil
 	}
 	if err != nil {
-		return "", "", fmt.Errorf("read codex config %s: %w", path, err)
+		return cfg, fmt.Errorf("read codex config %s: %w", path, err)
 	}
-	var cfg codexConfigModelDefaults
 	if err := toml.Unmarshal(data, &cfg); err != nil {
-		return "", "", fmt.Errorf("parse codex config %s: %w", path, err)
+		return cfg, fmt.Errorf("parse codex config %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// readEffectiveCodexModelBinding resolves the model and provider that the
+// launched Codex process will use. Config.toml supplies the base defaults, the
+// selected profile layers on top, and known launch arguments (prefix, daemon
+// ExtraArgs, then agent custom_args) override the binding in actual argv order.
+// Model/provider `-c` overrides are removed by the Codex backend when a managed
+// agent.model is active, so they only affect the effective binding when
+// managedModel is false. Only the two binding fields leave this function; the
+// rest of the config and credentials are never persisted.
+func readEffectiveCodexModelBinding(codexHome string, prefixArgs, extraArgs, customArgs []string, managedModel bool) (model, modelProvider string, err error) {
+	cfg, err := readCodexConfigModelDefaults(codexHome)
+	if err != nil {
+		return "", "", err
 	}
 	model = strings.TrimSpace(cfg.Model)
 	modelProvider = strings.TrimSpace(cfg.ModelProvider)
-	profile := strings.TrimSpace(agent.CodexProfileArg(customArgs))
+	overrides := agent.CodexModelArgumentOverrides(prefixArgs, extraArgs, customArgs)
+	profile := strings.TrimSpace(overrides.Profile)
 	if profile == "" {
 		profile = strings.TrimSpace(cfg.Profile)
 	}
@@ -290,6 +322,15 @@ func readCodexConfigDefaultBinding(codexHome string, customArgs []string) (model
 				modelProvider = value
 			}
 		}
+	}
+	if managedModel {
+		return model, modelProvider, nil
+	}
+	if value := strings.TrimSpace(overrides.Model); value != "" {
+		model = value
+	}
+	if value := strings.TrimSpace(overrides.ModelProvider); value != "" {
+		modelProvider = value
 	}
 	return model, modelProvider, nil
 }

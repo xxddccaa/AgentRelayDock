@@ -550,11 +550,14 @@ func ValidateCustomArgs(agentType string, args []string) error {
 		blocked = merged
 	}
 	for _, arg := range args {
-		flag, _, _, isBlocked := matchBlockedArg(unshellQuoteArg(arg), blocked)
-		if !isBlocked {
-			continue
+		quoted := unshellQuoteArg(arg)
+		flag, _, _, isBlocked := matchBlockedArg(quoted, blocked)
+		if !isBlocked && protocolFamily == "opencode" {
+			flag, isBlocked = opencodeBlockedShortFlag(quoted, blocked)
 		}
-		return fmt.Errorf("custom_args: %q is managed by Multica for runtime %q and cannot be overridden; remove it from custom_args", flag, agentType)
+		if isBlocked {
+			return fmt.Errorf("custom_args: %q is managed by Multica for runtime %q and cannot be overridden; remove it from custom_args", flag, agentType)
+		}
 	}
 	return nil
 }
@@ -606,6 +609,9 @@ func filterLaunchPrefix(prefix []string, agentType string, logger *slog.Logger) 
 	}
 	if logger == nil {
 		logger = slog.Default()
+	}
+	if agentType == "opencode" {
+		return filterOpenCodeArgs(prefix, blocked, logger, "custom runtime fixed_args")
 	}
 	filtered := make([]string, 0, len(prefix))
 	for i := 0; i < len(prefix); i++ {

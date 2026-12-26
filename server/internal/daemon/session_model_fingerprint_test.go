@@ -323,37 +323,37 @@ exit 1
 	ctx := context.Background()
 
 	writeCatalog("provider-a", "model-a")
-	binding, selection, err := resolveSessionModelBinding(ctx, "xdcode", agent.NewCommand(bin, nil), t.TempDir(), "shared-id", "", nil, logger)
+	binding, selection, err := resolveSessionModelBinding(ctx, "xdcode", agent.NewCommand(bin, nil), t.TempDir(), "shared-id", "", nil, nil, nil, logger)
 	if err != nil || selection == nil || binding.Provider != "xdcode" || binding.ResolvedModel != "provider-a/model-a" ||
 		selection.CatalogID != "shared-id" || selection.Provider != "provider-a" || selection.Model != "model-a" {
 		t.Fatalf("provider-a binding = (%+v, %+v, %v), want xdcode/provider-a/model-a", binding, selection, err)
 	}
 
 	writeCatalog("provider-b", "model-b")
-	binding, selection, err = resolveSessionModelBinding(ctx, "xdcode", agent.NewCommand(bin, nil), t.TempDir(), "shared-id", "", nil, logger)
+	binding, selection, err = resolveSessionModelBinding(ctx, "xdcode", agent.NewCommand(bin, nil), t.TempDir(), "shared-id", "", nil, nil, nil, logger)
 	if err != nil || selection == nil || binding.ResolvedModel != "provider-b/model-b" {
 		t.Fatalf("provider-b binding = (%+v, %+v, %v), want xdcode/provider-b/model-b", binding, selection, err)
 	}
 
 	var logs bytes.Buffer
 	unavailableLogger := slog.New(slog.NewJSONHandler(&logs, nil))
-	if binding, selection, err := resolveSessionModelBinding(ctx, "xdcode", agent.NewCommand(filepath.Join(dir, "missing"), nil), t.TempDir(), "shared-id", "", nil, unavailableLogger); err == nil || selection != nil || binding != (sessionModelFingerprint{}) {
+	if binding, selection, err := resolveSessionModelBinding(ctx, "xdcode", agent.NewCommand(filepath.Join(dir, "missing"), nil), t.TempDir(), "shared-id", "", nil, nil, nil, unavailableLogger); err == nil || selection != nil || binding != (sessionModelFingerprint{}) {
 		t.Fatalf("unavailable catalog binding = (%+v, %+v, %v), want error and zero binding", binding, selection, err)
 	}
 	if !strings.Contains(logs.String(), "xdcode session model binding unavailable; refusing to start or resume with an unverified model mapping") {
 		t.Fatalf("missing catalog degradation warning: %s", logs.String())
 	}
 
-	binding, selection, err = resolveSessionModelBinding(ctx, "openclaw", agent.Command{}, "", "main", "model-a", []string{"--model", "ignored"}, logger)
+	binding, selection, err = resolveSessionModelBinding(ctx, "openclaw", agent.Command{}, "", "main", "model-a", nil, nil, []string{"--model", "ignored"}, logger)
 	if err != nil || selection != nil || binding.Provider != "openclaw" || binding.ResolvedModel != "main" || binding.OpenclawModelOverride != "model-a" || binding.CustomArgsDigest != "" {
 		t.Fatalf("openclaw binding = (%+v, %+v, %v)", binding, selection, err)
 	}
 
-	binding, selection, err = resolveSessionModelBinding(ctx, "claude", agent.Command{}, "", "", "", []string{"--model", "o3"}, logger)
+	binding, selection, err = resolveSessionModelBinding(ctx, "claude", agent.Command{}, "", "", "", nil, nil, []string{"--model", "o3"}, logger)
 	if err != nil || selection != nil || binding.CustomArgsDigest == "" {
 		t.Fatalf("claude custom args binding = (%+v, %+v, %v), want digest", binding, selection, err)
 	}
-	binding, selection, err = resolveSessionModelBinding(ctx, "claude", agent.Command{}, "", "managed-model", "", []string{"--model", "o3"}, logger)
+	binding, selection, err = resolveSessionModelBinding(ctx, "claude", agent.Command{}, "", "managed-model", "", nil, nil, []string{"--model", "o3"}, logger)
 	if err != nil || selection != nil || binding.CustomArgsDigest != "" || binding.ResolvedModel != "managed-model" {
 		t.Fatalf("managed claude binding = (%+v, %+v, %v), want empty digest", binding, selection, err)
 	}
@@ -419,4 +419,35 @@ func TestReadCodexConfigDefaultModelBinding(t *testing.T) {
 			t.Fatal("malformed config must return an error")
 		}
 	})
+}
+
+func TestReadEffectiveCodexModelBindingPrecedence(t *testing.T) {
+	home := t.TempDir()
+	config := "model = \"base-model\"\nmodel_provider = \"base-provider\"\nprofile = \"work\"\n\n[profiles.work]\nmodel = \"work-model\"\nmodel_provider = \"work-provider\"\n\n[profiles.other]\nmodel = \"other-model\"\nmodel_provider = \"other-provider\"\n"
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	model, provider, err := readEffectiveCodexModelBinding(home, nil, nil, nil, false)
+	if err != nil || model != "work-model" || provider != "work-provider" {
+		t.Fatalf("config profile binding = (%q, %q, %v), want work profile", model, provider, err)
+	}
+
+	prefix := []string{"-c", `model="prefix-model"`, "-c", `model_provider="prefix-provider"`}
+	extra := []string{"-cmodel=extra-model"}
+	custom := []string{"-c", `model_provider="custom-provider"`}
+	model, provider, err = readEffectiveCodexModelBinding(home, prefix, extra, custom, false)
+	if err != nil || model != "extra-model" || provider != "custom-provider" {
+		t.Fatalf("launch precedence binding = (%q, %q, %v), want extra-model/custom-provider", model, provider, err)
+	}
+
+	model, provider, err = readEffectiveCodexModelBinding(home, prefix, extra, custom, true)
+	if err != nil || model != "work-model" || provider != "work-provider" {
+		t.Fatalf("managed model binding = (%q, %q, %v), want config profile unchanged", model, provider, err)
+	}
+
+	model, provider, err = readEffectiveCodexModelBinding(home, nil, nil, []string{"-c", `profile="other"`, "-c", `model="flag-model"`}, false)
+	if err != nil || model != "flag-model" || provider != "other-provider" {
+		t.Fatalf("profile override binding = (%q, %q, %v), want flag-model/other-provider", model, provider, err)
+	}
 }

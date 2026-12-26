@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -62,10 +63,345 @@ func opencodeBlockedArgsFor(managedModel bool) map[string]blockedArgMode {
 }
 
 func filterOpenCodeCustomArgs(args []string, managedModel bool, logger *slog.Logger) []string {
-	if len(args) == 0 {
+	return filterOpenCodeArgs(args, opencodeBlockedArgsFor(managedModel), logger, "custom_args")
+}
+
+type opencodeShortKind uint8
+
+const (
+	opencodeShortBool opencodeShortKind = iota
+	opencodeShortString
+	opencodeShortArray
+	opencodeShortUnknown
+)
+
+type opencodeShortSpec struct {
+	long string
+	kind opencodeShortKind
+}
+
+// opencodeShortOptions mirrors the short options declared by `opencode run`.
+// OpenCode 1.17.7 parses argv with yargs short-option groups enabled, so
+// `-ic` is `-i -c`, not an attached value for `-i`.
+var opencodeShortOptions = map[byte]opencodeShortSpec{
+	'h': {long: "help", kind: opencodeShortBool},
+	'v': {long: "version", kind: opencodeShortBool},
+	'c': {long: "continue", kind: opencodeShortBool},
+	'i': {long: "interactive", kind: opencodeShortBool},
+	's': {long: "session", kind: opencodeShortString},
+	'm': {long: "model", kind: opencodeShortString},
+	'p': {long: "password", kind: opencodeShortString},
+	'u': {long: "username", kind: opencodeShortString},
+	'f': {long: "file", kind: opencodeShortArray},
+}
+
+var (
+	opencodeShortNumberRe    = regexp.MustCompile(`^-?\d+(\.\d*)?(e-?\d+)?$`)
+	opencodeNegativeNumberRe = regexp.MustCompile(`^-([0-9]+(\.[0-9]+)?|\.[0-9]+)$`)
+)
+
+type opencodeShortValueSource uint8
+
+const (
+	opencodeShortValueDefault opencodeShortValueSource = iota
+	opencodeShortValueInline
+	opencodeShortValueNext
+)
+
+type opencodeShortItem struct {
+	letter      byte
+	spec        opencodeShortSpec
+	known       bool
+	blocked     bool
+	valueSource opencodeShortValueSource
+	value       string
+	rawSuffix   string
+	final       bool
+}
+
+type opencodeShortToken struct {
+	matched bool
+	items   []opencodeShortItem
+}
+
+func (t opencodeShortToken) hasBlocked() bool {
+	for _, item := range t.items {
+		if item.blocked {
+			return true
+		}
+	}
+	return false
+}
+
+func opencodeShortKindFor(ch byte) (opencodeShortSpec, bool) {
+	spec, ok := opencodeShortOptions[ch]
+	if !ok {
+		return opencodeShortSpec{kind: opencodeShortUnknown}, false
+	}
+	return spec, true
+}
+
+func isOpenCodeWordByte(ch byte) bool {
+	return isASCIIAlpha(ch) || (ch >= '0' && ch <= '9') || ch == '_'
+}
+
+func opencodeLooksLikeOption(arg string) bool {
+	if len(arg) < 2 || arg[0] != '-' {
+		return false
+	}
+	if arg[1] != '-' {
+		return true
+	}
+	return len(arg) >= 3 && arg[2] != '-'
+}
+
+// opencodeShortNextEligible mirrors yargs' condition for a short option
+// consuming the following argv token: anything that does not look like a
+// flag, plus negative numbers.
+func opencodeShortNextEligible(arg string) bool {
+	return !opencodeLooksLikeOption(arg) || opencodeNegativeNumberRe.MatchString(arg)
+}
+
+// parseOpenCodeShortToken mirrors yargs-parser's short-option grouping for a
+// single-dash token. Middle letters receive their declared default value until
+// a `=`/numeric/non-word suffix binds the rest of the token to one letter; the
+// final letter remains a normal option that may consume the next argv token.
+// Tokens beginning with a value-taking option keep the historical attached
+// short spelling (`-mfoo`, `-sold`) when they are not composed solely of
+// declared OpenCode short options.
+func parseOpenCodeShortToken(arg string, blocked map[string]blockedArgMode) opencodeShortToken {
+	if len(blocked) == 0 || !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") || len(arg) < 3 {
+		return opencodeShortToken{}
+	}
+	body := arg[1:]
+	if !isASCIIAlpha(body[0]) {
+		return opencodeShortToken{}
+	}
+	for i := 0; i < len(body); i++ {
+		if body[i] >= 0x80 {
+			return opencodeShortToken{}
+		}
+	}
+	token := opencodeShortToken{matched: true}
+	addItem := func(ch byte, source opencodeShortValueSource, value, rawSuffix string, final bool) {
+		item := opencodeShortItem{
+			letter:      ch,
+			valueSource: source,
+			value:       value,
+			rawSuffix:   rawSuffix,
+			final:       final,
+		}
+		item.spec, item.known = opencodeShortKindFor(ch)
+		if _, ok := blocked["-"+string(ch)]; ok {
+			item.blocked = true
+		}
+		token.items = append(token.items, item)
+	}
+	letters := body[:len(body)-1]
+	broken := false
+	for j := 0; j < len(letters); j++ {
+		ch := letters[j]
+		next := body[j+1:]
+		if j+1 < len(letters) && letters[j+1] == '=' {
+			rawSuffix := body[j+1:]
+			addItem(ch, opencodeShortValueInline, rawSuffix[1:], rawSuffix, false)
+			broken = true
+			break
+		}
+		if next == "-" {
+			addItem(ch, opencodeShortValueInline, "-", "-", false)
+			continue
+		}
+		if isASCIIAlpha(ch) && opencodeShortNumberRe.MatchString(next) {
+			addItem(ch, opencodeShortValueInline, next, next, false)
+			broken = true
+			break
+		}
+		if j+1 < len(letters) && !isOpenCodeWordByte(letters[j+1]) {
+			addItem(ch, opencodeShortValueInline, next, next, false)
+			broken = true
+			break
+		}
+		addItem(ch, opencodeShortValueDefault, "", "", false)
+	}
+	if !broken {
+		final := body[len(body)-1]
+		spec, known := opencodeShortKindFor(final)
+		source := opencodeShortValueDefault
+		if !known || spec.kind == opencodeShortString || spec.kind == opencodeShortArray {
+			source = opencodeShortValueNext
+		}
+		item := opencodeShortItem{
+			letter:      final,
+			spec:        spec,
+			known:       known,
+			valueSource: source,
+			final:       true,
+		}
+		if _, ok := blocked["-"+string(final)]; ok {
+			item.blocked = true
+		}
+		token.items = append(token.items, item)
+	}
+	if body[0] == 'm' || body[0] == 's' {
+		for _, item := range token.items {
+			if !item.known {
+				return opencodeShortToken{}
+			}
+		}
+	}
+	return token
+}
+
+// filterOpenCodeArgs removes blocked OpenCode options from custom_args and
+// launch prefixes. Legal short-option groups are parsed with the same yargs
+// rules the CLI uses so a blocked flag hidden inside a group cannot survive
+// while non-conflicting options stay intact. Direct matching handles whole
+// flags and historical attached short values.
+func filterOpenCodeArgs(args []string, blocked map[string]blockedArgMode, logger *slog.Logger, scope string) []string {
+	if len(args) == 0 || len(blocked) == 0 {
 		return args
 	}
-	return filterCustomArgs(args, opencodeBlockedArgsFor(managedModel), logger)
+	filtered := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := unshellQuoteArg(args[i])
+		if token := parseOpenCodeShortToken(arg, blocked); token.matched && token.hasBlocked() {
+			lastIndex, replacement := filterOpenCodeShortToken(args, i, token, logger, scope)
+			filtered = append(filtered, replacement...)
+			i = lastIndex
+			continue
+		}
+		flag, mode, hasInlineValue, isBlocked := matchBlockedArg(arg, blocked)
+		if isBlocked {
+			logOpenCodeBlockedFlag(logger, scope, flag)
+			if mode == blockedWithValue && !hasInlineValue {
+				if i+1 < len(args) && opencodeShortNextEligible(unshellQuoteArg(args[i+1])) {
+					i++
+				}
+			} else if mode == blockedOptionalValue && !hasInlineValue && i+1 < len(args) &&
+				opencodeShortNextEligible(unshellQuoteArg(args[i+1])) {
+				i++
+			}
+			continue
+		}
+		filtered = append(filtered, arg)
+	}
+	return filtered
+}
+
+func logOpenCodeBlockedFlag(logger *slog.Logger, scope, flag string) {
+	if logger != nil {
+		logger.Warn(scope+": blocked protocol-critical flag, skipping", "flag", flag)
+	}
+}
+
+func opencodeBlockedShortFlag(arg string, blocked map[string]blockedArgMode) (string, bool) {
+	token := parseOpenCodeShortToken(arg, blocked)
+	if !token.matched {
+		return "", false
+	}
+	for _, item := range token.items {
+		if item.blocked {
+			return "-" + string(item.letter), true
+		}
+	}
+	return "", false
+}
+
+func filterOpenCodeShortToken(args []string, i int, token opencodeShortToken, logger *slog.Logger, scope string) (int, []string) {
+	var blockedItems, safeItems []opencodeShortItem
+	for _, item := range token.items {
+		if item.blocked {
+			blockedItems = append(blockedItems, item)
+		} else {
+			safeItems = append(safeItems, item)
+		}
+	}
+	for _, item := range blockedItems {
+		logOpenCodeBlockedFlag(logger, scope, "-"+string(item.letter))
+	}
+
+	consumeCount := 0
+	for _, item := range blockedItems {
+		if !item.final || item.valueSource != opencodeShortValueNext || i+1 >= len(args) {
+			continue
+		}
+		next := unshellQuoteArg(args[i+1])
+		switch {
+		case item.known && item.spec.kind == opencodeShortBool:
+			if next == "true" || next == "false" {
+				consumeCount = 1
+			}
+		case item.known && item.spec.kind == opencodeShortArray:
+			for j := i + 1; j < len(args) && opencodeShortNextEligible(unshellQuoteArg(args[j])); j++ {
+				consumeCount++
+			}
+		default:
+			if opencodeShortNextEligible(next) {
+				consumeCount = 1
+			}
+		}
+		break
+	}
+	lastIndex := i + consumeCount
+	if len(safeItems) == 0 {
+		return lastIndex, nil
+	}
+
+	nextAfter := ""
+	hasNextAfter := lastIndex+1 < len(args)
+	if hasNextAfter {
+		nextAfter = unshellQuoteArg(args[lastIndex+1])
+	}
+
+	// A safe middle letter had its declared default value. When blocked
+	// neighbours are stripped it becomes the final letter, where yargs may
+	// consume a following token or greedily collect files instead.
+trim:
+	for len(safeItems) > 0 {
+		last := safeItems[len(safeItems)-1]
+		if last.valueSource != opencodeShortValueDefault {
+			break
+		}
+		switch {
+		case last.known && last.spec.kind == opencodeShortArray:
+			safeItems = safeItems[:len(safeItems)-1]
+		case !last.known && hasNextAfter && opencodeShortNextEligible(nextAfter):
+			safeItems = safeItems[:len(safeItems)-1]
+		default:
+			break trim
+		}
+	}
+	if len(safeItems) == 0 {
+		return lastIndex, nil
+	}
+
+	last := safeItems[len(safeItems)-1]
+	if last.valueSource == opencodeShortValueDefault && last.known && last.spec.kind == opencodeShortString &&
+		hasNextAfter && opencodeShortNextEligible(nextAfter) {
+		var out []string
+		if prefix := opencodeShortSafeBody(safeItems[:len(safeItems)-1]); prefix != "" {
+			out = append(out, "-"+prefix)
+		}
+		return lastIndex, append(out, "--"+last.spec.long+"=")
+	}
+	body := opencodeShortSafeBody(safeItems)
+	if body == "" {
+		return lastIndex, nil
+	}
+	return lastIndex, []string{"-" + body}
+}
+
+func opencodeShortSafeBody(items []opencodeShortItem) string {
+	var body strings.Builder
+	for _, item := range items {
+		body.WriteByte(item.letter)
+		if item.valueSource == opencodeShortValueInline {
+			body.WriteString(item.rawSuffix)
+			break
+		}
+	}
+	return body.String()
 }
 
 // opencodeBackend implements Backend for OpenCode. Built-in 1.15+ and 2.x

@@ -31,11 +31,21 @@ func TestValidateCustomArgsRejectsSessionAndModelBypasses(t *testing.T) {
 		{name: "opencode inline session", provider: "opencode", args: []string{"--session=old"}, wantFlag: "--session"},
 		{name: "opencode continue", provider: "opencode", args: []string{"--continue"}, wantFlag: "--continue"},
 		{name: "opencode continue alias", provider: "opencode", args: []string{"-c"}, wantFlag: "-c"},
+		{name: "opencode grouped continue", provider: "opencode", args: []string{"-ic"}, wantFlag: "-c"},
+		{name: "opencode grouped continue first", provider: "opencode", args: []string{"-ci"}, wantFlag: "-c"},
+		{name: "opencode grouped continue and session", provider: "opencode", args: []string{"-cs", "old"}, wantFlag: "-c"},
+		{name: "opencode grouped session then continue", provider: "opencode", args: []string{"-sc", "old"}, wantFlag: "-s"},
+		{name: "opencode grouped session value", provider: "opencode", args: []string{"-ics", "old"}, wantFlag: "-c"},
+		{name: "opencode grouped inline session", provider: "opencode", args: []string{"-ics=old"}, wantFlag: "-c"},
+		{name: "opencode grouped model then continue", provider: "opencode", args: []string{"-mc"}, wantFlag: "-c"},
+		{name: "opencode grouped continue unknown tail", provider: "opencode", args: []string{"-cfoo"}, wantFlag: "-c"},
+		{name: "opencode grouped session first", provider: "opencode", args: []string{"-si"}, wantFlag: "-s"},
 		{name: "openclaw model", provider: "openclaw", args: []string{"--model", "other"}, wantFlag: "--model"},
 		// Model overrides stay saveable without a managed model; launch filters
 		// them only when the agent has a model selection.
 		{name: "claude model legacy", provider: "claude", args: []string{"--model", "o3"}},
 		{name: "opencode model legacy", provider: "opencode", args: []string{"-m", "openai/gpt-5"}},
+		{name: "opencode grouped model legacy", provider: "opencode", args: []string{"-im", "openai/gpt-5"}},
 		{name: "codex model config legacy", provider: "codex", args: []string{"-c", `model="o3"`}},
 		{name: "codex model provider legacy", provider: "codex", args: []string{"-c", `model_provider="custom"`}},
 	} {
@@ -158,6 +168,132 @@ func TestOpenCodeCustomArgsCannotOverrideManagedModelOrSession(t *testing.T) {
 	want := []string{"-m", "custom/model", "--model=custom-inline", "-mattached", "--keep"}
 	if !reflect.DeepEqual(legacy, want) {
 		t.Fatalf("legacy filter = %v, want %v", legacy, want)
+	}
+}
+
+func TestOpenCodeShortGroupSelectorsPreserveSafeOptions(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		managed bool
+		args    []string
+		want    []string
+	}{
+		{
+			name: "interactive then continue",
+			args: []string{"-ic", "--keep", "value"},
+			want: []string{"-i", "--keep", "value"},
+		},
+		{
+			name: "continue then interactive",
+			args: []string{"-ci", "--keep", "value"},
+			want: []string{"-i", "--keep", "value"},
+		},
+		{
+			name: "grouped session consumes value",
+			args: []string{"-ics", "old-session", "--keep", "value"},
+			want: []string{"-i", "--keep", "value"},
+		},
+		{
+			name: "grouped continue and session consumes value",
+			args: []string{"-cs", "old-session", "--keep", "value"},
+			want: []string{"--keep", "value"},
+		},
+		{
+			name: "grouped session then continue leaves positional",
+			args: []string{"-sc", "old-session", "--keep", "value"},
+			want: []string{"old-session", "--keep", "value"},
+		},
+		{
+			name: "grouped inline session",
+			args: []string{"-ics=old-session", "--keep", "value"},
+			want: []string{"-i", "--keep", "value"},
+		},
+		{
+			name: "grouped model survives without managed model",
+			args: []string{"-cm", "custom/model", "--keep", "value"},
+			want: []string{"-m", "custom/model", "--keep", "value"},
+		},
+		{
+			name: "grouped interactive and model",
+			args: []string{"-icm", "custom/model", "--keep", "value"},
+			want: []string{"-im", "custom/model", "--keep", "value"},
+		},
+		{
+			name: "grouped inline model",
+			args: []string{"-icm=custom/model", "--keep"},
+			want: []string{"-im=custom/model", "--keep"},
+		},
+		{
+			name:    "managed model group drops model",
+			managed: true,
+			args:    []string{"-icm", "custom/model", "--keep", "value"},
+			want:    []string{"-i", "--keep", "value"},
+		},
+		{
+			name:    "managed continue and model",
+			managed: true,
+			args:    []string{"-cm", "custom/model", "--keep", "value"},
+			want:    []string{"--keep", "value"},
+		},
+		{
+			name:    "managed session first preserves interactive",
+			managed: true,
+			args:    []string{"-si", "--keep"},
+			want:    []string{"-i", "--keep"},
+		},
+		{
+			name: "middle model default stays empty before option",
+			args: []string{"-mc", "--keep", "value"},
+			want: []string{"-m", "--keep", "value"},
+		},
+		{
+			name: "middle model default stays empty before positional",
+			args: []string{"-mc", "message", "--keep"},
+			want: []string{"--model=", "message", "--keep"},
+		},
+		{
+			name:    "grouped array survives as final option",
+			managed: true,
+			args:    []string{"-icf", "a.txt", "--keep"},
+			want:    []string{"-if", "a.txt", "--keep"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := filterOpenCodeCustomArgs(tc.args, tc.managed, slog.Default())
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("filterOpenCodeCustomArgs(%v, managed=%v) = %v, want %v", tc.args, tc.managed, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOpenCodeShortGroupModelDigest(t *testing.T) {
+	t.Parallel()
+	base := ModelCustomArgsDigest("opencode", []string{"-m", "openai/gpt-5", "--keep"}, false)
+	if base == "" {
+		t.Fatal("base opencode model digest is empty")
+	}
+	for _, args := range [][]string{
+		{"-im", "openai/gpt-5", "--keep"},
+		{"-icm", "openai/gpt-5", "--keep"},
+		{"-cm", "openai/gpt-5", "--keep"},
+		{"-icm=openai/gpt-5", "--keep"},
+	} {
+		if got := ModelCustomArgsDigest("opencode", args, false); got != base {
+			t.Fatalf("equivalent grouped opencode args %v produced digest %q, want %q", args, got, base)
+		}
+	}
+	if got := ModelCustomArgsDigest("opencode", []string{"-icm", "openai/gpt-6", "--keep"}, false); got == base {
+		t.Fatalf("changed grouped opencode model kept digest %q", got)
+	}
+	for _, args := range [][]string{
+		{"-ic", "--keep"},
+		{"-mc", "--keep"},
+	} {
+		if got := ModelCustomArgsDigest("opencode", args, false); got != "" {
+			t.Fatalf("non-model grouped opencode args %v produced digest %q", args, got)
+		}
 	}
 }
 
@@ -285,6 +421,71 @@ func TestCodexProfileArg(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := CodexProfileArg(tc.args); got != tc.want {
 				t.Fatalf("CodexProfileArg(%v) = %q, want %q", tc.args, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCodexModelArgumentOverrides(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		sets [][]string
+		want CodexModelOverrides
+	}{
+		{
+			name: "separate config flags",
+			sets: [][]string{{"-c", `model="o3"`, "-c", `model_provider="openai"`}},
+			want: CodexModelOverrides{Model: "o3", ModelProvider: "openai"},
+		},
+		{
+			name: "attached config flags",
+			sets: [][]string{{"-cmodel=o3", `-cmodel_provider="openai"`}},
+			want: CodexModelOverrides{Model: "o3", ModelProvider: "openai"},
+		},
+		{
+			name: "inline config flags",
+			sets: [][]string{{"-c=model=o3", "--config=model_provider=openai"}},
+			want: CodexModelOverrides{Model: "o3", ModelProvider: "openai"},
+		},
+		{
+			name: "long separate config flags",
+			sets: [][]string{{"--config", "model=o3", "--config", "model_provider='openai'"}},
+			want: CodexModelOverrides{Model: "o3", ModelProvider: "openai"},
+		},
+		{
+			name: "model flag spellings",
+			sets: [][]string{{"-m", "o3", "--model=o4"}},
+			want: CodexModelOverrides{Model: "o4"},
+		},
+		{
+			name: "profile flag spellings",
+			sets: [][]string{{"-p", "work", "--profile=other", "-plast"}},
+			want: CodexModelOverrides{Profile: "last"},
+		},
+		{
+			name: "config profile key",
+			sets: [][]string{{"-c", `profile="work"`, "-c", `model="o3"`}},
+			want: CodexModelOverrides{Model: "o3", Profile: "work"},
+		},
+		{
+			name: "config value is not a selector",
+			sets: [][]string{{"-c", "-p=wrong", "-p", "right"}},
+			want: CodexModelOverrides{Profile: "right"},
+		},
+		{
+			name: "later launch regions win",
+			sets: [][]string{
+				{"-c", `model="prefix"`, "-c", `model_provider="prefix-provider"`, "-p", "work"},
+				{"-c", `model="extra"`, "-p", "extra-profile"},
+				{"-c", `model="custom"`, "-c", `model_provider="custom-provider"`},
+			},
+			want: CodexModelOverrides{Model: "custom", ModelProvider: "custom-provider", Profile: "extra-profile"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := CodexModelArgumentOverrides(tc.sets...); got != tc.want {
+				t.Fatalf("CodexModelArgumentOverrides(%v) = %+v, want %+v", tc.sets, got, tc.want)
 			}
 		})
 	}

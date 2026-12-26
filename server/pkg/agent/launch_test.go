@@ -557,6 +557,39 @@ func TestValidateCustomArgsLaunchPrefixFiltersEquivalentSessionSelectors(t *test
 	}
 }
 
+func TestValidateCustomArgsLaunchPrefixFiltersOpenCodeShortGroups(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		prefix []string
+		want   []string
+	}{
+		{
+			name:   "grouped session selectors",
+			prefix: []string{"start", "-ic", "-ics", "old", "-ics=old-inline", "--keep", "value", "q36"},
+			want:   []string{"start", "-i", "-i", "-i", "--keep", "value", "q36"},
+		},
+		{
+			name:   "grouped model survives without managed model",
+			prefix: []string{"start", "-cm", "custom/model", "q36"},
+			want:   []string{"start", "-m", "custom/model", "q36"},
+		},
+		{
+			name:   "historical attached session value",
+			prefix: []string{"start", "-sold", "-icf", "a.txt", "q36"},
+			want:   []string{"start", "-if", "a.txt", "q36"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := filterLaunchPrefix(tc.prefix, "opencode", slog.Default())
+			if strings.Join(got, "\x00") != strings.Join(tc.want, "\x00") {
+				t.Fatalf("filterLaunchPrefix(%v, opencode) = %v, want %v", tc.prefix, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestDimLaunchPrefixFiltersBlockedFlags proves the Dim launch-prefix safety
 // policy: allowed positional tokens reach the command ahead of the hardcoded
 // `acp` subcommand, while protocol-breaking flags (--help, --auth-setup,
