@@ -71,11 +71,31 @@ function isTerminalTaskStatus(status: AgentTask["status"]): boolean {
   return TERMINAL_STATUSES.includes(status);
 }
 
+function taskHandoffNote(task: AgentTask): string {
+  const value = (task as unknown as Record<string, unknown>).handoff_note;
+  return typeof value === "string" ? value : "";
+}
+
+function mergeProtocolResult(winner: unknown, supplement: unknown): unknown {
+  if (winner === null || winner === undefined) return supplement;
+  if (
+    typeof winner === "object" && !Array.isArray(winner)
+    && typeof supplement === "object" && supplement !== null && !Array.isArray(supplement)
+  ) {
+    return {
+      ...(supplement as Record<string, unknown>),
+      ...(winner as Record<string, unknown>),
+    };
+  }
+  return winner;
+}
+
 /**
  * Timeline responses strip handoffs and protocol text, and the timeline and
  * history queries can observe different replicas. Fill evidence from history,
- * but never let a nonterminal row overwrite a terminal status, and keep
- * completed_at paired with the terminal status.
+ * but never let a nonterminal row overwrite a terminal status. The winning
+ * task snapshot owns lifecycle and session fields, including explicit clears;
+ * history only supplies the protocol evidence timeline omits.
  */
 function mergeRelayTaskEvidence(
   timeline: readonly AgentTask[],
@@ -91,25 +111,21 @@ function mergeRelayTaskEvidence(
       const timelineTerminal = isTerminalTaskStatus(current.status);
       const historyTerminal = isTerminalTaskStatus(full.status);
       const historyLeads = historyTerminal && !timelineTerminal;
-      const timelineLeads = timelineTerminal && !historyTerminal;
-      return {
-        ...full,
-        status: historyLeads ? full.status : current.status,
-        dispatched_at: current.dispatched_at ?? full.dispatched_at,
-        started_at: current.started_at ?? full.started_at,
+      const winner = historyLeads ? full : current;
+      const supplement = historyLeads ? current : full;
+      const handoffNote = taskHandoffNote(winner) || taskHandoffNote(supplement);
+      const merged: AgentTask & { handoff_note?: string } = {
+        ...winner,
+        status: winner.status,
         completed_at: timelineTerminal
           ? (current.completed_at ?? full.completed_at)
           : historyTerminal
             ? (full.completed_at ?? current.completed_at)
             : null,
-        result: historyLeads
-          ? (full.result ?? current.result)
-          : timelineLeads
-            ? (current.result ?? full.result)
-            : (full.result ?? current.result),
-        error: current.error ?? full.error,
-        usage: current.usage ?? full.usage,
+        result: mergeProtocolResult(winner.result, supplement.result),
       };
+      if (handoffNote) merged.handoff_note = handoffNote;
+      return merged;
     }),
     ...timeline.filter((task) => !historyIds.has(task.id)),
   ];
@@ -135,13 +151,16 @@ function IssueWorkbench({ issueId, blockers }: { issueId: string; blockers: Issu
   const activeAgents = useMemo(() => agentRows.filter((agent) => !agent.archived_at), [agentRows]);
   const run = relay?.run ?? null;
   const decisions = relay?.decisions ?? [];
+  const needsHistoryEvidence = run !== null && relayNeedsHistoryEvidence(run);
   const { data: historyTasks } = useQuery({
     ...issueTasksOptions(issueId, false, "history"),
-    enabled: run !== null && relayNeedsHistoryEvidence(run),
+    enabled: needsHistoryEvidence,
   });
   const workflowTasks = useMemo(
-    () => mergeRelayTaskEvidence(tasks ?? [], historyTasks ?? []),
-    [tasks, historyTasks],
+    () => (needsHistoryEvidence
+      ? mergeRelayTaskEvidence(tasks ?? [], historyTasks ?? [])
+      : (tasks ?? [])),
+    [needsHistoryEvidence, tasks, historyTasks],
   );
   const task = useMemo(() => pickWorkbenchTask(workflowTasks), [workflowTasks]);
   const visibleTasks = useMemo(

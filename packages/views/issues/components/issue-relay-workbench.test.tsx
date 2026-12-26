@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 import { api } from "@multica/core/api";
 import { chatKeys } from "@multica/core/chat/queries";
-import { issueKeys } from "@multica/core/issues/queries";
+import { issueKeys, issueTasksOptions } from "@multica/core/issues/queries";
 import { TooltipProvider } from "@multica/ui/components/ui/tooltip";
 import type { Agent, AgentRuntime, AgentTask, IssueBlocker, IssueRelayState, RelayDecision, RelayRun } from "@multica/core/types";
 import { renderWithI18n } from "../../test/i18n";
@@ -114,6 +114,7 @@ function setup(
     runtimes?: AgentRuntime[];
     blockers?: IssueBlocker[];
     historyTasks?: AgentTask[];
+    cachedHistoryTasks?: AgentTask[];
   } = {},
 ): { container: HTMLElement; client: QueryClient } {
   const historyTasks = options.historyTasks ?? tasks;
@@ -124,6 +125,12 @@ function setup(
   vi.mocked(api.listRuntimes).mockResolvedValue(options.runtimes ?? []);
   vi.mocked(api.getIssueRelay).mockResolvedValue(options.relay ?? { run: null, decisions: [] });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  if (options.cachedHistoryTasks) {
+    client.setQueryData(
+      issueTasksOptions("issue-1", false, "history").queryKey,
+      options.cachedHistoryTasks,
+    );
+  }
   const wrap = (children: ReactNode) => (
     <TooltipProvider><QueryClientProvider client={client}>{children}</QueryClientProvider></TooltipProvider>
   );
@@ -166,6 +173,35 @@ describe("IssueRelayWorkbench", () => {
     const { container } = setup([task({ restricted: true })]);
     await waitFor(() => expect(api.listTasksByIssue).toHaveBeenCalled());
     expect(container.querySelector("[data-relay-workbench]")).toBeNull();
+  });
+
+  it("keeps a non-relay workbench and flow on timeline tasks over cached history", async () => {
+    const completed = task({
+      id: "task-done", status: "completed", workflow_step: "implement",
+      created_at: "2026-09-07T00:02:00Z",
+    });
+    const staleFallback = task({
+      id: "task-fallback", agent_id: "agent-2", status: "dispatched",
+      workflow_step: "review", created_at: "2026-09-07T00:01:00Z",
+    });
+    const cachedHistory = [completed, staleFallback];
+    setup([completed], {
+      relay: { run: null, decisions: [] },
+      historyTasks: cachedHistory,
+      cachedHistoryTasks: cachedHistory,
+    });
+
+    const flow = await screen.findByRole("region", { name: "Workflow flow" });
+    expect(flow).toHaveAttribute("data-workflow-mode", "single");
+    expect(flow.querySelector('[data-workflow-single-node="task-done"]')).toBeInTheDocument();
+    expect(flow.querySelector('[data-workflow-chain-step="task-fallback"]')).toBeNull();
+    const bench = await workbench();
+    expect(bench).toHaveAttribute("data-relay-workbench", "task-done");
+    expect(bench.querySelector("[data-workbench-status]")).toHaveTextContent("Completed");
+    expect(bench).not.toHaveTextContent("Agent agent-2");
+
+    await waitFor(() => expect(api.listTasksByIssue).toHaveBeenCalledTimes(1));
+    expect(api.listTasksByIssue).toHaveBeenCalledWith("issue-1", false, { view: "timeline" });
   });
 
   it("shows agent, status, step, workdir, branch and session continuity", async () => {
@@ -746,7 +782,8 @@ describe("8+2 relay", () => {
         id: "task-full", agent_id: "agent-1", status: "failed",
         workflow_step: "in_progress", started_at: "2026-09-07T00:03:00Z",
         completed_at: "2026-09-07T00:06:00Z",
-        result: { comment: "FULL_TEST: FAIL" }, error: "exit status 1",
+        result: { comment: "acceptance command failed" }, error: "exit status 1",
+        session_rollout_missing: true, retired_session_id: "old-session",
         created_at: "2026-09-07T00:03:00Z",
       }),
     ];
@@ -755,6 +792,7 @@ describe("8+2 relay", () => {
           id: item.id, agent_id: item.agent_id, status: "running",
           workflow_step: "in_progress",
           handoff_note: "Relay round 1/10 — Full test\nRun the full acceptance command: make check",
+          session_id: "0123456789abcdef", session_mode: "resumed",
           started_at: "2026-09-07T00:03:00Z", completed_at: null,
           result: null, error: null, created_at: item.created_at,
         })
@@ -772,7 +810,13 @@ describe("8+2 relay", () => {
     await waitFor(() => expect(flow.querySelector('[data-workflow-step="full_testing"]'))
       .toHaveAttribute("data-workflow-state", "danger"));
     expect(flow.querySelector("[data-workflow-next-step]")).toHaveAttribute("data-workflow-next-kind", "b2_blocked");
-    expect(await workbench()).toHaveTextContent("Failed");
+    const bench = await workbench();
+    expect(bench).toHaveTextContent("Failed");
+    expect(bench.querySelector("[data-workbench-session]")).toBeNull();
+    expect(bench.querySelector("[data-workbench-continuity]")).toBeNull();
+    expect(bench.querySelector("[data-workbench-rollout-missing]")).not.toBeNull();
+    expect(bench).toHaveTextContent("Earlier session lost");
+    expect(bench).not.toHaveTextContent("01234567");
 
     await userEvent.click(screen.getByRole("button", { name: "Expand workflow details" }));
     const row = flow.querySelector('[data-workflow-history-row="task-full"]') as HTMLElement;
