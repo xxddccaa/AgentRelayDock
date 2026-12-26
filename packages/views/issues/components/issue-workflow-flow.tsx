@@ -14,6 +14,7 @@ import {
   Workflow,
 } from "@multica/ui/icons";
 import type { AgentTask, RelayDecision, RelayRun } from "@multica/core/types";
+import { useReducedMotion } from "@multica/core/appearance";
 import { useTaskMessages } from "@multica/core/chat/queries";
 import { useActorName } from "@multica/core/workspace/hooks";
 import { buttonVariants } from "@multica/ui/components/ui/button";
@@ -62,6 +63,9 @@ export type WorkflowHintKind =
   | "approved_waived"
   | "approved_waived_pending_review"
   | "approved_waived_delivered"
+  | "approved_unverified_pending_review"
+  | "approved_unverified_delivered"
+  | "approved_unverified"
   | "paused"
   | "failed"
   | "chain_running"
@@ -92,7 +96,7 @@ export interface WorkflowHint {
 
 export type WorkflowRelayStepId = "blockers" | "coding" | "reviewing" | "full_testing" | "delivery";
 
-export type WorkflowFullTestOutcome = "passed" | "direct" | "waived";
+export type WorkflowFullTestOutcome = "passed" | "direct" | "waived" | "unverified";
 
 type RelayStageStates = Record<"coding" | "reviewing" | "full_testing" | "delivery", WorkflowStepState>;
 
@@ -140,6 +144,8 @@ export interface WorkflowChainModel {
   mode: "chain";
   steps: WorkflowChainStep[];
   visibleSteps: WorkflowChainStep[];
+  collapsedSteps: WorkflowChainStep[];
+  tailSteps: WorkflowChainStep[];
   collapsedCount: number;
   hint: WorkflowHint;
 }
@@ -185,6 +191,24 @@ const LIVE_TASK_STATUSES = new Set<AgentTask["status"]>([
 const COLLAPSED_CHAIN_TAIL = 4;
 
 const FULL_TEST_STEP_TOKENS = new Set(["full_test", "full-test", "fulltest", "full_testing"]);
+
+const PROTECTED_PATH_TITLE = "Protected path guardrail triggered";
+
+type RelayFullTestVerdict = "PASS" | "FAIL" | "ENV_BLOCKED" | "FIXED_FOR_REVIEW";
+type RelayReviewVerdict = "APPROVE" | "REVISE" | "BLOCKED";
+
+const FULL_TEST_VERDICT_RANK: Record<RelayFullTestVerdict, number> = {
+  PASS: 1,
+  FIXED_FOR_REVIEW: 2,
+  ENV_BLOCKED: 3,
+  FAIL: 4,
+};
+
+const REVIEW_VERDICT_RANK: Record<RelayReviewVerdict, number> = {
+  APPROVE: 1,
+  REVISE: 2,
+  BLOCKED: 3,
+};
 
 const NODE_STATE_CLASS: Record<WorkflowStepState, string> = {
   done: "border-success/35 bg-success/5",
@@ -255,7 +279,7 @@ function lineageParentId(task: AgentTask): string | null {
     || null;
 }
 
-/** Keep only the latest attempt of each retry/rerun lineage. */
+/** Use only the latest attempt of each retry/rerun lineage for derived state and hints. */
 function collapseRetryLineage(tasks: readonly AgentTask[]): AgentTask[] {
   const ordered = sortTasksByCreated(tasks);
   const byId = new Map(ordered.map((task) => [task.id, task]));
@@ -276,6 +300,103 @@ function collapseRetryLineage(tasks: readonly AgentTask[]): AgentTask[] {
     latestByRoot.set(rootOf(task), task);
   }
   return ordered.filter((task) => latestByRoot.get(rootOf(task))?.id === task.id);
+}
+
+function relayTaskResultText(task: AgentTask): string {
+  const parts: string[] = [];
+  const append = (value: unknown) => {
+    if (typeof value === "string" && value.trim()) parts.push(value.trim());
+  };
+  append(task.result);
+  if (task.result && typeof task.result === "object") {
+    const record = task.result as Record<string, unknown>;
+    for (const key of ["comment", "output", "summary", "text", "message"]) append(record[key]);
+  }
+  append(task.error);
+  return parts.join("\n");
+}
+
+function relayTaskHandoffNote(task: AgentTask): string {
+  // Task responses carry handoff_note through the loose task schema even
+  // though the shared client type does not expose it.
+  const value = (task as unknown as Record<string, unknown>).handoff_note;
+  return typeof value === "string" ? value : "";
+}
+
+function relayTaskMentionsFullTest(handoff: string): boolean {
+  return handoff.includes("— Full test") || handoff.includes("FULL_TEST: PASS | FAIL");
+}
+
+function normalizeEvidenceText(text: string): string {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^[\s>*_`#\-•]+/, "").replace(/[*_` \t\r]+$/, ""))
+    .join("\n");
+}
+
+function parseFullTestVerdict(text: string): RelayFullTestVerdict | null {
+  if (!text) return null;
+  const normalized = normalizeEvidenceText(text);
+  let verdict: RelayFullTestVerdict | null = null;
+  for (const match of normalized.matchAll(
+    /^FULL_TEST\s*[:：]\s*[*_`]*\s*(PASS|FAIL|ENV_BLOCKED|FIXED_FOR_REVIEW)\b(?![ \t]*\|)/gim,
+  )) {
+    const candidate = match[1]?.toUpperCase() as RelayFullTestVerdict | undefined;
+    if (candidate && (!verdict || FULL_TEST_VERDICT_RANK[candidate] > FULL_TEST_VERDICT_RANK[verdict])) {
+      verdict = candidate;
+    }
+  }
+  return verdict;
+}
+
+function parseReviewVerdict(text: string): RelayReviewVerdict | null {
+  if (!text) return null;
+  const normalized = normalizeEvidenceText(text);
+  let verdict: RelayReviewVerdict | null = null;
+  for (const match of normalized.matchAll(
+    /^VERDICT\s*[:：]\s*[*_`]*\s*(APPROVE|REVISE|BLOCKED)\b(?![ \t]*\|)/gim,
+  )) {
+    const candidate = match[1]?.toUpperCase() as RelayReviewVerdict | undefined;
+    if (candidate && (!verdict || REVIEW_VERDICT_RANK[candidate] > REVIEW_VERDICT_RANK[verdict])) {
+      verdict = candidate;
+    }
+  }
+  return verdict;
+}
+
+function parseLeadDecision(text: string): "APPROVE_AS_IS" | "UPDATE_FULL_TEST" | null {
+  if (!text) return null;
+  const normalized = normalizeEvidenceText(text);
+  const decisions = new Set<string>();
+  for (const match of normalized.matchAll(
+    /^LEAD_DECISION\s*[:：]\s*[*_`]*\s*(UPDATE[_\s-]?FULL[_\s-]?TEST|APPROVE[_\s-]?AS[_\s-]?IS|ESCALATE[_\s-]?B2|ESCALATE|A|B)\b(?![ \t]*\|)/gim,
+  )) {
+    if (!match[1]) continue;
+    const decision = match[1].toUpperCase().replace(/[\s-]+/g, "_");
+    decisions.add(decision === "ESCALATE" ? "ESCALATE_B2" : decision);
+  }
+  if (decisions.size !== 1) return null;
+  const decision = decisions.values().next().value;
+  return decision === "APPROVE_AS_IS" || decision === "UPDATE_FULL_TEST" ? decision : null;
+}
+
+function normalizeDecisionChoice(choice: string | null | undefined): string {
+  return choice?.trim().toLowerCase() ?? "";
+}
+
+function decisionTime(decision: RelayDecision): number {
+  const ms = Date.parse(decision.resolved_at ?? decision.created_at);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function latestResolvedDecision(
+  decisions: readonly RelayDecision[],
+  category?: RelayDecision["category"],
+): RelayDecision | undefined {
+  return decisions
+    .filter((decision) => decision.status === "resolved" && (!category || decision.category === category))
+    .toSorted((a, b) => decisionTime(a) - decisionTime(b))
+    .at(-1);
 }
 
 function relayProgressStates(
@@ -307,7 +428,9 @@ function relayProgressStates(
           ? "skipped"
           : fullTestOutcome === "waived"
             ? "waived"
-            : "done",
+            : fullTestOutcome === "passed"
+              ? "done"
+              : "warning",
         delivery: "done",
       };
     default:
@@ -315,44 +438,173 @@ function relayProgressStates(
   }
 }
 
+interface RelayHistoryEvidence {
+  states: RelayStageStates;
+  fullTestVerdict: RelayFullTestVerdict | null;
+  leadApproveAsIs: boolean;
+}
+
 /**
  * Reconstruct reached stages from the tasks that actually ran so a blocked or
  * failed run never marks a stage complete without completion evidence.
  */
-function relayEvidenceStates(history: readonly AgentTask[], run: RelayRun): RelayStageStates {
+function analyzeRelayHistory(
+  history: readonly AgentTask[],
+  run: RelayRun,
+  stage: string,
+  decisions: readonly RelayDecision[],
+): RelayHistoryEvidence {
   const states: RelayStageStates = {
     coding: "pending",
     reviewing: "pending",
     full_testing: "pending",
     delivery: "pending",
   };
-  let reviewerCount = 0;
+  const hasFullTestCmd = Boolean(run.full_test_cmd?.trim());
+  let nextCoderStep: RelayPipelineStep = "coding";
+  let lastPipelineStep: RelayPipelineStep | null = null;
+  let lastFullTestVerdict: RelayFullTestVerdict | null = null;
+  let leadApproveAsIs = false;
+  let pendingRetest = false;
+
   for (const task of collapseRetryLineage(history)) {
     const role = relayRoleForAgent(task.agent_id, run);
-    if (role === "lead") continue;
-    let step: RelayPipelineStep;
-    if (role === "reviewer") {
-      step = "reviewing";
-      reviewerCount += 1;
-    } else if (role === "coder") {
-      const explicitStep = task.workflow_step?.trim().toLowerCase() ?? "";
-      step = FULL_TEST_STEP_TOKENS.has(explicitStep) || reviewerCount >= run.round
-        ? "full_testing"
-        : "coding";
-    } else {
+    if (role === "lead") {
+      const parsedDecision = parseLeadDecision(relayTaskResultText(task));
+      const latestB1 = latestResolvedDecision(decisions, "b1");
+      const fallbackChoice = latestB1 ? normalizeDecisionChoice(latestB1.chosen_option).toUpperCase() : "";
+      const leadDecision = parsedDecision
+        ?? (fallbackChoice === "UPDATE_FULL_TEST" || fallbackChoice === "APPROVE_AS_IS"
+          ? fallbackChoice
+          : null);
+      if (leadDecision === "UPDATE_FULL_TEST") {
+        nextCoderStep = hasFullTestCmd ? "full_testing" : "coding";
+        pendingRetest = hasFullTestCmd;
+      } else if (leadDecision === "APPROVE_AS_IS") {
+        leadApproveAsIs = true;
+        nextCoderStep = "coding";
+      }
       continue;
     }
-    if (task.status === "completed") {
-      // A completed full test at a blocked stage did not pass: PASS moves the
-      // run straight to approval.
-      states[step] = step === "full_testing" ? "warning" : "done";
-    } else if (task.status === "failed" || task.status === "cancelled") {
-      states[step] = "danger";
-    } else if (LIVE_TASK_STATUSES.has(task.status)) {
-      states[step] = "active";
+    if (role !== "coder" && role !== "reviewer") {
+      continue;
+    }
+
+    if (role === "reviewer") {
+      const reviewVerdict = task.status === "completed"
+        ? parseReviewVerdict(relayTaskResultText(task))
+        : null;
+      if (task.status === "completed") {
+        states.reviewing = "done";
+        nextCoderStep = hasFullTestCmd && reviewVerdict !== "REVISE" && reviewVerdict !== "BLOCKED"
+          ? "full_testing"
+          : "coding";
+      } else if (task.status === "failed" || task.status === "cancelled") {
+        states.reviewing = "danger";
+      } else if (LIVE_TASK_STATUSES.has(task.status)) {
+        states.reviewing = "active";
+      }
+      lastPipelineStep = "reviewing";
+      continue;
+    }
+
+    const resultText = relayTaskResultText(task);
+    const fullTestVerdict = parseFullTestVerdict(resultText);
+    const explicitStep = task.workflow_step?.trim().toLowerCase() ?? "";
+    const handoff = relayTaskHandoffNote(task);
+    const explicitFullTest = FULL_TEST_STEP_TOKENS.has(explicitStep)
+      || relayTaskMentionsFullTest(handoff);
+    const explicitCoding = explicitStep === "coding" || explicitStep === "coder"
+      || handoff.includes("— Coding");
+    const decisionRequestsRetest = hasFullTestCmd
+      && lastPipelineStep === "full_testing"
+      && lastFullTestVerdict === "ENV_BLOCKED"
+      && normalizeDecisionChoice(latestResolvedDecision(decisions, "b1")?.chosen_option) === "update_full_test";
+    let step: RelayPipelineStep;
+    if (task.id === run.active_task_id && stage === "full_testing") step = "full_testing";
+    else if (task.id === run.active_task_id && stage === "coding") step = "coding";
+    else if (explicitCoding) step = "coding";
+    else if (explicitFullTest) step = "full_testing";
+    else if (fullTestVerdict !== null) step = "full_testing";
+    else if (hasFullTestCmd && (nextCoderStep === "full_testing" || pendingRetest || decisionRequestsRetest)) {
+      step = "full_testing";
+    }
+    else step = "coding";
+
+    const recordedVerdict = task.status === "completed" ? fullTestVerdict : null;
+    if (step === "full_testing") {
+      pendingRetest = false;
+      if (task.status === "completed") {
+        lastFullTestVerdict = recordedVerdict;
+        states.full_testing = recordedVerdict === "PASS" ? "done" : "warning";
+      } else if (task.status === "failed" || task.status === "cancelled") {
+        lastFullTestVerdict = null;
+        states.full_testing = "danger";
+      } else if (LIVE_TASK_STATUSES.has(task.status)) {
+        lastFullTestVerdict = null;
+        states.full_testing = "active";
+      }
+      nextCoderStep = "coding";
+      lastPipelineStep = "full_testing";
+    } else {
+      pendingRetest = false;
+      if (task.status === "completed") states.coding = "done";
+      else if (task.status === "failed" || task.status === "cancelled") states.coding = "danger";
+      else if (LIVE_TASK_STATUSES.has(task.status)) states.coding = "active";
+      nextCoderStep = "coding";
+      lastPipelineStep = "coding";
     }
   }
-  return states;
+  return { states, fullTestVerdict: lastFullTestVerdict, leadApproveAsIs };
+}
+
+function deliveryHasAcceptanceEvidence(run: RelayRun): boolean {
+  const delivery = run.delivery;
+  if (!delivery) return false;
+  return Boolean(
+    delivery.commit_sha?.trim()
+      || delivery.branch?.trim()
+      || delivery.diff_stat?.trim()
+      || delivery.diff_preview?.trim()
+      || delivery.test_summary?.trim()
+      || delivery.dirty_files?.length,
+  );
+}
+
+function hasB1ApproveAsIsDecision(decisions: readonly RelayDecision[]): boolean {
+  return decisions.some(
+    (decision) =>
+      decision.status === "resolved"
+      && decision.category === "b1"
+      && normalizeDecisionChoice(decision.chosen_option) === "approve_as_is",
+  );
+}
+
+function isB2ReleaseDecision(decision: RelayDecision): boolean {
+  if (decision.status !== "resolved" || decision.category !== "b2") return false;
+  const choice = normalizeDecisionChoice(decision.chosen_option);
+  if (!choice) return false;
+  if (choice === "approve_as_is") return true;
+  if (choice === "b") return false;
+  if (choice === "a") return decision.title === PROTECTED_PATH_TITLE;
+  return !decision.options.some((option) => normalizeDecisionChoice(option.id) === choice);
+}
+
+function deriveFullTestOutcome(
+  stage: string,
+  hasFullTestCmd: boolean,
+  run: RelayRun,
+  decisions: readonly RelayDecision[],
+  evidence: RelayHistoryEvidence,
+): WorkflowFullTestOutcome | undefined {
+  if (stage !== "approved") return undefined;
+  if (!hasFullTestCmd) return "direct";
+  const accepted = evidence.fullTestVerdict === "PASS"
+    || (!evidence.fullTestVerdict && deliveryHasAcceptanceEvidence(run));
+  if (accepted) return "passed";
+  if (hasB1ApproveAsIsDecision(decisions) || evidence.leadApproveAsIs) return "waived";
+  if (decisions.some(isB2ReleaseDecision)) return "waived";
+  return "unverified";
 }
 
 function pauseStates(
@@ -366,7 +618,11 @@ function pauseStates(
   };
 }
 
-function deriveRelayHint(run: RelayRun, hasFullTestCmd: boolean, waived: boolean): WorkflowHint {
+function deriveRelayHint(
+  run: RelayRun,
+  hasFullTestCmd: boolean,
+  fullTestOutcome: WorkflowFullTestOutcome | undefined,
+): WorkflowHint {
   const roundInfo = { round: run.round, maxRounds: run.max_total_rounds };
   switch (run.stage) {
     case "queued_dependency":
@@ -391,7 +647,7 @@ function deriveRelayHint(run: RelayRun, hasFullTestCmd: boolean, waived: boolean
       return { kind: "full_testing", tone: "info", current: "full_testing", next: "delivery", ...roundInfo };
     case "approved": {
       const deliveryStatus = run.delivery?.status;
-      if (waived) {
+      if (fullTestOutcome === "waived") {
         if (deliveryStatus === "pending_review") {
           return {
             kind: "approved_waived_pending_review",
@@ -411,6 +667,27 @@ function deriveRelayHint(run: RelayRun, hasFullTestCmd: boolean, waived: boolean
           };
         }
         return { kind: "approved_waived", tone: "success", current: "approved", next: null, ...roundInfo };
+      }
+      if (fullTestOutcome === "unverified") {
+        if (deliveryStatus === "pending_review") {
+          return {
+            kind: "approved_unverified_pending_review",
+            tone: "warning",
+            current: "approved",
+            next: "confirm_delivery",
+            ...roundInfo,
+          };
+        }
+        if (deliveryStatus === "delivered") {
+          return {
+            kind: "approved_unverified_delivered",
+            tone: "warning",
+            current: "approved",
+            next: null,
+            ...roundInfo,
+          };
+        }
+        return { kind: "approved_unverified", tone: "warning", current: "approved", next: null, ...roundInfo };
       }
       if (deliveryStatus === "pending_review") {
         return {
@@ -442,14 +719,6 @@ function deriveRelayHint(run: RelayRun, hasFullTestCmd: boolean, waived: boolean
   }
 }
 
-function hasApprovedAsIsDecision(decisions: readonly RelayDecision[]): boolean {
-  return decisions.some(
-    (decision) =>
-      decision.status === "resolved" &&
-      decision.chosen_option?.trim().toLowerCase() === "approve_as_is",
-  );
-}
-
 function deriveRelayModel(
   run: RelayRun,
   tasks: readonly AgentTask[],
@@ -460,18 +729,18 @@ function deriveRelayModel(
   const hasFullTestCmd = Boolean(run.full_test_cmd?.trim());
   const history = relayHistoryTasks(tasks, run);
   const waiting = run.waiting_on_blockers ?? [];
-  const waived = hasFullTestCmd && hasApprovedAsIsDecision(decisions);
-  const fullTestOutcome: WorkflowFullTestOutcome | undefined = effectiveStage === "approved"
-    ? !hasFullTestCmd
-      ? "direct"
-      : waived
-        ? "waived"
-        : "passed"
-    : undefined;
+  const evidence = analyzeRelayHistory(history, run, effectiveStage, decisions);
+  const fullTestOutcome = deriveFullTestOutcome(
+    effectiveStage,
+    hasFullTestCmd,
+    run,
+    decisions,
+    evidence,
+  );
   const blockedOrFailed =
     effectiveStage === "b1_pending" || effectiveStage === "b2_blocked" || effectiveStage === "failed";
   const storedStates = blockedOrFailed
-    ? relayEvidenceStates(history, run)
+    ? evidence.states
     : relayProgressStates(effectiveStage, hasFullTestCmd, fullTestOutcome);
   const progressedStates = effectiveStage === "approved" && run.delivery?.status === "pending_review"
     ? { ...storedStates, delivery: "active" as const }
@@ -556,7 +825,7 @@ function deriveRelayModel(
     reworkCount: Math.max(0, run.round - 1),
     branches,
     history,
-    hint: deriveRelayHint(run, hasFullTestCmd, fullTestOutcome === "waived"),
+    hint: deriveRelayHint(run, hasFullTestCmd, fullTestOutcome),
     fullTestOutcome,
   };
 }
@@ -610,24 +879,34 @@ function deriveChainHint(steps: readonly WorkflowChainStep[]): WorkflowHint {
   return { kind: "chain_completed", tone: "success", current: "completed", next: null };
 }
 
-function deriveChainModel(
-  tasks: readonly AgentTask[],
-  expanded: boolean,
-  limit: number,
-): WorkflowChainModel {
-  const steps: WorkflowChainStep[] = collapseRetryLineage(tasks).map((task) => ({
+function chainSteps(tasks: readonly AgentTask[]): WorkflowChainStep[] {
+  return tasks.map((task) => ({
     task,
     workflowStep: workflowStepLabel(task),
     state: chainStepState(task.status),
     duration: taskDuration(task),
   }));
-  const visibleSteps = expanded ? steps : steps.slice(Math.max(0, steps.length - limit));
+}
+
+function deriveChainModel(
+  tasks: readonly AgentTask[],
+  expanded: boolean,
+  limit: number,
+): WorkflowChainModel {
+  const steps = chainSteps(sortTasksByCreated(tasks));
+  const splitIndex = Math.max(0, steps.length - limit);
+  const collapsedSteps = steps.slice(0, splitIndex);
+  const tailSteps = steps.slice(splitIndex);
+  const visibleSteps = expanded ? steps : tailSteps;
   return {
     mode: "chain",
     steps,
     visibleSteps,
+    collapsedSteps,
+    tailSteps,
     collapsedCount: steps.length - visibleSteps.length,
-    hint: deriveChainHint(steps),
+    // The hint speaks for the current attempt; the timeline keeps every run.
+    hint: deriveChainHint(chainSteps(collapseRetryLineage(tasks))),
   };
 }
 
@@ -1054,17 +1333,30 @@ function ChainStepNode({ step, onOpen }: {
   );
 }
 
-function ChainStrip({ model, onOpen, onExpand }: {
+function ChainStrip({ model, onOpen, onExpand, reduceMotion }: {
   model: WorkflowChainModel;
   onOpen: (task: AgentTask, fromKeyboard: boolean) => void;
   onExpand: (fromKeyboard: boolean) => void;
+  reduceMotion: boolean;
 }) {
   const { t } = useT("issues");
   return (
     <div className="flex w-max items-center gap-1" data-workflow-chain-strip>
+      {model.collapsedSteps.length > 0 && (
+        <CollapsibleContent className={cn("shrink-0", reduceMotion && "transition-none")}>
+          <div className="flex items-center gap-1" data-workflow-chain-earlier>
+            {model.collapsedSteps.map((step) => (
+              <Fragment key={step.task.id}>
+                <ChainStepNode step={step} onOpen={onOpen} />
+                <ChevronRight aria-hidden data-workflow-connector className="size-3 shrink-0 text-muted-foreground/60" />
+              </Fragment>
+            ))}
+          </div>
+        </CollapsibleContent>
+      )}
       {model.collapsedCount > 0 && (
         <>
-          <button
+          <CollapsibleTrigger
             type="button"
             data-workflow-collapsed={model.collapsedCount}
             aria-label={t(($) => $.relay_workbench.flow.show_earlier, { count: model.collapsedCount })}
@@ -1072,11 +1364,11 @@ function ChainStrip({ model, onOpen, onExpand }: {
             className="shrink-0 rounded-md border border-dashed px-2 py-1 text-caption text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring motion-reduce:transition-none"
           >
             {t(($) => $.relay_workbench.flow.collapsed_more, { count: model.collapsedCount })}
-          </button>
+          </CollapsibleTrigger>
           <ChevronRight aria-hidden data-workflow-connector className="size-3 shrink-0 text-muted-foreground/60" />
         </>
       )}
-      {model.visibleSteps.map((step, index) => (
+      {model.tailSteps.map((step, index) => (
         <Fragment key={step.task.id}>
           {index > 0 && (
             <ChevronRight aria-hidden data-workflow-connector className="size-3 shrink-0 text-muted-foreground/60" />
@@ -1221,6 +1513,15 @@ function NextStepHint({ hint }: { hint: WorkflowHint }) {
     case "approved_waived":
       text = t(($) => $.relay_workbench.flow.hint_approved_waived);
       break;
+    case "approved_unverified_pending_review":
+      text = t(($) => $.relay_workbench.flow.hint_approved_unverified_pending_review);
+      break;
+    case "approved_unverified_delivered":
+      text = t(($) => $.relay_workbench.flow.hint_approved_unverified_delivered);
+      break;
+    case "approved_unverified":
+      text = t(($) => $.relay_workbench.flow.hint_approved_unverified);
+      break;
     case "paused":
       text = hint.pausedFrom
         ? t(($) => $.relay_workbench.flow.hint_paused_from, { stage: stageLabel(hint.pausedFrom) })
@@ -1308,6 +1609,7 @@ export function IssueWorkflowFlow({
   className,
 }: IssueWorkflowFlowProps) {
   const { t } = useT("issues");
+  const reduceMotion = useReducedMotion();
   const [expanded, setExpanded] = useState(false);
   const [transcriptRequest, setTranscriptRequest] = useState<TranscriptRequest | null>(null);
   const expandRef = useRef<HTMLButtonElement>(null);
@@ -1354,7 +1656,12 @@ export function IssueWorkflowFlow({
         <div className="min-w-0 flex-1 overflow-x-auto" data-workflow-strip>
           {model.mode === "relay" && <RelayStrip model={model} />}
           {model.mode === "chain" && (
-            <ChainStrip model={model} onOpen={openTranscript} onExpand={expandFromKeyboard} />
+            <ChainStrip
+              model={model}
+              onOpen={openTranscript}
+              onExpand={expandFromKeyboard}
+              reduceMotion={reduceMotion}
+            />
           )}
           {model.mode === "single" && <SingleStrip model={model} onOpen={openTranscript} />}
         </div>
@@ -1375,6 +1682,7 @@ export function IssueWorkflowFlow({
               aria-hidden
               className={cn(
                 "transition-transform duration-[180ms] ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none",
+                reduceMotion && "transition-none",
                 expanded && "rotate-90",
               )}
             />
@@ -1384,7 +1692,7 @@ export function IssueWorkflowFlow({
       {model.mode === "relay" && <RelaySidepaths model={model} />}
       <NextStepHint hint={model.hint} />
       {model.mode === "relay" && (
-        <CollapsibleContent>
+        <CollapsibleContent className={cn(reduceMotion && "transition-none")}>
           <RelayExpanded model={model} onOpen={openTranscript} />
         </CollapsibleContent>
       )}
