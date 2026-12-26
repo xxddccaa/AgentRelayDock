@@ -700,11 +700,13 @@ export function RelayDigestPanel({
         () => setReleaseNotesCopied(false),
         1800,
       );
-      toast.success(
+      const copiedMessage =
         releaseNotesFormat === "pr"
           ? t(($) => $.relay.overview.digest.release_notes.copied_pr)
-          : t(($) => $.relay.overview.digest.release_notes.copied_changelog),
-      );
+          : releaseNotesFormat === "mr"
+            ? t(($) => $.relay.overview.digest.release_notes.copied_mr)
+            : t(($) => $.relay.overview.digest.release_notes.copied_changelog);
+      toast.success(copiedMessage);
     } else {
       toast.error(t(($) => $.relay.overview.digest.release_notes.copy_failed));
     }
@@ -836,6 +838,20 @@ export function RelayDigestPanel({
                 >
                   <GitPullRequest className="size-3.5" aria-hidden />
                   {t(($) => $.relay.overview.digest.release_notes.formats.pr)}
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant={releaseNotesFormat === "mr" ? "default" : "ghost"}
+                  aria-pressed={releaseNotesFormat === "mr"}
+                  data-testid="relay-release-notes-format-mr"
+                  onClick={() => {
+                    setReleaseNotesFormat("mr");
+                    setReleaseNotesCopied(false);
+                  }}
+                >
+                  <GitBranch className="size-3.5" aria-hidden />
+                  {t(($) => $.relay.overview.digest.release_notes.formats.mr)}
                 </Button>
               </div>
               <span className="text-caption text-muted-foreground tabular-nums">

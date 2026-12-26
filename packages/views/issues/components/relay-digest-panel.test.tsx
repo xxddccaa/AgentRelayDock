@@ -858,6 +858,85 @@ describe("RelayDigestPanel interactions", () => {
     expect(screen.queryByTestId("relay-release-notes-panel")).not.toBeInTheDocument();
   });
 
+  it("switches release notes preview to MR format and copies the 4-section description", async () => {
+    const relays: WorkspaceRelaySummary[] = [
+      makeRelay({
+        id: "r-feat-mr",
+        issue_id: "i-1",
+        issue_identifier: "AGEN-39",
+        issue_title: "feat(relay): add release notes preview",
+        stage: "approved",
+        round: 2,
+        updated_at: "2026-12-25T01:00:00Z",
+        last_summary: "Added MR description builder",
+        delivery: makeDelivery({
+          status: "pending_review",
+          branch: "selfdev/wave6-workbench",
+          commit_sha: "abcdef1234567890",
+          diff_stat: "3 files changed, 90 insertions(+)",
+          test_summary: "PASS (12 tests, 0 failed)",
+        }),
+      }),
+      makeRelay({
+        id: "r-fix-mr",
+        issue_id: "i-2",
+        issue_identifier: "AGEN-40",
+        issue_title: "fix: repair copy tooltip",
+        stage: "approved",
+        round: 1,
+        updated_at: "2026-12-24T12:00:00Z",
+        delivery: makeDelivery({
+          status: "delivered",
+          branch: "fix/copy-tooltip",
+          commit_sha: "9876543210abcdef",
+          diff_stat: "1 file changed, 4 insertions(-)",
+          test_summary: "PASS (4 tests)",
+        }),
+      }),
+    ];
+
+    renderPanel(<RelayDigestPanel relays={relays} metrics={makeMetrics()} />);
+
+    fireEvent.click(screen.getByTestId("relay-release-notes-toggle"));
+    fireEvent.click(screen.getByTestId("relay-release-notes-format-mr"));
+
+    expect(screen.getByTestId("relay-release-notes-format-mr")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByTestId("relay-release-notes-format-changelog")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+
+    const preview = screen.getByTestId("relay-release-notes-preview");
+    expect(preview).toHaveTextContent(
+      "### MR Description (Why / What & How / Impact / Verification)",
+    );
+    expect(preview).toHaveTextContent("- **Why**:");
+    expect(preview).toHaveTextContent("- **What & How**:");
+    expect(preview).toHaveTextContent("- **Impact**:");
+    expect(preview).toHaveTextContent("- **Verification**:");
+    expect(preview).toHaveTextContent("Added MR description builder");
+    expect(preview).toHaveTextContent("- [x] **AGEN-39** — PASS (12 tests, 0 failed)");
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("relay-release-notes-copy-btn"));
+    });
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledTimes(1);
+    });
+    const copied = writeText.mock.calls[0]?.[0] as string;
+    expect(copied).toContain(
+      "### MR Description (Why / What & How / Impact / Verification)",
+    );
+    expect(copied).toContain("- **Why**:");
+    expect(copied).toContain("- **What & How**:");
+    expect(copied).toContain("- **Impact**:");
+    expect(copied).toContain("- **Verification**:");
+    expect(toast.success).toHaveBeenCalledWith("MR description copied as Markdown");
+  });
+
   it("shows localized Chinese labels and error toast when release notes copy fails", async () => {
     const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     localeState.locale = "zh-Hans";

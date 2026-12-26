@@ -297,4 +297,174 @@ describe("buildRelayReleaseNotes", () => {
     expect(md).toContain("- [ ] **AGEN-63** — PASS (12 tests, 1 error)");
     expect(md).toContain("- [ ] **AGEN-64** — ERROR: suite crashed");
   });
+
+  it("builds English MR description with Why / What & How / Impact / Verification sections", () => {
+    const relays = [
+      ...sampleRelays.slice(0, 3).map((relay, index) =>
+        index === 0
+          ? { ...relay, last_summary: "Implemented   release notes\nwith digest output" }
+          : relay,
+      ),
+      makeRelay({
+        id: "r-dirty-mr",
+        issue_id: "i-5",
+        issue_identifier: "AGEN-43",
+        issue_title: "fix/branch-heuristic",
+        round: 1,
+        last_summary: "Follow-up cleanup",
+        delivery: makeDelivery({
+          branch: "fix/branch-heuristic",
+          commit_sha: "",
+          diff_stat: "",
+          test_summary: "FULL_TEST: ENV_BLOCKED",
+          dirty_files: ["tmp.log", "notes.txt"],
+        }),
+      }),
+    ];
+
+    const md = buildRelayReleaseNotes(relays, {
+      format: "mr",
+      locale: "en",
+      windowLabel: "Last 7d",
+    });
+
+    expect(md).toContain("### MR Description (Why / What & How / Impact / Verification)");
+    expect(md).toContain("Window: **Last 7d** · Approved deliveries: **4**");
+    expect(md).toContain(
+      "- **Why**: This batch delivers **AGEN-39** (feat(relay): add release notes generator), **AGEN-40** (修复晨报复制按钮异常), **AGEN-41** (docs: update workflow notes), **AGEN-43** (fix/branch-heuristic);",
+    );
+    expect(md).toContain("Cherry-pick from <short_sha> / test MR !<id>");
+    expect(md).toContain("- **What & How**:");
+    expect(md).toContain(
+      "  - **AGEN-39** feat(relay): add release notes generator (R2/10) · `1111111` · `selfdev/wave6-workbench`",
+    );
+    expect(md).toContain("    - Summary: Implemented release notes with digest output");
+    expect(md).toContain("    - Diff stat: 2 files changed, 180 insertions(+)");
+    expect(md).toContain(
+      "  - **AGEN-43** fix/branch-heuristic (R1/10) · no-commit · `fix/branch-heuristic`",
+    );
+    expect(md).toContain("- **Impact**:");
+    expect(md).toContain(
+      "  - Branches: `selfdev/wave6-workbench`, `fix/digest-copy`, `fix/branch-heuristic`",
+    );
+    expect(md).toContain(
+      "  - Round stats: 4 approved · 2 first-pass · 2 reworked (R>1) · avg 1.8 rounds",
+    );
+    expect(md).toContain("  - **AGEN-43** Diff stat: no diff stat");
+    expect(md).toContain(
+      "  - Uncommitted files warning: 2 uncommitted file(s) (**AGEN-43** (2 file(s): tmp.log, notes.txt)); clean before merge.",
+    );
+    expect(md).toContain("- **Verification**:");
+    expect(md).toContain("  - [x] **AGEN-39** — PASS (10 tests)");
+    expect(md).toContain("  - [x] **AGEN-40** — PASS (6 tests, 0 failed)");
+    expect(md).toContain("  - [ ] **AGEN-41** — No test summary recorded");
+    expect(md).toContain("  - [ ] **AGEN-43** — FULL_TEST: ENV_BLOCKED");
+    expect(md).toContain("  - [ ] Uncommitted files remaining (2); clean before merge");
+    expect(md).not.toContain("AGEN-42");
+  });
+
+  it("builds Chinese MR description with clean-tree guidance and localized headings", () => {
+    const md = buildRelayReleaseNotes(sampleRelays.slice(0, 2), {
+      format: "mr",
+      locale: "zh",
+      windowLabel: "近 24 小时",
+    });
+
+    expect(md).toContain("### MR 描述（Why / What & How / Impact / Verification）");
+    expect(md).toContain("统计窗口：**近 24 小时** · 已通过交付：**2**");
+    expect(md).toContain(
+      "- **Why**：本批交付涵盖 **AGEN-39**（feat(relay): add release notes generator）、**AGEN-40**（修复晨报复制按钮异常）；",
+    );
+    expect(md).toContain(
+      "  - **AGEN-40** 修复晨报复制按钮异常 (R1/10) · `2222222` · `fix/digest-copy`",
+    );
+    expect(md).toContain("- **Impact**：");
+    expect(md).toContain("  - 可按需补充配置 / DB 迁移 / 接口兼容性与测试关注点。");
+    expect(md).toContain("  - [x] **AGEN-39** — PASS (10 tests)");
+    expect(md).toContain("  - [x] **AGEN-40** — PASS (6 tests, 0 failed)");
+    expect(md).toContain("  - [x] 工作区干净（无未提交文件）");
+    expect(md).not.toContain("AGEN-42");
+  });
+
+  it("builds empty MR description placeholders in both locales", () => {
+    const zh = buildRelayReleaseNotes([], {
+      format: "mr",
+      locale: "zh",
+      windowLabel: "近 12 小时",
+    });
+    expect(zh).toContain("### MR 描述（Why / What & How / Impact / Verification）");
+    expect(zh).toContain("统计窗口：**近 12 小时** · 已通过交付：**0**");
+    expect(zh).toContain("- **Why**：该时间窗口内暂无已通过的接力交付");
+    expect(zh).toContain("- **What & How**：该时间窗口内暂无已通过的接力交付。");
+    expect(zh).toContain("- **Impact**：该时间窗口内暂无已通过的接力交付");
+    expect(zh).toContain("  - [ ] 该时间窗口内暂无待验证的交付");
+
+    const en = buildRelayReleaseNotes([], {
+      format: "mr",
+      locale: "en",
+      windowLabel: "Last 12h",
+    });
+    expect(en).toContain("### MR Description (Why / What & How / Impact / Verification)");
+    expect(en).toContain("Window: **Last 12h** · Approved deliveries: **0**");
+    expect(en).toContain("- **Why**: No approved relay deliveries in this window");
+    expect(en).toContain("  - [ ] No deliveries to verify in this window");
+  });
+
+  it("checks full untruncated test_summary in MR verification and keeps failures unchecked", () => {
+    const longPrefix = `PASS ${"suite-step ".repeat(14)}`;
+    expect(longPrefix.length).toBeGreaterThan(120);
+
+    const md = buildRelayReleaseNotes(
+      [
+        makeRelay({
+          id: "r-mr-long-env-blocked",
+          issue_identifier: "AGEN-60",
+          issue_title: "Long summary with trailing ENV_BLOCKED",
+          delivery: makeDelivery({
+            test_summary: `${longPrefix}FULL_TEST: ENV_BLOCKED`,
+          }),
+        }),
+        makeRelay({
+          id: "r-mr-long-failed",
+          issue_identifier: "AGEN-61",
+          issue_title: "Long summary with trailing failed count",
+          delivery: makeDelivery({
+            test_summary: `${longPrefix}2 failed`,
+          }),
+        }),
+        makeRelay({
+          id: "r-mr-zero-errors",
+          issue_identifier: "AGEN-62",
+          issue_title: "Clean run with zero errors",
+          delivery: makeDelivery({
+            test_summary: "PASS (18 tests, 0 failed, 0 errors)",
+          }),
+        }),
+        makeRelay({
+          id: "r-mr-one-error",
+          issue_identifier: "AGEN-63",
+          issue_title: "Run with one error",
+          delivery: makeDelivery({
+            test_summary: "PASS (12 tests, 1 error)",
+          }),
+        }),
+        makeRelay({
+          id: "r-mr-error-prefix",
+          issue_identifier: "AGEN-64",
+          issue_title: "Run with ERROR prefix",
+          delivery: makeDelivery({
+            test_summary: "ERROR: suite crashed",
+          }),
+        }),
+      ],
+      { format: "mr", locale: "en", windowLabel: "Last 24h" },
+    );
+
+    expect(md).toContain("  - [ ] **AGEN-60** — PASS suite-step");
+    expect(md).toContain("…");
+    expect(md).toContain("  - [ ] **AGEN-61** — PASS suite-step");
+    expect(md).toContain("  - [x] **AGEN-62** — PASS (18 tests, 0 failed, 0 errors)");
+    expect(md).toContain("  - [ ] **AGEN-63** — PASS (12 tests, 1 error)");
+    expect(md).toContain("  - [ ] **AGEN-64** — ERROR: suite crashed");
+  });
 });

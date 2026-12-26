@@ -2312,6 +2312,171 @@ describe("release-notes", () => {
     });
   });
 
+  it("supports the mr format with the 4-section MR description in zh and en", async () => {
+    await withMock(healthyRoutes({ [`GET ${relaysPath}`]: { relays: sampleRelays() } }), async (mock) => {
+      const zh = await bridge(mock, "release-notes", ["--since", "12h", "--lang", "zh", "--format", "mr"]);
+      assert.equal(zh.code, 0, zh.all);
+      assert.match(zh.stdout, /^### MR 描述（Why \/ What & How \/ Impact \/ Verification）$/m);
+      assert.match(zh.stdout, /统计窗口：\S+ -> \S+ · 已通过交付：3/);
+      assert.match(
+        zh.stdout,
+        /- \*\*Why\*\*：本批交付涵盖 \*\*AGEN-41\*\*（Add release notes generator）、\*\*AGEN-44\*\*（Approved without delivery metadata）、\*\*AGEN-42\*\*（Add Playwright visualization regressions）/,
+      );
+      assert.match(zh.stdout, /\*\*AGEN-41\*\* Add release notes generator \(R1\/10\) · `abcdef12` · `selfdev\/wave6-rn`/);
+      assert.match(zh.stdout, /- 摘要：Implemented changelog and PR output\./);
+      assert.match(zh.stdout, /- 变更统计：1 file changed, 80 insertions\(\+\)/);
+      assert.match(zh.stdout, /- \*\*Impact\*\*：/);
+      assert.match(zh.stdout, /涉及分支：`selfdev\/wave6-rn`、`selfdev\/wave6-e2e`/);
+      assert.match(zh.stdout, /轮次统计：共 3 单 · 首轮通过 2 · 返工 \(R>1\) 1 · 平均 1\.3 轮/);
+      assert.match(zh.stdout, /未提交文件警告：共 1 项未提交（\*\*AGEN-42\*\*（1 项：tmp\/leftover\.log））/);
+      assert.match(zh.stdout, /- \*\*Verification\*\*：/);
+      assert.match(zh.stdout, /- \[x\] \*\*AGEN-41\*\* — node --test scripts\/dock-bridge\.test\.mjs passed/);
+      assert.match(zh.stdout, /- \[ \] \*\*AGEN-44\*\* — 未上报测试摘要/);
+      assert.match(zh.stdout, /- \[x\] \*\*AGEN-42\*\* — playwright --list passed/);
+      assert.match(zh.stdout, /- \[ \] 工作区存在未提交文件（共 1 项）/);
+      assert.match(zh.stdout, /- \[x\] \*\*AGEN-41\*\* 交付卡已人工签收/);
+      assert.match(zh.stdout, /- \[ \] \*\*AGEN-44\*\* 交付状态：无交付卡/);
+      assert.match(zh.stdout, /- \[ \] \*\*AGEN-42\*\* 交付状态：待签收/);
+      assert.match(zh.stdout, /\*\*AGEN-44\*\* Approved without delivery metadata \(R1\/10\) · 无提交/);
+      assert.doesNotMatch(zh.stdout, /AGEN-10|AGEN-43/);
+
+      const en = await bridge(mock, "release-notes", ["--since", "12h", "--lang", "en", "--format", "mr"]);
+      assert.equal(en.code, 0, en.all);
+      assert.match(en.stdout, /^### MR Description \(Why \/ What & How \/ Impact \/ Verification\)$/m);
+      assert.match(en.stdout, /Window: \S+ -> \S+ · Approved deliveries: 3/);
+      assert.match(en.stdout, /- \*\*Why\*\*: This batch delivers \*\*AGEN-41\*\* \(Add release notes generator\)/);
+      assert.match(en.stdout, /- \*\*What & How\*\*:/);
+      assert.match(en.stdout, /- Summary: Implemented changelog and PR output\./);
+      assert.match(en.stdout, /- Diff stat: 1 file changed, 80 insertions\(\+\)/);
+      assert.match(en.stdout, /- \*\*Impact\*\*:/);
+      assert.match(en.stdout, /- Branches: `selfdev\/wave6-rn`, `selfdev\/wave6-e2e`/);
+      assert.match(en.stdout, /- Round stats: 3 approved · 2 first-pass · 1 reworked \(R>1\) · avg 1\.3 rounds/);
+      assert.match(en.stdout, /- \*\*AGEN-44\*\* Diff stat: no diff stat/);
+      assert.match(
+        en.stdout,
+        /Uncommitted files warning: 1 uncommitted file\(s\) \(\*\*AGEN-42\*\* \(1 file\(s\): tmp\/leftover\.log\)\)/,
+      );
+      assert.match(en.stdout, /- \*\*Verification\*\*:/);
+      assert.match(en.stdout, /- \[x\] \*\*AGEN-41\*\* — node --test scripts\/dock-bridge\.test\.mjs passed/);
+      assert.match(en.stdout, /- \[ \] \*\*AGEN-44\*\* — No test summary reported/);
+      assert.match(en.stdout, /- \[x\] \*\*AGEN-42\*\* — playwright --list passed/);
+      assert.match(en.stdout, /- \[ \] Uncommitted files remaining \(1\)/);
+      assert.match(en.stdout, /- \[x\] \*\*AGEN-41\*\* Delivery signed off/);
+      assert.match(en.stdout, /- \[ \] \*\*AGEN-44\*\* Delivery status: no delivery card/);
+      assert.match(en.stdout, /- \[ \] \*\*AGEN-42\*\* Delivery status: pending_review/);
+      assert.match(en.stdout, /\*\*AGEN-44\*\* Approved without delivery metadata \(R1\/10\) · no-commit/);
+
+      const json = await bridge(mock, "release-notes", ["--since", "12h", "--lang", "zh", "--format", "mr", "--json"]);
+      assert.equal(json.code, 0, json.all);
+      const parsed = JSON.parse(json.stdout);
+      assert.equal(parsed.format, "mr");
+      assert.equal(parsed.count, 3);
+      assert.match(parsed.markdown, /### MR 描述（Why \/ What & How \/ Impact \/ Verification）/);
+    });
+  });
+
+  it("handles an empty mr window and reports format mr in JSON", async () => {
+    await withMock(healthyRoutes({ [`GET ${relaysPath}`]: { relays: [] } }), async (mock) => {
+      const zh = await bridge(mock, "release-notes", ["--lang", "zh", "--format", "mr", "--json"]);
+      assert.equal(zh.code, 0, zh.all);
+      const parsed = JSON.parse(zh.stdout);
+      assert.equal(parsed.format, "mr");
+      assert.equal(parsed.count, 0);
+      assert.match(parsed.markdown, /### MR 描述（Why \/ What & How \/ Impact \/ Verification）/);
+      assert.match(parsed.markdown, /已通过交付：0/);
+      assert.match(parsed.markdown, /- \*\*Why\*\*：窗口内暂无已通过的接力交付/);
+      assert.match(parsed.markdown, /- \*\*Verification\*\*：\n  - \[ \] 窗口内暂无待验证的交付/);
+
+      const en = await bridge(mock, "release-notes", ["--lang", "en", "--format", "mr"]);
+      assert.equal(en.code, 0, en.all);
+      assert.match(en.stdout, /### MR Description \(Why \/ What & How \/ Impact \/ Verification\)/);
+      assert.match(en.stdout, /No approved relay deliveries in this window/);
+      assert.match(en.stdout, /- \[ \] No deliveries to verify in this window/);
+    });
+  });
+
+  it("evaluates MR test summaries against failure markers while treating zero failures as passing", async () => {
+    const relays = [
+      {
+        id: "mr-zero",
+        issue_identifier: "AGEN-71",
+        issue_title: "Zero failure run",
+        stage: "approved",
+        round: 1,
+        max_total_rounds: 10,
+        updated_at: isoAgo(10 * minute),
+        delivery: {
+          status: "delivered",
+          commit_sha: "aaaaaaa11111111",
+          branch: "feat/zero",
+          diff_stat: "1 file changed, 1 insertion(+)",
+          test_summary: "PASS (10 tests, 0 failed, 0 errors)",
+          dirty_files: [],
+        },
+      },
+      {
+        id: "mr-env",
+        issue_identifier: "AGEN-72",
+        issue_title: "Blocked full test",
+        stage: "approved",
+        round: 1,
+        max_total_rounds: 10,
+        updated_at: isoAgo(20 * minute),
+        delivery: {
+          status: "delivered",
+          commit_sha: "bbbbbbb22222222",
+          branch: "feat/env",
+          diff_stat: "1 file changed, 2 insertions(+)",
+          test_summary: "FULL_TEST: ENV_BLOCKED",
+          dirty_files: [],
+        },
+      },
+      {
+        id: "mr-failed",
+        issue_identifier: "AGEN-73",
+        issue_title: "Failing run",
+        stage: "approved",
+        round: 1,
+        max_total_rounds: 10,
+        updated_at: isoAgo(30 * minute),
+        delivery: {
+          status: "delivered",
+          commit_sha: "ccccccc33333333",
+          branch: "feat/fail",
+          diff_stat: "1 file changed, 3 insertions(+)",
+          test_summary: "2 failed",
+          dirty_files: [],
+        },
+      },
+      {
+        id: "mr-error",
+        issue_identifier: "AGEN-74",
+        issue_title: "Single error run",
+        stage: "approved",
+        round: 1,
+        max_total_rounds: 10,
+        updated_at: isoAgo(40 * minute),
+        delivery: {
+          status: "delivered",
+          commit_sha: "ddddddd44444444",
+          branch: "feat/error",
+          diff_stat: "1 file changed, 4 insertions(+)",
+          test_summary: "PASS (12 tests, 1 error)",
+          dirty_files: [],
+        },
+      },
+    ];
+    await withMock(healthyRoutes({ [`GET ${relaysPath}`]: { relays } }), async (mock) => {
+      const result = await bridge(mock, "release-notes", ["--since", "12h", "--lang", "en", "--format", "mr"]);
+      assert.equal(result.code, 0, result.all);
+      assert.match(result.stdout, /- \[x\] \*\*AGEN-71\*\* — PASS \(10 tests, 0 failed, 0 errors\)/);
+      assert.match(result.stdout, /- \[ \] \*\*AGEN-72\*\* — FULL_TEST: ENV_BLOCKED/);
+      assert.match(result.stdout, /- \[ \] \*\*AGEN-73\*\* — 2 failed/);
+      assert.match(result.stdout, /- \[ \] \*\*AGEN-74\*\* — PASS \(12 tests, 1 error\)/);
+      assert.match(result.stdout, /- \[x\] Clean working tree \(no uncommitted files\)/);
+    });
+  });
+
   it("redacts tokens, Bearer headers, JSON secrets, and database URLs from text and JSON output", async () => {
     const leakyRelays = [
       {
@@ -2334,7 +2499,14 @@ describe("release-notes", () => {
       },
     ];
     await withMock(healthyRoutes({ [`GET ${relaysPath}`]: { relays: leakyRelays } }), async (mock) => {
-      for (const args of [[], ["--lang", "en", "--format", "pr"], ["--json"]]) {
+      for (const args of [
+        [],
+        ["--lang", "en", "--format", "pr"],
+        ["--lang", "zh", "--format", "mr"],
+        ["--lang", "en", "--format", "mr"],
+        ["--json"],
+        ["--format", "mr", "--json"],
+      ]) {
         const result = await bridge(mock, "release-notes", args);
         assert.equal(result.code, 0, result.all);
         assert.doesNotMatch(result.all, new RegExp(TOKEN));

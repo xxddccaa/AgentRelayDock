@@ -2327,16 +2327,18 @@
           "none": "No delivery card"
         },
         "release_notes": {
-          "toggle": "Release Notes / PR",
+          "toggle": "Release Notes / PR / MR",
           "format_label": "Output format",
           "formats": {
             "changelog": "Changelog",
-            "pr": "PR Description"
+            "pr": "PR Description",
+            "mr": "MR Description"
           },
           "approved_count": "{{count}} approved",
           "copy": "Copy",
           "copied_changelog": "Changelog copied as Markdown",
           "copied_pr": "PR description copied as Markdown",
+          "copied_mr": "MR description copied as Markdown",
           "copy_failed": "Could not copy release notes",
           "close": "Close preview"
         }

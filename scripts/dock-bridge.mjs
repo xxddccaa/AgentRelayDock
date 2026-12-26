@@ -10,7 +10,7 @@
 //   node scripts/dock-bridge.mjs relays [--stage STAGE]
 //   node scripts/dock-bridge.mjs watch --issue REF [--issue REF2 ...] [--interval SEC] [--timeout SEC] [--orphan-grace SEC] [--notify-macos] [--webhook-url URL]
 //   node scripts/dock-bridge.mjs digest [--since 12h] [--json]
-//   node scripts/dock-bridge.mjs release-notes [--since 12h] [--lang zh|en] [--format changelog|pr] [--json]
+//   node scripts/dock-bridge.mjs release-notes [--since 12h] [--lang zh|en] [--format changelog|pr|mr] [--json]
 //   node scripts/dock-bridge.mjs metrics [--json]
 //   node scripts/dock-bridge.mjs resolve-b2 --issue REF --decision ID --choice OPTION \
 //        --confirm-human-approval
@@ -46,7 +46,7 @@ const WEBHOOK_TIMEOUT_MS = 5_000;
 const MACOS_NOTIFY_TIMEOUT_MS = 5_000;
 const DEFAULT_DIGEST_SINCE = "12h";
 const RELEASE_NOTE_LANGS = new Set(["zh", "en"]);
-const RELEASE_NOTE_FORMATS = new Set(["changelog", "pr"]);
+const RELEASE_NOTE_FORMATS = new Set(["changelog", "pr", "mr"]);
 const DEFAULT_SSH_RUNTIME_PORT = 18372;
 const SSH_RUNTIME_ACTIONS = new Set(["render", "init", "list", "remove"]);
 const SSH_RUNTIME_PLATFORMS = new Set(["darwin", "linux"]);
@@ -118,7 +118,7 @@ Commands:
   relays      List 8+2 relay runs, with pending red-line (B2) decisions
   watch       Poll one or more relay issues until approved, blocked, failed, or orphaned
   digest        Summarize recent relay activity, alerts, pending B2/deliveries and totals
-  release-notes Generate redacted Changelog or GitHub PR notes from approved relay deliveries
+  release-notes Generate redacted Changelog, GitHub PR notes, or MR descriptions from approved relay deliveries
   metrics       Show workspace-wide 8+2 observability totals
   resolve-b2  Record a human decision on a pending B2 red line
   ssh-runtime Generate or manage offline SSH reverse-tunnel runtime bridge configs
@@ -142,7 +142,7 @@ relays      [--stage ${RELAY_STAGES.join("|")}]
 watch       --issue REF [--issue REF2 ...] [--interval SEC] [--timeout SEC]
             [--orphan-grace SEC] [--notify-macos] [--webhook-url URL] [--json]
 digest        [--since 12h] [--json]
-release-notes [--since 12h] [--lang zh|en] [--format changelog|pr] [--json]
+release-notes [--since 12h] [--lang zh|en] [--format changelog|pr|mr] [--json]
 metrics       [--json]
 resolve-b2  --issue REF --decision ID --choice OPTION_ID|${ACCEPT_AS_IS_CHOICES[0]} [--instruction TEXT]
             --confirm-human-approval
@@ -2195,8 +2195,183 @@ function deliveryStatusLabel(status, isZh) {
   return isZh ? "无交付卡" : "no delivery card";
 }
 
+const RELEASE_NOTE_ZERO_FAILURE_RE = /\b0\s+(?:fail(?:ed|ures?|s)?|errors?)\b/gi;
+const RELEASE_NOTE_FAILURE_MARKER_RE = /\b(?:fail|failed|failure|errors?|env_blocked)\b|失败|未通过/i;
+
+function collapseNoteText(value) {
+  return String(value || "").replace(/\s+/g, " ").trim();
+}
+
+function isMrTestSummaryPassing(testSummary) {
+  const collapsed = collapseNoteText(testSummary);
+  if (!collapsed) return false;
+  const cleaned = collapsed.replace(RELEASE_NOTE_ZERO_FAILURE_RE, "");
+  return !RELEASE_NOTE_FAILURE_MARKER_RE.test(cleaned);
+}
+
+function renderMrReleaseNotes({ items, windowStart, windowEnd, isZh }) {
+  const lines = [
+    isZh
+      ? "### MR 描述（Why / What & How / Impact / Verification）"
+      : "### MR Description (Why / What & How / Impact / Verification)",
+    isZh
+      ? `统计窗口：${windowStart} -> ${windowEnd} · 已通过交付：${items.length}`
+      : `Window: ${windowStart} -> ${windowEnd} · Approved deliveries: ${items.length}`,
+  ];
+
+  if (items.length === 0) {
+    lines.push(
+      isZh
+        ? "- **Why**：窗口内暂无已通过的接力交付，暂无可描述的变更背景。"
+        : "- **Why**: No approved relay deliveries in this window, so there is no change background to describe yet.",
+      isZh
+        ? "- **What & How**：窗口内暂无已通过的接力交付。"
+        : "- **What & How**: No approved relay deliveries in this window.",
+      isZh
+        ? "- **Impact**：窗口内暂无已通过的接力交付，无涉及分支与变更统计。"
+        : "- **Impact**: No approved relay deliveries in this window; no branches or diff stats to report.",
+      isZh ? "- **Verification**：" : "- **Verification**:",
+      isZh
+        ? "  - [ ] 窗口内暂无待验证的交付"
+        : "  - [ ] No deliveries to verify in this window",
+    );
+    return redact(lines.join("\n"));
+  }
+
+  const branches = [...new Set(items.map((item) => item.branch).filter(Boolean))];
+  const dirtyItems = items.filter((item) => item.dirty_files.length > 0);
+  const totalDirty = items.reduce((sum, item) => sum + item.dirty_files.length, 0);
+  const firstPass = items.filter((item) => item.round <= 1).length;
+  const reworked = items.length - firstPass;
+  const avgRounds = (
+    items.reduce((sum, item) => sum + (Number(item.round) || 0), 0) / items.length
+  )
+    .toFixed(1)
+    .replace(/\.0$/, "");
+  const issueRefs = items
+    .map((item) =>
+      isZh
+        ? `**${item.issue_identifier}**（${collapseNoteText(item.issue_title)}）`
+        : `**${item.issue_identifier}** (${collapseNoteText(item.issue_title)})`,
+    )
+    .join(isZh ? "、" : ", ");
+
+  lines.push(
+    isZh
+      ? `- **Why**：本批交付涵盖 ${issueRefs}；请补充业务背景、触发原因与目标；若为生产 cherry-pick，注明来源（如 \`Cherry-pick from <short_sha> / test MR !<id>\`）。`
+      : `- **Why**: This batch delivers ${issueRefs}; replace with the business background, trigger, and goal; for a production cherry-pick, note the source (e.g. \`Cherry-pick from <short_sha> / test MR !<id>\`).`,
+  );
+
+  lines.push(isZh ? "- **What & How**：" : "- **What & How**:");
+  for (const item of items) {
+    const parts = [
+      `**${item.issue_identifier}** ${collapseNoteText(item.issue_title)} (R${item.round}/${item.max_total_rounds})`,
+      item.short_sha ? `\`${item.short_sha}\`` : isZh ? "无提交" : "no-commit",
+    ];
+    if (item.branch) parts.push(`\`${item.branch}\``);
+    lines.push(`  - ${parts.join(" · ")}`);
+    if (item.summary) {
+      lines.push(
+        isZh
+          ? `    - 摘要：${collapseNoteText(item.summary)}`
+          : `    - Summary: ${collapseNoteText(item.summary)}`,
+      );
+    }
+    const statLine = diffStatSummaryLine(item.diff_stat);
+    if (statLine) {
+      lines.push(isZh ? `    - 变更统计：${statLine}` : `    - Diff stat: ${statLine}`);
+    }
+  }
+
+  lines.push(isZh ? "- **Impact**：" : "- **Impact**:");
+  lines.push(
+    isZh
+      ? `  - 涉及分支：${branches.length ? branches.map((b) => `\`${b}\``).join("、") : "—"}`
+      : `  - Branches: ${branches.length ? branches.map((b) => `\`${b}\``).join(", ") : "—"}`,
+  );
+  lines.push(
+    isZh
+      ? `  - 轮次统计：共 ${items.length} 单 · 首轮通过 ${firstPass} · 返工 (R>1) ${reworked} · 平均 ${avgRounds} 轮`
+      : `  - Round stats: ${items.length} approved · ${firstPass} first-pass · ${reworked} reworked (R>1) · avg ${avgRounds} rounds`,
+  );
+  for (const item of items) {
+    const statLine = diffStatSummaryLine(item.diff_stat);
+    lines.push(
+      isZh
+        ? `  - **${item.issue_identifier}** 变更统计：${statLine || "无变更统计"}`
+        : `  - **${item.issue_identifier}** Diff stat: ${statLine || "no diff stat"}`,
+    );
+  }
+  if (totalDirty > 0) {
+    const dirtyDetail = dirtyItems
+      .map((item) =>
+        isZh
+          ? `**${item.issue_identifier}**（${item.dirty_files.length} 项：${item.dirty_files.join(", ")}）`
+          : `**${item.issue_identifier}** (${item.dirty_files.length} file(s): ${item.dirty_files.join(", ")})`,
+      )
+      .join(isZh ? "；" : "; ");
+    lines.push(
+      isZh
+        ? `  - 未提交文件警告：共 ${totalDirty} 项未提交（${dirtyDetail}），合并前请清理。`
+        : `  - Uncommitted files warning: ${totalDirty} uncommitted file(s) (${dirtyDetail}); clean before merge.`,
+    );
+  } else {
+    lines.push(
+      isZh
+        ? "  - 可按需补充配置 / DB 迁移 / 接口兼容性与测试关注点。"
+        : "  - Add config / DB migration / API compatibility notes and test focus points as needed.",
+    );
+  }
+
+  lines.push(isZh ? "- **Verification**：" : "- **Verification**:");
+  for (const item of items) {
+    const testNote = collapseNoteText(item.test_summary);
+    if (!testNote) {
+      lines.push(
+        isZh
+          ? `  - [ ] **${item.issue_identifier}** — 未上报测试摘要`
+          : `  - [ ] **${item.issue_identifier}** — No test summary reported`,
+      );
+    } else {
+      lines.push(
+        `  - [${isMrTestSummaryPassing(testNote) ? "x" : " "}] **${item.issue_identifier}** — ${testNote}`,
+      );
+    }
+  }
+  lines.push(
+    totalDirty > 0
+      ? isZh
+        ? `  - [ ] 工作区存在未提交文件（共 ${totalDirty} 项），合并前请清理`
+        : `  - [ ] Uncommitted files remaining (${totalDirty}); clean before merge`
+      : isZh
+        ? "  - [x] 工作区干净（无未提交文件）"
+        : "  - [x] Clean working tree (no uncommitted files)",
+  );
+  for (const item of items) {
+    const signedOff = item.delivery_status === "delivered";
+    lines.push(
+      isZh
+        ? `  - [${signedOff ? "x" : " "}] **${item.issue_identifier}** ${
+            signedOff
+              ? "交付卡已人工签收"
+              : `交付状态：${deliveryStatusLabel(item.delivery_status, true)}`
+          }`
+        : `  - [${signedOff ? "x" : " "}] **${item.issue_identifier}** ${
+            signedOff
+              ? "Delivery signed off"
+              : `Delivery status: ${deliveryStatusLabel(item.delivery_status, false)}`
+          }`,
+    );
+  }
+
+  return redact(lines.join("\n"));
+}
+
 function renderReleaseNotes({ items, since, windowStart, windowEnd, lang = "zh", format = "changelog" }) {
   const isZh = lang === "zh";
+  if (format === "mr") {
+    return renderMrReleaseNotes({ items, windowStart, windowEnd, isZh });
+  }
   const isPr = format === "pr";
   const lines = [];
 

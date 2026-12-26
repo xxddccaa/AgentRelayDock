@@ -1,6 +1,6 @@
 import type { WorkspaceRelaySummary } from "@multica/core/types";
 
-export type ReleaseNotesFormat = "changelog" | "pr";
+export type ReleaseNotesFormat = "changelog" | "pr" | "mr";
 export type ReleaseNotesLocale = "zh" | "en";
 
 export interface BuildRelayReleaseNotesOptions {
@@ -331,9 +331,169 @@ function buildPrDescriptionMarkdown(
   return lines.join("\n");
 }
 
+function formatMrSummaryItem(relay: WorkspaceRelaySummary, isZh: boolean): string[] {
+  const sha = shortCommitSha(relay.delivery?.commit_sha);
+  const branch = relay.delivery?.branch?.trim() ?? "";
+  const summary = collapseWhitespace(relay.last_summary ?? "");
+  const diffStat = summarizeDiffStat(relay.delivery?.diff_stat);
+
+  const parts: string[] = [
+    `**${relay.issue_identifier}** ${collapseWhitespace(relay.issue_title)} (R${relay.round}/${relay.max_total_rounds})`,
+    sha ? `\`${sha}\`` : isZh ? "无提交" : "no-commit",
+  ];
+  if (branch) parts.push(`\`${branch}\``);
+
+  const lines = [`  - ${parts.join(" · ")}`];
+  if (summary) {
+    lines.push(isZh ? `    - 摘要：${summary}` : `    - Summary: ${summary}`);
+  }
+  if (diffStat) {
+    lines.push(isZh ? `    - 变更统计：${diffStat}` : `    - Diff stat: ${diffStat}`);
+  }
+  return lines;
+}
+
+function buildMrDescriptionMarkdown(
+  approved: readonly WorkspaceRelaySummary[],
+  isZh: boolean,
+  windowLabel: string,
+): string {
+  const lines: string[] = [
+    isZh
+      ? "### MR 描述（Why / What & How / Impact / Verification）"
+      : "### MR Description (Why / What & How / Impact / Verification)",
+  ];
+
+  if (windowLabel) {
+    lines.push(
+      isZh
+        ? `统计窗口：**${windowLabel}** · 已通过交付：**${approved.length}**`
+        : `Window: **${windowLabel}** · Approved deliveries: **${approved.length}**`,
+    );
+  }
+
+  if (approved.length === 0) {
+    lines.push(
+      isZh
+        ? "- **Why**：该时间窗口内暂无已通过的接力交付，暂无可描述的变更背景。"
+        : "- **Why**: No approved relay deliveries in this window, so there is no change background to describe yet.",
+      isZh
+        ? "- **What & How**：该时间窗口内暂无已通过的接力交付。"
+        : "- **What & How**: No approved relay deliveries in this window.",
+      isZh
+        ? "- **Impact**：该时间窗口内暂无已通过的接力交付，无涉及分支与变更统计。"
+        : "- **Impact**: No approved relay deliveries in this window; no branches or diff stats to report.",
+      isZh ? "- **Verification**：" : "- **Verification**:",
+      isZh
+        ? "  - [ ] 该时间窗口内暂无待验证的交付"
+        : "  - [ ] No deliveries to verify in this window",
+    );
+    return lines.join("\n");
+  }
+
+  const stats = computeRoundStats(approved);
+  const branches = collectBranches(approved);
+  const dirtyRelays = approved.filter(
+    (relay) => (relay.delivery?.dirty_files?.length ?? 0) > 0,
+  );
+  const totalDirty = dirtyRelays.reduce(
+    (sum, relay) => sum + (relay.delivery?.dirty_files?.length ?? 0),
+    0,
+  );
+  const issueRefs = approved
+    .map((relay) =>
+      isZh
+        ? `**${relay.issue_identifier}**（${collapseWhitespace(relay.issue_title)}）`
+        : `**${relay.issue_identifier}** (${collapseWhitespace(relay.issue_title)})`,
+    )
+    .join(isZh ? "、" : ", ");
+
+  lines.push(
+    isZh
+      ? `- **Why**：本批交付涵盖 ${issueRefs}；请补充业务背景、触发原因与目标；若为生产 cherry-pick，注明来源（如 \`Cherry-pick from <short_sha> / test MR !<id>\`）。`
+      : `- **Why**: This batch delivers ${issueRefs}; replace with the business background, trigger, and goal; for a production cherry-pick, note the source (e.g. \`Cherry-pick from <short_sha> / test MR !<id>\`).`,
+  );
+
+  lines.push(isZh ? "- **What & How**：" : "- **What & How**:");
+  for (const relay of approved) {
+    lines.push(...formatMrSummaryItem(relay, isZh));
+  }
+
+  lines.push(isZh ? "- **Impact**：" : "- **Impact**:");
+  lines.push(
+    isZh
+      ? `  - 涉及分支：${branches.length > 0 ? branches.map((b) => `\`${b}\``).join("、") : "—"}`
+      : `  - Branches: ${branches.length > 0 ? branches.map((b) => `\`${b}\``).join(", ") : "—"}`,
+  );
+  lines.push(
+    isZh
+      ? `  - 轮次统计：共 ${stats.total} 单 · 首轮通过 ${stats.firstPass} · 返工 (R>1) ${stats.reworked} · 平均 ${stats.avgRounds} 轮`
+      : `  - Round stats: ${stats.total} approved · ${stats.firstPass} first-pass · ${stats.reworked} reworked (R>1) · avg ${stats.avgRounds} rounds`,
+  );
+  for (const relay of approved) {
+    const diffStat = summarizeDiffStat(relay.delivery?.diff_stat);
+    lines.push(
+      isZh
+        ? `  - **${relay.issue_identifier}** 变更统计：${diffStat || "无变更统计"}`
+        : `  - **${relay.issue_identifier}** Diff stat: ${diffStat || "no diff stat"}`,
+    );
+  }
+  if (totalDirty > 0) {
+    const dirtyDetail = dirtyRelays
+      .map((relay) => {
+        const count = relay.delivery?.dirty_files?.length ?? 0;
+        const files = (relay.delivery?.dirty_files ?? []).join(", ");
+        return isZh
+          ? `**${relay.issue_identifier}**（${count} 项：${files}）`
+          : `**${relay.issue_identifier}** (${count} file(s): ${files})`;
+      })
+      .join(isZh ? "；" : "; ");
+    lines.push(
+      isZh
+        ? `  - 未提交文件警告：共 ${totalDirty} 项未提交（${dirtyDetail}），合并前请清理。`
+        : `  - Uncommitted files warning: ${totalDirty} uncommitted file(s) (${dirtyDetail}); clean before merge.`,
+    );
+  } else {
+    lines.push(
+      isZh
+        ? "  - 可按需补充配置 / DB 迁移 / 接口兼容性与测试关注点。"
+        : "  - Add config / DB migration / API compatibility notes and test focus points as needed.",
+    );
+  }
+
+  lines.push(isZh ? "- **Verification**：" : "- **Verification**:");
+  for (const relay of approved) {
+    const fullTestSummary = collapseWhitespace(relay.delivery?.test_summary ?? "");
+    const testSummary = summarizeTestResult(fullTestSummary);
+    if (!fullTestSummary) {
+      lines.push(
+        isZh
+          ? `  - [ ] **${relay.issue_identifier}** — 未记录测试摘要`
+          : `  - [ ] **${relay.issue_identifier}** — No test summary recorded`,
+      );
+    } else {
+      lines.push(
+        `  - [${isPassingTestSummary(fullTestSummary) ? "x" : " "}] **${relay.issue_identifier}** — ${testSummary}`,
+      );
+    }
+  }
+  lines.push(
+    totalDirty > 0
+      ? isZh
+        ? `  - [ ] 工作区存在未提交文件（共 ${totalDirty} 项），合并前请清理`
+        : `  - [ ] Uncommitted files remaining (${totalDirty}); clean before merge`
+      : isZh
+        ? "  - [x] 工作区干净（无未提交文件）"
+        : "  - [x] Clean working tree (no uncommitted files)",
+  );
+
+  return lines.join("\n");
+}
+
 /**
- * Generates clean Markdown release notes (Changelog) or a PR description from
- * approved relay deliveries in the current digest window.
+ * Generates clean Markdown release notes (Changelog), a PR description, or a
+ * 4-section MR description from approved relay deliveries in the current digest
+ * window.
  */
 export function buildRelayReleaseNotes(
   relays: readonly WorkspaceRelaySummary[],
@@ -345,6 +505,9 @@ export function buildRelayReleaseNotes(
 
   if (options.format === "pr") {
     return buildPrDescriptionMarkdown(approved, isZh, windowLabel);
+  }
+  if (options.format === "mr") {
+    return buildMrDescriptionMarkdown(approved, isZh, windowLabel);
   }
   return buildChangelogMarkdown(approved, isZh, windowLabel);
 }
