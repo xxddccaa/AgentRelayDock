@@ -3,7 +3,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { I18nProvider } from "@multica/core/i18n/react";
 import { setCurrentWorkspace } from "@multica/core/platform";
-import { attachmentToDraftUpload } from "@multica/core/drafts";
+import {
+  attachmentToDraftUpload,
+  clearRegisteredWorkspaceDrafts,
+  resetAllRegisteredDrafts,
+} from "@multica/core/drafts";
 import type { Attachment } from "@multica/core/types";
 import enCommon from "../../locales/en/common.json";
 import enChat from "../../locales/en/chat.json";
@@ -304,7 +308,7 @@ describe("ChatInput workspace input history", () => {
 
     expect(pressHistoryKey("ArrowUp")).toBe(false);
     expect(editor().value).toBe("first message");
-    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("first message");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBeUndefined();
   });
 
   it("browses newest to oldest, stashes the draft, and restores it on the way down", async () => {
@@ -371,10 +375,48 @@ describe("ChatInput workspace input history", () => {
     });
     await waitFor(() => expect(editor().value).toBe(""));
 
+    expect(useChatStore.getState().inputDrafts["session-a"]).toBeUndefined();
+    expect(useChatStore.getState().inputDrafts["session-b"]).toBeUndefined();
     expect(pressHistoryKey("ArrowUp")).toBe(false);
     expect(editor().value).toBe("newest");
-    expect(useChatStore.getState().inputDrafts["session-a"]).toBe("older");
-    expect(useChatStore.getState().inputDrafts["session-b"]).toBe("newest");
+    expect(useChatStore.getState().inputDrafts["session-a"]).toBeUndefined();
+    expect(useChatStore.getState().inputDrafts["session-b"]).toBeUndefined();
+  });
+
+  it("keeps an empty draft slot empty when switching sessions during history browsing", async () => {
+    useChatStore.setState({
+      inputDrafts: { __new__: "", "session-b": "B draft" },
+      inputHistory: ["recalled history"],
+    });
+    renderInput();
+
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("recalled history");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("");
+
+    // Switching to another empty draft must replace the recalled document even
+    // though the controlled draft value did not change.
+    act(() => {
+      useChatStore.getState().setActiveSession("session-a");
+    });
+    await waitFor(() => expect(editor().value).toBe(""));
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("");
+    expect(useChatStore.getState().inputDrafts["session-a"]).toBeUndefined();
+    expect(sendButton()).toBeDisabled();
+
+    act(() => {
+      useChatStore.getState().setActiveSession("session-b");
+    });
+    await waitFor(() => expect(editor().value).toBe("B draft"));
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("");
+    expect(useChatStore.getState().inputDrafts["session-b"]).toBe("B draft");
+
+    act(() => {
+      useChatStore.getState().setActiveSession(null);
+    });
+    await waitFor(() => expect(editor().value).toBe(""));
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("");
+    expect(sendButton()).toBeDisabled();
   });
 
   it("isolates history browsing across a workspace switch on the same mounted composer", async () => {
@@ -414,6 +456,114 @@ describe("ChatInput workspace input history", () => {
     expect(useChatStore.getState().inputDrafts["__new__"]).toBe("B original draft");
   });
 
+  it("preserves an unedited draft across a workspace round trip while browsing history", async () => {
+    const draftsA = JSON.stringify({ __new__: "A original draft" });
+    const draftsB = JSON.stringify({ __new__: "B original draft" });
+    chatStorage.values.set("multica:chat:drafts:acme", draftsA);
+    chatStorage.values.set(
+      `${INPUT_HISTORY_STORAGE_PREFIX}:acme`,
+      JSON.stringify(["A history"]),
+    );
+    chatStorage.values.set("multica:chat:drafts:beta", draftsB);
+    chatStorage.values.set(
+      `${INPUT_HISTORY_STORAGE_PREFIX}:beta`,
+      JSON.stringify(["B history"]),
+    );
+    useChatStore.setState({
+      inputDrafts: { __new__: "A original draft" },
+      inputHistory: ["A history"],
+    });
+    renderInput();
+
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("A history");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("A original draft");
+    expect(chatStorage.values.get("multica:chat:drafts:acme")).toBe(draftsA);
+
+    await act(async () => {
+      setCurrentWorkspace("beta", "ws_b");
+      await flush();
+    });
+    await waitFor(() => expect(editor().value).toBe("B original draft"));
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("B original draft");
+    expect(useChatStore.getState().inputHistory).toEqual(["B history"]);
+    expect(chatStorage.values.get("multica:chat:drafts:acme")).toBe(draftsA);
+    expect(chatStorage.values.get("multica:chat:drafts:beta")).toBe(draftsB);
+
+    await act(async () => {
+      setCurrentWorkspace("acme", "ws_a");
+      await flush();
+    });
+    await waitFor(() => expect(editor().value).toBe("A original draft"));
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("A original draft");
+    expect(useChatStore.getState().inputHistory).toEqual(["A history"]);
+    expect(chatStorage.values.get("multica:chat:drafts:acme")).toBe(draftsA);
+    expect(chatStorage.values.get("multica:chat:drafts:beta")).toBe(draftsB);
+    expect(pressHistoryKey("ArrowDown")).toBe(true);
+    expect(editor().value).toBe("A original draft");
+  });
+
+  it("preserves an unedited draft across unmount and remount while browsing history", () => {
+    useChatStore.setState({
+      inputDrafts: { __new__: "original draft" },
+      inputHistory: ["recalled history"],
+    });
+    const first = renderInput();
+
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("recalled history");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("original draft");
+
+    first.unmount();
+    renderInput();
+
+    expect(editor().value).toBe("original draft");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("original draft");
+  });
+
+  it("does not restore browsed drafts after logout cleanup", async () => {
+    useChatStore.getState().setInputDraft("__new__", "private draft");
+    chatStorage.values.set(
+      `${INPUT_HISTORY_STORAGE_PREFIX}:acme`,
+      JSON.stringify(["private history"]),
+    );
+    useChatStore.setState({ inputHistory: ["private history"] });
+    renderInput();
+
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("private history");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("private draft");
+
+    const adapter = {
+      getItem: (key: string) => chatStorage.values.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        chatStorage.values.set(key, value);
+      },
+      removeItem: (key: string) => {
+        chatStorage.values.delete(key);
+      },
+      keys: () => [...chatStorage.values.keys()],
+    };
+
+    await act(async () => {
+      resetAllRegisteredDrafts();
+      clearRegisteredWorkspaceDrafts(adapter, "acme");
+      setCurrentWorkspace(null, null);
+      await flush();
+    });
+    await waitFor(() => expect(editor().value).toBe(""));
+    expect(useChatStore.getState().inputDrafts).toEqual({});
+    expect(useChatStore.getState().inputHistory).toEqual([]);
+    expect(chatStorage.values.has("multica:chat:drafts:acme")).toBe(false);
+    expect(chatStorage.values.has(`${INPUT_HISTORY_STORAGE_PREFIX}:acme`)).toBe(false);
+
+    expect(pressHistoryKey("ArrowDown")).toBe(true);
+    expect(pressHistoryKey("ArrowUp")).toBe(true);
+    expect(editor().value).toBe("");
+    expect(chatStorage.values.has("multica:chat:drafts:acme")).toBe(false);
+    expect(chatStorage.values.has(`${INPUT_HISTORY_STORAGE_PREFIX}:acme`)).toBe(false);
+  });
+
   it("does not flush a previous workspace's pending edit into the next workspace", async () => {
     useChatStore.setState({
       inputDrafts: { __new__: "A draft" },
@@ -434,7 +584,7 @@ describe("ChatInput workspace input history", () => {
 
     editorState.deferUpdates = true;
     fireEvent.change(editor(), { target: { value: "A edited" } });
-    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("A history");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("A draft");
 
     await act(async () => {
       setCurrentWorkspace("beta", "ws_b");
@@ -446,7 +596,7 @@ describe("ChatInput workspace input history", () => {
     // The first browse in B must start from B's loaded draft, not A's edit.
     expect(pressHistoryKey("ArrowUp")).toBe(false);
     expect(editor().value).toBe("B history");
-    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("B history");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("B original draft");
     expect(pressHistoryKey("ArrowDown")).toBe(false);
     expect(editor().value).toBe("B original draft");
     expect(useChatStore.getState().inputDrafts["__new__"]).toBe("B original draft");
@@ -771,7 +921,7 @@ describe("ChatInput workspace input history", () => {
 
     editorState.deferUpdates = true;
     fireEvent.change(editor(), { target: { value: "newer edited" } });
-    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("newer");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBeUndefined();
 
     // The key is not consumed: the pending edit commits and browsing exits.
     expect(pressHistoryKey("ArrowDown")).toBe(true);
@@ -936,6 +1086,41 @@ describe("ChatInput workspace input history", () => {
     expect(useChatStore.getState().inputDrafts["__new__"]).toBe("new draft");
   });
 
+  it("preserves a restored draft when a recalled history item finishes sending", async () => {
+    useChatStore.setState({
+      inputDrafts: { __new__: "original draft" },
+      inputHistory: ["recalled history"],
+    });
+    let finishSend!: () => void;
+    const onSend = vi.fn<ChatInputOnSend>((_content, _ids, commitInput) =>
+      new Promise<boolean>((resolve) => {
+        finishSend = () => {
+          commitInput?.();
+          resolve(true);
+        };
+      }),
+    );
+    renderInput({ onSend });
+
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("recalled history");
+    await waitFor(() => expect(sendButton()).not.toBeDisabled());
+    fireEvent.click(sendButton());
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    expect(onSend.mock.calls[0]![0]).toBe("recalled history");
+
+    expect(pressHistoryKey("ArrowDown")).toBe(false);
+    expect(editor().value).toBe("original draft");
+
+    await act(async () => {
+      finishSend();
+      await flush();
+    });
+    expect(editor().value).toBe("original draft");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("original draft");
+    expect(useChatStore.getState().inputHistory).toEqual(["recalled history"]);
+  });
+
   it("preserves a stashed draft and its attachment when a pending new-chat send opens its session", async () => {
     const attachment = makeAttachment("att-1");
     const newDraft = "follow-up ![shot.png](/api/attachments/att-1/download)";
@@ -972,7 +1157,7 @@ describe("ChatInput workspace input history", () => {
     fireEvent.change(editor(), { target: { value: newDraft } });
     expect(pressHistoryKey("ArrowUp")).toBe(false);
     expect(editor().value).toBe("old template");
-    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("old template");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe(newDraft);
     expect(useChatStore.getState().inputDraftAttachments["__new__"]).toHaveLength(1);
 
     await act(async () => {
@@ -1047,7 +1232,7 @@ describe("ChatInput workspace input history", () => {
       await flush();
     });
     expect(editor().value).toBe("old message");
-    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("old message");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe(newDraft);
     expect(useChatStore.getState().inputDraftAttachments["__new__"]).toHaveLength(1);
 
     expect(pressHistoryKey("ArrowDown")).toBe(false);

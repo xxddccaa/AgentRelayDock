@@ -389,7 +389,15 @@ export function ChatInput({
       // never file them under the current store namespace.
       if (loadedWorkspaceSlugRef.current !== getCurrentSlug()) return;
       setIsEmpty(!markdown.trim());
-      if (markdown.trim() !== (lastAppliedHistoryRef.current ?? "").trim()) {
+      const applied = lastAppliedHistoryRef.current;
+      const browsing = historyOwnerRef.current !== null && historyCursorRef.current >= 0;
+      // History browsing is presentation-only. An echo of the recalled body
+      // (upload settle, editor sync) must not replace the persisted draft;
+      // only a real edit exits browsing and becomes a draft.
+      if (browsing && applied !== null && markdown.trim() === applied.trim()) {
+        return;
+      }
+      if (markdown.trim() !== (applied ?? "").trim()) {
         resetHistoryNavigation();
       }
       commitDraft(key, markdown);
@@ -397,18 +405,15 @@ export function ChatInput({
     [commitDraft, resetHistoryNavigation],
   );
 
-  const applyHistoryContent = useCallback(
-    (next: string) => {
-      lastAppliedHistoryRef.current = next;
-      editorRef.current?.adoptContent(next);
-      editorRef.current?.focus("end");
-      setIsEmpty(!next.trim());
-      // Browsing is temporary: keep the draft's uploaded records intact so
-      // restoring the draft can still send their attachment IDs.
-      commitDraft(draftKey, next, { pruneAttachments: false });
-    },
-    [commitDraft, draftKey],
-  );
+  const applyHistoryContent = useCallback((next: string) => {
+    lastAppliedHistoryRef.current = next;
+    editorRef.current?.adoptContent(next);
+    editorRef.current?.focus("end");
+    setIsEmpty(!next.trim());
+    // Browsing is presentation-only: never overwrite the persisted draft or
+    // prune its attachment records. The slot keeps the user's original text
+    // (including an empty draft) until they edit or send.
+  }, []);
   // Submit gate. `uploading` disables the SubmitButton the instant an upload
   // starts; `isBlocked()` is re-read inside handleSend for the paths that skip
   // the button entirely (Mod+Enter mid-paste, drag-drop racing the keyboard).
@@ -492,9 +497,12 @@ export function ChatInput({
           // Flushing cancels the debounced onUpdate, so sync the empty state
           // here as well or Send stays enabled over a cleared composer.
           setIsEmpty(!pending.trim());
-          commitDraft(editorDraftKeyRef.current, pending);
-          resetHistoryNavigation();
-          return false;
+          const applied = lastAppliedHistoryRef.current;
+          if (applied === null || pending.trim() !== applied.trim()) {
+            commitDraft(editorDraftKeyRef.current, pending);
+            resetHistoryNavigation();
+            return false;
+          }
         }
       }
 
@@ -591,26 +599,13 @@ export function ChatInput({
       deferredAdoptRef.current = false;
       return;
     }
-    if (!workspaceChanged && draftChanged) {
-      // A session switch can land while a browse session still holds a draft
-      // stashed by pressing ArrowUp (for example the owner auto-opens the
-      // session a pending new-chat send just created). Preserve that newer
-      // draft and its attachment records in the slot it was typed in before
-      // the browse session is discarded.
-      const owner = historyOwnerRef.current;
-      const stash = draftStashRef.current;
-      const hasAttachments =
-        (useChatStore.getState().inputDraftAttachments[loadedKey]?.length ?? 0) > 0;
-      if (
-        owner !== null &&
-        owner.workspaceSlug === activeWorkspaceSlug &&
-        owner.draftKey === loadedKey &&
-        stash !== null &&
-        (stash.trim() !== "" || hasAttachments)
-      ) {
-        commitDraft(loadedKey, stash, { pruneAttachments: false });
-      }
-    }
+    // Browsing never wrote the recalled body into the slot, so the source
+    // draft (text and attachments) is already intact. Still force an adopt
+    // after browsing: the target draft's value may equal the source's prop
+    // value (for example both are empty), so ContentEditor's value-sync effect
+    // would otherwise leave the recalled document on screen.
+    const wasBrowsing =
+      historyOwnerRef.current !== null || historyCursorRef.current >= 0;
     resetHistoryNavigation();
     if (editorRef.current?.hasActiveUploads() === true) {
       if (workspaceChanged) {
@@ -640,14 +635,16 @@ export function ChatInput({
     loadedWorkspaceSlugRef.current = activeWorkspaceSlug;
     editorDraftKeyRef.current = draftKey;
     setLoadedDraftKey(draftKey);
-    const mustAdopt = workspaceChanged || deferredAdoptRef.current;
+    const mustAdopt = workspaceChanged || deferredAdoptRef.current || wasBrowsing;
     deferredAdoptRef.current = false;
     if (!mustAdopt) return;
     const incoming = useChatStore.getState().inputDrafts[draftKey] ?? "";
     logger.debug(
       workspaceChanged
         ? "input.draft adopting after workspace switch"
-        : "input.draft adopting after upload settled",
+        : wasBrowsing
+          ? "input.draft adopting after history browse"
+          : "input.draft adopting after upload settled",
       { key: draftKey },
     );
     editorRef.current?.adoptContent(incoming);
@@ -756,7 +753,8 @@ export function ChatInput({
       // and must not overwrite this send's history entry or workspace binding.
       const rawAtSend = editorRef.current?.getMarkdown() ?? "";
       const workspaceSlugAtSend = getCurrentSlug();
-      const historyBrowseAtSend = historyOwnerRef.current;
+      let historyBrowseAtSend = historyOwnerRef.current;
+      let historyCursorAtSend = historyCursorRef.current;
       // Same tick as `normalize`, so this is exactly what `content` quotes.
       const annotationKeyAtSend = annotationDraftKey;
       const sentAnnotationIds = annotationKeyAtSend
@@ -810,6 +808,10 @@ export function ChatInput({
       // after this one unmounted) survives in both the editor and the store.
       const pendingFlush = editorRef.current?.flushPendingUpdate?.();
       if (pendingFlush != null) commitLiveEdit(editorDraftKeyRef.current, pendingFlush);
+      // Flushing a pending edit exits history browsing; re-snapshot so sending
+      // the edited text is not mistaken for sending recalled history.
+      historyBrowseAtSend = historyOwnerRef.current;
+      historyCursorAtSend = historyCursorRef.current;
       const draftValueAtSend = useChatStore.getState().inputDrafts[keyAtSend];
       // Context is for the message it went with; the next one starts without.
       const pageKeyAtSend = attachedPage ? attachedPageKey : null;
@@ -818,6 +820,11 @@ export function ChatInput({
         if (committed) return;
         committed = true;
         const browseAtCommit = historyOwnerRef.current;
+        const cursorAtCommit = historyCursorRef.current;
+        const sentBrowseStillShown =
+          historyBrowseAtSend === null ||
+          (browseAtCommit === historyBrowseAtSend &&
+            cursorAtCommit === historyCursorAtSend);
         const newerBrowseForSentDraft =
           browseAtCommit !== null &&
           browseAtCommit !== historyBrowseAtSend &&
@@ -831,12 +838,13 @@ export function ChatInput({
             logger.warn("input.history.persist.error", { err });
           }
         }
-        // Reset only the browse session that existed when this send started.
-        // A stash started while the request was in flight is newer work and
-        // must stay recoverable when the user presses ArrowDown.
+        // Reset only the browse session that existed when this send started
+        // and still shows the submitted item. A stash started or navigated
+        // while the request was in flight is newer work and must survive.
         if (
           historyBrowseAtSend !== null &&
-          historyOwnerRef.current === historyBrowseAtSend &&
+          browseAtCommit === historyBrowseAtSend &&
+          cursorAtCommit === historyCursorAtSend &&
           historyBrowseAtSend.workspaceSlug === workspaceSlugAtSend &&
           historyBrowseAtSend.draftKey === keyAtSend
         ) {
@@ -855,9 +863,12 @@ export function ChatInput({
         const liveDraft = useChatStore.getState().inputDrafts[keyAtSend];
         // A browse session opened after this send started is newer work even
         // when its recalled text matches what was sent, so its stashed draft
-        // (and attachments) must survive this late commit.
+        // (and attachments) must survive this late commit. The same applies
+        // when a send that started while browsing has since restored the draft
+        // or moved to another history entry.
         const untouched =
           sameWorkspaceAtCommit &&
+          sentBrowseStillShown &&
           !newerBrowseForSentDraft &&
           (liveDraft === undefined || liveDraft === draftValueAtSend);
         if (options?.clearEditor !== false && untouched) {
