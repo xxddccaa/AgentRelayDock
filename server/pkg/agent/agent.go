@@ -32,6 +32,10 @@ type ExecOptions struct {
 	EnableTaskSupplement bool
 	Cwd                  string
 	Model                string
+	// XdcodeModel is the catalog selection resolved once by the daemon for an
+	// xdcode run. When set, the codex backend applies it without probing the
+	// catalog again; nil lets direct callers resolve it from Model.
+	XdcodeModel *XdcodeModelBinding
 	// PiSkillPaths contains only the SKILL.md files written for this task by
 	// the daemon. Pi loads them explicitly without trusting other project files.
 	PiSkillPaths []string

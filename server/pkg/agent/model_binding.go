@@ -94,26 +94,86 @@ func opencodeModelFlagValues(args []string) []string {
 
 func codexModelConfigValues(args []string) []string {
 	var out []string
-	for i := 0; i < len(args); i++ {
-		arg := unshellQuoteArg(args[i])
-		flag, value, inline := splitFlagValue(arg)
-		if flag != "-c" && flag != "--config" {
+	for i := 0; i < len(args); {
+		configArg, ok := parseCodexConfigArg(args, i)
+		if !ok {
+			i++
 			continue
 		}
-		if !inline {
-			if i+1 >= len(args) {
-				continue
-			}
-			i++
-			value = unshellQuoteArg(args[i])
-		}
-		key, rawValue, ok := splitCodexConfigAssignment(value)
+		i = configArg.next
+		key, rawValue, ok := splitCodexConfigAssignment(configArg.value)
 		if !ok || (key != "model" && key != "model_provider") {
 			continue
 		}
 		out = append(out, key+"="+canonicalModelValue(rawValue))
 	}
 	return out
+}
+
+// CodexProfileArg returns the profile selected by the last -p/--profile option
+// in args, accepting Codex's separate, =value, and attached short spellings.
+func CodexProfileArg(args []string) string {
+	profile := ""
+	for i := 0; i < len(args); {
+		if _, next, ok := matchCodexOption(args, i, "-c", "--config"); ok {
+			i = next
+			continue
+		}
+		value, next, ok := matchCodexOption(args, i, "-p", "--profile")
+		if !ok {
+			i++
+			continue
+		}
+		profile = value
+		i = next
+	}
+	return profile
+}
+
+type codexConfigArg struct {
+	flag  string
+	value string
+	next  int
+}
+
+// parseCodexConfigArg recognizes every spelling Codex accepts for -c/--config:
+// a separate value, --config=value, -c=value, and the attached short form
+// -cvalue. Filtering and the model-binding digest share this parser so an
+// override cannot be stripped by one and missed by the other.
+func parseCodexConfigArg(args []string, i int) (codexConfigArg, bool) {
+	value, next, ok := matchCodexOption(args, i, "-c", "--config")
+	if !ok {
+		return codexConfigArg{}, false
+	}
+	arg := unshellQuoteArg(args[i])
+	flag := "-c"
+	if arg == "--config" || strings.HasPrefix(arg, "--config=") {
+		flag = "--config"
+	}
+	return codexConfigArg{flag: flag, value: value, next: next}, true
+}
+
+func matchCodexOption(args []string, i int, short, long string) (value string, next int, ok bool) {
+	if i < 0 || i >= len(args) {
+		return "", i, false
+	}
+	arg := unshellQuoteArg(args[i])
+	if arg == short || arg == long {
+		if i+1 >= len(args) {
+			return "", i + 1, true
+		}
+		return unshellQuoteArg(args[i+1]), i + 2, true
+	}
+	if strings.HasPrefix(arg, long+"=") {
+		return strings.TrimPrefix(arg, long+"="), i + 1, true
+	}
+	if strings.HasPrefix(arg, short+"=") {
+		return strings.TrimPrefix(arg, short+"="), i + 1, true
+	}
+	if strings.HasPrefix(arg, short) && !strings.HasPrefix(arg, "--") && len(arg) > len(short) {
+		return arg[len(short):], i + 1, true
+	}
+	return "", i, false
 }
 
 func splitFlagValue(arg string) (name, value string, inline bool) {

@@ -9632,9 +9632,12 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// Captured before the binding gate so a retired resume still tells the
 	// backend the turn expected continuity.
 	resumeExpected := task.PriorSessionID != ""
-	sessionModelBinding, sessionModelBindingResolved := resolveSessionModelBinding(
+	sessionModelBinding, xdcodeModelBinding, bindingErr := resolveSessionModelBinding(
 		ctx, provider, catalogCmd, env.CodexHome, model, openclawModelOverride, customArgs, taskLog)
-	if retired := gateResumeToSessionModelBinding(d, &task, &taskCtx, provider, sessionModelBinding, sessionModelBindingResolved, taskLog); retired != "" {
+	if bindingErr != nil {
+		return TaskResult{}, fmt.Errorf("resolve session model binding: %w", bindingErr)
+	}
+	if retired := gateResumeToSessionModelBinding(d, &task, &taskCtx, provider, sessionModelBinding, true, taskLog); retired != "" {
 		retiredSessionID = retired
 		if freshBrief, briefErr := execenv.InjectRuntimeConfig(env.WorkDir, provider, taskCtx); briefErr != nil {
 			return TaskResult{}, fmt.Errorf("prepare fresh session after model binding change: %w", briefErr)
@@ -9656,6 +9659,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		Cwd:                        env.WorkDir,
 		PiSkillPaths:               env.PiSkillPaths,
 		Model:                      model,
+		XdcodeModel:                xdcodeModelBinding,
 		ThreadName:                 deriveTaskThreadName(task),
 		Timeout:                    d.cfg.AgentTimeout,
 		SemanticInactivityTimeout:  d.cfg.CodexSemanticInactivityTimeout,
@@ -9844,22 +9848,20 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	if err != nil {
 		return TaskResult{}, err
 	}
-	if sessionModelBindingResolved {
-		// Persist only the final reportable session after fresh retry, worktree
-		// repair, rollout withholding and retirement classification below.
-		defer func() {
-			if result.SessionID == "" || result.SessionID == retiredSessionID {
-				return
-			}
-			if persistErr := d.sessionModelFingerprints.record(d.cfg.WorkspacesRoot, provider, result.SessionID, sessionModelBinding); persistErr != nil {
-				taskLog.Warn("failed to persist session model binding",
-					"provider", provider,
-					"session_id", result.SessionID,
-					"error", persistErr,
-				)
-			}
-		}()
-	}
+	// Persist only the final reportable session after fresh retry, worktree
+	// repair, rollout withholding and retirement classification below.
+	defer func() {
+		if result.SessionID == "" || result.SessionID == retiredSessionID {
+			return
+		}
+		if persistErr := d.sessionModelFingerprints.record(d.cfg.WorkspacesRoot, provider, result.SessionID, sessionModelBinding); persistErr != nil {
+			taskLog.Warn("failed to persist session model binding",
+				"provider", provider,
+				"session_id", result.SessionID,
+				"error", persistErr,
+			)
+		}
+	}()
 	if result.Status == "cleanup_unconfirmed" {
 		if env.LocalWorktree != nil {
 			env.LocalWorktree.AbortWithReason(errors.New(result.Error))

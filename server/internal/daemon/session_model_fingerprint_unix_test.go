@@ -26,6 +26,13 @@ case "$1" in
   ;;
 models)
   [ "$2" = list ] && [ "$3" = --json ] || exit 2
+  if [ -f "$dir/models-fail-always" ]; then
+    exit 1
+  fi
+  if [ -f "$dir/models-fail-once" ]; then
+    rm -f "$dir/models-fail-once"
+    exit 1
+  fi
   cat "$dir/catalog.json"
   exit 0
   ;;
@@ -61,17 +68,21 @@ printf '{}\n' > "$CODEX_HOME/sessions/2026/12/26/rollout-2026-12-26T00-00-00-$th
 IFS= read -r line || exit 6
 printf '%s\n' "$line" >> "$dir/app-server.log"
 case "$line" in
-  *'"method":"thread/settings/update"'*) ;;
-  *) exit 7 ;;
+  *'"method":"thread/settings/update"'*)
+    printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{}}'
+    IFS= read -r line || exit 7
+    printf '%s\n' "$line" >> "$dir/app-server.log"
+    turn_id=4
+    ;;
+  *)
+    turn_id=3
+    ;;
 esac
-printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{}}'
-IFS= read -r line || exit 8
-printf '%s\n' "$line" >> "$dir/app-server.log"
 case "$line" in
   *'"method":"turn/start"'*) ;;
   *) exit 9 ;;
 esac
-printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"turn":{"id":"turn-1"}}}'
+printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"turn-1"}}}\n' "$turn_id"
 printf '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"%s","turn":{"id":"turn-1"}}}\n' "$thread_id"
 printf '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"%s","turnId":"turn-1","item":{"type":"agentMessage","id":"msg-1","text":"done"}}}\n' "$thread_id"
 printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"%s","turn":{"id":"turn-1","status":"completed"}}}\n' "$thread_id"
@@ -411,4 +422,176 @@ func TestRunTaskOpenclawModelOverrideResumeGate(t *testing.T) {
 	if err != nil || !ok || fingerprint.OpenclawModelOverride != "model-b" || fingerprint.ResolvedModel != "main" {
 		t.Fatalf("changed openclaw fingerprint = (%+v, %v, %v)", fingerprint, ok, err)
 	}
+}
+
+func TestRunTaskDefaultConfigModelBindingResumeGate(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		provider string
+	}{
+		{name: "codex", provider: "codex"},
+		{name: "xdcode", provider: "xdcode"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sharedHome := t.TempDir()
+			t.Setenv("CODEX_HOME", sharedHome)
+			t.Setenv("XDCODE_HOME", sharedHome)
+			writeTestTextFile(t, filepath.Join(sharedHome, "config.toml"), "model = \"model-a\"\nmodel_provider = \"provider-a\"\n")
+
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "fake-"+tc.provider)
+			writeTestExecutable(t, bin, []byte(fakeXdcodeAppServerScript))
+			nextSessionPath := filepath.Join(dir, "next-session-id")
+			logPath := filepath.Join(dir, "app-server.log")
+			writeTestTextFile(t, nextSessionPath, "thread-seed")
+
+			d := newModelBindingTestDaemon(t, tc.provider, bin)
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			seedTask := Task{
+				ID: "task-config-seed-" + tc.provider, WorkspaceID: "ws-config-" + tc.provider,
+				RuntimeID: "rt-" + tc.provider, IssueID: "issue-config-" + tc.provider,
+				AgentID: "agent-config-" + tc.provider, AuthToken: "mat_config_test",
+				Agent: &AgentData{ID: "agent-config-" + tc.provider, Name: tc.name + "-agent"},
+			}
+			seed, err := d.runTask(context.Background(), seedTask, tc.provider, 0, logger)
+			if err != nil {
+				t.Fatalf("seed runTask: %v", err)
+			}
+			if seed.Status != "completed" || seed.SessionID != "thread-seed" || seed.RetiredSessionID != "" || seed.WorkDir == "" {
+				t.Fatalf("seed result = %+v, want completed thread-seed", seed)
+			}
+			fingerprint, ok, err := d.sessionModelFingerprints.lookup(d.cfg.WorkspacesRoot, tc.provider, "thread-seed")
+			if err != nil || !ok || fingerprint.ResolvedModel != "" || fingerprint.DefaultModel != "model-a" || fingerprint.DefaultModelProvider != "provider-a" {
+				t.Fatalf("seed fingerprint = (%+v, %v, %v), want default binding model-a/provider-a", fingerprint, ok, err)
+			}
+
+			// Only the synced config.toml default model changes; agent.model stays empty.
+			writeTestTextFile(t, filepath.Join(sharedHome, "config.toml"), "model = \"model-b\"\nmodel_provider = \"provider-a\"\n")
+			writeTestTextFile(t, nextSessionPath, "thread-model-changed")
+			removeTestFile(t, logPath)
+			followUp := seedTask
+			followUp.ID = "task-config-follow-" + tc.provider
+			followUp.PriorSessionID = seed.SessionID
+			followUp.PriorWorkDir = seed.WorkDir
+			result, err := d.runTask(context.Background(), followUp, tc.provider, 0, logger)
+			if err != nil {
+				t.Fatalf("follow-up runTask: %v", err)
+			}
+			if result.Status != "completed" || result.SessionID != "thread-model-changed" || result.RetiredSessionID != "thread-seed" {
+				t.Fatalf("model change result = %+v, want fresh thread-model-changed retiring thread-seed", result)
+			}
+			logs := readTestTextFile(t, logPath)
+			if !strings.Contains(logs, `"method":"thread/start"`) {
+				t.Fatalf("default model change did not start a fresh thread: %s", logs)
+			}
+			if strings.Contains(logs, `"method":"thread/resume"`) || strings.Contains(logs, `"threadId":"thread-seed"`) {
+				t.Fatalf("default model change resumed the retired session: %s", logs)
+			}
+			if !strings.Contains(logs, "Session Continuity Notice") {
+				t.Fatalf("default model change did not disclose lost continuity: %s", logs)
+			}
+			fingerprint, ok, err = d.sessionModelFingerprints.lookup(d.cfg.WorkspacesRoot, tc.provider, "thread-model-changed")
+			if err != nil || !ok || fingerprint.ResolvedModel != "" || fingerprint.DefaultModel != "model-b" || fingerprint.DefaultModelProvider != "provider-a" {
+				t.Fatalf("model-changed fingerprint = (%+v, %v, %v), want default binding model-b/provider-a", fingerprint, ok, err)
+			}
+
+			// Only the synced config.toml default provider changes.
+			writeTestTextFile(t, filepath.Join(sharedHome, "config.toml"), "model = \"model-b\"\nmodel_provider = \"provider-b\"\n")
+			writeTestTextFile(t, nextSessionPath, "thread-provider-changed")
+			removeTestFile(t, logPath)
+			providerFollowUp := seedTask
+			providerFollowUp.ID = "task-config-provider-" + tc.provider
+			providerFollowUp.PriorSessionID = result.SessionID
+			providerFollowUp.PriorWorkDir = result.WorkDir
+			providerChanged, err := d.runTask(context.Background(), providerFollowUp, tc.provider, 0, logger)
+			if err != nil {
+				t.Fatalf("provider follow-up runTask: %v", err)
+			}
+			if providerChanged.Status != "completed" || providerChanged.SessionID != "thread-provider-changed" || providerChanged.RetiredSessionID != "thread-model-changed" {
+				t.Fatalf("provider change result = %+v, want fresh thread-provider-changed retiring thread-model-changed", providerChanged)
+			}
+			logs = readTestTextFile(t, logPath)
+			if strings.Contains(logs, `"method":"thread/resume"`) || strings.Contains(logs, `"threadId":"thread-model-changed"`) {
+				t.Fatalf("default provider change resumed the retired session: %s", logs)
+			}
+			if !strings.Contains(logs, `"method":"thread/start"`) || !strings.Contains(logs, "Session Continuity Notice") {
+				t.Fatalf("default provider change did not start a fresh thread with continuity notice: %s", logs)
+			}
+			fingerprint, ok, err = d.sessionModelFingerprints.lookup(d.cfg.WorkspacesRoot, tc.provider, "thread-provider-changed")
+			if err != nil || !ok || fingerprint.ResolvedModel != "" || fingerprint.DefaultModel != "model-b" || fingerprint.DefaultModelProvider != "provider-b" {
+				t.Fatalf("provider-changed fingerprint = (%+v, %v, %v), want default binding model-b/provider-b", fingerprint, ok, err)
+			}
+
+			removeTestFile(t, logPath)
+			sameTask := seedTask
+			sameTask.ID = "task-config-same-" + tc.provider
+			sameTask.PriorSessionID = providerChanged.SessionID
+			sameTask.PriorWorkDir = providerChanged.WorkDir
+			same, err := d.runTask(context.Background(), sameTask, tc.provider, 0, logger)
+			if err != nil {
+				t.Fatalf("same defaults runTask: %v", err)
+			}
+			if same.Status != "completed" || same.SessionID != "thread-provider-changed" || same.RetiredSessionID != "" {
+				t.Fatalf("same defaults result = %+v, want resumed thread-provider-changed", same)
+			}
+			logs = readTestTextFile(t, logPath)
+			if !strings.Contains(logs, `"method":"thread/resume"`) || !strings.Contains(logs, `"threadId":"thread-provider-changed"`) {
+				t.Fatalf("matching defaults did not resume thread-provider-changed: %s", logs)
+			}
+		})
+	}
+}
+
+func TestRunTaskXdcodeCatalogProbeFailureNeverResumesPriorThread(t *testing.T) {
+	t.Run("transient probe failure retries once and uses the resolved binding", func(t *testing.T) {
+		f := newXdcodeResumeFixture(t)
+		writeXdcodeCatalog(t, f.catalogPath, "provider-b", "model-b")
+		writeTestTextFile(t, f.nextSessionPath, "thread-fresh")
+		writeTestTextFile(t, filepath.Join(filepath.Dir(f.catalogPath), "models-fail-once"), "")
+		removeTestFile(t, f.logPath)
+		result, err := f.daemon.runTask(context.Background(), f.followUpTask("task-xdcode-probe-retry"), "xdcode", 0, f.logger)
+		if err != nil {
+			t.Fatalf("probe retry runTask: %v", err)
+		}
+		if result.Status != "completed" || result.SessionID != "thread-fresh" || result.RetiredSessionID != "thread-seed" {
+			t.Fatalf("probe retry result = %+v, want fresh thread-fresh retiring thread-seed", result)
+		}
+		logs := readTestTextFile(t, f.logPath)
+		if strings.Contains(logs, `"method":"thread/resume"`) || strings.Contains(logs, `"threadId":"thread-seed"`) {
+			t.Fatalf("probe retry sent the retired session: %s", logs)
+		}
+		if !strings.Contains(logs, `"method":"thread/start"`) || !strings.Contains(logs, "Session Continuity Notice") {
+			t.Fatalf("probe retry did not start a fresh thread with continuity notice: %s", logs)
+		}
+		if !strings.Contains(logs, `"provider":"provider-b"`) || !strings.Contains(logs, `"model":"model-b"`) {
+			t.Fatalf("probe retry did not apply the resolved catalog mapping: %s", logs)
+		}
+		fingerprint, ok, err := f.daemon.sessionModelFingerprints.lookup(f.daemon.cfg.WorkspacesRoot, "xdcode", "thread-fresh")
+		if err != nil || !ok || fingerprint.ResolvedModel != "provider-b/model-b" {
+			t.Fatalf("probe retry fingerprint = (%+v, %v, %v), want provider-b/model-b", fingerprint, ok, err)
+		}
+	})
+
+	t.Run("persistent probe failure refuses to resume", func(t *testing.T) {
+		f := newXdcodeResumeFixture(t)
+		writeXdcodeCatalog(t, f.catalogPath, "provider-b", "model-b")
+		writeTestTextFile(t, filepath.Join(filepath.Dir(f.catalogPath), "models-fail-always"), "")
+		removeTestFile(t, f.logPath)
+		_, err := f.daemon.runTask(context.Background(), f.followUpTask("task-xdcode-probe-fail"), "xdcode", 0, f.logger)
+		if err == nil || !strings.Contains(err.Error(), "xdcode") {
+			t.Fatalf("persistent probe failure error = %v, want xdcode binding failure", err)
+		}
+		data, readErr := os.ReadFile(f.logPath)
+		if readErr == nil {
+			if strings.Contains(string(data), `"method":"thread/resume"`) || strings.Contains(string(data), `"threadId":"thread-seed"`) {
+				t.Fatalf("persistent probe failure resumed the prior thread: %s", data)
+			}
+		} else if !os.IsNotExist(readErr) {
+			t.Fatalf("read app-server log: %v", readErr)
+		}
+		fingerprint, ok, err := f.daemon.sessionModelFingerprints.lookup(f.daemon.cfg.WorkspacesRoot, "xdcode", "thread-seed")
+		if err != nil || !ok || fingerprint.ResolvedModel != "provider-a/model-a" {
+			t.Fatalf("failed probe changed prior fingerprint: (%+v, %v, %v)", fingerprint, ok, err)
+		}
+	})
 }

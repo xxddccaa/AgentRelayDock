@@ -1837,6 +1837,61 @@ func TestOpencodeBackendAppendsExitDetailOnMidStepCrash(t *testing.T) {
 	}
 }
 
+func TestOpenCodeFreshLaunchStripsEquivalentSessionSelectors(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	argsFile := filepath.Join(dir, "argv.txt")
+	fakePath := filepath.Join(dir, "opencode")
+	writeTestExecutable(t, fakePath, []byte(fakeOpencodeScript()))
+
+	backend, err := New("opencode", Config{
+		ExecutablePath: fakePath,
+		Logger:         slog.Default(),
+		Env:            map[string]string{"OPENCODE_ARGS_FILE": argsFile},
+	})
+	if err != nil {
+		t.Fatalf("new opencode backend: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	session, err := backend.Execute(ctx, "prompt", ExecOptions{
+		Cwd:     dir,
+		Timeout: 5 * time.Second,
+		CustomArgs: []string{
+			"--continue",
+			"-c",
+			"--session", "old-session",
+			"--session=old-inline",
+			"-sold-attached",
+			"--keep", "value",
+		},
+	})
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	for range session.Messages {
+	}
+	if result := <-session.Result; result.Status != "completed" {
+		t.Fatalf("fresh launch result = %+v, want completed", result)
+	}
+
+	data, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read captured argv: %v", err)
+	}
+	args := strings.Split(strings.TrimSpace(string(data)), "\n")
+	for _, arg := range args {
+		switch arg {
+		case "--continue", "-c", "--session", "-s", "old-session", "old-inline", "old-attached", "-sold-attached":
+			t.Fatalf("fresh opencode launch kept session selector/value %q: %v", arg, args)
+		}
+	}
+	if !containsAdjacent(args, "--keep", "value") {
+		t.Fatalf("unrelated custom arg was dropped: %v", args)
+	}
+}
+
 func equalStringSlice(a, b []string) bool {
 	if len(a) != len(b) {
 		return false

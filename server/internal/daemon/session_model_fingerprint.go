@@ -10,6 +10,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/pelletier/go-toml/v2"
 
 	"github.com/multica-ai/multica/server/internal/daemon/execenv"
 	"github.com/multica-ai/multica/server/pkg/agent"
@@ -18,6 +21,8 @@ import (
 const (
 	sessionModelFingerprintFilename = ".session-model-fingerprints.json"
 	sessionModelFingerprintVersion  = 1
+	xdcodeBindingProbeAttempts      = 3
+	xdcodeBindingProbeRetryDelay    = 50 * time.Millisecond
 )
 
 // sessionModelFingerprint is the minimal local record of the model binding a
@@ -27,6 +32,8 @@ const (
 type sessionModelFingerprint struct {
 	Provider              string `json:"provider"`
 	ResolvedModel         string `json:"resolved_model"`
+	DefaultModel          string `json:"default_model,omitempty"`
+	DefaultModelProvider  string `json:"default_model_provider,omitempty"`
 	OpenclawModelOverride string `json:"openclaw_model_override,omitempty"`
 	CustomArgsDigest      string `json:"custom_args_digest,omitempty"`
 }
@@ -141,31 +148,150 @@ func resolveSessionModelBinding(
 	ctx context.Context,
 	provider string,
 	catalogCmd agent.Command,
-	taskHome string,
+	codexHome string,
 	model string,
 	openclawModelOverride string,
 	customArgs []string,
 	taskLog *slog.Logger,
-) (sessionModelFingerprint, bool) {
+) (sessionModelFingerprint, *agent.XdcodeModelBinding, error) {
 	binding := sessionModelFingerprint{
 		Provider:              provider,
 		ResolvedModel:         model,
 		OpenclawModelOverride: openclawModelOverride,
 		CustomArgsDigest:      agent.ModelCustomArgsDigest(provider, customArgs, model != ""),
 	}
-	if provider == "xdcode" && model != "" {
-		underlyingProvider, underlyingModel, err := agent.ResolveXdcodeModelBinding(ctx, catalogCmd, taskHome, model)
+	family := provider
+	if resolved, ok := agent.RuntimeProtocolFamily(provider); ok {
+		family = resolved
+	}
+	if family == "codex" && !(provider == "xdcode" && model != "") {
+		defaultModel, defaultModelProvider, err := readCodexConfigDefaultBinding(codexHome, customArgs)
 		if err != nil {
-			taskLog.Warn("xdcode session model binding check unavailable; continuing existing resume behavior",
-				"provider", provider,
+			if taskLog != nil {
+				taskLog.Warn("codex config default model binding unavailable; refusing to start or resume with an unverified model mapping",
+					"provider", provider,
+					"reason", err,
+				)
+			}
+			return sessionModelFingerprint{}, nil, err
+		}
+		if model == "" {
+			binding.DefaultModel = defaultModel
+		}
+		binding.DefaultModelProvider = defaultModelProvider
+	}
+	var xdcodeBinding *agent.XdcodeModelBinding
+	if provider == "xdcode" && model != "" {
+		selection, err := resolveXdcodeModelBindingWithRetry(ctx, catalogCmd, codexHome, model, taskLog)
+		if err != nil {
+			if taskLog != nil {
+				taskLog.Warn("xdcode session model binding unavailable; refusing to start or resume with an unverified model mapping",
+					"provider", provider,
+					"model", model,
+					"reason", err,
+				)
+			}
+			return sessionModelFingerprint{}, nil, fmt.Errorf("resolve xdcode catalog model %q: %w", model, err)
+		}
+		xdcodeBinding = selection
+		binding.ResolvedModel = selection.Provider + "/" + selection.Model
+	}
+	return binding, xdcodeBinding, nil
+}
+
+// resolveXdcodeModelBindingWithRetry retries a transient catalog probe failure
+// so the binding compared by the gate, applied by execution, and persisted is
+// one successful resolution. If every attempt fails the run fails closed rather
+// than resuming a thread whose mapping could not be verified.
+func resolveXdcodeModelBindingWithRetry(ctx context.Context, runtimeCmd agent.Command, taskHome, model string, logger *slog.Logger) (*agent.XdcodeModelBinding, error) {
+	var lastErr error
+	for attempt := 1; attempt <= xdcodeBindingProbeAttempts; attempt++ {
+		selection, err := agent.ResolveXdcodeModelSelection(ctx, runtimeCmd, taskHome, model)
+		if err == nil && selection != nil {
+			return selection, nil
+		}
+		if err == nil {
+			err = errors.New("xdcode catalog returned no model binding")
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if attempt == xdcodeBindingProbeAttempts {
+			break
+		}
+		if logger != nil {
+			logger.Warn("xdcode catalog probe failed; retrying session model binding lookup",
 				"model", model,
+				"attempt", attempt,
+				"next_attempt", attempt+1,
 				"reason", err,
 			)
-			return sessionModelFingerprint{}, false
 		}
-		binding.ResolvedModel = underlyingProvider + "/" + underlyingModel
+		timer := time.NewTimer(xdcodeBindingProbeRetryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 	}
-	return binding, true
+	if lastErr == nil {
+		lastErr = errors.New("xdcode catalog returned no model binding")
+	}
+	return nil, lastErr
+}
+
+type codexConfigModelDefaults struct {
+	Model         string                               `toml:"model"`
+	ModelProvider string                               `toml:"model_provider"`
+	Profile       string                               `toml:"profile"`
+	Profiles      map[string]codexProfileModelDefaults `toml:"profiles"`
+}
+
+type codexProfileModelDefaults struct {
+	Model         string `toml:"model"`
+	ModelProvider string `toml:"model_provider"`
+}
+
+// readCodexConfigDefaultBinding extracts the default model and provider that
+// the task-local Codex config.toml actually applies when no explicit model is
+// set. Only the two binding fields leave this function; the rest of the config
+// (and any credentials in it) is never persisted.
+func readCodexConfigDefaultBinding(codexHome string, customArgs []string) (model, modelProvider string, err error) {
+	codexHome = strings.TrimSpace(codexHome)
+	if codexHome == "" {
+		return "", "", nil
+	}
+	path := filepath.Join(codexHome, "config.toml")
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("read codex config %s: %w", path, err)
+	}
+	var cfg codexConfigModelDefaults
+	if err := toml.Unmarshal(data, &cfg); err != nil {
+		return "", "", fmt.Errorf("parse codex config %s: %w", path, err)
+	}
+	model = strings.TrimSpace(cfg.Model)
+	modelProvider = strings.TrimSpace(cfg.ModelProvider)
+	profile := strings.TrimSpace(agent.CodexProfileArg(customArgs))
+	if profile == "" {
+		profile = strings.TrimSpace(cfg.Profile)
+	}
+	if profile != "" {
+		if selected, ok := cfg.Profiles[profile]; ok {
+			if value := strings.TrimSpace(selected.Model); value != "" {
+				model = value
+			}
+			if value := strings.TrimSpace(selected.ModelProvider); value != "" {
+				modelProvider = value
+			}
+		}
+	}
+	return model, modelProvider, nil
 }
 
 // gateResumeToSessionModelBinding returns the retired session pointer before
@@ -213,6 +339,10 @@ func gateResumeToSessionModelBinding(
 		"mismatch", reason,
 		"prior_resolved_model", prior.ResolvedModel,
 		"resolved_model", binding.ResolvedModel,
+		"prior_default_model", prior.DefaultModel,
+		"default_model", binding.DefaultModel,
+		"prior_default_model_provider", prior.DefaultModelProvider,
+		"default_model_provider", binding.DefaultModelProvider,
 		"prior_openclaw_model_override", prior.OpenclawModelOverride,
 		"openclaw_model_override", binding.OpenclawModelOverride,
 		"prior_custom_args_digest", prior.CustomArgsDigest,
@@ -227,6 +357,10 @@ func (f sessionModelFingerprint) mismatch(other sessionModelFingerprint) string 
 		return "provider"
 	case f.ResolvedModel != other.ResolvedModel:
 		return "resolved_model"
+	case f.DefaultModel != other.DefaultModel:
+		return "default_model"
+	case f.DefaultModelProvider != other.DefaultModelProvider:
+		return "default_model_provider"
 	case f.OpenclawModelOverride != other.OpenclawModelOverride:
 		return "openclaw_model_override"
 	case f.CustomArgsDigest != other.CustomArgsDigest:

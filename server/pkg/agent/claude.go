@@ -1525,6 +1525,9 @@ var claudeBlockedArgs = map[string]blockedArgMode{
 	"--input-format":             blockedWithValue,     // stream-json protocol
 	"--include-partial-messages": blockedStandalone,    // incremental stream_event deltas
 	"--resume":                   blockedOptionalValue, // managed by daemon for session resumption
+	"-r":                         blockedOptionalValue, // alias for --resume
+	"--continue":                 blockedStandalone,    // would load the most recent conversation on a fresh launch
+	"-c":                         blockedStandalone,    // alias for --continue
 	"--permission-mode":          blockedWithValue,     // bypassPermissions for autonomous operation
 	"--mcp-config":               blockedWithValue,     // set by daemon from agent.mcp_config
 	// `--effort` is owned by the per-agent thinking_level picker so a
@@ -1813,6 +1816,30 @@ const (
 	blockedOptionalValue                       // flag may take the next non-flag arg or =value
 )
 
+// matchBlockedArg classifies an argv token against a backend blocklist. It
+// accepts both --flag=value and attached short forms like -sVALUE or -rVALUE,
+// returning inline=true when the value was part of the token.
+func matchBlockedArg(arg string, blocked map[string]blockedArgMode) (flag string, mode blockedArgMode, inline bool, ok bool) {
+	if len(blocked) == 0 {
+		return "", 0, false, false
+	}
+	token := arg
+	if idx := strings.Index(arg, "="); idx > 0 {
+		token = arg[:idx]
+		inline = true
+	}
+	if mode, isBlocked := blocked[token]; isBlocked {
+		return token, mode, inline, true
+	}
+	if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 2 {
+		short := arg[:2]
+		if mode, isBlocked := blocked[short]; isBlocked && mode != blockedStandalone {
+			return short, mode, true, true
+		}
+	}
+	return "", 0, false, false
+}
+
 // filterCustomArgs removes protocol-critical flags from user-configured custom
 // args to prevent breaking daemon↔agent communication. Each backend defines its
 // own blocked set (the flags it hardcodes). This is intentionally narrow — we
@@ -1831,17 +1858,12 @@ func filterCustomArgs(args []string, blocked map[string]blockedArgMode, logger *
 	}
 	filtered := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
-		raw := args[i]
-		arg := unshellQuoteArg(raw)
-		flag := arg
-		hasInlineValue := false
-		if idx := strings.Index(arg, "="); idx > 0 {
-			flag = arg[:idx]
-			hasInlineValue = true
-		}
-		mode, isBlocked := blocked[flag]
+		arg := unshellQuoteArg(args[i])
+		flag, mode, hasInlineValue, isBlocked := matchBlockedArg(arg, blocked)
 		if isBlocked {
-			logger.Warn("custom_args: blocked protocol-critical flag, skipping", "flag", flag)
+			if logger != nil {
+				logger.Warn("custom_args: blocked protocol-critical flag, skipping", "flag", flag)
+			}
 			if mode == blockedWithValue && !hasInlineValue {
 				// The next arg is the value for this flag — skip it too.
 				i++

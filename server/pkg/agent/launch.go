@@ -539,24 +539,22 @@ func ValidateCustomArgs(agentType string, args []string) error {
 		protocolFamily = family
 	}
 	blocked := launchPrefixBlockedArgs[protocolFamily]
+	if agentType == "omp" {
+		merged := make(map[string]blockedArgMode, len(blocked)+len(ompSessionArgs))
+		for key, mode := range blocked {
+			merged[key] = mode
+		}
+		for key, mode := range ompSessionArgs {
+			merged[key] = mode
+		}
+		blocked = merged
+	}
 	for _, arg := range args {
-		flag := unshellQuoteArg(arg)
-		if idx := strings.Index(flag, "="); idx > 0 {
-			flag = flag[:idx]
+		flag, _, _, isBlocked := matchBlockedArg(unshellQuoteArg(arg), blocked)
+		if !isBlocked {
+			continue
 		}
-		_, isBlocked := blocked[flag]
-		if !isBlocked && strings.HasPrefix(flag, "-") && !strings.HasPrefix(flag, "--") && len(flag) > 2 {
-			if mode, ok := blocked[flag[:2]]; ok && mode == blockedWithValue {
-				flag, isBlocked = flag[:2], true
-			}
-		}
-		if agentType == "omp" {
-			_, sessionArg := ompSessionArgs[flag]
-			isBlocked = isBlocked || sessionArg
-		}
-		if isBlocked {
-			return fmt.Errorf("custom_args: %q is managed by Multica for runtime %q and cannot be overridden; remove it from custom_args", flag, agentType)
-		}
+		return fmt.Errorf("custom_args: %q is managed by Multica for runtime %q and cannot be overridden; remove it from custom_args", flag, agentType)
 	}
 	return nil
 }
@@ -612,20 +610,18 @@ func filterLaunchPrefix(prefix []string, agentType string, logger *slog.Logger) 
 	filtered := make([]string, 0, len(prefix))
 	for i := 0; i < len(prefix); i++ {
 		arg := unshellQuoteArg(prefix[i])
-		flag, isFlag := launchPrefixFlagName(arg)
-		if !isFlag {
+		if !strings.HasPrefix(arg, "-") || arg == "-" || arg == "--" {
 			// The command's own identity. Never filtered, even when it
 			// collides with a backend subcommand name.
 			filtered = append(filtered, arg)
 			continue
 		}
-		mode, isBlocked := blocked[flag]
+		flag, mode, hasInlineValue, isBlocked := matchBlockedArg(arg, blocked)
 		if !isBlocked {
 			filtered = append(filtered, arg)
 			continue
 		}
 		logger.Warn("custom runtime fixed_args: blocked protocol-critical flag, skipping", "flag", flag)
-		hasInlineValue := strings.Contains(arg, "=")
 		if mode == blockedWithValue && !hasInlineValue {
 			i++
 		} else if mode == blockedOptionalValue && !hasInlineValue && i+1 < len(prefix) &&

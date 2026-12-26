@@ -529,6 +529,34 @@ func TestFilterLaunchPrefixConsumesBlockedFlagValue(t *testing.T) {
 	}
 }
 
+func TestValidateCustomArgsLaunchPrefixFiltersEquivalentSessionSelectors(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		family string
+		prefix []string
+		want   []string
+	}{
+		{
+			family: "claude",
+			prefix: []string{"start", "-r", "old", "-rold2", "--continue", "-c", "--permission-mode", "plan", "q36"},
+			want:   []string{"start", "q36"},
+		},
+		{
+			family: "opencode",
+			prefix: []string{"start", "--continue", "-c", "-s", "old", "-sold2", "--session=old3", "q36"},
+			want:   []string{"start", "q36"},
+		},
+	} {
+		t.Run(tc.family, func(t *testing.T) {
+			t.Parallel()
+			got := filterLaunchPrefix(tc.prefix, tc.family, slog.Default())
+			if strings.Join(got, "\x00") != strings.Join(tc.want, "\x00") {
+				t.Fatalf("filterLaunchPrefix(%v, %s) = %v, want %v", tc.prefix, tc.family, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestDimLaunchPrefixFiltersBlockedFlags proves the Dim launch-prefix safety
 // policy: allowed positional tokens reach the command ahead of the hardcoded
 // `acp` subcommand, while protocol-breaking flags (--help, --auth-setup,

@@ -566,39 +566,29 @@ func filterCodexConfigOverrides(args []string, managedKeyRe *regexp.Regexp, name
 		return args
 	}
 	filtered := make([]string, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		flag := arg
-		inlineValue := ""
-		hasInlineValue := false
-		if idx := strings.Index(arg, "="); idx > 0 {
-			flag = arg[:idx]
-			inlineValue = arg[idx+1:]
-			hasInlineValue = true
+	for i := 0; i < len(args); {
+		configArg, ok := parseCodexConfigArg(args, i)
+		if !ok {
+			filtered = append(filtered, args[i])
+			i++
+			continue
 		}
-		if flag == "-c" || flag == "--config" {
-			value := inlineValue
-			if !hasInlineValue && i+1 < len(args) {
-				value = args[i+1]
-			}
-			if managedKeyRe.MatchString(value) {
-				if logger != nil {
-					// Log the key only, never the value. Managed config values
-					// may contain secrets and must stay out of logs/argv.
-					key := value
-					if eqIdx := strings.Index(value, "="); eqIdx >= 0 {
-						key = value[:eqIdx]
-					}
-					logger.Warn("custom_args: blocked managed Codex config override",
-						"namespace", namespace, "flag", flag, "key", strings.TrimSpace(key))
-				}
-				if !hasInlineValue && i+1 < len(args) {
-					i++ // skip the value arg
-				}
-				continue
-			}
+		if !managedKeyRe.MatchString(configArg.value) {
+			filtered = append(filtered, args[i:configArg.next]...)
+			i = configArg.next
+			continue
 		}
-		filtered = append(filtered, arg)
+		if logger != nil {
+			// Log the key only, never the value. Managed config values
+			// may contain secrets and must stay out of logs/argv.
+			key := configArg.value
+			if eqIdx := strings.Index(key, "="); eqIdx >= 0 {
+				key = key[:eqIdx]
+			}
+			logger.Warn("custom_args: blocked managed Codex config override",
+				"namespace", namespace, "flag", configArg.flag, "key", strings.TrimSpace(key))
+		}
+		i = configArg.next
 	}
 	return filtered
 }
@@ -1132,18 +1122,21 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	// Writing through config.toml at 0o600 keeps the secret values out of argv
 	// entirely.
 	codexHome := strings.TrimSpace(b.cfg.Env["CODEX_HOME"])
-	var xdcodeModel *xdcodeCatalogModel
+	var xdcodeModel *XdcodeModelBinding
 	var xdcodeEffort string
 	if b.runtime.ID == "xdcode" {
 		if codexHome == "" || b.cfg.Env["XDCODE_HOME"] != codexHome {
 			cancel()
 			return nil, fmt.Errorf("xdcode requires an isolated task home")
 		}
-		var err error
-		xdcodeModel, err = resolveXdcodeModel(runCtx, b.cfg.commandAt(execPath), codexHome, opts.Model)
-		if err != nil {
-			cancel()
-			return nil, err
+		xdcodeModel = opts.XdcodeModel
+		if xdcodeModel == nil && opts.Model != "" {
+			var err error
+			xdcodeModel, err = ResolveXdcodeModelSelection(runCtx, b.cfg.commandAt(execPath), codexHome, opts.Model)
+			if err != nil {
+				cancel()
+				return nil, err
+			}
 		}
 		xdcodeEffort = opts.ThinkingLevel
 		opts.Model, opts.ThinkingLevel = "", ""
@@ -1522,7 +1515,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 		// call, not ours: it depends on whether this surface's conversation is
 		// still readable, which this package cannot see (MUL-5722).
 		if xdcodeModel != nil {
-			if _, err := c.request(runCtx, "thread/settings/update", xdcodeModel.threadSettings(threadID, xdcodeEffort)); err != nil {
+			if _, err := c.request(runCtx, "thread/settings/update", xdcodeModel.ThreadSettings(threadID, xdcodeEffort)); err != nil {
 				resCh <- Result{Status: "failed", Error: fmt.Sprintf("xdcode model selection failed: %v", err), DurationMs: time.Since(startTime).Milliseconds()}
 				return
 			}

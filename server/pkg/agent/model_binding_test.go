@@ -20,10 +20,17 @@ func TestValidateCustomArgsRejectsSessionAndModelBypasses(t *testing.T) {
 	}{
 		{name: "claude resume", provider: "claude", args: []string{"--resume", "old"}, wantFlag: "--resume"},
 		{name: "claude inline resume", provider: "claude", args: []string{"--resume=old"}, wantFlag: "--resume"},
+		{name: "claude short resume", provider: "claude", args: []string{"-r", "old"}, wantFlag: "-r"},
+		{name: "claude attached short resume", provider: "claude", args: []string{"-rold"}, wantFlag: "-r"},
+		{name: "claude inline short resume", provider: "claude", args: []string{"-r=old"}, wantFlag: "-r"},
+		{name: "claude continue", provider: "claude", args: []string{"--continue"}, wantFlag: "--continue"},
+		{name: "claude continue alias", provider: "claude", args: []string{"-c"}, wantFlag: "-c"},
 		{name: "opencode short session", provider: "opencode", args: []string{"-s", "old"}, wantFlag: "-s"},
 		{name: "opencode attached short session", provider: "opencode", args: []string{"-sold"}, wantFlag: "-s"},
 		{name: "opencode long session", provider: "opencode", args: []string{"--session", "old"}, wantFlag: "--session"},
 		{name: "opencode inline session", provider: "opencode", args: []string{"--session=old"}, wantFlag: "--session"},
+		{name: "opencode continue", provider: "opencode", args: []string{"--continue"}, wantFlag: "--continue"},
+		{name: "opencode continue alias", provider: "opencode", args: []string{"-c"}, wantFlag: "-c"},
 		{name: "openclaw model", provider: "openclaw", args: []string{"--model", "other"}, wantFlag: "--model"},
 		// Model overrides stay saveable without a managed model; launch filters
 		// them only when the agent has a model selection.
@@ -56,6 +63,10 @@ func TestClaudeCustomArgsCannotOverrideManagedModelOrResume(t *testing.T) {
 			"--model=o4",
 			"--resume", "old-session",
 			"--resume=old-session-2",
+			"-r", "old-short",
+			"-rold-attached",
+			"--continue",
+			"-c",
 			"--max-turns", "7",
 		},
 	}, slog.Default())
@@ -65,10 +76,11 @@ func TestClaudeCustomArgsCannotOverrideManagedModelOrResume(t *testing.T) {
 		if args[i] == "--model" && i+1 < len(args) {
 			modelValues = append(modelValues, args[i+1])
 		}
-		if args[i] == "--resume" || strings.HasPrefix(args[i], "--resume=") {
-			t.Fatalf("custom --resume survived filtering: %v", args)
+		if args[i] == "--resume" || strings.HasPrefix(args[i], "--resume=") || args[i] == "-r" || args[i] == "--continue" || args[i] == "-c" ||
+			(strings.HasPrefix(args[i], "-r") && !strings.HasPrefix(args[i], "--")) {
+			t.Fatalf("custom session selector survived filtering: %v", args)
 		}
-		if args[i] == "o3" || args[i] == "o4" || args[i] == "old-session" || args[i] == "old-session-2" {
+		if args[i] == "o3" || args[i] == "o4" || args[i] == "old-session" || args[i] == "old-session-2" || args[i] == "old-short" || args[i] == "old-attached" {
 			t.Fatalf("conflicting custom value %q survived filtering: %v", args[i], args)
 		}
 	}
@@ -85,6 +97,36 @@ func TestClaudeCustomArgsCannotOverrideManagedModelOrResume(t *testing.T) {
 	}
 }
 
+func TestClaudeFreshLaunchStripsEquivalentSessionSelectors(t *testing.T) {
+	t.Parallel()
+	args := buildClaudeArgs(ExecOptions{
+		CustomArgs: []string{
+			"--resume", "old-long",
+			"-r", "old-short",
+			"-rold-attached",
+			"--continue",
+			"-c",
+			"--max-turns", "3",
+		},
+	}, slog.Default())
+	for _, arg := range args {
+		switch {
+		case arg == "--resume" || arg == "-r" || arg == "--continue" || arg == "-c":
+			t.Fatalf("fresh claude launch kept session selector %q: %v", arg, args)
+		case strings.HasPrefix(arg, "-r") && !strings.HasPrefix(arg, "--") && len(arg) > 2:
+			t.Fatalf("fresh claude launch kept attached short resume %q: %v", arg, args)
+		case arg == "old-long" || arg == "old-short" || arg == "old-attached":
+			t.Fatalf("fresh claude launch kept session value %q: %v", arg, args)
+		}
+	}
+	if !containsAdjacent(args, "--max-turns", "3") {
+		t.Fatalf("unrelated custom arg was dropped: %v", args)
+	}
+	if !containsAdjacent(args, "--output-format", "stream-json") {
+		t.Fatalf("protocol args missing from fresh launch: %v", args)
+	}
+}
+
 func TestOpenCodeCustomArgsCannotOverrideManagedModelOrSession(t *testing.T) {
 	t.Parallel()
 	managed := filterOpenCodeCustomArgs([]string{
@@ -94,6 +136,8 @@ func TestOpenCodeCustomArgsCannotOverrideManagedModelOrSession(t *testing.T) {
 		"-s", "old-session",
 		"--session=old-inline",
 		"-sattached",
+		"--continue",
+		"-c",
 		"--keep", "value",
 	}, true, slog.Default())
 	if !reflect.DeepEqual(managed, []string{"--keep", "value"}) {
@@ -107,6 +151,8 @@ func TestOpenCodeCustomArgsCannotOverrideManagedModelOrSession(t *testing.T) {
 		"-s", "old-session",
 		"--session=old-inline",
 		"-sattached",
+		"--continue",
+		"-c",
 		"--keep",
 	}, false, slog.Default())
 	want := []string{"-m", "custom/model", "--model=custom-inline", "-mattached", "--keep"}
@@ -162,6 +208,85 @@ func TestCodexLaunchPrefixFiltersManagedModelConfigOverrides(t *testing.T) {
 	want := []string{"proxy", "run", "-c", `sandbox="workspace-write"`, "--keep"}
 	if !reflect.DeepEqual(filtered.Prefix, want) {
 		t.Fatalf("filtered prefix = %v, want %v", filtered.Prefix, want)
+	}
+}
+
+func TestCodexAttachedConfigFlagsShareFilteringAndDigestParsing(t *testing.T) {
+	t.Parallel()
+
+	filtered := filterCodexModelConfigOverrides([]string{
+		"-cmodel=o3",
+		`-cmodel_provider="custom"`,
+		"-c=model=o4",
+		`'-cmodel_provider="quoted"'`,
+		"-csandbox=workspace-write",
+		"--keep",
+	}, slog.Default())
+	wantFiltered := []string{"-csandbox=workspace-write", "--keep"}
+	if !reflect.DeepEqual(filtered, wantFiltered) {
+		t.Fatalf("attached model override filter = %v, want %v", filtered, wantFiltered)
+	}
+
+	managed := buildCodexArgs(ExecOptions{
+		Model:      "gpt-managed",
+		ExtraArgs:  []string{`-cmodel="extra-attached"`},
+		CustomArgs: []string{`-cmodel_provider="attached-provider"`, "-c=model=attached-inline", "-csandbox=workspace-write"},
+	}, slog.Default())
+	for _, forbidden := range []string{"extra-attached", "attached-provider", "attached-inline"} {
+		for _, arg := range managed {
+			if strings.Contains(arg, forbidden) {
+				t.Fatalf("managed launch kept attached model override %q: %v", forbidden, managed)
+			}
+		}
+	}
+	if !containsAdjacent(managed, "-c", `sandbox="workspace-write"`) && !containsString(managed, "-csandbox=workspace-write") {
+		t.Fatalf("unrelated attached config override was dropped: %v", managed)
+	}
+
+	base := ModelCustomArgsDigest("codex", []string{"-c", `model="o3"`, "-c", `model_provider="openai"`}, false)
+	if base == "" {
+		t.Fatal("base codex model digest is empty")
+	}
+	for _, args := range [][]string{
+		{"-cmodel=o3", "-cmodel_provider=openai"},
+		{`-cmodel="o3"`, `-c=model_provider="openai"`},
+		{"--config=model=o3", "--config", `model_provider="openai"`},
+		{"-c", "model = 'o3'", "-c", "model_provider = openai"},
+	} {
+		if got := ModelCustomArgsDigest("codex", args, false); got != base {
+			t.Fatalf("equivalent attached config args %v produced digest %q, want %q", args, got, base)
+		}
+	}
+	if got := ModelCustomArgsDigest("codex", []string{"-cmodel=o4"}, false); got == base {
+		t.Fatalf("changed attached model value kept digest %q", got)
+	}
+	if got := ModelCustomArgsDigest("codex", []string{"-c=sandbox=workspace-write"}, false); got != "" {
+		t.Fatalf("non-model attached config produced digest %q", got)
+	}
+}
+
+func TestCodexProfileArg(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "separate", args: []string{"-p", "work"}, want: "work"},
+		{name: "long separate", args: []string{"--profile", "work"}, want: "work"},
+		{name: "attached", args: []string{"-pwork"}, want: "work"},
+		{name: "inline", args: []string{"--profile=work"}, want: "work"},
+		{name: "short inline", args: []string{"-p=work"}, want: "work"},
+		{name: "last wins", args: []string{"-p", "first", "--profile=second"}, want: "second"},
+		{name: "config value skipped", args: []string{"-c", "-p=wrong", "-p", "right"}, want: "right"},
+		{name: "config value not a profile", args: []string{"-c", "--profile=wrong"}, want: ""},
+		{name: "none", args: []string{"--keep", "value"}, want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := CodexProfileArg(tc.args); got != tc.want {
+				t.Fatalf("CodexProfileArg(%v) = %q, want %q", tc.args, got, tc.want)
+			}
+		})
 	}
 }
 

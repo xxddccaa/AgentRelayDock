@@ -98,26 +98,54 @@ func resolveXdcodeModel(ctx context.Context, runtimeCmd Command, taskHome, id st
 	return nil, fmt.Errorf("xdcode model %q is unavailable in the configured model catalog", id)
 }
 
+// XdcodeModelBinding is the catalog selection resolved for one xdcode run.
+// The daemon resolves it once before the session-model gate and hands the same
+// selection to execution so comparison, thread settings, and persistence all
+// use one catalog read.
+type XdcodeModelBinding struct {
+	CatalogID     string
+	Provider      string
+	Model         string
+	DefaultEffort string
+}
+
+// ResolveXdcodeModelSelection resolves an xdcode catalog id to the complete
+// selection the app-server thread is bound to.
+func ResolveXdcodeModelSelection(ctx context.Context, runtimeCmd Command, taskHome, id string) (*XdcodeModelBinding, error) {
+	entry, err := resolveXdcodeModel(ctx, runtimeCmd, taskHome, id)
+	if err != nil || entry == nil {
+		return nil, err
+	}
+	return &XdcodeModelBinding{
+		CatalogID:     entry.ID,
+		Provider:      entry.Provider,
+		Model:         entry.Model,
+		DefaultEffort: entry.DefaultEffort,
+	}, nil
+}
+
 // ResolveXdcodeModelBinding resolves an xdcode catalog id to the underlying
 // provider and model that the app-server thread is bound to.
 func ResolveXdcodeModelBinding(ctx context.Context, runtimeCmd Command, taskHome, id string) (provider, model string, err error) {
-	entry, err := resolveXdcodeModel(ctx, runtimeCmd, taskHome, id)
-	if err != nil || entry == nil {
+	binding, err := ResolveXdcodeModelSelection(ctx, runtimeCmd, taskHome, id)
+	if err != nil || binding == nil {
 		return "", "", err
 	}
-	return entry.Provider, entry.Model, nil
+	return binding.Provider, binding.Model, nil
 }
 
-func (model xdcodeCatalogModel) threadSettings(threadID, effort string) map[string]any {
+// ThreadSettings builds the thread/settings/update payload that applies this
+// catalog selection to a thread.
+func (binding XdcodeModelBinding) ThreadSettings(threadID, effort string) map[string]any {
 	if effort == "" {
-		effort = model.DefaultEffort
+		effort = binding.DefaultEffort
 	}
 	return map[string]any{
 		"threadId": threadID,
 		"catalogSelection": map[string]any{
-			"catalogId": model.ID,
-			"provider":  model.Provider,
-			"model":     model.Model,
+			"catalogId": binding.CatalogID,
+			"provider":  binding.Provider,
+			"model":     binding.Model,
 			"effort":    nilIfEmpty(effort),
 			"mode":      "default",
 		},
