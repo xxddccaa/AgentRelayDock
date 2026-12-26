@@ -67,6 +67,7 @@ import {
   useStageLabel,
 } from "./issue-relay-meta";
 import { RelayStartForm } from "./issue-relay-start-form";
+import { IssueWorkflowFlow } from "./issue-workflow-flow";
 
 const ACTIVE_STAGES = new Set(["coding", "reviewing", "b1_pending", "full_testing"]);
 const RESTARTABLE_STAGES = new Set(["paused", "approved", "failed", "b2_blocked", "queued_dependency"]);
@@ -168,6 +169,8 @@ export function IssueRelayPanel({ issueId, wsId, run, decisions, agents, runtime
           onToggleDualReview={() => setDualReviewOpen((v) => !v)}
           onReconfigure={() => setReconfiguring((v) => !v)} />
       </div>
+
+      <IssueWorkflowFlow key={run.id} mode="relay" run={run} decisions={decisions} tasks={tasks} />
 
       {dualReviewOpen && (
         <div

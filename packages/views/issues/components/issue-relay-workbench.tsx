@@ -42,6 +42,7 @@ import { compareActiveIssueTasks } from "./active-task-order";
 import { computeRelayHeartbeat, formatRelayElapsedSeconds } from "./issue-relay-meta";
 import { IssueRelayPanel } from "./issue-relay-panel";
 import { IssueRelayStartBar } from "./issue-relay-start-form";
+import { IssueWorkflowFlow } from "./issue-workflow-flow";
 import { TaskStatusIcon } from "./task-status-icon";
 import { useStatusLabel } from "./task-run-labels";
 import { TerminateTaskConfirmDialog } from "./terminate-task-confirm-dialog";
@@ -84,6 +85,7 @@ function IssueWorkbench({ issueId, blockers }: { issueId: string; blockers: Issu
   const { data: agentRows = [] } = useQuery(agentListOptions(wsId));
   const { data: runtimes = [] } = useQuery({ ...runtimeListOptions(wsId), enabled: !!wsId });
   const task = useMemo(() => pickWorkbenchTask(tasks ?? []), [tasks]);
+  const visibleTasks = useMemo(() => (tasks ?? []).filter((candidate) => !candidate.restricted), [tasks]);
   const activeAgents = useMemo(() => agentRows.filter((agent) => !agent.archived_at), [agentRows]);
   const run = relay?.run ?? null;
   const decisions = relay?.decisions ?? [];
@@ -121,6 +123,13 @@ function IssueWorkbench({ issueId, blockers }: { issueId: string; blockers: Issu
       ) : canStart ? (
         <IssueRelayStartBar issueId={issueId} agents={activeAgents} runtimes={runtimes} blockers={blockers} />
       ) : null}
+      {!run && visibleTasks.length >= 1 && (
+        <IssueWorkflowFlow
+          mode={visibleTasks.length >= 2 ? "chain" : "single"}
+          tasks={visibleTasks}
+          className="mt-3"
+        />
+      )}
       {/* Keyed by run: the panel belongs to one run, so its stop confirmation,
           cancel state and open transcript must not carry over to the next one. */}
       <WorkbenchBody
