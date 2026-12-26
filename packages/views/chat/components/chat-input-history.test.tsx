@@ -392,6 +392,49 @@ describe("ChatInput workspace input history", () => {
     expect(useChatStore.getState().inputDrafts["__new__"]).toBe("restored failed send");
   });
 
+  it("keeps a failed-send restore pending when a recalled item has a pending edit", async () => {
+    useChatStore.setState({ inputHistory: ["recalled history"] });
+    const onSend = vi.fn<ChatInputOnSend>(async () => true);
+    const onRestoreDraftApplied = vi.fn();
+    const { rerender } = renderInput({ onSend });
+
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("recalled history");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBeUndefined();
+
+    editorState.deferUpdates = true;
+    fireEvent.change(editor(), { target: { value: "recalled history edited" } });
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBeUndefined();
+
+    rerender(
+      <I18nProvider locale="en" resources={TEST_RESOURCES}>
+        <ChatInput
+          onSend={onSend}
+          agentName="Multica"
+          restoreDraftRequest={{ id: "restore-1", content: "restored failed send" }}
+          onRestoreDraftApplied={onRestoreDraftApplied}
+        />
+      </I18nProvider>,
+    );
+
+    await act(async () => {
+      await flush();
+    });
+
+    expect(editor().value).toBe("recalled history edited");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("recalled history edited");
+    expect(onRestoreDraftApplied).not.toHaveBeenCalled();
+
+    // Replaying the pending debounce callback must not overwrite the edit or
+    // find that the restore was already consumed.
+    const lateOnUpdate = editorProps.last?.onUpdate as ((md: string) => void) | undefined;
+    act(() => {
+      lateOnUpdate?.("recalled history edited");
+    });
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("recalled history edited");
+    expect(onRestoreDraftApplied).not.toHaveBeenCalled();
+  });
+
   it("exits history browsing when the user edits the recalled text", async () => {
     useChatStore.setState({ inputHistory: ["newer", "older"] });
     renderInput();
@@ -1061,6 +1104,47 @@ describe("ChatInput workspace input history", () => {
     expect(pressHistoryKey("ArrowDown")).toBe(true);
     expect(editor().value).toBe("newer edited");
     expect(useChatStore.getState().inputDrafts["__new__"]).toBe("newer edited");
+  });
+
+  it("preserves a late edit matching the original stash when a recalled send completes", async () => {
+    useChatStore.setState({ inputHistory: ["send it"] });
+    let finishSend!: () => void;
+    const onSend = vi.fn<ChatInputOnSend>((_content, _ids, commitInput) =>
+      new Promise<boolean>((resolve) => {
+        finishSend = () => {
+          commitInput?.();
+          resolve(true);
+        };
+      }),
+    );
+    renderInput({ onSend });
+
+    fireEvent.change(editor(), { target: { value: "send it!" } });
+    await waitFor(() => expect(sendButton()).not.toBeDisabled());
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("send it");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("send it!");
+
+    await act(async () => {
+      fireEvent.click(sendButton());
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    expect(onSend.mock.calls[0]![0]).toBe("send it");
+
+    editorState.deferUpdates = true;
+    fireEvent.change(editor(), { target: { value: "send it!" } });
+
+    await act(async () => {
+      finishSend();
+      await flush();
+    });
+
+    expect(editor().value).toBe("send it!");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("send it!");
+    expect(useChatStore.getState().inputHistory).toEqual(["send it"]);
+    expect(pressHistoryKey("ArrowDown")).toBe(true);
+    expect(editor().value).toBe("send it!");
   });
 
   it("does not reset another session's history browsing when a late send completes", async () => {

@@ -688,11 +688,29 @@ export function ChatInput({
     }
     // A draft with text OR staged attachments is user work in progress — never
     // overwrite either with a restore (the attachment write below replaces the
-    // whole staged list). This is a WAIT, not a decision: the request stays
-    // pending and this effect re-runs on every draft change, so the restore
-    // lands as soon as the user sends or clears what they were typing. Marking
-    // it done here would strand it for the rest of this composer's life.
-    if (inputDraft.trim() || draftUploads.length > 0) {
+    // whole staged list). Typing inside the debounce window is not in the store
+    // yet: when the slot looks empty, flush the LOADED document and re-read the
+    // slot before deciding, or we would acknowledge a restore the editor
+    // rejects as dirty and then overwrite it from the pending debounce.
+    const readSlotOccupied = () => {
+      const state = useChatStore.getState();
+      const draft = state.inputDrafts[draftKey] ?? "";
+      const uploads = state.inputDraftAttachments[draftKey] ?? EMPTY_UPLOADS;
+      return draft.trim().length > 0 || uploads.length > 0;
+    };
+    if (
+      !readSlotOccupied() &&
+      editorDraftKeyRef.current === draftKey &&
+      loadedWorkspaceSlugRef.current === getCurrentSlug()
+    ) {
+      const pending = editorRef.current?.flushPendingUpdate?.();
+      if (pending != null) commitLiveEdit(draftKey, pending);
+    }
+    // This is a WAIT, not a decision: the request stays pending and this effect
+    // re-runs on every draft change, so the restore lands as soon as the user
+    // sends or clears what they were typing. Marking it done here would strand
+    // it for the rest of this composer's life.
+    if (inputDraft.trim() || draftUploads.length > 0 || readSlotOccupied()) {
       logger.debug("input.restore waiting: draft has content", {
         draftKey,
         restoreId: restoreDraftRequest.id,
@@ -710,6 +728,7 @@ export function ChatInput({
     setIsEmpty(!restoreDraftRequest.content.trim());
     onRestoreDraftApplied?.();
   }, [
+    commitLiveEdit,
     draftKey,
     inputDraft,
     draftUploads,
@@ -827,6 +846,13 @@ export function ChatInput({
       const commitInput = (options?: { extraDraftKeys?: string[]; clearEditor?: boolean }) => {
         if (committed) return;
         committed = true;
+        // Flush typing still inside the debounce window FIRST: it belongs to
+        // the LOADED document and must count as a mid-flight edit before
+        // browse identity or cleanup is judged. commitLiveEdit exits browsing
+        // when an edit changes a recalled item, so an edit that happens to
+        // equal the original stash is not mistaken for untouched and scrubbed.
+        const lateMd = editorRef.current?.flushPendingUpdate?.();
+        if (lateMd != null) commitLiveEdit(editorDraftKeyRef.current, lateMd);
         const browseAtCommit = historyOwnerRef.current;
         const cursorAtCommit = historyCursorRef.current;
         const sentBrowseStillShown =
@@ -864,10 +890,6 @@ export function ChatInput({
         // into) a DIFFERENT draft — clearing it or blurring would wipe that
         // visible input. Only scrub the editor when the user is still on the
         // session they sent from.
-        // Flush typing still inside the debounce window before judging: it
-        // belongs to the LOADED document and must count as a mid-flight edit.
-        const lateMd = editorRef.current?.flushPendingUpdate?.();
-        if (lateMd != null) commitLiveEdit(editorDraftKeyRef.current, lateMd);
         const liveDraft = useChatStore.getState().inputDrafts[keyAtSend];
         // A browse session opened after this send started is newer work even
         // when its recalled text matches what was sent, so its stashed draft
