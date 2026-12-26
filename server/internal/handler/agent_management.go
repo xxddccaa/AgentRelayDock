@@ -665,7 +665,7 @@ func (h *Handler) managementArchiveAgent(w http.ResponseWriter, r *http.Request)
 		SELECT EXISTS(
 			SELECT 1 FROM agent_task_queue
 			WHERE agent_id = $1
-			  AND status IN ('queued', 'dispatched', 'running', 'waiting_local_directory')
+			  AND status IN ('queued', 'dispatched', 'running', 'waiting_local_directory', 'deferred')
 		)
 	`, target.ID).Scan(&hasActiveTasks); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to check active tasks for agent")

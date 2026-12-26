@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strconv"
 	"strings"
@@ -242,6 +243,26 @@ func TestManagementAgentArchive(t *testing.T) {
 		}
 		return false
 	}
+	directArchive := func(id string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := withURLParam(newRequest(http.MethodPost, "/api/agents/"+id, nil), "id", id)
+		req.Header.Set("X-Agent-ID", manager)
+		recorder := httptest.NewRecorder()
+		testHandler.managementArchiveAgent(recorder, req)
+		return recorder
+	}
+	// The MCP result collapses every >=400 status into isError, so the direct
+	// handler call pins the status code the guard or ArchiveAgent answered.
+	wantArchiveStatus := func(id string, want int, body string) {
+		t.Helper()
+		recorder := directArchive(id)
+		if recorder.Code != want {
+			t.Fatalf("managementArchiveAgent(%s) status = %d, want %d: %s", id, recorder.Code, want, recorder.Body.String())
+		}
+		if body != "" && !strings.Contains(recorder.Body.String(), body) {
+			t.Fatalf("managementArchiveAgent(%s) body %q does not name %q", id, recorder.Body.String(), body)
+		}
+	}
 
 	target := dbfx.Agent(t, "Archive plain target", runtimeID)
 	if !agentListed(target) {
@@ -261,20 +282,24 @@ func TestManagementAgentArchive(t *testing.T) {
 		t.Fatal("agent_list still returned an archived agent")
 	}
 	tools.refusedWith("agent_archive", map[string]string{"agent_id": target}, "already archived")
+	wantArchiveStatus(target, http.StatusConflict, "already archived")
 
 	tools.refusedWith("agent_archive", map[string]string{"agent_id": manager}, "itself")
+	wantArchiveStatus(manager, http.StatusForbidden, "itself")
 	if archivedAt(manager).Valid {
 		t.Fatal("management agent archived itself")
 	}
 
 	managementPeer := dbfx.Agent(t, "Archive management peer", runtimeID, testutil.Cols{"management_enabled": true})
 	tools.refusedWith("agent_archive", map[string]string{"agent_id": managementPeer}, "management")
+	wantArchiveStatus(managementPeer, http.StatusForbidden, "management")
 	if archivedAt(managementPeer).Valid {
 		t.Fatal("archive guard let a management-enabled agent through")
 	}
 
 	systemRole := dbfx.Agent(t, "Archive relay coder", runtimeID, testutil.Cols{"system_key": "relay_coder"})
 	tools.refusedWith("agent_archive", map[string]string{"agent_id": systemRole}, "system")
+	wantArchiveStatus(systemRole, http.StatusForbidden, "system")
 	if archivedAt(systemRole).Valid {
 		t.Fatal("archive guard let a built-in system role through")
 	}
@@ -283,14 +308,16 @@ func TestManagementAgentArchive(t *testing.T) {
 	foreignRuntime := dbfx.Runtime(t, "Archive foreign runtime", testutil.Cols{"workspace_id": foreignWorkspace})
 	foreignAgent := dbfx.Agent(t, "Archive foreign agent", foreignRuntime, testutil.Cols{"workspace_id": foreignWorkspace})
 	tools.refusedWith("agent_archive", map[string]string{"agent_id": foreignAgent}, "agent not found")
+	wantArchiveStatus(foreignAgent, http.StatusNotFound, "agent not found")
 	if archivedAt(foreignAgent).Valid {
 		t.Fatal("archive guard reached an agent in another workspace")
 	}
 
-	for _, status := range []string{"queued", "dispatched", "running", "waiting_local_directory"} {
+	for _, status := range []string{"queued", "dispatched", "running", "waiting_local_directory", "deferred"} {
 		busy := dbfx.Agent(t, "Archive busy task "+status, runtimeID)
 		task := dbfx.Task(t, busy, testutil.Cols{"runtime_id": runtimeID, "status": status})
 		tools.refusedWith("agent_archive", map[string]string{"agent_id": busy}, "active tasks")
+		wantArchiveStatus(busy, http.StatusConflict, "active tasks")
 		if archivedAt(busy).Valid {
 			t.Fatalf("archive guard archived an agent with a %s task", status)
 		}
@@ -331,6 +358,7 @@ func TestManagementAgentArchive(t *testing.T) {
 		}
 		dbfx.Insert(t, "issue_relay_run", cols)
 		tools.refusedWith("agent_archive", map[string]string{"agent_id": relayAgent}, "relay")
+		wantArchiveStatus(relayAgent, http.StatusConflict, "relay")
 		if archivedAt(relayAgent).Valid {
 			t.Fatalf("archive guard archived an agent in a %s relay", tc.stage)
 		}
