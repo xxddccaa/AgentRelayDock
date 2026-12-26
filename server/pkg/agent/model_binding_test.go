@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"reflect"
 	"runtime"
@@ -646,6 +647,73 @@ func TestCodexAppServerModelOverridesRespectClapScope(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCodexNormalizeAppServerArgvMatchesLaunchScope(t *testing.T) {
+	t.Parallel()
+	prefix := []string{"-c", `model="prefix-model"`, "-c", `model_provider="prefix-provider"`}
+	shellPolicy := []string{"-c", `shell_environment_policy.inherit="all"`}
+	reasoning := []string{"-c", `model_reasoning_effort="low"`}
+
+	t.Run("stripped shell policy leaves prefix scope", func(t *testing.T) {
+		argv := NormalizeCodexAppServerArgv(prefix, shellPolicy, nil, nil, true, false, codexStandardServiceTier, slog.Default())
+		if !reflect.DeepEqual(argv.Prefix, prefix) {
+			t.Fatalf("normalized prefix = %v, want %v", argv.Prefix, prefix)
+		}
+		if len(argv.Child) != 0 {
+			t.Fatalf("normalized child = %v, want managed shell policy stripped", argv.Child)
+		}
+		got := CodexAppServerModelOverrides(argv.Prefix, argv.Child, nil, false)
+		want := CodexModelOverrides{Model: "prefix-model", ModelProvider: "prefix-provider"}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("normalized model overrides = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("surviving child config keeps child scope", func(t *testing.T) {
+		argv := NormalizeCodexAppServerArgv(prefix, shellPolicy, reasoning, nil, true, false, codexStandardServiceTier, slog.Default())
+		if !reflect.DeepEqual(argv.Child, reasoning) {
+			t.Fatalf("normalized child = %v, want surviving reasoning override %v", argv.Child, reasoning)
+		}
+		got := CodexAppServerModelOverrides(argv.Prefix, argv.Child, nil, false)
+		if !reflect.DeepEqual(got, CodexModelOverrides{}) {
+			t.Fatalf("normalized model overrides = %+v, want child scope without prefix binding", got)
+		}
+	})
+
+	t.Run("without task home shell policy remains effective child config", func(t *testing.T) {
+		argv := NormalizeCodexAppServerArgv(prefix, shellPolicy, nil, nil, false, false, codexStandardServiceTier, slog.Default())
+		if !reflect.DeepEqual(argv.Child, shellPolicy) {
+			t.Fatalf("normalized child = %v, want raw shell policy %v", argv.Child, shellPolicy)
+		}
+		got := CodexAppServerModelOverrides(argv.Prefix, argv.Child, nil, false)
+		if !reflect.DeepEqual(got, CodexModelOverrides{}) {
+			t.Fatalf("normalized model overrides = %+v, want child scope without prefix binding", got)
+		}
+	})
+
+	t.Run("managed mcp override is stripped before scope detection", func(t *testing.T) {
+		argv := NormalizeCodexAppServerArgv(prefix, []string{"-c", `mcp_servers.fetch={}`}, nil, json.RawMessage(`{"mcpServers":{}}`), true, false, codexStandardServiceTier, slog.Default())
+		if len(argv.Child) != 0 {
+			t.Fatalf("normalized child = %v, want managed mcp override stripped", argv.Child)
+		}
+		got := CodexAppServerModelOverrides(argv.Prefix, argv.Child, nil, false)
+		if got.Model != "prefix-model" || got.ModelProvider != "prefix-provider" {
+			t.Fatalf("normalized model overrides = %+v, want prefix binding", got)
+		}
+	})
+
+	t.Run("priority fast mode conflicts do not hide prefix scope", func(t *testing.T) {
+		argv := NormalizeCodexAppServerArgv(prefix, []string{"-c", "features.fast_mode=false"}, nil, nil, true, false, codexFastServiceTier, slog.Default())
+		wantChild := []string{"--enable", codexFastModeFeature}
+		if !reflect.DeepEqual(argv.Child, wantChild) {
+			t.Fatalf("normalized child = %v, want %v", argv.Child, wantChild)
+		}
+		got := CodexAppServerModelOverrides(argv.Prefix, argv.Child, nil, false)
+		if got.Model != "prefix-model" || got.ModelProvider != "prefix-provider" {
+			t.Fatalf("normalized model overrides = %+v, want prefix binding", got)
+		}
+	})
 }
 
 func TestValidateCustomArgsModelCustomArgsDigest(t *testing.T) {

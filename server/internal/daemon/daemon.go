@@ -9634,7 +9634,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	resumeExpected := task.PriorSessionID != ""
 	sessionModelBinding, xdcodeModelBinding, bindingErr := resolveSessionModelBinding(
 		ctx, provider, catalogCmd, env.CodexHome, model, openclawModelOverride,
-		profileFixedArgs, extraArgs, customArgs, taskLog)
+		profileFixedArgs, extraArgs, customArgs, mcpConfig, serviceTier, taskLog)
 	if bindingErr != nil {
 		return TaskResult{}, fmt.Errorf("resolve session model binding: %w", bindingErr)
 	}

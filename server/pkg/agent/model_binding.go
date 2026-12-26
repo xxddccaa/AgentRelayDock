@@ -177,13 +177,14 @@ func CodexConfigModelOverrides(args []string) CodexModelOverrides {
 }
 
 // CodexAppServerModelOverrides returns the model binding config overrides the
-// launched app-server will actually use. Launch prefix args sit before
-// `app-server` (root Clap scope); daemon ExtraArgs and agent custom_args follow
-// it (child scope). Clap's global `-c` option keeps only the child list when
-// any `-c` follows the subcommand, otherwise the root prefix list applies.
-// When a managed model is active, the backend strips model/provider `-c`
-// assignments before launch, so they do not participate in scope detection or
-// the effective binding.
+// launched app-server will actually use for one Clap argv pair. Launch paths
+// must pass the Prefix and Child returned by NormalizeCodexAppServerArgv:
+// prefix args sit before `app-server` (root Clap scope), while the normalized
+// child list follows it. Clap's global `-c` option keeps only the child list
+// when any surviving `-c` follows the subcommand, otherwise the root prefix
+// list applies. The managedModel flag keeps raw parser callers consistent with
+// model/provider `-c` filtering; normalized managed argv already has those
+// entries removed.
 func CodexAppServerModelOverrides(prefixArgs, extraArgs, customArgs []string, managedModel bool) CodexModelOverrides {
 	invocationArgs := make([]string, 0, len(extraArgs)+len(customArgs))
 	invocationArgs = append(invocationArgs, extraArgs...)

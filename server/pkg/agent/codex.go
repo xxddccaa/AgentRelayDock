@@ -390,19 +390,63 @@ func buildCodexArgs(opts ExecOptions, logger *slog.Logger) []string {
 }
 
 func buildCodexArgsForModel(opts ExecOptions, managedModel bool, logger *slog.Logger) []string {
-	args := []string{"app-server", "--listen", "stdio://"}
-	launchArgs := NormalizeCodexLaunchArgs(opts.ExtraArgs, opts.CustomArgs, opts.McpConfig, logger)
+	// buildCodexArgs has no task-home context; executeOnce passes the real
+	// CODEX_HOME state to NormalizeCodexAppServerArgv before launch.
+	argv := NormalizeCodexAppServerArgv(nil, opts.ExtraArgs, opts.CustomArgs, opts.McpConfig, false, managedModel, opts.ServiceTier, logger)
+	return codexAppServerLaunchArgs(argv.Child)
+}
+
+// CodexAppServerArgv is the launch argv after every daemon-owned Codex filter
+// has run. Prefix is the root Clap argv before `app-server`; Child is appended
+// after `app-server --listen stdio://` (the child Clap scope).
+type CodexAppServerArgv struct {
+	Prefix []string
+	Child  []string
+}
+
+// NormalizeCodexAppServerArgv applies the complete launch-time normalization to
+// the launch prefix and user-supplied child args. The session model gate and the
+// Codex backend both consume this result so a `-c` override stripped at launch
+// cannot still affect the fingerprint's Clap scope decision.
+func NormalizeCodexAppServerArgv(prefixArgs, extraArgs, customArgs []string, mcpConfig json.RawMessage, codexHomePresent, managedModel bool, serviceTier string, logger *slog.Logger) CodexAppServerArgv {
+	prefix := FilterLaunchPrefix("codex", prefixArgs, logger)
+	extra := extraArgs
+	custom := customArgs
+	if codexHomePresent {
+		// The daemon owns shell_environment_policy in the task-local config.
+		// Codex -c/--config overrides are last-wins, so remove user-provided
+		// root or profile policy overrides before scope detection and launch.
+		prefix = filterCodexShellEnvConfigOverrides(prefix, logger)
+		extra = filterCodexShellEnvConfigOverrides(extra, logger)
+		custom = filterCodexShellEnvConfigOverrides(custom, logger)
+	}
+	if hasManagedCodexMcpConfig(mcpConfig) {
+		prefix = filterCodexCustomConfigOverrides(prefix, logger)
+	}
 	if managedModel {
 		// A managed model owns the binding; drop config overrides that would
 		// otherwise select a different model or model provider. With no
 		// managed model these remain supported and are covered by the session
 		// model fingerprint instead.
-		launchArgs = filterCodexModelConfigOverrides(launchArgs, logger)
+		prefix = filterCodexModelConfigOverrides(prefix, logger)
+		extra = filterCodexModelConfigOverrides(extra, logger)
+		custom = filterCodexModelConfigOverrides(custom, logger)
 	}
-	if opts.ServiceTier == codexFastServiceTier {
-		launchArgs = enforceCodexFastMode(launchArgs, logger)
+	child := NormalizeCodexLaunchArgs(extra, custom, mcpConfig, logger)
+	if managedModel {
+		child = filterCodexModelConfigOverrides(child, logger)
 	}
-	return append(args, launchArgs...)
+	if serviceTier == codexFastServiceTier {
+		prefix = stripCodexFastModeConflicts(prefix, logger)
+		child = enforceCodexFastMode(child, logger)
+	}
+	return CodexAppServerArgv{Prefix: prefix, Child: child}
+}
+
+func codexAppServerLaunchArgs(child []string) []string {
+	args := make([]string, 0, len(child)+3)
+	args = append(args, "app-server", "--listen", "stdio://")
+	return append(args, child...)
 }
 
 // NormalizeCodexLaunchArgs returns the user-supplied Codex args (extra then
@@ -1173,47 +1217,16 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	}
 
 	// A custom runtime profile's fixed_args reach codex as the launch prefix.
-	// Being first does not protect the daemon's managed config from them: a
-	// `-c key=value` override wins over the task-local config.toml from any
-	// argv position, so the prefix needs the same two removals ExtraArgs and
-	// CustomArgs get below.
+	// Normalize the prefix and child args together so launch and the daemon's
+	// session model gate agree on which overrides survive.
 	runtimeCmd := b.cfg.commandAt(execPath)
-	if codexHome != "" {
-		// The daemon owns shell_environment_policy in the task-local config.
-		// Codex -c/--config overrides are last-wins, so remove user-provided
-		// root or profile policy overrides before building the final argv.
-		opts.ExtraArgs = filterCodexShellEnvConfigOverrides(opts.ExtraArgs, b.cfg.Logger)
-		opts.CustomArgs = filterCodexShellEnvConfigOverrides(opts.CustomArgs, b.cfg.Logger)
-		runtimeCmd = runtimeCmd.withFilteredPrefix(func(prefix []string) []string {
-			return filterCodexShellEnvConfigOverrides(prefix, b.cfg.Logger)
-		})
-	}
-	if hasManagedCodexMcpConfig(opts.McpConfig) {
-		// Mirrors NormalizeCodexLaunchArgs, which applies this to ExtraArgs and
-		// CustomArgs once an agent has a managed mcp_config.
-		runtimeCmd = runtimeCmd.withFilteredPrefix(func(prefix []string) []string {
-			return filterCodexCustomConfigOverrides(prefix, b.cfg.Logger)
-		})
-	}
-	if managedModel {
-		// A managed model owns the binding; prefix `-c` overrides win over
-		// config.toml from any argv position, so remove them alongside the
-		// ExtraArgs and CustomArgs copies buildCodexArgsForModel filters.
-		opts.ExtraArgs = filterCodexModelConfigOverrides(opts.ExtraArgs, b.cfg.Logger)
-		opts.CustomArgs = filterCodexModelConfigOverrides(opts.CustomArgs, b.cfg.Logger)
-		runtimeCmd = runtimeCmd.withFilteredPrefix(func(prefix []string) []string {
-			return filterCodexModelConfigOverrides(prefix, b.cfg.Logger)
-		})
-	}
-	if opts.ServiceTier == codexFastServiceTier {
-		// Mirrors enforceCodexFastMode, which buildCodexArgs applies to the
-		// managed args. The enable itself is appended there, once; the prefix
-		// only needs the conflicting disable/config overrides removed.
-		runtimeCmd = runtimeCmd.withFilteredPrefix(func(prefix []string) []string {
-			return stripCodexFastModeConflicts(prefix, b.cfg.Logger)
-		})
-	}
-	codexArgs := buildCodexArgsForModel(opts, managedModel, b.cfg.Logger)
+	argv := NormalizeCodexAppServerArgv(
+		runtimeCmd.Prefix, opts.ExtraArgs, opts.CustomArgs, opts.McpConfig,
+		codexHome != "", managedModel, opts.ServiceTier, b.cfg.Logger)
+	runtimeCmd = runtimeCmd.withFilteredPrefix(func([]string) []string {
+		return argv.Prefix
+	})
+	codexArgs := codexAppServerLaunchArgs(argv.Child)
 
 	// Getting a process is the only step that depends on the warm pool.
 	pooled := b.cfg.WarmPool != nil

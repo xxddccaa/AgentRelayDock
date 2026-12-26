@@ -154,6 +154,8 @@ func resolveSessionModelBinding(
 	prefixArgs []string,
 	extraArgs []string,
 	customArgs []string,
+	mcpConfig json.RawMessage,
+	serviceTier string,
 	taskLog *slog.Logger,
 ) (sessionModelFingerprint, *agent.XdcodeModelBinding, error) {
 	family := provider
@@ -174,8 +176,12 @@ func resolveSessionModelBinding(
 		binding.CustomArgsDigest = agent.ModelCustomArgsDigest(provider, customArgs, model != "")
 	}
 	if family == "codex" && !(provider == "xdcode" && model != "") {
+		managedModel := model != ""
+		argv := agent.NormalizeCodexAppServerArgv(
+			prefixArgs, extraArgs, customArgs, mcpConfig,
+			strings.TrimSpace(codexHome) != "", managedModel, serviceTier, taskLog)
 		defaultModel, defaultModelProvider, err := readEffectiveCodexModelBinding(
-			codexHome, prefixArgs, extraArgs, customArgs, model != "")
+			codexHome, argv.Prefix, argv.Child, nil, managedModel)
 		if err != nil {
 			if taskLog != nil {
 				taskLog.Warn("codex config default model binding unavailable; refusing to start or resume with an unverified model mapping",
@@ -264,11 +270,11 @@ type codexProfileModelDefaults struct {
 	ModelProvider string `toml:"model_provider"`
 }
 
-// readCodexConfigDefaultBinding extracts the default model and provider that
-// the task-local Codex config.toml and custom_args actually apply when no
-// explicit model is set. It is the compatibility wrapper for callers that only
-// have custom_args; launch paths use readEffectiveCodexModelBinding so runtime
-// prefix and daemon ExtraArgs participate in the same precedence.
+// readCodexConfigDefaultBinding extracts the default model and provider from
+// the task-local Codex config.toml and raw custom_args without launch
+// normalization. It is the compatibility wrapper for callers that only have
+// custom_args; launch paths normalize the full argv and pass it to
+// readEffectiveCodexModelBinding.
 func readCodexConfigDefaultBinding(codexHome string, customArgs []string) (model, modelProvider string, err error) {
 	return readEffectiveCodexModelBinding(codexHome, nil, nil, customArgs, false)
 }
@@ -294,17 +300,18 @@ func readCodexConfigModelDefaults(codexHome string) (codexConfigModelDefaults, e
 }
 
 // readEffectiveCodexModelBinding resolves the model and provider that the
-// launched Codex app-server will use. Config.toml supplies the base defaults
-// and legacy profiles; `-c` overrides reach app-server, with the child list
-// replacing prefix overrides once any `-c` follows the subcommand. Dotted
+// launched Codex app-server will use from already launch-normalized argv.
+// Config.toml supplies the base defaults and legacy profiles; `-c` overrides
+// reach app-server, with the child list replacing prefix overrides once any
+// surviving `-c` follows the subcommand. Dotted
 // `profiles.<name>.model[_provider]` overrides merge into the config tree
 // before the selected legacy profile layers over the merged root values.
 // Interactive `-m/--model` and `-p/--profile` flags are root TUI options that
 // app-server ignores, so they never select the binding. Model/provider `-c`
-// overrides are removed by the Codex backend when a managed agent.model is
-// active, so they only affect the effective binding when managedModel is false.
-// Only the two binding fields leave this function; the rest of the config and
-// credentials are never persisted.
+// overrides are removed when a managed agent.model is active, so they only
+// affect the effective binding when managedModel is false. Only the two binding
+// fields leave this function; the rest of the config and credentials are never
+// persisted.
 func readEffectiveCodexModelBinding(codexHome string, prefixArgs, extraArgs, customArgs []string, managedModel bool) (model, modelProvider string, err error) {
 	cfg, err := readCodexConfigModelDefaults(codexHome)
 	if err != nil {

@@ -1061,6 +1061,66 @@ func TestRunTaskCodexAppServerConfigScopeModelBinding(t *testing.T) {
 	f.requireFingerprint(t, "thread-prefix-exposed", "prefix-model-b", "prefix-provider-a")
 }
 
+func TestRunTaskCodexShellPolicyChildConfigDoesNotMaskPrefixModel(t *testing.T) {
+	const (
+		runtimeID = "rt-codex-shell-policy-scope"
+		profileID = "prof-codex-shell-policy-scope"
+	)
+	setProfile := func(d *Daemon, bin string, fixedArgs []string) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.runtimeIndex[runtimeID] = Runtime{ID: runtimeID, Provider: "codex", ProfileID: profileID}
+		if d.profileLaunchSpecs == nil {
+			d.profileLaunchSpecs = make(map[string]profileLaunchSpec)
+		}
+		d.profileLaunchSpecs[profileID] = profileLaunchSpec{
+			path: bin, version: "1.0.0", fixedArgs: append([]string(nil), fixedArgs...),
+		}
+	}
+	f := newCodexDefaultBindingFixture(t, "codex", func(d *Daemon, bin string, seedTask *Task) {
+		writeTestTextFile(t, filepath.Join(os.Getenv("CODEX_HOME"), "config.toml"),
+			"model = \"file-model-a\"\nmodel_provider = \"file-provider-a\"\n")
+		setProfile(d, bin, []string{"-c", `model="prefix-model-a"`, "-c", `model_provider="prefix-provider-a"`})
+		d.cfg.CodexArgs = []string{"-c", `shell_environment_policy.inherit="all"`}
+		seedTask.RuntimeID = runtimeID
+	})
+	// The only child -c is a daemon-managed shell policy that launch strips, so
+	// the root prefix -c list remains the effective app-server binding.
+	f.requireFingerprint(t, "thread-seed", "prefix-model-a", "prefix-provider-a")
+	logs := readTestTextFile(t, f.logPath)
+	argvLine := ""
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.HasPrefix(line, "argv:") {
+			argvLine = line
+			break
+		}
+	}
+	if argvLine == "" {
+		t.Fatalf("app-server argv was not logged: %s", logs)
+	}
+	if !strings.Contains(argvLine, `model="prefix-model-a"`) || !strings.Contains(argvLine, `model_provider="prefix-provider-a"`) {
+		t.Fatalf("launch did not keep prefix model binding: %s", argvLine)
+	}
+	if strings.Contains(argvLine, "shell_environment_policy") {
+		t.Fatalf("launch kept managed shell policy override: %s", argvLine)
+	}
+
+	// Changing only the shadowed file default keeps the prefix binding.
+	writeTestTextFile(t, filepath.Join(f.sharedHome, "config.toml"),
+		"model = \"file-model-b\"\nmodel_provider = \"file-provider-a\"\n")
+	removeTestFile(t, f.logPath)
+	fileChanged := f.runTask(t, f.taskFor("task-shell-policy-file-changed", f.seedResult))
+	f.requireResumed(t, fileChanged, "thread-seed")
+
+	// Changing only the prefix model must retire thread-seed and start fresh.
+	setProfile(f.daemon, f.bin, []string{"-c", `model="prefix-model-b"`, "-c", `model_provider="prefix-provider-a"`})
+	writeTestTextFile(t, f.nextSessionPath, "thread-prefix-model-changed")
+	removeTestFile(t, f.logPath)
+	prefixChanged := f.runTask(t, f.taskFor("task-shell-policy-prefix-changed", fileChanged))
+	f.requireRetired(t, prefixChanged, "thread-seed", "thread-prefix-model-changed")
+	f.requireFingerprint(t, "thread-prefix-model-changed", "prefix-model-b", "prefix-provider-a")
+}
+
 func TestRunTaskXdcodeCatalogProbeFailureNeverResumesPriorThread(t *testing.T) {
 	t.Run("transient probe failure retries once and uses the resolved binding", func(t *testing.T) {
 		f := newXdcodeResumeFixture(t)
