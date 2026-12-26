@@ -470,6 +470,10 @@ type Daemon struct {
 	skillCache *SkillBundleCache
 	warmPool   *agent.WarmSessionPool
 	logger     *slog.Logger
+	// sessionModelFingerprints records the local model binding each provider
+	// session was created or resumed with so resume can be retired when the
+	// effective binding changes.
+	sessionModelFingerprints sessionModelFingerprintStore
 
 	// gitCALastErr is the last applyGitCACerts failure, so a persistent one
 	// (e.g. on Windows) is logged once rather than on every repo refresh.
@@ -9620,9 +9624,26 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		thinkingLevel = task.Agent.ThinkingLevel
 		serviceTier = task.Agent.ServiceTier
 	}
-	selection := resolveTaskModelSelection(ctx, provider, agent.NewCommand(entry.Path, profileFixedArgs),
+	catalogCmd := agent.NewCommand(entry.Path, profileFixedArgs)
+	selection := resolveTaskModelSelection(ctx, provider, catalogCmd,
 		taskModelSelection{Model: model, ThinkingLevel: thinkingLevel, ServiceTier: serviceTier}, taskLog)
 	model, thinkingLevel, serviceTier = selection.Model, selection.ThinkingLevel, selection.ServiceTier
+
+	// Captured before the binding gate so a retired resume still tells the
+	// backend the turn expected continuity.
+	resumeExpected := task.PriorSessionID != ""
+	sessionModelBinding, sessionModelBindingResolved := resolveSessionModelBinding(
+		ctx, provider, catalogCmd, env.CodexHome, model, openclawModelOverride, customArgs, taskLog)
+	if retired := gateResumeToSessionModelBinding(d, &task, &taskCtx, provider, sessionModelBinding, sessionModelBindingResolved, taskLog); retired != "" {
+		retiredSessionID = retired
+		if freshBrief, briefErr := execenv.InjectRuntimeConfig(env.WorkDir, provider, taskCtx); briefErr != nil {
+			return TaskResult{}, fmt.Errorf("prepare fresh session after model binding change: %w", briefErr)
+		} else {
+			runtimeBrief = freshBrief
+			runtimeBriefWritten = true
+		}
+		prompt, skillInvocation = buildRuntimePrompt(task, provider, env.SkillDirectories, promptOptions...)
+	}
 
 	var idleWatchdogTimeout time.Duration
 	if provider == "opencode" || provider == "codearts" {
@@ -9656,7 +9677,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 		// only the daemon knows — hence handing the backend finished text rather
 		// than a flag. Empty when the prompt already carries the notice, so a turn
 		// can never pay for it twice (MUL-5722).
-		ResumeExpected:         task.PriorSessionID != "",
+		ResumeExpected:         resumeExpected,
 		ResumeContinuityNotice: backendResumeContinuityNotice(task),
 		TaskToken:              agentToken,
 		MulticaServerURL:       d.cfg.ServerBaseURL,
@@ -9822,6 +9843,22 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	result, tools, err := d.executeAndDrain(ctx, backend, prompt, execOpts, taskLog, task.ID, env.CodexHome, &msgSeq)
 	if err != nil {
 		return TaskResult{}, err
+	}
+	if sessionModelBindingResolved {
+		// Persist only the final reportable session after fresh retry, worktree
+		// repair, rollout withholding and retirement classification below.
+		defer func() {
+			if result.SessionID == "" || result.SessionID == retiredSessionID {
+				return
+			}
+			if persistErr := d.sessionModelFingerprints.record(d.cfg.WorkspacesRoot, provider, result.SessionID, sessionModelBinding); persistErr != nil {
+				taskLog.Warn("failed to persist session model binding",
+					"provider", provider,
+					"session_id", result.SessionID,
+					"error", persistErr,
+				)
+			}
+		}()
 	}
 	if result.Status == "cleanup_unconfirmed" {
 		if env.LocalWorktree != nil {

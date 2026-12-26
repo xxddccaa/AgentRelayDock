@@ -98,6 +98,16 @@ func resolveXdcodeModel(ctx context.Context, runtimeCmd Command, taskHome, id st
 	return nil, fmt.Errorf("xdcode model %q is unavailable in the configured model catalog", id)
 }
 
+// ResolveXdcodeModelBinding resolves an xdcode catalog id to the underlying
+// provider and model that the app-server thread is bound to.
+func ResolveXdcodeModelBinding(ctx context.Context, runtimeCmd Command, taskHome, id string) (provider, model string, err error) {
+	entry, err := resolveXdcodeModel(ctx, runtimeCmd, taskHome, id)
+	if err != nil || entry == nil {
+		return "", "", err
+	}
+	return entry.Provider, entry.Model, nil
+}
+
 func (model xdcodeCatalogModel) threadSettings(threadID, effort string) map[string]any {
 	if effort == "" {
 		effort = model.DefaultEffort

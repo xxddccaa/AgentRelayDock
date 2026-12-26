@@ -545,6 +545,11 @@ func ValidateCustomArgs(agentType string, args []string) error {
 			flag = flag[:idx]
 		}
 		_, isBlocked := blocked[flag]
+		if !isBlocked && strings.HasPrefix(flag, "-") && !strings.HasPrefix(flag, "--") && len(flag) > 2 {
+			if mode, ok := blocked[flag[:2]]; ok && mode == blockedWithValue {
+				flag, isBlocked = flag[:2], true
+			}
+		}
 		if agentType == "omp" {
 			_, sessionArg := ompSessionArgs[flag]
 			isBlocked = isBlocked || sessionArg

@@ -386,8 +386,19 @@ type codexBackend struct {
 }
 
 func buildCodexArgs(opts ExecOptions, logger *slog.Logger) []string {
+	return buildCodexArgsForModel(opts, opts.Model != "", logger)
+}
+
+func buildCodexArgsForModel(opts ExecOptions, managedModel bool, logger *slog.Logger) []string {
 	args := []string{"app-server", "--listen", "stdio://"}
 	launchArgs := NormalizeCodexLaunchArgs(opts.ExtraArgs, opts.CustomArgs, opts.McpConfig, logger)
+	if managedModel {
+		// A managed model owns the binding; drop config overrides that would
+		// otherwise select a different model or model provider. With no
+		// managed model these remain supported and are covered by the session
+		// model fingerprint instead.
+		launchArgs = filterCodexModelConfigOverrides(launchArgs, logger)
+	}
 	if opts.ServiceTier == codexFastServiceTier {
 		launchArgs = enforceCodexFastMode(launchArgs, logger)
 	}
@@ -511,6 +522,9 @@ func hasManagedCodexMcpConfig(raw json.RawMessage) bool {
 // `$CODEX_HOME/config.toml`.
 var codexManagedMcpConfigKeyRe = regexp.MustCompile(`^\s*mcp_servers(?:\s*\.|\s*=|\s*$)`)
 
+var codexManagedModelConfigKeyRe = regexp.MustCompile(
+	`^\s*(?:"model"|'model'|model|"model_provider"|'model_provider'|model_provider)\s*=`)
+
 var codexManagedFastModeConfigKeyRe = regexp.MustCompile(
 	`^\s*features\s*\.\s*fast_mode\s*(?:=|$)`)
 
@@ -535,6 +549,10 @@ var codexManagedShellEnvConfigKeyRe = regexp.MustCompile(
 // Other `-c`/`--config` keys (e.g. `-c model="o3"`) pass through unchanged.
 func filterCodexCustomConfigOverrides(args []string, logger *slog.Logger) []string {
 	return filterCodexConfigOverrides(args, codexManagedMcpConfigKeyRe, "mcp_servers", logger)
+}
+
+func filterCodexModelConfigOverrides(args []string, logger *slog.Logger) []string {
+	return filterCodexConfigOverrides(args, codexManagedModelConfigKeyRe, "model", logger)
 }
 
 func filterCodexShellEnvConfigOverrides(args []string, logger *slog.Logger) []string {
@@ -1102,6 +1120,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 	}
 	handshakeTimeout, threadHandshakeTimeout := resolveCodexHandshakeTimeouts(opts)
 	runCtx, cancel := runContext(ctx, timeout)
+	managedModel := opts.Model != ""
 
 	// Materialise the agent's MCP config into the per-task
 	// `$CODEX_HOME/config.toml`. Argv would be the simpler path, but
@@ -1172,6 +1191,16 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 			return filterCodexCustomConfigOverrides(prefix, b.cfg.Logger)
 		})
 	}
+	if managedModel {
+		// A managed model owns the binding; prefix `-c` overrides win over
+		// config.toml from any argv position, so remove them alongside the
+		// ExtraArgs and CustomArgs copies buildCodexArgsForModel filters.
+		opts.ExtraArgs = filterCodexModelConfigOverrides(opts.ExtraArgs, b.cfg.Logger)
+		opts.CustomArgs = filterCodexModelConfigOverrides(opts.CustomArgs, b.cfg.Logger)
+		runtimeCmd = runtimeCmd.withFilteredPrefix(func(prefix []string) []string {
+			return filterCodexModelConfigOverrides(prefix, b.cfg.Logger)
+		})
+	}
 	if opts.ServiceTier == codexFastServiceTier {
 		// Mirrors enforceCodexFastMode, which buildCodexArgs applies to the
 		// managed args. The enable itself is appended there, once; the prefix
@@ -1180,7 +1209,7 @@ func (b *codexBackend) executeOnce(ctx context.Context, prompt string, opts Exec
 			return stripCodexFastModeConflicts(prefix, b.cfg.Logger)
 		})
 	}
-	codexArgs := buildCodexArgs(opts, b.cfg.Logger)
+	codexArgs := buildCodexArgsForModel(opts, managedModel, b.cfg.Logger)
 
 	// Getting a process is the only step that depends on the warm pool.
 	pooled := b.cfg.WarmPool != nil

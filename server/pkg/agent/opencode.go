@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,8 +37,47 @@ func opencodeTerminateGrace() time.Duration {
 var opencodeBlockedArgs = map[string]blockedArgMode{
 	"--format":                       blockedWithValue,  // json output format for daemon communication
 	"--dir":                          blockedWithValue,  // task workdir anchor for skill / AGENTS.md discovery
+	"-s":                             blockedWithValue,  // managed by daemon for session resumption
+	"--session":                      blockedWithValue,  // managed by daemon for session resumption
 	"--variant":                      blockedWithValue,  // owned by agent.thinking_level
 	"--dangerously-skip-permissions": blockedStandalone, // daemon manages non-interactive permission prompts
+}
+
+func opencodeBlockedArgsFor(managedModel bool) map[string]blockedArgMode {
+	if !managedModel {
+		return opencodeBlockedArgs
+	}
+	blocked := make(map[string]blockedArgMode, len(opencodeBlockedArgs)+2)
+	for key, mode := range opencodeBlockedArgs {
+		blocked[key] = mode
+	}
+	// A managed --model outranks custom_args; when no model is set, custom
+	// model flags remain supported and are covered by the session model
+	// fingerprint instead.
+	blocked["-m"] = blockedWithValue
+	blocked["--model"] = blockedWithValue
+	return blocked
+}
+
+func filterOpenCodeCustomArgs(args []string, managedModel bool, logger *slog.Logger) []string {
+	if len(args) == 0 {
+		return args
+	}
+	blocked := opencodeBlockedArgsFor(managedModel)
+	prepared := make([]string, 0, len(args))
+	for _, raw := range args {
+		arg := unshellQuoteArg(raw)
+		if !strings.HasPrefix(arg, "--") && strings.HasPrefix(arg, "-") && len(arg) > 2 {
+			if mode, ok := blocked[arg[:2]]; ok && mode == blockedWithValue {
+				if logger != nil {
+					logger.Warn("custom_args: blocked protocol-critical flag, skipping", "flag", arg[:2])
+				}
+				continue
+			}
+		}
+		prepared = append(prepared, arg)
+	}
+	return filterCustomArgs(prepared, blocked, logger)
 }
 
 // opencodeBackend implements Backend for OpenCode. Built-in 1.15+ and 2.x
@@ -207,7 +247,7 @@ func (b *opencodeBackend) Execute(ctx context.Context, prompt string, opts ExecO
 	if opts.ResumeSessionID != "" {
 		args = append(args, "--session", opts.ResumeSessionID)
 	}
-	args = append(args, filterCustomArgs(opts.CustomArgs, opencodeBlockedArgs, b.cfg.Logger)...)
+	args = append(args, filterOpenCodeCustomArgs(opts.CustomArgs, model != "", b.cfg.Logger)...)
 	// The task prompt is delivered on stdin, never argv — see the StdinPipe
 	// wiring below. `opencode run` merges its variadic [message..] positional
 	// with whatever is piped in, so an invocation that passes no positional

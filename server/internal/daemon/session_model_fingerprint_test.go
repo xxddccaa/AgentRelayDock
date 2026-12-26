@@ -1,0 +1,357 @@
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/multica-ai/multica/server/internal/daemon/execenv"
+	"github.com/multica-ai/multica/server/pkg/agent"
+)
+
+func decodeSessionModelLogEntry(t *testing.T, logs string) map[string]any {
+	t.Helper()
+	line := strings.TrimSpace(logs)
+	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+		line = line[:idx]
+	}
+	if line == "" {
+		t.Fatal("expected a structured log line, got none")
+	}
+	var entry map[string]any
+	if err := json.Unmarshal([]byte(line), &entry); err != nil {
+		t.Fatalf("decode structured log %q: %v", logs, err)
+	}
+	return entry
+}
+
+func TestSessionModelFingerprintStoreRoundTrip(t *testing.T) {
+	root := t.TempDir()
+	var store sessionModelFingerprintStore
+	fingerprint := sessionModelFingerprint{
+		Provider:         "claude",
+		ResolvedModel:    "claude-opus",
+		CustomArgsDigest: agent.ModelCustomArgsDigest("claude", []string{"--model", "claude-opus", "--api-key", "sk-secret-token"}, false),
+	}
+	if fingerprint.CustomArgsDigest == "" {
+		t.Fatal("test fixture produced an empty custom args digest")
+	}
+	if err := store.record(root, "claude", "session-a", fingerprint); err != nil {
+		t.Fatalf("record session-a: %v", err)
+	}
+	if err := store.record(root, "claude", "session-b", sessionModelFingerprint{Provider: "claude", ResolvedModel: "claude-sonnet"}); err != nil {
+		t.Fatalf("record session-b: %v", err)
+	}
+	got, ok, err := store.lookup(root, "claude", "session-a")
+	if err != nil || !ok || got != fingerprint {
+		t.Fatalf("lookup session-a = (%+v, %v, %v), want %+v", got, ok, err, fingerprint)
+	}
+	gotB, ok, err := store.lookup(root, "claude", "session-b")
+	if err != nil || !ok || gotB.ResolvedModel != "claude-sonnet" {
+		t.Fatalf("lookup session-b = (%+v, %v, %v)", gotB, ok, err)
+	}
+	if _, ok, err := store.lookup(root, "codex", "session-a"); err != nil || ok {
+		t.Fatalf("cross-provider lookup = (%v, %v), want missing", ok, err)
+	}
+	if err := store.record("", "claude", "session-a", fingerprint); err != nil {
+		t.Fatalf("record with empty root: %v", err)
+	}
+	if _, ok, err := store.lookup("", "claude", "session-a"); err != nil || ok {
+		t.Fatalf("lookup with empty root = (%v, %v), want missing", ok, err)
+	}
+
+	data, err := os.ReadFile(store.filePath(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "sk-secret-token") {
+		t.Fatalf("fingerprint file leaked raw custom args: %s", data)
+	}
+	var state sessionModelFingerprintState
+	if err := json.Unmarshal(data, &state); err != nil {
+		t.Fatalf("decode fingerprint file: %v", err)
+	}
+	if state.Version != sessionModelFingerprintVersion || len(state.Sessions) != 2 {
+		t.Fatalf("fingerprint state = %+v", state)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(store.filePath(root))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("fingerprint file mode = %o, want 600", perm)
+		}
+	}
+}
+
+func TestSessionModelFingerprintMismatch(t *testing.T) {
+	base := sessionModelFingerprint{
+		Provider:              "xdcode",
+		ResolvedModel:         "provider-a/model-a",
+		OpenclawModelOverride: "model-a",
+		CustomArgsDigest:      "digest-a",
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*sessionModelFingerprint)
+		want   string
+	}{
+		{name: "identical", mutate: func(*sessionModelFingerprint) {}},
+		{name: "provider", mutate: func(f *sessionModelFingerprint) { f.Provider = "codex" }, want: "provider"},
+		{name: "resolved model", mutate: func(f *sessionModelFingerprint) { f.ResolvedModel = "provider-b/model-a" }, want: "resolved_model"},
+		{name: "openclaw override", mutate: func(f *sessionModelFingerprint) { f.OpenclawModelOverride = "model-b" }, want: "openclaw_model_override"},
+		{name: "custom args", mutate: func(f *sessionModelFingerprint) { f.CustomArgsDigest = "digest-b" }, want: "custom_args"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := base
+			tc.mutate(&current)
+			if got := base.mismatch(current); got != tc.want {
+				t.Fatalf("mismatch(%+v, %+v) = %q, want %q", base, current, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGateResumeToSessionModelBinding(t *testing.T) {
+	root := t.TempDir()
+	var store sessionModelFingerprintStore
+	const sessionID = "session-prior"
+	prior := sessionModelFingerprint{
+		Provider:         "xdcode",
+		ResolvedModel:    "provider-a/model-a",
+		CustomArgsDigest: "digest-a",
+	}
+	if err := store.record(root, "xdcode", sessionID, prior); err != nil {
+		t.Fatal(err)
+	}
+	const openclawSessionID = "openclaw-prior"
+	if err := store.record(root, "openclaw", openclawSessionID, sessionModelFingerprint{
+		Provider:              "openclaw",
+		ResolvedModel:         "main",
+		OpenclawModelOverride: "model-a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("matching binding keeps resume", func(t *testing.T) {
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+		task := Task{PriorSessionID: sessionID}
+		carrier := execenv.TaskContextForEnv{PriorSessionResumed: true}
+		d := &Daemon{cfg: Config{WorkspacesRoot: root}}
+		retired := gateResumeToSessionModelBinding(d, &task, &carrier, "xdcode", prior, true, logger)
+		if retired != "" || task.PriorSessionID != sessionID || task.PriorSessionResumeUnavailable ||
+			!carrier.PriorSessionResumed || carrier.PriorSessionResumeUnavailable {
+			t.Fatalf("matching binding changed resume state: retired=%q task=%+v carrier=%+v", retired, task, carrier)
+		}
+		if logs.Len() != 0 {
+			t.Fatalf("matching binding logged %s", logs.String())
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		provider  string
+		sessionID string
+		binding   sessionModelFingerprint
+		want      string
+	}{
+		{
+			name:      "changed resolved model retires session",
+			provider:  "xdcode",
+			sessionID: sessionID,
+			binding: sessionModelFingerprint{
+				Provider:         "xdcode",
+				ResolvedModel:    "provider-b/model-b",
+				CustomArgsDigest: "digest-a",
+			},
+			want: "resolved_model",
+		},
+		{
+			name:      "changed custom args retires session",
+			provider:  "xdcode",
+			sessionID: sessionID,
+			binding: sessionModelFingerprint{
+				Provider:         "xdcode",
+				ResolvedModel:    "provider-a/model-a",
+				CustomArgsDigest: "digest-b",
+			},
+			want: "custom_args",
+		},
+		{
+			name:      "changed openclaw override retires session",
+			provider:  "openclaw",
+			sessionID: openclawSessionID,
+			binding: sessionModelFingerprint{
+				Provider:              "openclaw",
+				ResolvedModel:         "main",
+				OpenclawModelOverride: "model-b",
+			},
+			want: "openclaw_model_override",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&logs, nil))
+			task := Task{PriorSessionID: tc.sessionID}
+			carrier := execenv.TaskContextForEnv{PriorSessionResumed: true}
+			d := &Daemon{cfg: Config{WorkspacesRoot: root}}
+			retired := gateResumeToSessionModelBinding(d, &task, &carrier, tc.provider, tc.binding, true, logger)
+			if retired != tc.sessionID {
+				t.Fatalf("retired = %q, want %q", retired, tc.sessionID)
+			}
+			if task.PriorSessionID != "" || !task.PriorSessionResumeUnavailable {
+				t.Fatalf("task resume state not retired: %+v", task)
+			}
+			if carrier.PriorSessionResumed || !carrier.PriorSessionResumeUnavailable {
+				t.Fatalf("carrier resume state not retired: %+v", carrier)
+			}
+			entry := decodeSessionModelLogEntry(t, logs.String())
+			if entry["level"] != "WARN" ||
+				entry["msg"] != "session model binding changed; starting a fresh session" ||
+				entry["mismatch"] != tc.want ||
+				entry["retired_session_id"] != tc.sessionID {
+				t.Fatalf("retirement log = %v, want WARN mismatch %q for %q", entry, tc.want, tc.sessionID)
+			}
+		})
+	}
+
+	t.Run("legacy session without fingerprint keeps resume", func(t *testing.T) {
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+		task := Task{PriorSessionID: "legacy-session"}
+		carrier := execenv.TaskContextForEnv{PriorSessionResumed: true}
+		d := &Daemon{cfg: Config{WorkspacesRoot: t.TempDir()}}
+		retired := gateResumeToSessionModelBinding(d, &task, &carrier, "xdcode", prior, true, logger)
+		if retired != "" || task.PriorSessionID != "legacy-session" || task.PriorSessionResumeUnavailable ||
+			!carrier.PriorSessionResumed || carrier.PriorSessionResumeUnavailable {
+			t.Fatalf("legacy session lost resume: retired=%q task=%+v carrier=%+v", retired, task, carrier)
+		}
+		if logs.Len() != 0 {
+			t.Fatalf("legacy resume logged %s", logs.String())
+		}
+	})
+
+	t.Run("unresolved binding keeps resume", func(t *testing.T) {
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+		task := Task{PriorSessionID: sessionID}
+		carrier := execenv.TaskContextForEnv{PriorSessionResumed: true}
+		d := &Daemon{cfg: Config{WorkspacesRoot: root}}
+		changed := sessionModelFingerprint{Provider: "xdcode", ResolvedModel: "provider-b/model-b"}
+		retired := gateResumeToSessionModelBinding(d, &task, &carrier, "xdcode", changed, false, logger)
+		if retired != "" || task.PriorSessionID != sessionID || task.PriorSessionResumeUnavailable ||
+			!carrier.PriorSessionResumed || carrier.PriorSessionResumeUnavailable {
+			t.Fatalf("unresolved binding changed resume: retired=%q task=%+v carrier=%+v", retired, task, carrier)
+		}
+	})
+
+	t.Run("lookup failure keeps resume", func(t *testing.T) {
+		corruptRoot := t.TempDir()
+		if err := os.WriteFile(filepath.Join(corruptRoot, sessionModelFingerprintFilename), []byte("{not json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+		task := Task{PriorSessionID: sessionID}
+		carrier := execenv.TaskContextForEnv{PriorSessionResumed: true}
+		d := &Daemon{cfg: Config{WorkspacesRoot: corruptRoot}}
+		changed := sessionModelFingerprint{Provider: "xdcode", ResolvedModel: "provider-b/model-b"}
+		retired := gateResumeToSessionModelBinding(d, &task, &carrier, "xdcode", changed, true, logger)
+		if retired != "" || task.PriorSessionID != sessionID || !carrier.PriorSessionResumed {
+			t.Fatalf("corrupt store changed resume: retired=%q task=%+v carrier=%+v", retired, task, carrier)
+		}
+		if !strings.Contains(logs.String(), "session model binding lookup failed; continuing existing resume behavior") {
+			t.Fatalf("missing lookup degradation warning: %s", logs.String())
+		}
+	})
+
+	t.Run("no prior session ignores binding", func(t *testing.T) {
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+		task := Task{}
+		carrier := execenv.TaskContextForEnv{}
+		d := &Daemon{cfg: Config{WorkspacesRoot: root}}
+		changed := sessionModelFingerprint{Provider: "xdcode", ResolvedModel: "provider-b/model-b"}
+		if retired := gateResumeToSessionModelBinding(d, &task, &carrier, "xdcode", changed, true, logger); retired != "" || task.PriorSessionID != "" || task.PriorSessionResumeUnavailable {
+			t.Fatalf("fresh session changed: retired=%q task=%+v carrier=%+v", retired, task, carrier)
+		}
+	})
+}
+
+func TestResolveSessionModelBindingEffectiveFields(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell")
+	}
+	dir := t.TempDir()
+	catalogPath := filepath.Join(dir, "catalog.json")
+	bin := filepath.Join(dir, "xdcode")
+	script := `#!/bin/sh
+dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+case "$1" in
+models)
+  [ "$2" = list ] && [ "$3" = --json ] || exit 2
+  cat "$dir/catalog.json"
+  exit 0;;
+esac
+exit 1
+`
+	writeTestExecutable(t, bin, []byte(script))
+	writeCatalog := func(provider, model string) {
+		t.Helper()
+		data, err := json.Marshal(map[string]any{
+			"models": []map[string]string{{"id": "shared-id", "name": "Shared", "provider": provider, "model": model}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(catalogPath, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx := context.Background()
+
+	writeCatalog("provider-a", "model-a")
+	binding, resolved := resolveSessionModelBinding(ctx, "xdcode", agent.NewCommand(bin, nil), t.TempDir(), "shared-id", "", nil, logger)
+	if !resolved || binding.Provider != "xdcode" || binding.ResolvedModel != "provider-a/model-a" {
+		t.Fatalf("provider-a binding = (%+v, %v), want xdcode/provider-a/model-a", binding, resolved)
+	}
+
+	writeCatalog("provider-b", "model-b")
+	binding, resolved = resolveSessionModelBinding(ctx, "xdcode", agent.NewCommand(bin, nil), t.TempDir(), "shared-id", "", nil, logger)
+	if !resolved || binding.ResolvedModel != "provider-b/model-b" {
+		t.Fatalf("provider-b binding = (%+v, %v), want xdcode/provider-b/model-b", binding, resolved)
+	}
+
+	var logs bytes.Buffer
+	unavailableLogger := slog.New(slog.NewJSONHandler(&logs, nil))
+	if binding, resolved := resolveSessionModelBinding(ctx, "xdcode", agent.NewCommand(filepath.Join(dir, "missing"), nil), t.TempDir(), "shared-id", "", nil, unavailableLogger); resolved || binding != (sessionModelFingerprint{}) {
+		t.Fatalf("unavailable catalog binding = (%+v, %v), want unresolved zero binding", binding, resolved)
+	}
+	if !strings.Contains(logs.String(), "xdcode session model binding check unavailable; continuing existing resume behavior") {
+		t.Fatalf("missing catalog degradation warning: %s", logs.String())
+	}
+
+	binding, resolved = resolveSessionModelBinding(ctx, "openclaw", agent.Command{}, "", "main", "model-a", []string{"--model", "ignored"}, logger)
+	if !resolved || binding.Provider != "openclaw" || binding.ResolvedModel != "main" || binding.OpenclawModelOverride != "model-a" || binding.CustomArgsDigest != "" {
+		t.Fatalf("openclaw binding = (%+v, %v)", binding, resolved)
+	}
+
+	binding, resolved = resolveSessionModelBinding(ctx, "claude", agent.Command{}, "", "", "", []string{"--model", "o3"}, logger)
+	if !resolved || binding.CustomArgsDigest == "" {
+		t.Fatalf("claude custom args binding = (%+v, %v), want digest", binding, resolved)
+	}
+	binding, resolved = resolveSessionModelBinding(ctx, "claude", agent.Command{}, "", "managed-model", "", []string{"--model", "o3"}, logger)
+	if !resolved || binding.CustomArgsDigest != "" || binding.ResolvedModel != "managed-model" {
+		t.Fatalf("managed claude binding = (%+v, %v), want empty digest", binding, resolved)
+	}
+}

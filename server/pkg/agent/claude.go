@@ -1520,12 +1520,13 @@ func trySend(ch chan<- Message, msg Message) bool {
 // overridden by user-configured custom_args. Overriding these would break
 // the daemon↔Claude communication protocol.
 var claudeBlockedArgs = map[string]blockedArgMode{
-	"-p":                         blockedStandalone, // non-interactive mode
-	"--output-format":            blockedWithValue,  // stream-json protocol
-	"--input-format":             blockedWithValue,  // stream-json protocol
-	"--include-partial-messages": blockedStandalone, // incremental stream_event deltas
-	"--permission-mode":          blockedWithValue,  // bypassPermissions for autonomous operation
-	"--mcp-config":               blockedWithValue,  // set by daemon from agent.mcp_config
+	"-p":                         blockedStandalone,    // non-interactive mode
+	"--output-format":            blockedWithValue,     // stream-json protocol
+	"--input-format":             blockedWithValue,     // stream-json protocol
+	"--include-partial-messages": blockedStandalone,    // incremental stream_event deltas
+	"--resume":                   blockedOptionalValue, // managed by daemon for session resumption
+	"--permission-mode":          blockedWithValue,     // bypassPermissions for autonomous operation
+	"--mcp-config":               blockedWithValue,     // set by daemon from agent.mcp_config
 	// `--effort` is owned by the per-agent thinking_level picker so a
 	// user-supplied custom_arg cannot silently outvote it. The daemon
 	// injects --effort only when opts.ThinkingLevel is set; if a user
@@ -1578,15 +1579,23 @@ func buildClaudeArgs(opts ExecOptions, logger *slog.Logger) []string {
 		args = append(args, "--resume", opts.ResumeSessionID)
 	}
 	blockedArgs := claudeBlockedArgs
-	if opts.ClaudeSettingsPath != "" {
+	if opts.ClaudeSettingsPath != "" || opts.Model != "" {
 		// The daemon-owned --settings file is the enforcement layer for disabled
 		// inherited skills. Drop competing per-agent/default flags only while that
-		// policy is active, then append the managed file last.
-		blockedArgs = make(map[string]blockedArgMode, len(claudeBlockedArgs)+1)
+		// policy is active, then append the managed file last. A managed model
+		// likewise outranks custom_args; when no model is set, custom --model
+		// remains a supported way to pick the CLI default and is covered by the
+		// session model fingerprint instead.
+		blockedArgs = make(map[string]blockedArgMode, len(claudeBlockedArgs)+2)
 		for key, mode := range claudeBlockedArgs {
 			blockedArgs[key] = mode
 		}
-		blockedArgs["--settings"] = blockedWithValue
+		if opts.ClaudeSettingsPath != "" {
+			blockedArgs["--settings"] = blockedWithValue
+		}
+		if opts.Model != "" {
+			blockedArgs["--model"] = blockedWithValue
+		}
 	}
 	args = append(args, filterCustomArgs(opts.ExtraArgs, blockedArgs, logger)...)
 	args = append(args, filterCustomArgs(opts.CustomArgs, blockedArgs, logger)...)
