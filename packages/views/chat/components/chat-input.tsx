@@ -377,14 +377,20 @@ export function ChatInput({
     [setInputDraft, setInputDraftAttachments],
   );
 
-  const resetHistoryNavigation = useCallback(() => {
-    historyCursorRef.current = -1;
-    historySnapshotRef.current = null;
-    draftStashRef.current = null;
-    lastAppliedHistoryRef.current = null;
-    historyOwnerRef.current = null;
-    setHistoryDisplay(null);
-  }, []);
+  const resetHistoryNavigation = useCallback(
+    (options?: { discardEditorPreview?: boolean }) => {
+      if (options?.discardEditorPreview !== false) {
+        editorRef.current?.discardHistoryPreview?.();
+      }
+      historyCursorRef.current = -1;
+      historySnapshotRef.current = null;
+      draftStashRef.current = null;
+      lastAppliedHistoryRef.current = null;
+      historyOwnerRef.current = null;
+      setHistoryDisplay(null);
+    },
+    [],
+  );
 
   const commitLiveEdit = useCallback(
     (key: string, markdown: string) => {
@@ -410,10 +416,12 @@ export function ChatInput({
     [commitDraft, resetHistoryNavigation],
   );
 
-  const applyHistoryContent = useCallback((next: string) => {
+  const applyHistoryContent = useCallback((next: string, mode: "preview" | "restore") => {
     lastAppliedHistoryRef.current = next;
-    setHistoryDisplay(historyOwnerRef.current !== null ? next : null);
-    editorRef.current?.adoptContent(next, { preserveHistory: true });
+    setHistoryDisplay(
+      mode === "restore" ? null : historyOwnerRef.current !== null ? next : null,
+    );
+    editorRef.current?.adoptContent(next, { history: mode });
     editorRef.current?.focus("end");
     setIsEmpty(!next.trim());
     // Browsing is presentation-only: never overwrite the persisted draft or
@@ -529,7 +537,7 @@ export function ChatInput({
             workspaceSlug: getCurrentSlug(),
             draftKey: loadedKey,
           };
-          applyHistoryContent(first);
+          applyHistoryContent(first, "preview");
           historyCursorRef.current = 0;
           return true;
         }
@@ -537,7 +545,7 @@ export function ChatInput({
         const nextCursor = cursor + 1;
         const next = history[nextCursor];
         if (next === undefined) return false;
-        applyHistoryContent(next);
+        applyHistoryContent(next, "preview");
         historyCursorRef.current = nextCursor;
         return true;
       }
@@ -548,13 +556,13 @@ export function ChatInput({
         const nextCursor = cursor - 1;
         const next = history[nextCursor];
         if (next === undefined) return false;
-        applyHistoryContent(next);
+        applyHistoryContent(next, "preview");
         historyCursorRef.current = nextCursor;
         return true;
       }
       const restore = draftStashRef.current ?? "";
-      resetHistoryNavigation();
-      applyHistoryContent(restore);
+      applyHistoryContent(restore, "restore");
+      resetHistoryNavigation({ discardEditorPreview: false });
       return true;
     },
     [
@@ -641,20 +649,26 @@ export function ChatInput({
     loadedWorkspaceSlugRef.current = activeWorkspaceSlug;
     editorDraftKeyRef.current = draftKey;
     setLoadedDraftKey(draftKey);
-    const mustAdopt = workspaceChanged || deferredAdoptRef.current || wasBrowsing;
+    const wasDeferred = deferredAdoptRef.current;
     deferredAdoptRef.current = false;
-    if (!mustAdopt) return;
+    const mustSyncEmptyState = workspaceChanged || wasDeferred || wasBrowsing;
     const incoming = useChatStore.getState().inputDrafts[draftKey] ?? "";
     logger.debug(
       workspaceChanged
         ? "input.draft adopting after workspace switch"
         : wasBrowsing
           ? "input.draft adopting after history browse"
-          : "input.draft adopting after upload settled",
+          : wasDeferred
+            ? "input.draft adopting after upload settled"
+            : "input.draft adopting after draft switch",
       { key: draftKey },
     );
-    editorRef.current?.adoptContent(incoming);
-    setIsEmpty(!incoming.trim());
+    editorRef.current?.adoptContent(incoming, { history: "reset" });
+    // Ordinary draft switches rely on the live editor plus the persisted slot
+    // for the send affordance; syncing `isEmpty` from an empty target slot would
+    // disable Send during a lazy session create while the editor still holds
+    // typed text.
+    if (mustSyncEmptyState) setIsEmpty(!incoming.trim());
   }, [
     activeWorkspaceSlug,
     commitDraft,

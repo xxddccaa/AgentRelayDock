@@ -416,18 +416,21 @@ interface ContentEditorRef {
    * reason for the block is gone (upload settled) and any pending edits have
    * been flushed, or this destroys them.
    *
-   * The replacement is never added to undo history. By default it also clears
-   * the existing stacks, treating the markdown as a new document (workspace or
-   * draft switch); pass `preserveHistory: true` only when it is a same-document
-   * preview/restore that must leave the user's edit undo intact.
+   * The default replacement behaves like any other external edit and stays in
+   * undo history. Chat opts into an explicit policy: `reset` clears both stacks
+   * for a new document (draft or workspace switch), `preview` banks the current
+   * stacks and isolates the preview while it is shown, and `restore` puts the
+   * banked stacks back after the original draft returns.
    */
   adoptContent: (
     markdown: string,
-    options?: { preserveHistory?: boolean },
+    options?: { history?: ExternalContentHistory },
   ) => void;
+  /** Drop stacks banked by a history preview without touching the live stack. */
+  discardHistoryPreview: () => void;
 }
 
-type ExternalContentHistory = "preserve" | "reset" | "reset-on-change";
+type ExternalContentHistory = "default" | "reset" | "preview" | "restore";
 type HistoryPlugin = Plugin & { key: string };
 
 function findHistoryPlugin(editor: Editor): HistoryPlugin | undefined {
@@ -532,6 +535,9 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
     // mounts. Track later changes separately so the sync effect does not parse
     // the initial document twice when Markdown serialization canonicalizes it.
     const lastSyncedValueRef = useRef(value);
+    // Undo/redo stacks banked while a history preview replaces the draft
+    // document. Restored only when the original draft comes back.
+    const previewHistoryStateRef = useRef<unknown>(undefined);
     // Authoritative Markdown behind the document the user is editing. Keep the
     // raw controlled value rather than the editor serialization: Tiptap may
     // omit invisible channel-media provenance comments while retaining the
@@ -951,15 +957,24 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
     // onUpdate echo, caret preserved. Callers own the decision to apply;
     // the guards live in the effect, not here.
     //
-    // External content is never an undoable edit. `preserve` keeps the edit
-    // stacks intact for same-document history preview/restore; `reset` clears
-    // them unconditionally for a new workspace/document; `reset-on-change`
-    // clears them whenever an external value actually replaces the document.
     const applyExternalContent = useCallback(
-      (markdown: string, historyPolicy: ExternalContentHistory = "reset-on-change") => {
+      (markdown: string, historyPolicy: ExternalContentHistory = "default") => {
         if (!editor || editor.isDestroyed) return;
         const historyPlugin = findHistoryPlugin(editor);
-        if (historyPolicy === "reset") resetHistory(editor, historyPlugin);
+        let restoreHistory: unknown;
+        if (historyPolicy === "reset") {
+          previewHistoryStateRef.current = undefined;
+          resetHistory(editor, historyPlugin);
+        } else if (historyPolicy === "preview") {
+          if (previewHistoryStateRef.current === undefined && historyPlugin) {
+            previewHistoryStateRef.current = historyPlugin.getState(editor.state);
+          }
+          resetHistory(editor, historyPlugin);
+        } else if (historyPolicy === "restore") {
+          restoreHistory = previewHistoryStateRef.current;
+          previewHistoryStateRef.current = undefined;
+          if (restoreHistory === undefined) resetHistory(editor, historyPlugin);
+        }
         documentBaseRef.current = normalizeMarkdown(markdown);
         const before = normalizeEditorMarkdown(editor);
 
@@ -967,7 +982,12 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
         // just emitted. Recognize that acknowledgment before preprocessing:
         // preprocessing a half-typed token can change its meaning (for
         // example `dev.de` used to become a link during a debounce pause).
-        if (normalizeMarkdown(markdown) === before) return;
+        if (normalizeMarkdown(markdown) === before) {
+          if (restoreHistory !== undefined && historyPlugin) {
+            restoreHistoryState(editor, historyPlugin, restoreHistory);
+          }
+          return;
+        }
 
         const incoming = markdown
           ? preprocessMarkdown(markdown, {
@@ -977,22 +997,24 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
         const incomingNormalized = normalizeMarkdown(incoming);
         // Normalized-equal short-circuit. Avoids a no-op transaction when the
         // preprocessed input serializes to the document already on screen.
-        if (incomingNormalized === before) return;
+        if (incomingNormalized === before) {
+          if (restoreHistory !== undefined && historyPlugin) {
+            restoreHistoryState(editor, historyPlugin, restoreHistory);
+          }
+          return;
+        }
 
-        if (historyPolicy === "reset-on-change") resetHistory(editor, historyPlugin);
-        const preservedHistory = historyPolicy === "preserve" ? historyPlugin : undefined;
-        const historyState = preservedHistory?.getState(editor.state);
-        const setContentWithoutHistory = (
+        const replaceContent = (
           content: Parameters<Editor["commands"]["setContent"]>[0],
           options: Parameters<Editor["commands"]["setContent"]>[1],
         ) => {
-          if (typeof editor.chain !== "function") {
+          if (historyPolicy === "default" || typeof editor.chain !== "function") {
             editor.commands.setContent(content, options);
             return;
           }
           let chain = editor.chain().setMeta("addToHistory", false);
-          if (preservedHistory && historyState !== undefined) {
-            chain = chain.setMeta(preservedHistory.key, { redo: false, historyState });
+          if (restoreHistory !== undefined && historyPlugin) {
+            chain = chain.setMeta(historyPlugin.key, { redo: false, historyState: restoreHistory });
           }
           chain.setContent(content, options).run();
         };
@@ -1008,11 +1030,11 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
                 .markdown?.manager
             : undefined;
         if (manager) {
-          setContentWithoutHistory(parseMarkdownChunked(manager, incoming), {
+          replaceContent(parseMarkdownChunked(manager, incoming), {
             emitUpdate: false,
           });
         } else {
-          setContentWithoutHistory(incoming, {
+          replaceContent(incoming, {
             emitUpdate: false,
             contentType: "markdown",
           });
@@ -1030,8 +1052,10 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
           });
         }
 
-        if (preservedHistory && historyState !== undefined) {
-          restoreHistoryState(editor, preservedHistory, historyState);
+        if (historyPolicy === "reset" || historyPolicy === "preview") {
+          resetHistory(editor, historyPlugin);
+        } else if (restoreHistory !== undefined && historyPlugin) {
+          restoreHistoryState(editor, historyPlugin, restoreHistory);
         }
         lastEmittedRef.current = normalizeEditorMarkdown(editor);
       },
@@ -1203,10 +1227,10 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
         return md;
       },
       adoptContent: (markdown, options) =>
-        applyExternalContent(
-          markdown,
-          options?.preserveHistory ? "preserve" : "reset",
-        ),
+        applyExternalContent(markdown, options?.history ?? "default"),
+      discardHistoryPreview: () => {
+        previewHistoryStateRef.current = undefined;
+      },
     }));
 
     // Link hover card — disabled when BubbleMenu is active (has selection)

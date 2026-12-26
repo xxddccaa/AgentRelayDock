@@ -1,5 +1,7 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createRef, forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { Editor } from "@tiptap/core";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { I18nProvider } from "@multica/core/i18n/react";
 import { setCurrentWorkspace } from "@multica/core/platform";
@@ -23,6 +25,7 @@ const editorState = vi.hoisted(() => ({
   adopted: [] as string[],
   deferUpdates: false,
   activeUploads: false,
+  useRealEditor: false,
 }));
 const chatStorage = vi.hoisted(() => ({
   values: new Map<string, string>(),
@@ -54,26 +57,22 @@ vi.mock("../../projects/components/project-picker", () => ({
   ProjectPicker: () => null,
 }));
 
-vi.mock("../../editor", async () => ({
-  ...(await vi.importActual<typeof import("../../editor/use-upload-gate")>(
-    "../../editor/use-upload-gate",
-  )),
-  ...(await vi.importActual<typeof import("../../editor/use-composer-submit")>(
-    "../../editor/use-composer-submit",
-  )),
-  useFileDropZone: () => ({ isDragOver: false, dropZoneProps: { "data-testid": "drop-zone" } }),
-  FileDropOverlay: () => null,
-  ContentEditor: forwardRef(function MockContentEditor(
-    props: {
-      value?: string;
-      defaultValue?: string;
-      onUpdate?: (md: string) => void;
-      placeholder?: string;
-      onHistoryKey?: (
-        direction: "prev" | "next",
-        info: { isEmpty: boolean; atStart: boolean; atEnd: boolean },
-      ) => boolean;
-    },
+vi.mock("../../editor", async () => {
+  const actualContentEditor = await vi.importActual<typeof import("../../editor/content-editor")>(
+    "../../editor/content-editor",
+  );
+  type LegacyContentEditorProps = {
+    value?: string;
+    defaultValue?: string;
+    onUpdate?: (md: string) => void;
+    placeholder?: string;
+    onHistoryKey?: (
+      direction: "prev" | "next",
+      info: { isEmpty: boolean; atStart: boolean; atEnd: boolean },
+    ) => boolean;
+  };
+  const LegacyContentEditor = forwardRef(function MockContentEditor(
+    props: LegacyContentEditorProps,
     ref: React.Ref<unknown>,
   ) {
     const { value, defaultValue, onUpdate, placeholder, onHistoryKey } = props;
@@ -178,8 +177,33 @@ vi.mock("../../editor", async () => ({
         }}
       />
     );
-  }),
-}));
+  });
+  const ContentEditor = forwardRef(function MockOrRealContentEditor(
+    props: React.ComponentProps<typeof actualContentEditor.ContentEditor>,
+    ref: React.Ref<import("../../editor/content-editor").ContentEditorRef>,
+  ) {
+    if (editorState.useRealEditor) {
+      return <actualContentEditor.ContentEditor {...props} ref={ref} />;
+    }
+    return (
+      <LegacyContentEditor
+        {...(props as unknown as LegacyContentEditorProps)}
+        ref={ref as unknown as React.Ref<unknown>}
+      />
+    );
+  });
+  return {
+    ...(await vi.importActual<typeof import("../../editor/use-upload-gate")>(
+      "../../editor/use-upload-gate",
+    )),
+    ...(await vi.importActual<typeof import("../../editor/use-composer-submit")>(
+      "../../editor/use-composer-submit",
+    )),
+    useFileDropZone: () => ({ isDragOver: false, dropZoneProps: { "data-testid": "drop-zone" } }),
+    FileDropOverlay: () => null,
+    ContentEditor,
+  };
+});
 
 vi.mock("@multica/core/chat", async () => {
   const actual = await vi.importActual<typeof import("@multica/core/chat")>("@multica/core/chat");
@@ -204,6 +228,10 @@ import { ChatInput } from "./chat-input";
 import { useChatStore } from "@multica/core/chat";
 import { useCommentDraftStore } from "@multica/core/issues/stores";
 import { composeAnnotatedReply } from "@multica/core/drafts/reply-annotation";
+import {
+  ContentEditor as RealContentEditor,
+  type ContentEditorRef,
+} from "../../editor/content-editor";
 
 type ChatInputOnSend = React.ComponentProps<typeof ChatInput>["onSend"];
 
@@ -213,6 +241,13 @@ const flush = () => new Promise((resolve) => queueMicrotask(() => resolve(null))
 const TEST_RESOURCES = {
   en: { common: enCommon, chat: enChat, editor: enEditor, issues: enIssues },
 };
+const queryClients: QueryClient[] = [];
+
+function makeQueryClient() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  queryClients.push(client);
+  return client;
+}
 
 beforeEach(async () => {
   editorProps.last = null;
@@ -221,6 +256,7 @@ beforeEach(async () => {
   editorState.adopted = [];
   editorState.deferUpdates = false;
   editorState.activeUploads = false;
+  editorState.useRealEditor = false;
   chatStorage.values.clear();
   chatStorage.throwOnHistoryWrite = false;
   setCurrentWorkspace("acme", "ws_a");
@@ -232,6 +268,10 @@ beforeEach(async () => {
     inputDraftAttachments: {},
     inputHistory: [],
   });
+});
+
+afterEach(() => {
+  queryClients.splice(0).forEach((client) => client.clear());
 });
 
 function renderInput(props: Partial<React.ComponentProps<typeof ChatInput>> = {}) {
@@ -274,6 +314,71 @@ async function sendFromComposer(text: string) {
     await Promise.resolve();
   });
   await waitFor(() => expect(editor().value).toBe(""));
+}
+
+async function waitForEditorDom(container: HTMLElement) {
+  return waitFor(() => {
+    const element = container.querySelector<HTMLElement & { editor: Editor }>(".ProseMirror");
+    expect(element?.editor).toBeDefined();
+    return element!;
+  });
+}
+
+function renderRealInput(props: Partial<React.ComponentProps<typeof ChatInput>> = {}) {
+  editorState.useRealEditor = true;
+  const onSend = props.onSend ?? vi.fn<ChatInputOnSend>(async () => true);
+  const client = makeQueryClient();
+  const view = render(
+    <QueryClientProvider client={client}>
+      <I18nProvider locale="en" resources={TEST_RESOURCES}>
+        <ChatInput onSend={onSend} agentName="Multica" {...props} />
+      </I18nProvider>
+    </QueryClientProvider>,
+  );
+  return { onSend, ...view };
+}
+
+async function mountRealComposer(props: Partial<React.ComponentProps<typeof ChatInput>> = {}) {
+  const view = renderRealInput(props);
+  const dom = await waitForEditorDom(view.container);
+  return { ...view, dom, editor: dom.editor };
+}
+
+async function typeInRealEditor(editor: Editor, text: string) {
+  await act(async () => {
+    const end = editor.state.doc.content.size - 1;
+    editor.commands.setTextSelection(end);
+    editor.view.dispatch(editor.state.tr.insertText(text));
+    editor.commands.setTextSelection(end + text.length);
+  });
+}
+
+async function replaceInRealEditor(editor: Editor, text: string) {
+  await act(async () => {
+    const end = editor.state.doc.content.size - 1;
+    editor.commands.setTextSelection({ from: 1, to: end });
+    editor.view.dispatch(editor.state.tr.insertText(text));
+  });
+}
+
+function pressRealHistory(dom: HTMLElement, key: "ArrowUp" | "ArrowDown") {
+  fireEvent.keyDown(dom, { key });
+}
+
+function pressRealUndo(dom: HTMLElement) {
+  const modifier = /Mac/.test(navigator.platform) ? { metaKey: true } : { ctrlKey: true };
+  fireEvent.keyDown(dom, { key: "z", ...modifier });
+}
+
+function pressRealRedo(dom: HTMLElement) {
+  const modifier = /Mac/.test(navigator.platform) ? { metaKey: true } : { ctrlKey: true };
+  fireEvent.keyDown(dom, { key: "z", shiftKey: true, ...modifier });
+}
+
+async function waitForDebounce(ms = 150) {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  });
 }
 
 function makeAttachment(id: string): Attachment {
@@ -1448,5 +1553,200 @@ describe("ChatInput workspace input history", () => {
     } finally {
       useChatStore.setState({ addInputHistory });
     }
+  });
+});
+
+describe("ChatInput history undo isolation (real editor)", () => {
+  it("keeps an Up/Down history round trip out of undo so Undo reverts the last typed edit", async () => {
+    useChatStore.setState({
+      inputHistory: ["recalled message"],
+      inputDrafts: { __new__: "base" },
+    });
+    const { dom, editor } = await mountRealComposer();
+    expect(editor.getText()).toBe("base");
+
+    await typeInRealEditor(editor, "!");
+    await waitFor(() => expect(useChatStore.getState().inputDrafts["__new__"]).toBe("base!"));
+
+    pressRealHistory(dom, "ArrowUp");
+    await waitFor(() => expect(editor.getText()).toBe("recalled message"));
+
+    pressRealHistory(dom, "ArrowDown");
+    await waitFor(() => expect(editor.getText()).toBe("base!"));
+
+    pressRealUndo(dom);
+    await waitFor(() => expect(editor.getText()).toBe("base"));
+    await waitFor(() => expect(useChatStore.getState().inputDrafts["__new__"]).toBe("base"));
+
+    pressRealRedo(dom);
+    await waitFor(() => expect(editor.getText()).toBe("base!"));
+    await waitFor(() => expect(useChatStore.getState().inputDrafts["__new__"]).toBe("base!"));
+  });
+
+  it("ignores Undo and Redo while a history preview is displayed", async () => {
+    useChatStore.setState({
+      inputHistory: ["recalled message"],
+      inputDrafts: { __new__: "base" },
+    });
+    const { dom, editor } = await mountRealComposer();
+
+    await typeInRealEditor(editor, "!");
+    await waitFor(() => expect(useChatStore.getState().inputDrafts["__new__"]).toBe("base!"));
+
+    pressRealHistory(dom, "ArrowUp");
+    await waitFor(() => expect(editor.getText()).toBe("recalled message"));
+
+    pressRealUndo(dom);
+    await waitForDebounce(200);
+    expect(editor.getText()).toBe("recalled message");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("base!");
+
+    pressRealRedo(dom);
+    await waitForDebounce(200);
+    expect(editor.getText()).toBe("recalled message");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("base!");
+
+    pressRealHistory(dom, "ArrowDown");
+    await waitFor(() => expect(editor.getText()).toBe("base!"));
+    pressRealUndo(dom);
+    await waitFor(() => expect(editor.getText()).toBe("base"));
+  });
+
+  it("keeps an undone draft's redo stack out of a history preview", async () => {
+    useChatStore.setState({
+      inputHistory: ["recalled message"],
+      inputDrafts: { __new__: "base" },
+    });
+    const { dom, editor } = await mountRealComposer();
+
+    await typeInRealEditor(editor, "!");
+    await waitFor(() => expect(useChatStore.getState().inputDrafts["__new__"]).toBe("base!"));
+
+    pressRealUndo(dom);
+    await waitFor(() => expect(editor.getText()).toBe("base"));
+    await waitFor(() => expect(useChatStore.getState().inputDrafts["__new__"]).toBe("base"));
+
+    pressRealHistory(dom, "ArrowUp");
+    await waitFor(() => expect(editor.getText()).toBe("recalled message"));
+
+    pressRealRedo(dom);
+    await waitForDebounce(200);
+    expect(editor.getText()).toBe("recalled message");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("base");
+
+    pressRealHistory(dom, "ArrowDown");
+    await waitFor(() => expect(editor.getText()).toBe("base"));
+    pressRealRedo(dom);
+    await waitFor(() => expect(editor.getText()).toBe("base!"));
+    await waitFor(() => expect(useChatStore.getState().inputDrafts["__new__"]).toBe("base!"));
+  });
+
+  it("resets undo history when switching to a different draft with identical text", async () => {
+    useChatStore.setState({
+      activeSessionId: "session-a",
+      inputDrafts: {
+        "session-a": "first draft only",
+        "session-b": "shared",
+      },
+    });
+    const { dom, editor } = await mountRealComposer();
+    expect(editor.getText()).toBe("first draft only");
+
+    await replaceInRealEditor(editor, "shared");
+    await waitFor(() => expect(useChatStore.getState().inputDrafts["session-a"]).toBe("shared"));
+
+    await act(async () => {
+      useChatStore.getState().setActiveSession("session-b");
+      await flush();
+    });
+    await waitFor(() => expect(useChatStore.getState().activeSessionId).toBe("session-b"));
+    expect(editor.getText()).toBe("shared");
+
+    pressRealUndo(dom);
+    await waitForDebounce(200);
+    expect(editor.getText()).toBe("shared");
+    expect(useChatStore.getState().inputDrafts["session-b"]).toBe("shared");
+    expect(useChatStore.getState().inputDrafts["session-a"]).toBe("shared");
+  });
+
+  it("cannot undo a previous workspace's recalled document into the new workspace draft", async () => {
+    useChatStore.setState({
+      inputHistory: ["A recalled"],
+      inputDrafts: { __new__: "A draft" },
+    });
+    const { dom, editor } = await mountRealComposer();
+    expect(editor.getText()).toBe("A draft");
+
+    pressRealHistory(dom, "ArrowUp");
+    await waitFor(() => expect(editor.getText()).toBe("A recalled"));
+
+    await act(async () => {
+      setCurrentWorkspace("beta", "ws_b");
+      await flush();
+    });
+    await waitFor(() => expect(editor.getText()).toBe(""));
+    expect(useChatStore.getState().inputDrafts["__new__"] ?? "").toBe("");
+
+    pressRealUndo(dom);
+    await waitForDebounce(200);
+
+    expect(editor.getText()).toBe("");
+    expect(useChatStore.getState().inputDrafts["__new__"] ?? "").toBe("");
+
+    await typeInRealEditor(editor, "B edit");
+    pressRealUndo(dom);
+    await waitFor(() => expect(editor.getText()).toBe(""));
+  });
+
+  it("keeps external value sync undoable for a non-chat controlled editor", async () => {
+    const onUpdate = vi.fn();
+    const client = makeQueryClient();
+    const renderEditor = (value: string) => (
+      <QueryClientProvider client={client}>
+        <I18nProvider locale="en" resources={TEST_RESOURCES}>
+          <RealContentEditor value={value} onUpdate={onUpdate} debounceMs={10} />
+        </I18nProvider>
+      </QueryClientProvider>
+    );
+    const { container, rerender } = render(renderEditor("base"));
+    const dom = await waitForEditorDom(container);
+    const editor = dom.editor;
+    expect(editor.getText()).toBe("base");
+
+    await typeInRealEditor(editor, "!");
+    await waitFor(() => expect(onUpdate).toHaveBeenCalled());
+    await waitForDebounce(550);
+
+    rerender(renderEditor("external change"));
+    await waitFor(() => expect(editor.getText()).toBe("external change"));
+
+    pressRealUndo(dom);
+    await waitFor(() => expect(editor.getText()).toBe("base!"));
+  });
+
+  it("keeps default adoptContent undoable for a non-chat editor", async () => {
+    const ref = createRef<ContentEditorRef>();
+    const client = makeQueryClient();
+    const { container } = render(
+      <QueryClientProvider client={client}>
+        <I18nProvider locale="en" resources={TEST_RESOURCES}>
+          <RealContentEditor ref={ref} defaultValue="base" onUpdate={vi.fn()} debounceMs={10} />
+        </I18nProvider>
+      </QueryClientProvider>,
+    );
+    const dom = await waitForEditorDom(container);
+    const editor = dom.editor;
+    expect(editor.getText()).toBe("base");
+
+    await typeInRealEditor(editor, "!");
+    await waitForDebounce(550);
+
+    act(() => {
+      ref.current?.adoptContent("conflict recovery");
+    });
+    await waitFor(() => expect(editor.getText()).toBe("conflict recovery"));
+
+    pressRealUndo(dom);
+    await waitFor(() => expect(editor.getText()).toBe("base!"));
   });
 });
