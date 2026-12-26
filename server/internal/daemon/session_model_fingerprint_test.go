@@ -422,32 +422,57 @@ func TestReadCodexConfigDefaultModelBinding(t *testing.T) {
 }
 
 func TestReadEffectiveCodexModelBindingPrecedence(t *testing.T) {
-	home := t.TempDir()
-	config := "model = \"base-model\"\nmodel_provider = \"base-provider\"\nprofile = \"work\"\n\n[profiles.work]\nmodel = \"work-model\"\nmodel_provider = \"work-provider\"\n\n[profiles.other]\nmodel = \"other-model\"\nmodel_provider = \"other-provider\"\n"
-	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0o600); err != nil {
-		t.Fatal(err)
+	writeConfig := func(t *testing.T, config string) string {
+		t.Helper()
+		home := t.TempDir()
+		if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return home
 	}
 
-	model, provider, err := readEffectiveCodexModelBinding(home, nil, nil, nil, false)
-	if err != nil || model != "work-model" || provider != "work-provider" {
-		t.Fatalf("config profile binding = (%q, %q, %v), want work profile", model, provider, err)
-	}
+	t.Run("legacy profile wins over root config overrides", func(t *testing.T) {
+		home := writeConfig(t, "model = \"base-model\"\nmodel_provider = \"base-provider\"\nprofile = \"work\"\n\n[profiles.work]\nmodel = \"work-model\"\nmodel_provider = \"work-provider\"\n\n[profiles.other]\nmodel = \"other-model\"\nmodel_provider = \"other-provider\"\n")
+		model, provider, err := readEffectiveCodexModelBinding(home, nil, nil, nil, false)
+		if err != nil || model != "work-model" || provider != "work-provider" {
+			t.Fatalf("config profile binding = (%q, %q, %v), want work profile", model, provider, err)
+		}
 
-	prefix := []string{"-c", `model="prefix-model"`, "-c", `model_provider="prefix-provider"`}
-	extra := []string{"-cmodel=extra-model"}
-	custom := []string{"-c", `model_provider="custom-provider"`}
-	model, provider, err = readEffectiveCodexModelBinding(home, prefix, extra, custom, false)
-	if err != nil || model != "extra-model" || provider != "custom-provider" {
-		t.Fatalf("launch precedence binding = (%q, %q, %v), want extra-model/custom-provider", model, provider, err)
-	}
+		prefix := []string{"-c", `model="prefix-model"`, "-c", `model_provider="prefix-provider"`}
+		extra := []string{"-cmodel=extra-model"}
+		custom := []string{"-c", `model_provider="custom-provider"`}
+		model, provider, err = readEffectiveCodexModelBinding(home, prefix, extra, custom, false)
+		if err != nil || model != "work-model" || provider != "work-provider" {
+			t.Fatalf("root override binding = (%q, %q, %v), want profile to shadow root overrides", model, provider, err)
+		}
 
-	model, provider, err = readEffectiveCodexModelBinding(home, prefix, extra, custom, true)
-	if err != nil || model != "work-model" || provider != "work-provider" {
-		t.Fatalf("managed model binding = (%q, %q, %v), want config profile unchanged", model, provider, err)
-	}
+		model, provider, err = readEffectiveCodexModelBinding(home, prefix, extra, custom, true)
+		if err != nil || model != "work-model" || provider != "work-provider" {
+			t.Fatalf("managed model binding = (%q, %q, %v), want config profile unchanged", model, provider, err)
+		}
 
-	model, provider, err = readEffectiveCodexModelBinding(home, nil, nil, []string{"-c", `profile="other"`, "-c", `model="flag-model"`}, false)
-	if err != nil || model != "flag-model" || provider != "other-provider" {
-		t.Fatalf("profile override binding = (%q, %q, %v), want flag-model/other-provider", model, provider, err)
-	}
+		model, provider, err = readEffectiveCodexModelBinding(home, nil, nil, []string{"-c", `profile="other"`, "-c", `model="flag-model"`}, false)
+		if err != nil || model != "other-model" || provider != "other-provider" {
+			t.Fatalf("profile override binding = (%q, %q, %v), want other profile over root override", model, provider, err)
+		}
+	})
+
+	t.Run("root config overrides apply without a selected profile", func(t *testing.T) {
+		home := writeConfig(t, "model = \"base-model\"\nmodel_provider = \"base-provider\"\n")
+		prefix := []string{"-c", `model="prefix-model"`, "-c", `model_provider="prefix-provider"`}
+		extra := []string{"-cmodel=extra-model"}
+		custom := []string{"-c", `model_provider="custom-provider"`}
+		model, provider, err := readEffectiveCodexModelBinding(home, prefix, extra, custom, false)
+		if err != nil || model != "extra-model" || provider != "custom-provider" {
+			t.Fatalf("root override binding = (%q, %q, %v), want extra-model/custom-provider", model, provider, err)
+		}
+	})
+
+	t.Run("direct model flag overrides selected profile", func(t *testing.T) {
+		home := writeConfig(t, "profile = \"work\"\n\n[profiles.work]\nmodel = \"work-model\"\nmodel_provider = \"work-provider\"\n")
+		model, provider, err := readEffectiveCodexModelBinding(home, nil, nil, []string{"-m", "direct-model"}, false)
+		if err != nil || model != "direct-model" || provider != "work-provider" {
+			t.Fatalf("direct model binding = (%q, %q, %v), want direct-model/work-provider", model, provider, err)
+		}
+	})
 }

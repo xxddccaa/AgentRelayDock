@@ -37,6 +37,8 @@ func TestValidateCustomArgsRejectsSessionAndModelBypasses(t *testing.T) {
 		{name: "opencode grouped session then continue", provider: "opencode", args: []string{"-sc", "old"}, wantFlag: "-s"},
 		{name: "opencode grouped session value", provider: "opencode", args: []string{"-ics", "old"}, wantFlag: "-c"},
 		{name: "opencode grouped inline session", provider: "opencode", args: []string{"-ics=old"}, wantFlag: "-c"},
+		{name: "opencode unicode inline continue", provider: "opencode", args: []string{"-cf=résumé.txt"}, wantFlag: "-c"},
+		{name: "opencode grouped unicode inline continue", provider: "opencode", args: []string{"-icf=résumé.txt"}, wantFlag: "-c"},
 		{name: "opencode grouped model then continue", provider: "opencode", args: []string{"-mc"}, wantFlag: "-c"},
 		{name: "opencode grouped continue unknown tail", provider: "opencode", args: []string{"-cfoo"}, wantFlag: "-c"},
 		{name: "opencode grouped session first", provider: "opencode", args: []string{"-si"}, wantFlag: "-s"},
@@ -258,6 +260,36 @@ func TestOpenCodeShortGroupSelectorsPreserveSafeOptions(t *testing.T) {
 			args:    []string{"-icf", "a.txt", "--keep"},
 			want:    []string{"-if", "a.txt", "--keep"},
 		},
+		{
+			name: "unicode inline continue keeps attachment",
+			args: []string{"-cf=résumé.txt", "--keep", "value"},
+			want: []string{"-f=résumé.txt", "--keep", "value"},
+		},
+		{
+			name: "grouped interactive with unicode inline attachment",
+			args: []string{"-icf=résumé.txt", "--keep"},
+			want: []string{"-if=résumé.txt", "--keep"},
+		},
+		{
+			name: "blocked final bool consumes false literal",
+			args: []string{"-ic", "false", "--keep", "value"},
+			want: []string{"-i", "--keep", "value"},
+		},
+		{
+			name: "blocked final bool consumes true literal",
+			args: []string{"-ic", "true", "--keep"},
+			want: []string{"-i", "--keep"},
+		},
+		{
+			name: "blocked final bool leaves uppercase literal positional",
+			args: []string{"-ic", "FALSE", "--keep"},
+			want: []string{"-i", "FALSE", "--keep"},
+		},
+		{
+			name: "safe final bool keeps false literal",
+			args: []string{"-ci", "false", "--keep", "value"},
+			want: []string{"-i", "false", "--keep", "value"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := filterOpenCodeCustomArgs(tc.args, tc.managed, slog.Default())
@@ -456,7 +488,12 @@ func TestCodexModelArgumentOverrides(t *testing.T) {
 		{
 			name: "model flag spellings",
 			sets: [][]string{{"-m", "o3", "--model=o4"}},
-			want: CodexModelOverrides{Model: "o4"},
+			want: CodexModelOverrides{DirectModel: "o4"},
+		},
+		{
+			name: "config and direct model stay separate",
+			sets: [][]string{{"-c", `model="root"`, "-m", "direct", "--model=direct-2"}},
+			want: CodexModelOverrides{Model: "root", DirectModel: "direct-2"},
 		},
 		{
 			name: "profile flag spellings",

@@ -166,6 +166,8 @@ func opencodeShortNextEligible(arg string) bool {
 // single-dash token. Middle letters receive their declared default value until
 // a `=`/numeric/non-word suffix binds the rest of the token to one letter; the
 // final letter remains a normal option that may consume the next argv token.
+// Option letters are scanned as ASCII bytes and stop at the first value
+// delimiter or non-word byte, so UTF-8 bytes in inline values stay intact.
 // Tokens beginning with a value-taking option keep the historical attached
 // short spelling (`-mfoo`, `-sold`) when they are not composed solely of
 // declared OpenCode short options.
@@ -176,11 +178,6 @@ func parseOpenCodeShortToken(arg string, blocked map[string]blockedArgMode) open
 	body := arg[1:]
 	if !isASCIIAlpha(body[0]) {
 		return opencodeShortToken{}
-	}
-	for i := 0; i < len(body); i++ {
-		if body[i] >= 0x80 {
-			return opencodeShortToken{}
-		}
 	}
 	token := opencodeShortToken{matched: true}
 	addItem := func(ch byte, source opencodeShortValueSource, value, rawSuffix string, final bool) {
@@ -227,15 +224,11 @@ func parseOpenCodeShortToken(arg string, blocked map[string]blockedArgMode) open
 	if !broken {
 		final := body[len(body)-1]
 		spec, known := opencodeShortKindFor(final)
-		source := opencodeShortValueDefault
-		if !known || spec.kind == opencodeShortString || spec.kind == opencodeShortArray {
-			source = opencodeShortValueNext
-		}
 		item := opencodeShortItem{
 			letter:      final,
 			spec:        spec,
 			known:       known,
-			valueSource: source,
+			valueSource: opencodeShortValueNext,
 			final:       true,
 		}
 		if _, ok := blocked["-"+string(final)]; ok {

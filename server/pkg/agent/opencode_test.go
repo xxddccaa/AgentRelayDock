@@ -1866,6 +1866,7 @@ func TestOpenCodeFreshLaunchStripsEquivalentSessionSelectors(t *testing.T) {
 			"-ci",
 			"-ics", "old-group",
 			"-ics=old-group-inline",
+			"-cf=résumé.txt",
 			"--session", "old-session",
 			"--session=old-inline",
 			"-sold-attached",
@@ -1892,8 +1893,8 @@ func TestOpenCodeFreshLaunchStripsEquivalentSessionSelectors(t *testing.T) {
 			"old-group", "old-group-inline", "old-prefix-group":
 			t.Fatalf("fresh opencode launch kept session selector/value %q: %v", arg, args)
 		}
-		if len(arg) >= 2 && arg[0] == '-' && arg[1] != '-' && (strings.ContainsRune(arg, 'c') || strings.ContainsRune(arg, 's')) {
-			t.Fatalf("fresh opencode launch kept grouped session selector %q: %v", arg, args)
+		if optionLetters := openCodeShortOptionLetters(arg); strings.ContainsAny(optionLetters, "cs") {
+			t.Fatalf("fresh opencode launch kept grouped session selector %q in %q: %v", optionLetters, arg, args)
 		}
 	}
 	if !containsString(args, "-i") {
@@ -1902,6 +1903,20 @@ func TestOpenCodeFreshLaunchStripsEquivalentSessionSelectors(t *testing.T) {
 	if !containsAdjacent(args, "--keep", "value") {
 		t.Fatalf("unrelated custom arg was dropped: %v", args)
 	}
+	if !containsString(args, "-f=résumé.txt") {
+		t.Fatalf("fresh opencode launch dropped Unicode inline attachment: %v", args)
+	}
+}
+
+func openCodeShortOptionLetters(arg string) string {
+	if len(arg) < 2 || arg[0] != '-' || arg[1] == '-' {
+		return ""
+	}
+	end := 1
+	for end < len(arg) && isASCIIAlpha(arg[end]) {
+		end++
+	}
+	return arg[1:end]
 }
 
 func equalStringSlice(a, b []string) bool {

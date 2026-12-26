@@ -146,20 +146,23 @@ func codexModelConfigValues(args []string) []string {
 }
 
 // CodexModelOverrides is the effective model binding selected by known Codex
-// launch arguments. The daemon combines it with config.toml defaults in launch
-// order so overridden file defaults neither hide a real model change nor cause
-// a false retirement.
+// launch arguments. Root `-c` model/provider overrides are merged into the
+// config before Codex selects a legacy profile, while `-m/--model` is a direct
+// CLI override applied after the profile. Keeping them separate lets the
+// daemon mirror that precedence without false retirements.
 type CodexModelOverrides struct {
 	Model         string
 	ModelProvider string
+	DirectModel   string
 	Profile       string
 }
 
 // CodexModelArgumentOverrides scans argument regions in launch order (runtime
-// launch prefix, daemon extra args, agent custom_args). Codex's model and
-// model_provider config overrides are last-wins, so later regions supersede
-// earlier ones. Config values are consumed before checking model/profile flags
-// so a value such as `-c -p=ignored` cannot be mistaken for a selector.
+// launch prefix, daemon extra args, agent custom_args). Root config overrides
+// and direct model flags are tracked separately because Codex layers a legacy
+// profile over merged root config but applies `-m/--model` afterward. Config
+// values are consumed before checking model/profile flags so a value such as
+// `-c -p=ignored` cannot be mistaken for a selector.
 func CodexModelArgumentOverrides(argSets ...[]string) CodexModelOverrides {
 	var overrides CodexModelOverrides
 	for _, args := range argSets {
@@ -181,7 +184,7 @@ func CodexModelArgumentOverrides(argSets ...[]string) CodexModelOverrides {
 				continue
 			}
 			if value, next, ok := matchCodexOption(args, i, "-m", "--model"); ok {
-				overrides.Model = canonicalModelValue(value)
+				overrides.DirectModel = canonicalModelValue(value)
 				i = next
 				continue
 			}

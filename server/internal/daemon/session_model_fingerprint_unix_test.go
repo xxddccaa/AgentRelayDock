@@ -5,6 +5,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -794,6 +795,59 @@ func TestRunTaskCodexLaunchArgumentPrecedenceModelBinding(t *testing.T) {
 	changed := f.runTask(t, changedTask)
 	f.requireRetired(t, changed, "thread-seed", "thread-precedence-changed")
 	f.requireFingerprint(t, "thread-precedence-changed", "extra-b", "extra-provider-b")
+}
+
+func TestRunTaskCodexProfilePrecedenceModelBindingResumeGate(t *testing.T) {
+	writeProfileConfig := func(sharedHome, workModel, workProvider string) {
+		t.Helper()
+		config := fmt.Sprintf("model = \"root-model\"\nmodel_provider = \"root-provider\"\nprofile = \"other\"\n\n[profiles.other]\nmodel = \"other-model\"\nmodel_provider = \"other-provider\"\n\n[profiles.work]\nmodel = %q\nmodel_provider = %q\n", workModel, workProvider)
+		writeTestTextFile(t, filepath.Join(sharedHome, "config.toml"), config)
+	}
+	f := newCodexDefaultBindingFixture(t, "codex", func(d *Daemon, _ string, _ *Task) {
+		writeProfileConfig(os.Getenv("CODEX_HOME"), "work-model-a", "work-provider-a")
+		d.cfg.CodexArgs = []string{
+			"-c", `profile="work"`,
+			"-c", `model="root-shadow-model"`,
+			"-c", `model_provider="root-shadow-provider"`,
+		}
+	})
+	f.requireFingerprint(t, "thread-seed", "work-model-a", "work-provider-a")
+
+	// Only the selected legacy profile model changes; fixed root -c overrides stay.
+	writeProfileConfig(f.sharedHome, "work-model-b", "work-provider-a")
+	writeTestTextFile(t, f.nextSessionPath, "thread-profile-model-changed")
+	removeTestFile(t, f.logPath)
+	modelChanged := f.runTask(t, f.taskFor("task-profile-model", f.seedResult))
+	f.requireRetired(t, modelChanged, "thread-seed", "thread-profile-model-changed")
+	f.requireFingerprint(t, "thread-profile-model-changed", "work-model-b", "work-provider-a")
+
+	// Only the selected legacy profile provider changes; fixed root -c overrides stay.
+	writeProfileConfig(f.sharedHome, "work-model-b", "work-provider-b")
+	writeTestTextFile(t, f.nextSessionPath, "thread-profile-provider-changed")
+	removeTestFile(t, f.logPath)
+	providerChanged := f.runTask(t, f.taskFor("task-profile-provider", modelChanged))
+	f.requireRetired(t, providerChanged, "thread-profile-model-changed", "thread-profile-provider-changed")
+	f.requireFingerprint(t, "thread-profile-provider-changed", "work-model-b", "work-provider-b")
+
+	// Changing only the shadowed root model override keeps the effective profile binding.
+	f.daemon.cfg.CodexArgs = []string{
+		"-c", `profile="work"`,
+		"-c", `model="root-shadow-model-2"`,
+		"-c", `model_provider="root-shadow-provider"`,
+	}
+	removeTestFile(t, f.logPath)
+	rootModelChanged := f.runTask(t, f.taskFor("task-shadow-model", providerChanged))
+	f.requireResumed(t, rootModelChanged, "thread-profile-provider-changed")
+
+	// Changing only the shadowed root provider override also keeps the profile binding.
+	f.daemon.cfg.CodexArgs = []string{
+		"-c", `profile="work"`,
+		"-c", `model="root-shadow-model-2"`,
+		"-c", `model_provider="root-shadow-provider-2"`,
+	}
+	removeTestFile(t, f.logPath)
+	rootProviderChanged := f.runTask(t, f.taskFor("task-shadow-provider", providerChanged))
+	f.requireResumed(t, rootProviderChanged, "thread-profile-provider-changed")
 }
 
 func TestRunTaskXdcodeCatalogProbeFailureNeverResumesPriorThread(t *testing.T) {
