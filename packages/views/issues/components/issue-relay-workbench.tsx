@@ -67,9 +67,15 @@ function shortSessionId(sessionId: string): string {
   return sessionId.length > SHORT_SESSION_ID_LENGTH ? sessionId.slice(0, SHORT_SESSION_ID_LENGTH) : sessionId;
 }
 
+function isTerminalTaskStatus(status: AgentTask["status"]): boolean {
+  return TERMINAL_STATUSES.includes(status);
+}
+
 /**
- * Timeline responses strip handoffs and protocol text. Fill those evidence
- * fields from the full history row while keeping the fresher timeline status.
+ * Timeline responses strip handoffs and protocol text, and the timeline and
+ * history queries can observe different replicas. Fill evidence from history,
+ * but never let a nonterminal row overwrite a terminal status, and keep
+ * completed_at paired with the terminal status.
  */
 function mergeRelayTaskEvidence(
   timeline: readonly AgentTask[],
@@ -82,13 +88,25 @@ function mergeRelayTaskEvidence(
     ...history.map((full) => {
       const current = timelineById.get(full.id);
       if (!current) return full;
+      const timelineTerminal = isTerminalTaskStatus(current.status);
+      const historyTerminal = isTerminalTaskStatus(full.status);
+      const historyLeads = historyTerminal && !timelineTerminal;
+      const timelineLeads = timelineTerminal && !historyTerminal;
       return {
         ...full,
-        status: current.status,
+        status: historyLeads ? full.status : current.status,
         dispatched_at: current.dispatched_at ?? full.dispatched_at,
         started_at: current.started_at ?? full.started_at,
-        completed_at: current.completed_at ?? full.completed_at,
-        result: full.result ?? current.result,
+        completed_at: timelineTerminal
+          ? (current.completed_at ?? full.completed_at)
+          : historyTerminal
+            ? (full.completed_at ?? current.completed_at)
+            : null,
+        result: historyLeads
+          ? (full.result ?? current.result)
+          : timelineLeads
+            ? (current.result ?? full.result)
+            : (full.result ?? current.result),
         error: current.error ?? full.error,
         usage: current.usage ?? full.usage,
       };
@@ -114,8 +132,6 @@ function IssueWorkbench({ issueId, blockers }: { issueId: string; blockers: Issu
   const { data: relay } = useQuery(issueRelayOptions(issueId));
   const { data: agentRows = [] } = useQuery(agentListOptions(wsId));
   const { data: runtimes = [] } = useQuery({ ...runtimeListOptions(wsId), enabled: !!wsId });
-  const task = useMemo(() => pickWorkbenchTask(tasks ?? []), [tasks]);
-  const visibleTasks = useMemo(() => (tasks ?? []).filter((candidate) => !candidate.restricted), [tasks]);
   const activeAgents = useMemo(() => agentRows.filter((agent) => !agent.archived_at), [agentRows]);
   const run = relay?.run ?? null;
   const decisions = relay?.decisions ?? [];
@@ -126,6 +142,11 @@ function IssueWorkbench({ issueId, blockers }: { issueId: string; blockers: Issu
   const workflowTasks = useMemo(
     () => mergeRelayTaskEvidence(tasks ?? [], historyTasks ?? []),
     [tasks, historyTasks],
+  );
+  const task = useMemo(() => pickWorkbenchTask(workflowTasks), [workflowTasks]);
+  const visibleTasks = useMemo(
+    () => workflowTasks.filter((candidate) => !candidate.restricted),
+    [workflowTasks],
   );
   const canStart = activeAgents.length >= 2;
   const [draft, setDraft] = useState("");
@@ -208,7 +229,7 @@ function WorkbenchBody({ issueId, task, steerable, draft, onDraftChange, onSteer
   const agentName = getActorName("agent", task.agent_id);
   const statusLabel = useStatusLabel(task.status);
   const live = LIVE_STATUSES.includes(task.status);
-  const terminal = TERMINAL_STATUSES.includes(task.status);
+  const terminal = isTerminalTaskStatus(task.status);
   const workDir = task.relative_durable_work_dir ?? task.relative_work_dir;
 
   return (

@@ -37,7 +37,16 @@ vi.mock("@multica/core/workspace/hooks", () => ({
 }));
 vi.mock("../../common/actor-avatar", () => ({ ActorAvatar: () => <span /> }));
 vi.mock("../../common/task-transcript/agent-transcript-dialog", () => ({
-  AgentTranscriptDialog: () => <div role="dialog">Full transcript</div>,
+  AgentTranscriptDialog: ({ task, isLive }: { task: { id: string; status: string }; isLive?: boolean }) => (
+    <div
+      role="dialog"
+      data-transcript-task={task.id}
+      data-transcript-status={task.status}
+      data-transcript-live={String(isLive)}
+    >
+      Full transcript
+    </div>
+  ),
 }));
 
 function task(overrides: Partial<AgentTask> & { handoff_note?: string } = {}): AgentTask {
@@ -654,6 +663,125 @@ describe("8+2 relay", () => {
       .toHaveAttribute("data-workflow-state", "danger"));
     expect(flow.querySelector('[data-workflow-step="coding"]')).toHaveAttribute("data-workflow-state", "done");
     expect(flow.querySelector('[data-workflow-step="reviewing"]')).toHaveAttribute("data-workflow-state", "done");
+  });
+
+  it("prefers terminal history when the timeline query lags", async () => {
+    const run = relayRun({
+      stage: "b2_blocked",
+      round: 1,
+      active_task_id: null,
+      full_test_cmd: "make check",
+    });
+    const timelineTasks = [
+      task({
+        id: "task-code", agent_id: "agent-1", status: "completed",
+        workflow_step: "in_progress", result: { comment: "implemented" },
+        created_at: "2026-09-07T00:01:00Z",
+      }),
+      task({
+        id: "task-review", agent_id: "agent-2", status: "completed",
+        workflow_step: "in_progress", result: { comment: "no protocol lines in this reply" },
+        created_at: "2026-09-07T00:02:00Z",
+      }),
+      task({
+        id: "task-full", agent_id: "agent-1", status: "running",
+        workflow_step: "in_progress", started_at: "2026-09-07T00:03:00Z",
+        completed_at: null, result: null, error: null,
+        created_at: "2026-09-07T00:03:00Z",
+      }),
+    ];
+    const historyTasks = timelineTasks.map((item) => item.id === "task-full"
+      ? task({
+          id: item.id, agent_id: item.agent_id, status: "failed",
+          workflow_step: "in_progress",
+          handoff_note: "Relay round 1/10 — Full test\nRun the full acceptance command: make check",
+          started_at: "2026-09-07T00:03:00Z", completed_at: "2026-09-07T00:06:00Z",
+          result: null, error: "exit status 1", created_at: item.created_at,
+        })
+      : item);
+
+    setup(timelineTasks, {
+      relay: {
+        run,
+        decisions: [decision({ category: "b2", status: "pending", title: "Run failed" })],
+      },
+      historyTasks,
+    });
+
+    const flow = await screen.findByRole("region", { name: "Workflow flow" });
+    await waitFor(() => expect(flow.querySelector('[data-workflow-step="full_testing"]'))
+      .toHaveAttribute("data-workflow-state", "danger"));
+    expect(flow.querySelector("[data-workflow-next-step]")).toHaveAttribute("data-workflow-next-kind", "b2_blocked");
+    expect(await workbench()).toHaveTextContent("Failed");
+
+    await userEvent.click(screen.getByRole("button", { name: "Expand workflow details" }));
+    const row = flow.querySelector('[data-workflow-history-row="task-full"]') as HTMLElement;
+    expect(row).toHaveTextContent("3m");
+    await userEvent.click(row);
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveAttribute("data-transcript-task", "task-full");
+    expect(dialog).toHaveAttribute("data-transcript-status", "failed");
+    expect(dialog).toHaveAttribute("data-transcript-live", "false");
+  });
+
+  it("keeps terminal timeline evidence when the history query lags", async () => {
+    const run = relayRun({
+      stage: "b2_blocked",
+      round: 1,
+      active_task_id: null,
+      full_test_cmd: "make check",
+    });
+    const timelineTasks = [
+      task({
+        id: "task-code", agent_id: "agent-1", status: "completed",
+        workflow_step: "in_progress", result: { comment: "implemented" },
+        created_at: "2026-09-07T00:01:00Z",
+      }),
+      task({
+        id: "task-review", agent_id: "agent-2", status: "completed",
+        workflow_step: "in_progress", result: { comment: "no protocol lines in this reply" },
+        created_at: "2026-09-07T00:02:00Z",
+      }),
+      task({
+        id: "task-full", agent_id: "agent-1", status: "failed",
+        workflow_step: "in_progress", started_at: "2026-09-07T00:03:00Z",
+        completed_at: "2026-09-07T00:06:00Z",
+        result: { comment: "FULL_TEST: FAIL" }, error: "exit status 1",
+        created_at: "2026-09-07T00:03:00Z",
+      }),
+    ];
+    const historyTasks = timelineTasks.map((item) => item.id === "task-full"
+      ? task({
+          id: item.id, agent_id: item.agent_id, status: "running",
+          workflow_step: "in_progress",
+          handoff_note: "Relay round 1/10 — Full test\nRun the full acceptance command: make check",
+          started_at: "2026-09-07T00:03:00Z", completed_at: null,
+          result: null, error: null, created_at: item.created_at,
+        })
+      : item);
+
+    setup(timelineTasks, {
+      relay: {
+        run,
+        decisions: [decision({ category: "b2", status: "pending", title: "Run failed" })],
+      },
+      historyTasks,
+    });
+
+    const flow = await screen.findByRole("region", { name: "Workflow flow" });
+    await waitFor(() => expect(flow.querySelector('[data-workflow-step="full_testing"]'))
+      .toHaveAttribute("data-workflow-state", "danger"));
+    expect(flow.querySelector("[data-workflow-next-step]")).toHaveAttribute("data-workflow-next-kind", "b2_blocked");
+    expect(await workbench()).toHaveTextContent("Failed");
+
+    await userEvent.click(screen.getByRole("button", { name: "Expand workflow details" }));
+    const row = flow.querySelector('[data-workflow-history-row="task-full"]') as HTMLElement;
+    expect(row).toHaveTextContent("3m");
+    await userEvent.click(row);
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveAttribute("data-transcript-task", "task-full");
+    expect(dialog).toHaveAttribute("data-transcript-status", "failed");
+    expect(dialog).toHaveAttribute("data-transcript-live", "false");
   });
 
   it("shows the round, fresh round-9 review, and pause/resume controls", async () => {
