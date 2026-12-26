@@ -201,7 +201,12 @@ function writeAppliedRestores(storage: StorageAdapter, key: string, ids: string[
   else storage.setItem(key, JSON.stringify(ids));
 }
 
-function readInputHistory(storage: StorageAdapter, key: string): string[] {
+function inputHistoryStorageKey(slug: string | null): string | null {
+  return slug ? `${INPUT_HISTORY_KEY}:${slug}` : null;
+}
+
+function readInputHistory(storage: StorageAdapter, key: string | null): string[] {
+  if (!key) return [];
   const raw = storage.getItem(key);
   if (!raw) return [];
   try {
@@ -436,8 +441,12 @@ export interface ChatState {
   /** Drop a placeholder (dismiss a failure / interrupted). */
   removeInputDraftUpload: (sessionId: string, clientUploadId: string) => void;
   clearInputDraft: (sessionId: string) => void;
-  /** Record a sent message at the front of the workspace history. */
-  addInputHistory: (entry: string) => void;
+  /**
+   * Record a sent message at the front of the workspace history. Passing the
+   * workspace active when the send began prevents a late success from writing
+   * into a different workspace; no active workspace is a no-op.
+   */
+  addInputHistory: (entry: string, workspaceSlug?: string | null) => void;
   /** Record that a durable restore reached the composer; survives a reload. */
   markDraftRestoreApplied: (restoreId: string) => void;
   /** Drop the ledger entry once the server row is confirmed gone. */
@@ -462,6 +471,7 @@ export function createChatStore(options: ChatStoreOptions) {
     const slug = getCurrentSlug();
     return slug ? `${base}:${slug}` : base;
   };
+  let inputHistorySlug = getCurrentSlug();
 
   // Resolve initial isOpen from storage. The three-state read (null /
   // "true" / "false") keeps the "new user → closed" default while still
@@ -498,7 +508,7 @@ export function createChatStore(options: ChatStoreOptions) {
     inputDraftAttachments: initialDraftSlots.inputDraftAttachments,
     appliedDraftRestoreIds: readAppliedRestores(storage, wsKey(APPLIED_RESTORES_KEY)),
     pendingSendRestores: readPendingSendRestores(storage, wsKey(PENDING_SEND_RESTORES_KEY)),
-    inputHistory: readInputHistory(storage, wsKey(INPUT_HISTORY_KEY)),
+    inputHistory: readInputHistory(storage, inputHistoryStorageKey(inputHistorySlug)),
     chatWidth: Number(storage.getItem(CHAT_WIDTH_KEY)) || CHAT_DEFAULT_W,
     chatHeight: Number(storage.getItem(CHAT_HEIGHT_KEY)) || CHAT_DEFAULT_H,
     isExpanded: storage.getItem(wsKey(CHAT_EXPANDED_KEY)) === "true",
@@ -740,15 +750,27 @@ export function createChatStore(options: ChatStoreOptions) {
       writeDraftAttachments(storage, wsKey(DRAFT_ATTACHMENTS_KEY), nextAttachments);
       set({ inputDrafts: nextDrafts, inputDraftAttachments: nextAttachments });
     },
-    addInputHistory: (raw) => {
+    addInputHistory: (raw, workspaceSlug) => {
       const normalized = raw.trim();
-      if (!normalized) return;
-      const prev = get().inputHistory;
+      const activeSlug = getCurrentSlug();
+      const targetSlug = workspaceSlug === undefined ? activeSlug : workspaceSlug;
+      if (!normalized || !activeSlug || !targetSlug || targetSlug !== activeSlug) return;
+      const key = inputHistoryStorageKey(targetSlug);
+      if (!key) return;
+      const prev =
+        inputHistorySlug === targetSlug
+          ? get().inputHistory
+          : readInputHistory(storage, key);
       const inputHistory = [normalized, ...prev.filter((item) => item !== normalized)].slice(
         0,
         INPUT_HISTORY_MAX,
       );
-      writeInputHistory(storage, wsKey(INPUT_HISTORY_KEY), inputHistory);
+      try {
+        writeInputHistory(storage, key, inputHistory);
+      } catch (err) {
+        logger.warn("addInputHistory.persist.error", { err });
+      }
+      inputHistorySlug = targetSlug;
       set({ inputHistory });
     },
     setChatSize: (w, h) => {
@@ -800,7 +822,10 @@ export function createChatStore(options: ChatStoreOptions) {
   registerDraftCleanup({
     storageKey: INPUT_HISTORY_KEY,
     workspaceScoped: true,
-    resetInMemory: () => store.setState({ inputHistory: [] }),
+    resetInMemory: () => {
+      inputHistorySlug = null;
+      store.setState({ inputHistory: [] });
+    },
   });
 
   registerForWorkspaceRehydration(() => {
@@ -808,6 +833,11 @@ export function createChatStore(options: ChatStoreOptions) {
     const nextAgent = storage.getItem(wsKey(AGENT_STORAGE_KEY));
     const nextProject = storage.getItem(wsKey(PROJECT_STORAGE_KEY));
     const nextChatBar = readChatBar(storage, wsKey(CHAT_BAR_KEY));
+    const nextInputHistorySlug = getCurrentSlug();
+    const nextInputHistory = readInputHistory(
+      storage,
+      inputHistoryStorageKey(nextInputHistorySlug),
+    );
     // Drafts are namespaced per workspace, so the workspace being switched TO
     // has its own legacy slots to fold — migrate against that workspace's own
     // persisted agent, not the one we are leaving.
@@ -827,6 +857,7 @@ export function createChatStore(options: ChatStoreOptions) {
       draftCount: Object.keys(nextDrafts).length,
       draftAttachmentCount: Object.keys(nextDraftAttachments).length,
     });
+    inputHistorySlug = nextInputHistorySlug;
     store.setState({
       activeSessionId: nextSession,
       selectedAgentId: nextAgent,
@@ -838,7 +869,7 @@ export function createChatStore(options: ChatStoreOptions) {
       inputDraftAttachments: nextDraftAttachments,
       appliedDraftRestoreIds: readAppliedRestores(storage, wsKey(APPLIED_RESTORES_KEY)),
       pendingSendRestores: readPendingSendRestores(storage, wsKey(PENDING_SEND_RESTORES_KEY)),
-      inputHistory: readInputHistory(storage, wsKey(INPUT_HISTORY_KEY)),
+      inputHistory: nextInputHistory,
     });
   });
 

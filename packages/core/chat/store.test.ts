@@ -512,6 +512,11 @@ describe("chat store — draft upload ops", () => {
 });
 
 describe("chat store — workspace input history", () => {
+  beforeEach(async () => {
+    setCurrentWorkspace("acme", "ws_a");
+    await flush();
+  });
+
   afterEach(async () => {
     setCurrentWorkspace(null, null);
     await flush();
@@ -527,7 +532,10 @@ describe("chat store — workspace input history", () => {
     expect(INPUT_HISTORY_KEY).toBe("multica:chat:input-history");
     expect(INPUT_HISTORY_MAX).toBe(100);
     expect(store.getState().inputHistory).toEqual(["second", "first"]);
-    expect(JSON.parse(storage.getItem(INPUT_HISTORY_KEY) ?? "[]")).toEqual(["second", "first"]);
+    expect(JSON.parse(storage.getItem(`${INPUT_HISTORY_KEY}:acme`) ?? "[]")).toEqual([
+      "second",
+      "first",
+    ]);
     expect(createChatStore({ storage }).getState().inputHistory).toEqual(["second", "first"]);
   });
 
@@ -537,14 +545,17 @@ describe("chat store — workspace input history", () => {
 
     store.getState().addInputHistory("   ");
     expect(store.getState().inputHistory).toEqual([]);
-    expect(storage.getItem(INPUT_HISTORY_KEY)).toBeNull();
+    expect(storage.getItem(`${INPUT_HISTORY_KEY}:acme`)).toBeNull();
 
     store.getState().addInputHistory("  hello  ");
     store.getState().addInputHistory("world");
     store.getState().addInputHistory("hello");
 
     expect(store.getState().inputHistory).toEqual(["hello", "world"]);
-    expect(JSON.parse(storage.getItem(INPUT_HISTORY_KEY) ?? "[]")).toEqual(["hello", "world"]);
+    expect(JSON.parse(storage.getItem(`${INPUT_HISTORY_KEY}:acme`) ?? "[]")).toEqual([
+      "hello",
+      "world",
+    ]);
   });
 
   it("caps the pool at INPUT_HISTORY_MAX entries and drops the oldest", () => {
@@ -566,9 +577,63 @@ describe("chat store — workspace input history", () => {
     ["non-string array elements", JSON.stringify(["ok", 1])],
   ])("falls back to an empty pool for %s", (_label, stored) => {
     const storage = memStorage();
-    storage.setItem(INPUT_HISTORY_KEY, stored);
+    storage.setItem(`${INPUT_HISTORY_KEY}:acme`, stored);
 
     expect(createChatStore({ storage }).getState().inputHistory).toEqual([]);
+  });
+
+  it("does not read or write a bare key without an active workspace", async () => {
+    setCurrentWorkspace(null, null);
+    await flush();
+
+    const storage = memStorage();
+    storage.setItem(INPUT_HISTORY_KEY, JSON.stringify(["legacy bare"]));
+    const store = createChatStore({ storage });
+
+    expect(store.getState().inputHistory).toEqual([]);
+
+    store.getState().addInputHistory("no workspace");
+    store.getState().addInputHistory("late from acme", "acme");
+
+    expect(store.getState().inputHistory).toEqual([]);
+    expect(storage.getItem(INPUT_HISTORY_KEY)).toBe(JSON.stringify(["legacy bare"]));
+    expect(storage.getItem(`${INPUT_HISTORY_KEY}:acme`)).toBeNull();
+  });
+
+  it("skips a late write aimed at a workspace that is no longer active", async () => {
+    const storage = memStorage();
+    const store = createChatStore({ storage });
+    store.getState().addInputHistory("from acme");
+
+    setCurrentWorkspace("beta", "ws_b");
+    await flush();
+
+    store.getState().addInputHistory("late from acme", "acme");
+
+    expect(store.getState().inputHistory).toEqual([]);
+    expect(storage.getItem(`${INPUT_HISTORY_KEY}:beta`)).toBeNull();
+    expect(JSON.parse(storage.getItem(`${INPUT_HISTORY_KEY}:acme`) ?? "[]")).toEqual([
+      "from acme",
+    ]);
+  });
+
+  it("keeps the in-memory pool when persistence throws", () => {
+    const base = memStorage();
+    const storage: StorageAdapter = {
+      getItem: (key) => base.getItem(key),
+      setItem: (key, value) => {
+        if (key.startsWith(`${INPUT_HISTORY_KEY}:`)) throw new Error("QuotaExceededError");
+        base.setItem(key, value);
+      },
+      removeItem: (key) => base.removeItem(key),
+    };
+    const store = createChatStore({ storage });
+
+    expect(() => store.getState().addInputHistory("first")).not.toThrow();
+    expect(() => store.getState().addInputHistory("second")).not.toThrow();
+
+    expect(store.getState().inputHistory).toEqual(["second", "first"]);
+    expect(base.getItem(`${INPUT_HISTORY_KEY}:acme`)).toBeNull();
   });
 
   it("clears the in-memory and persisted pool on logout", async () => {

@@ -24,6 +24,7 @@ import {
   type UploadDraftBinding,
 } from "../../editor/use-coordinated-uploads";
 import { SubmitButton } from "@multica/ui/components/common/submit-button";
+import { getCurrentSlug } from "@multica/core/platform";
 import { ChatAddMenu } from "./chat-add-menu";
 import { CHAT_COLUMN, CHAT_GUTTER } from "./chat-column";
 import { useChatStore, DRAFT_NEW_SESSION } from "@multica/core/chat";
@@ -295,7 +296,7 @@ export function ChatInput({
   const historyCursorRef = useRef(-1);
   const draftStashRef = useRef<string | null>(null);
   const lastAppliedHistoryRef = useRef<string | null>(null);
-  const rawAtSendRef = useRef("");
+  const historyOwnerKeyRef = useRef<string | null>(null);
   const editorKey = editorKeyOverride ?? CHAT_COMPOSER_EDITOR_KEY;
 
   // Leaving the page drops what was attached to it, so coming back later
@@ -333,8 +334,9 @@ export function ChatInput({
   // rather than passed in — during a divergence the rendered `draftAttachments`
   // belongs to the selected draft, not the loaded one.
   const commitDraft = useCallback(
-    (key: string, markdown: string) => {
+    (key: string, markdown: string, options?: { pruneAttachments?: boolean }) => {
       setInputDraft(key, markdown);
+      if (options?.pruneAttachments === false) return;
       const uploads =
         useChatStore.getState().inputDraftAttachments[key] ?? EMPTY_UPLOADS;
       if (uploads.length === 0) return;
@@ -352,10 +354,12 @@ export function ChatInput({
     [setInputDraft, setInputDraftAttachments],
   );
 
-  const resetHistoryNavigation = useCallback(() => {
+  const resetHistoryNavigation = useCallback((draftKeyToReset?: string) => {
+    if (draftKeyToReset !== undefined && historyOwnerKeyRef.current !== draftKeyToReset) return;
     historyCursorRef.current = -1;
     draftStashRef.current = null;
     lastAppliedHistoryRef.current = null;
+    historyOwnerKeyRef.current = null;
   }, []);
 
   const applyHistoryContent = useCallback(
@@ -364,7 +368,9 @@ export function ChatInput({
       editorRef.current?.adoptContent(next);
       editorRef.current?.focus("end");
       setIsEmpty(!next.trim());
-      commitDraft(draftKey, next);
+      // Browsing is temporary: keep the draft's uploaded records intact so
+      // restoring the draft can still send their attachment IDs.
+      commitDraft(draftKey, next, { pruneAttachments: false });
     },
     [commitDraft, draftKey],
   );
@@ -423,6 +429,17 @@ export function ChatInput({
       const history = inputHistoryRef.current;
       if (history.length === 0) return false;
 
+      // An in-progress edit to a recalled item exits browsing before the
+      // debounced onUpdate lands, so ArrowDown cannot restore over it.
+      if (historyCursorRef.current >= 0) {
+        const pending = editorRef.current?.flushPendingUpdate?.();
+        if (pending != null) {
+          commitDraft(editorDraftKeyRef.current, pending);
+          resetHistoryNavigation();
+          return false;
+        }
+      }
+
       if (direction === "prev") {
         if (!(info.isEmpty || info.atStart)) return false;
         const cursor = historyCursorRef.current;
@@ -433,6 +450,7 @@ export function ChatInput({
           if (pending != null) commitDraft(loadedKey, pending);
           draftStashRef.current =
             pending ?? useChatStore.getState().inputDrafts[loadedKey] ?? "";
+          historyOwnerKeyRef.current = loadedKey;
         }
         const nextCursor = cursor + 1;
         const next = history[nextCursor];
@@ -453,12 +471,21 @@ export function ChatInput({
         return true;
       }
       historyCursorRef.current = -1;
+      historyOwnerKeyRef.current = null;
       const restore = draftStashRef.current ?? "";
       draftStashRef.current = null;
       applyHistoryContent(restore);
       return true;
     },
-    [applyHistoryContent, commitDraft, disabled, draftKey, gate.uploading, noAgent],
+    [
+      applyHistoryContent,
+      commitDraft,
+      disabled,
+      draftKey,
+      gate.uploading,
+      noAgent,
+      resetHistoryNavigation,
+    ],
   );
 
   // Move the editor from the draft it holds to the draft that is selected.
@@ -597,7 +624,6 @@ export function ChatInput({
     // `editorScrubbedRef`.
     afterAccepted: () => (editorScrubbedRef.current ? "refocus" : "none"),
     normalize: (raw) => {
-      rawAtSendRef.current = raw;
       const current = annotationDraftKey
         ? useCommentDraftStore.getState().getAnnotations(annotationDraftKey)
         : EMPTY_REPLY_ANNOTATIONS;
@@ -605,6 +631,11 @@ export function ChatInput({
     },
     onSubmit: async (content: string): Promise<boolean> => {
       editorScrubbedRef.current = false;
+      // Entering onSubmit is the single-flight winner. Capture the raw body and
+      // workspace now; a rejected second shortcut still runs normalize first
+      // and must not overwrite this send's history entry or workspace binding.
+      const rawAtSend = editorRef.current?.getMarkdown() ?? "";
+      const workspaceSlugAtSend = getCurrentSlug();
       // Same tick as `normalize`, so this is exactly what `content` quotes.
       const annotationKeyAtSend = annotationDraftKey;
       const sentAnnotationIds = annotationKeyAtSend
@@ -660,8 +691,14 @@ export function ChatInput({
       const commitInput = (options?: { extraDraftKeys?: string[]; clearEditor?: boolean }) => {
         if (committed) return;
         committed = true;
-        addInputHistory?.(rawAtSendRef.current);
-        resetHistoryNavigation();
+        if (workspaceSlugAtSend && getCurrentSlug() === workspaceSlugAtSend) {
+          try {
+            addInputHistory?.(rawAtSend, workspaceSlugAtSend);
+          } catch (err) {
+            logger.warn("input.history.persist.error", { err });
+          }
+        }
+        resetHistoryNavigation(keyAtSend);
         // `clearEditor === false` means the owner sent fire-and-forget while the
         // user had already navigated to another session. The editor instance is
         // shared across sessions, so it now shows (and the user may be typing

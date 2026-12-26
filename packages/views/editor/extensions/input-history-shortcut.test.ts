@@ -73,6 +73,18 @@ function blockPos(editor: Editor, blockIndex: number, atEnd: boolean): number {
   return found;
 }
 
+function textblockPos(editor: Editor, blockIndex: number, atEnd: boolean): number {
+  let found = -1;
+  let current = 0;
+  editor.state.doc.descendants((node, pos) => {
+    if (!node.isTextblock) return true;
+    if (current === blockIndex) found = atEnd ? pos + node.nodeSize - 1 : pos + 1;
+    current += 1;
+    return false;
+  });
+  return found;
+}
+
 function historyHandler(
   calls: Array<{ direction: InputHistoryDirection; info: InputHistoryKeyInfo }>,
 ): InputHistoryKeyHandler {
@@ -139,6 +151,54 @@ describe("input history shortcut extension", () => {
     expect(press(editor, down)).toBe(false);
     expect(down.defaultPrevented).toBe(false);
     expect(calls.at(-1)?.info).toEqual({ isEmpty: false, atStart: false, atEnd: false });
+  });
+
+  it("does not treat a middle list item as a document boundary", () => {
+    const calls: Array<{ direction: InputHistoryDirection; info: InputHistoryKeyInfo }> = [];
+    const editor = makeEditor(
+      {
+        type: "doc",
+        content: [{
+          type: "bulletList",
+          content: ["one", "two", "three"].map((text) => ({
+            type: "listItem",
+            content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+          })),
+        }],
+      },
+      historyHandler(calls),
+    );
+
+    editor.commands.setTextSelection(textblockPos(editor, 1, false));
+    const up = event("ArrowUp");
+    expect(press(editor, up)).toBe(false);
+    expect(up.defaultPrevented).toBe(false);
+    expect(calls.at(-1)).toEqual({
+      direction: "prev",
+      info: { isEmpty: false, atStart: false, atEnd: false },
+    });
+
+    editor.commands.setTextSelection(textblockPos(editor, 1, true));
+    const down = event("ArrowDown");
+    expect(press(editor, down)).toBe(false);
+    expect(down.defaultPrevented).toBe(false);
+    expect(calls.at(-1)).toEqual({
+      direction: "next",
+      info: { isEmpty: false, atStart: false, atEnd: false },
+    });
+
+    editor.commands.setTextSelection(textblockPos(editor, 0, false));
+    expect(press(editor, event("ArrowUp"))).toBe(true);
+    expect(calls.at(-1)?.info).toEqual({ isEmpty: false, atStart: true, atEnd: false });
+
+    // Even at the last list row, the trailing editable paragraph comes later.
+    editor.commands.setTextSelection(textblockPos(editor, 2, true));
+    expect(press(editor, event("ArrowDown"))).toBe(false);
+    expect(calls.at(-1)?.info).toEqual({ isEmpty: false, atStart: false, atEnd: false });
+
+    editor.commands.setTextSelection(textblockPos(editor, 3, true));
+    expect(press(editor, event("ArrowDown"))).toBe(true);
+    expect(calls.at(-1)?.info).toEqual({ isEmpty: false, atStart: false, atEnd: true });
   });
 
   it("uses endOfTextblock for line edges inside one text block", () => {

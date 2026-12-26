@@ -43,23 +43,38 @@ function isEmptyDocument(doc: ProseMirrorNode): boolean {
   return doc.textContent.trim().length === 0 && !hasAttachmentContent(doc);
 }
 
-function topLevelBlockIndex(doc: ProseMirrorNode, pos: number): number {
-  const $pos = doc.resolve(pos);
-  if ($pos.depth > 0) return $pos.index(0);
-  let index = 0;
-  let found = 0;
-  doc.forEach((node, offset) => {
-    if (pos >= offset && pos <= offset + node.nodeSize) found = index;
-    index += 1;
-  });
-  return found;
+interface ContentBlockRange {
+  from: number;
+  to: number;
 }
 
-function isAtBlockEdge(view: EditorView, doc: ProseMirrorNode, edge: "up" | "down"): boolean {
+/** Leaf content blocks in document order, including paragraphs nested in lists. */
+function contentBlockRanges(doc: ProseMirrorNode): ContentBlockRange[] {
+  const blocks: ContentBlockRange[] = [];
+  doc.descendants((node, pos) => {
+    if (node.isTextblock) {
+      blocks.push({ from: pos + 1, to: pos + node.nodeSize - 1 });
+      return false;
+    }
+    if (node.isBlock && node.isLeaf) {
+      blocks.push({ from: pos, to: pos + node.nodeSize });
+      return false;
+    }
+    return true;
+  });
+  return blocks;
+}
+
+function isAtBlockEdge(
+  view: EditorView,
+  doc: ProseMirrorNode,
+  blocks: ContentBlockRange[],
+  edge: "up" | "down",
+): boolean {
   const selection = view.state.selection;
   const pos = edge === "up" ? selection.from : selection.to;
-  const blockIndex = topLevelBlockIndex(doc, pos);
-  const edgeIndex = edge === "up" ? 0 : doc.childCount - 1;
+  const blockIndex = blocks.findIndex((block) => pos >= block.from && pos <= block.to);
+  const edgeIndex = edge === "up" ? 0 : blocks.length - 1;
   if (blockIndex !== edgeIndex) return false;
   try {
     return view.endOfTextblock(edge);
@@ -74,10 +89,11 @@ function historyKeyInfo(view: EditorView): InputHistoryKeyInfo {
   const { doc } = view.state;
   const isEmpty = isEmptyDocument(doc);
   if (isEmpty) return { isEmpty, atStart: true, atEnd: true };
+  const blocks = contentBlockRanges(doc);
   return {
     isEmpty,
-    atStart: isAtBlockEdge(view, doc, "up"),
-    atEnd: isAtBlockEdge(view, doc, "down"),
+    atStart: isAtBlockEdge(view, doc, blocks, "up"),
+    atEnd: isAtBlockEdge(view, doc, blocks, "down"),
   };
 }
 
