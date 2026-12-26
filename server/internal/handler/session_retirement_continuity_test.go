@@ -6,8 +6,11 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/google/uuid"
+
 	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/protocol"
 )
 
 func claimSessionContinuityTask(t *testing.T, runtimeID, daemonID string) *AgentTaskResponse {
@@ -457,6 +460,190 @@ func TestGetLastTaskSession_ManualContinueRetirementGap(t *testing.T) {
 			t.Fatal("a resumable source session must not be reported as retired")
 		}
 	})
+
+	t.Run("legacy retry child inherited ledger does not disclose gap", func(t *testing.T) {
+		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+		issueID := dbfx.Issue(t, "manual continue retry ledger issue", testutil.Cols{"status": "in_progress"})
+		ancestorID := dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":     runtimeID,
+			"issue_id":       issueID,
+			"status":         "failed",
+			"failure_reason": "timeout",
+			"context":        testutil.Raw(`'{"retired_session_ids":["ses-inherited-old"]}'::jsonb`),
+		})
+		claimed := claimManualContinue(t, agentID, runtimeID, daemonID, issueID, testutil.Cols{
+			"retry_of_task_id": ancestorID,
+			"work_dir":         "/tmp/manual-continue-retry-ledger",
+			"context":          testutil.Raw(`'{"retired_session_ids":["ses-inherited-old"]}'::jsonb`),
+		}, false)
+		if claimed.PriorSessionID != "" {
+			t.Fatalf("manual Continue resumed inherited session: PriorSessionID=%q", claimed.PriorSessionID)
+		}
+		if claimed.PriorWorkDir != "/tmp/manual-continue-retry-ledger" {
+			t.Fatalf("manual Continue PriorWorkDir=%q, want source workdir", claimed.PriorWorkDir)
+		}
+		if claimed.PriorSessionResumeUnavailable {
+			t.Fatal("an inherited ledger on a retry child must not disclose a continuity gap")
+		}
+	})
+
+	t.Run("retry child scalar retirement still discloses gap", func(t *testing.T) {
+		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+		issueID := dbfx.Issue(t, "manual continue retry scalar issue", testutil.Cols{"status": "in_progress"})
+		ancestorID := dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":     runtimeID,
+			"issue_id":       issueID,
+			"status":         "failed",
+			"failure_reason": "timeout",
+		})
+		claimed := claimManualContinue(t, agentID, runtimeID, daemonID, issueID, testutil.Cols{
+			"retry_of_task_id":   ancestorID,
+			"retired_session_id": "ses-retry-retired",
+		}, false)
+		if claimed.PriorSessionID != "" {
+			t.Fatalf("manual Continue resumed retired session: PriorSessionID=%q", claimed.PriorSessionID)
+		}
+		if !claimed.PriorSessionResumeUnavailable {
+			t.Fatal("a retry child's genuine scalar retirement must disclose the continuity gap")
+		}
+	})
+
+	t.Run("non-retry ledger with cleared session still discloses gap", func(t *testing.T) {
+		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+		issueID := dbfx.Issue(t, "manual continue ledger only issue", testutil.Cols{"status": "in_progress"})
+		claimed := claimManualContinue(t, agentID, runtimeID, daemonID, issueID, testutil.Cols{
+			"context": testutil.Raw(`'{"retired_session_ids":["ses-source-ledger-only"]}'::jsonb`),
+		}, false)
+		if claimed.PriorSessionID != "" {
+			t.Fatalf("manual Continue resumed cleared session: PriorSessionID=%q", claimed.PriorSessionID)
+		}
+		if !claimed.PriorSessionResumeUnavailable {
+			t.Fatal("a real source retirement ledger must still disclose the continuity gap")
+		}
+	})
+}
+
+func TestGetLastTaskSession_AutoRetryFreshSessionContinuityGap(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+
+	t.Run("relay round 9 retry without session history stays silent", func(t *testing.T) {
+		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+		issueID := dbfx.Issue(t, "round 9 no history issue", testutil.Cols{"status": "in_progress"})
+		parentID := dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":          runtimeID,
+			"issue_id":            issueID,
+			"status":              "failed",
+			"failure_reason":      "timeout",
+			"completed_at":        testutil.Raw("now()"),
+			"force_fresh_session": true,
+			"handoff_note":        "Relay round 9/10 — Review\nno session was ever created",
+			"work_dir":            "/tmp/round9-no-session",
+			"attempt":             1,
+			"max_attempts":        2,
+		})
+		dbfx.Insert(t, "issue_relay_run", testutil.Cols{
+			"id":                 uuid.NewString(),
+			"workspace_id":       testWorkspaceID,
+			"issue_id":           issueID,
+			"coder_agent_id":     agentID,
+			"reviewer_agent_id":  agentID,
+			"stage":              "reviewing",
+			"round":              9,
+			"created_by_user_id": testUserID,
+			"active_task_id":     parentID,
+		})
+		child := createContinuityRetryTask(t, parentID)
+		if !child.ForceFreshSession || !child.HandoffNote.Valid {
+			t.Fatalf("round 9 retry lost relay fresh context: %+v", child)
+		}
+		claimed := claimTaskForRuntimeGuardWithCapabilities(t, runtimeID, daemonID, protocol.DaemonCapabilityCheckoutKeepsWorkV1)
+		if claimed.PriorSessionID != "" {
+			t.Fatalf("retry without history resumed session %q", claimed.PriorSessionID)
+		}
+		if claimed.PriorWorkDir != "/tmp/round9-no-session" {
+			t.Fatalf("PriorWorkDir = %q, want parent workdir", claimed.PriorWorkDir)
+		}
+		if claimed.PriorSessionResumeUnavailable {
+			t.Fatal("a fresh retry of a parent with no session history must not disclose a continuity gap")
+		}
+	})
+
+	t.Run("parent session history still discloses gap", func(t *testing.T) {
+		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+		issueID := dbfx.Issue(t, "retry parent session history", testutil.Cols{"status": "in_progress"})
+		parentID := dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":     runtimeID,
+			"issue_id":       issueID,
+			"status":         "failed",
+			"failure_reason": "codex_semantic_inactivity",
+			"completed_at":   testutil.Raw("now()"),
+			"session_id":     "ses-poisoned",
+			"work_dir":       "/tmp/retry-parent-session",
+			"attempt":        1,
+			"max_attempts":   2,
+		})
+		createContinuityRetryTask(t, parentID)
+		claimed := claimTaskForRuntimeGuardWithCapabilities(t, runtimeID, daemonID, protocol.DaemonCapabilityCheckoutKeepsWorkV1)
+		if !claimed.PriorSessionResumeUnavailable {
+			t.Fatal("a fresh retry that drops the failed parent's session must disclose the gap")
+		}
+	})
+
+	t.Run("parent retirement ledger still discloses gap", func(t *testing.T) {
+		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+		issueID := dbfx.Issue(t, "retry parent retirement ledger", testutil.Cols{"status": "in_progress"})
+		parentID := dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":     runtimeID,
+			"issue_id":       issueID,
+			"status":         "failed",
+			"failure_reason": "codex_semantic_inactivity",
+			"completed_at":   testutil.Raw("now()"),
+			"context":        testutil.Raw(`'{"retired_session_ids":["ses-retired-parent"]}'::jsonb`),
+			"work_dir":       "/tmp/retry-parent-ledger",
+			"attempt":        1,
+			"max_attempts":   2,
+		})
+		createContinuityRetryTask(t, parentID)
+		claimed := claimTaskForRuntimeGuardWithCapabilities(t, runtimeID, daemonID, protocol.DaemonCapabilityCheckoutKeepsWorkV1)
+		if !claimed.PriorSessionResumeUnavailable {
+			t.Fatal("a fresh retry that drops the failed parent's retired ledger must disclose the gap")
+		}
+	})
+}
+
+func TestUpdateAgentModel_ChatAutoRetryFreshSessionWithoutHistoryStaysSilent(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+
+	agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+	chatSessionID := dbfx.ChatSession(t, agentID, testutil.Cols{"title": "chat retry no history"})
+	parentID := dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id":      runtimeID,
+		"chat_session_id": chatSessionID,
+		"status":          "failed",
+		"failure_reason":  "codex_semantic_inactivity",
+		"completed_at":    testutil.Raw("now()"),
+		"work_dir":        "/tmp/chat-retry-no-history",
+		"attempt":         1,
+		"max_attempts":    2,
+	})
+	createContinuityRetryTask(t, parentID)
+
+	claimed := claimTaskForRuntimeGuardWithCapabilities(t, runtimeID, daemonID, protocol.DaemonCapabilityCheckoutKeepsWorkV1)
+	if claimed.PriorSessionID != "" {
+		t.Fatalf("chat retry without history resumed session %q", claimed.PriorSessionID)
+	}
+	if claimed.PriorWorkDir != "/tmp/chat-retry-no-history" {
+		t.Fatalf("chat retry PriorWorkDir = %q, want parent workdir", claimed.PriorWorkDir)
+	}
+	if claimed.PriorSessionResumeUnavailable {
+		t.Fatal("a fresh chat retry without session history must not disclose a continuity gap")
+	}
 }
 
 func createContinuityRetryTask(t *testing.T, parentID string) db.AgentTaskQueue {

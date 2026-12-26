@@ -2933,6 +2933,101 @@ func TestIssueRelayCreateRetryTaskPreservesRelayContext(t *testing.T) {
 			t.Fatalf("ordinary semantic-inactivity retry revived handoff_note %q", inactiveChild.HandoffNote.String)
 		}
 	})
+
+	t.Run("relay-prefixed handoff on ordinary issue keeps prior retry semantics", func(t *testing.T) {
+		agentID := createHandlerTestAgent(t, "retry prefix semantics "+uuid.NewString()[:8], nil)
+		runtimeID := handlerTestRuntimeID(t)
+		issueID := dbfx.Issue(t, "retry prefix issue "+uuid.NewString()[:8], testutil.Cols{"status": "in_progress"})
+		parentID := dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":          runtimeID,
+			"issue_id":            issueID,
+			"status":              "failed",
+			"completed_at":        testutil.Raw("now()"),
+			"handoff_note":        issuerelay.ReviewNote(9, 10, 8, "ordinary legacy client"),
+			"force_fresh_session": true,
+		})
+		child, err := testHandler.Queries.CreateRetryTask(ctx, db.CreateRetryTaskParams{ID: parseUUID(parentID)})
+		if err != nil {
+			t.Fatalf("CreateRetryTask: %v", err)
+		}
+		if child.HandoffNote.Valid {
+			t.Fatalf("relay-prefixed ordinary retry revived handoff_note %q", child.HandoffNote.String)
+		}
+		if child.ForceFreshSession {
+			t.Fatal("relay-prefixed ordinary retry must keep the prior force_fresh_session semantics")
+		}
+	})
+
+	t.Run("unrelated relay run does not mark ordinary task as relay", func(t *testing.T) {
+		f := newRelayFixture(t)
+		relayTaskID := dbfx.Task(t, f.reviewerID, testutil.Cols{
+			"runtime_id": f.runtimeID,
+			"issue_id":   f.issueID,
+			"status":     "queued",
+		})
+		dbfx.Insert(t, "issue_relay_run", testutil.Cols{
+			"id":                 uuid.NewString(),
+			"workspace_id":       testWorkspaceID,
+			"issue_id":           f.issueID,
+			"coder_agent_id":     f.coderID,
+			"reviewer_agent_id":  f.reviewerID,
+			"stage":              "reviewing",
+			"round":              9,
+			"created_by_user_id": testUserID,
+			"active_task_id":     relayTaskID,
+		})
+		parentID := dbfx.Task(t, f.coderID, testutil.Cols{
+			"runtime_id":          f.runtimeID,
+			"issue_id":            f.issueID,
+			"status":              "failed",
+			"completed_at":        testutil.Raw("now()"),
+			"handoff_note":        issuerelay.ReviewNote(9, 10, 8, "ordinary legacy client"),
+			"force_fresh_session": true,
+		})
+		child, err := testHandler.Queries.CreateRetryTask(ctx, db.CreateRetryTaskParams{ID: parseUUID(parentID)})
+		if err != nil {
+			t.Fatalf("CreateRetryTask: %v", err)
+		}
+		if child.HandoffNote.Valid {
+			t.Fatalf("unrelated relay run revived ordinary handoff_note %q", child.HandoffNote.String)
+		}
+		if child.ForceFreshSession {
+			t.Fatal("unrelated relay run must not mark an ordinary retry as relay")
+		}
+	})
+
+	t.Run("relay submission provenance keeps handoff", func(t *testing.T) {
+		f := newRelayFixture(t)
+		note := issuerelay.ReviewNote(9, 10, 8, "submitted relay task")
+		parentID := dbfx.Task(t, f.coderID, testutil.Cols{
+			"runtime_id":          f.runtimeID,
+			"issue_id":            f.issueID,
+			"status":              "failed",
+			"completed_at":        testutil.Raw("now()"),
+			"handoff_note":        note,
+			"force_fresh_session": true,
+		})
+		dbfx.Insert(t, "issue_relay_submission", testutil.Cols{
+			"id":           uuid.NewString(),
+			"workspace_id": testWorkspaceID,
+			"issue_id":     f.issueID,
+			"relay_run_id": uuid.NewString(),
+			"task_id":      parentID,
+			"stage":        "coding",
+			"tool":         "relay_submit",
+			"payload_json": testutil.Raw(`'{}'::jsonb`),
+		})
+		child, err := testHandler.Queries.CreateRetryTask(ctx, db.CreateRetryTaskParams{ID: parseUUID(parentID)})
+		if err != nil {
+			t.Fatalf("CreateRetryTask: %v", err)
+		}
+		if !child.HandoffNote.Valid || child.HandoffNote.String != note {
+			t.Fatalf("submitted relay retry handoff_note = %q, want %q", child.HandoffNote.String, note)
+		}
+		if !child.ForceFreshSession {
+			t.Fatal("submitted relay retry lost force_fresh_session=true")
+		}
+	})
 }
 
 func TestIssueRelayTransientFailureReasonOnlyRetriesCapAtThree(t *testing.T) {

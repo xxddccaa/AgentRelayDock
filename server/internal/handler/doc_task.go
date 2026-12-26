@@ -222,7 +222,7 @@ func (h *Handler) applyDocCommentClaim(r *http.Request, task *db.AgentTaskQueue,
 			}
 		}
 	case task.RetryOfTaskID.Valid:
-		applyFreshSessionRetryWorkdir(*task, resp, requestHasClientCapability(r, protocol.DaemonCapabilityCheckoutKeepsWorkV1))
+		h.applyFreshSessionRetryWorkdir(ctx, *task, resp, requestHasClientCapability(r, protocol.DaemonCapabilityCheckoutKeepsWorkV1))
 	}
 	return nil
 }

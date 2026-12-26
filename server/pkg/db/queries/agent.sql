@@ -659,7 +659,10 @@ SELECT
     p.channel_context_revision,
     -- Carried for a wakeup's prompt, a workflow handoff's brief (MUL-7420), and
     -- an 8+2 relay step whose retry must keep the full-test command and reset
-    -- flag; rows from before workflow_step existed may hold a retired note.
+    -- flag. Relay membership comes from issue_relay_run / issue_relay_submission
+    -- provenance, never the handoff text: an ordinary task may carry a legacy
+    -- client's note that starts like a relay round. Rows from before
+    -- workflow_step existed may hold a retired note.
     CASE WHEN p.context->>'wakeup_id' IS NOT NULL
               OR p.workflow_step IS NOT NULL
               OR relay_parent.is_relay
@@ -677,7 +680,10 @@ LEFT JOIN LATERAL (
             WHERE r.issue_id = p.issue_id
               AND (r.active_task_id = p.id OR r.last_processed_task_id = p.id)
         )
-        OR COALESCE(p.handoff_note, '') LIKE 'Relay round %'
+        OR EXISTS (
+            SELECT 1 FROM issue_relay_submission s
+            WHERE s.task_id = p.id
+        )
     ) AS is_relay
 ) relay_parent ON TRUE
 WHERE p.id = $1

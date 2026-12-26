@@ -3111,13 +3111,39 @@ func rerunSourceMatchesTaskScope(task, source db.AgentTaskQueue) bool {
 // an older daemon's checkout resets the checkout and deletes the work being
 // kept, so it gets a fresh directory as before. The daemon validates the
 // directory before reusing it and falls back to a fresh Prepare when it is
-// gone. Either way the failed attempt's working memory does not come back, so
-// the continuity gap is disclosed.
-func applyFreshSessionRetryWorkdir(task db.AgentTaskQueue, resp *AgentTaskResponse, daemonKeepsCheckoutWork bool) {
+// gone. The continuity gap is disclosed only when the failed parent actually
+// had a session or retirement history that this fresh run cannot resume; a
+// task that failed before creating any session loses nothing and stays silent.
+func (h *Handler) applyFreshSessionRetryWorkdir(ctx context.Context, task db.AgentTaskQueue, resp *AgentTaskResponse, daemonKeepsCheckoutWork bool) {
 	if daemonKeepsCheckoutWork && task.WorkDir.Valid {
 		resp.PriorWorkDir = task.WorkDir.String
 	}
-	resp.PriorSessionResumeUnavailable = true
+	lostSession := taskHasSessionHistory(task)
+	if !lostSession && task.RetryOfTaskID.Valid {
+		if parent, err := h.Queries.GetAgentTask(ctx, task.RetryOfTaskID); err == nil {
+			lostSession = taskHasSessionHistory(parent)
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			slog.Warn("daemon claim: load retry parent failed",
+				"task_id", uuidToString(task.ID),
+				"parent_task_id", uuidToString(task.RetryOfTaskID),
+				"error", err,
+			)
+		}
+	}
+	if lostSession {
+		resp.PriorSessionResumeUnavailable = true
+	}
+}
+
+// taskHasSessionHistory reports whether the task itself owned a provider
+// session that a fresh follow-up would lose. A retry child can carry a retired
+// ledger copied from its parent; that inherited history belongs to the parent,
+// not to the child's own conversation.
+func taskHasSessionHistory(task db.AgentTaskQueue) bool {
+	if task.SessionID.Valid || task.RetiredSessionID.Valid || task.SessionRolloutMissing {
+		return true
+	}
+	return !task.RetryOfTaskID.Valid && taskContextHasRetiredSessionIDs(task.Context)
 }
 
 // loadClaimParentIssue reads a sub-issue's parent for the claim payload. The
@@ -3871,13 +3897,17 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 				// With no session_id left on the row (a model switch moved a
 				// later session into the context ledger and cleared the
 				// pointer), the source's own retirement records still prove
-				// its conversation is gone. Keep the exact source: never look
-				// up another run's session to replace it.
+				// its conversation is gone. A retry child carrying a copied
+				// ledger never retired that session itself; only its own
+				// scalar marker counts, matching the automatic claim path.
+				// Keep the exact source: never look up another run's session
+				// to replace it.
 				sourceSessionRetired := false
 				if src.SessionID.Valid {
 					sourceSessionRetired = h.rerunSessionRetired(r.Context(), task.AgentID, src.SessionID.String)
 				} else {
-					sourceSessionRetired = src.RetiredSessionID.Valid || taskContextHasRetiredSessionIDs(src.Context)
+					sourceSessionRetired = src.RetiredSessionID.Valid ||
+						(!src.RetryOfTaskID.Valid && taskContextHasRetiredSessionIDs(src.Context))
 				}
 				if sourceSessionRetired {
 					// The source's own conversation is gone for good; tell the
@@ -3971,7 +4001,7 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 			// Automatic retry that must start a fresh session: continue in the
 			// parent's workdir, never its session. A force_fresh task with no
 			// retry lineage still resumes nothing.
-			applyFreshSessionRetryWorkdir(*task, &resp, requestHasClientCapability(r, protocol.DaemonCapabilityCheckoutKeepsWorkV1))
+			h.applyFreshSessionRetryWorkdir(r.Context(), *task, &resp, requestHasClientCapability(r, protocol.DaemonCapabilityCheckoutKeepsWorkV1))
 		}
 
 		// MUL-8218: a comment edit cancels the affected run and retriggers from
@@ -4285,7 +4315,7 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 			// Same as the issue branch. The retry lineage is what separates this
 			// from a user-requested fresh start (the Lark fresh-session command),
 			// which still inherits nothing.
-			applyFreshSessionRetryWorkdir(*task, &resp, requestHasClientCapability(r, protocol.DaemonCapabilityCheckoutKeepsWorkV1))
+			h.applyFreshSessionRetryWorkdir(r.Context(), *task, &resp, requestHasClientCapability(r, protocol.DaemonCapabilityCheckoutKeepsWorkV1))
 		}
 
 		parts := make([]string, 0, len(unanswered))
