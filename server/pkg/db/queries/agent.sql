@@ -1273,8 +1273,9 @@ RETURNING *;
 -- resume lookups could not see — a fresh-session retry that SUCCEEDS still has
 -- to retire the transcript it retried away from, or an older completed row
 -- pointing at the same id resurrects it on the next run. An existing marker
--- wins over the callback's report, so a retirement recorded while the run was
--- in flight (a model change) cannot be erased by a later terminal callback.
+-- is preserved, so a retirement recorded while the run was in flight (a model
+-- change) cannot be erased by a later terminal callback; a different callback
+-- report is appended to the retired_session_ids ledger instead.
 UPDATE agent_task_queue
 SET status = 'completed', completed_at = now(), result = $2,
     session_id = CASE WHEN sqlc.arg('session_rollout_missing') THEN NULL ELSE $3 END,
@@ -1283,6 +1284,26 @@ SET status = 'completed', completed_at = now(), result = $2,
     branch_name = COALESCE(sqlc.narg('branch_name'), branch_name),
     session_rollout_missing = sqlc.arg('session_rollout_missing'),
     retired_session_id = COALESCE(retired_session_id, sqlc.narg('retired_session_id')),
+    context = CASE
+        WHEN sqlc.narg('retired_session_id')::text IS NOT NULL
+             AND retired_session_id IS NOT NULL
+             AND retired_session_id <> sqlc.narg('retired_session_id')::text
+        THEN CASE
+            WHEN jsonb_typeof(context->'retired_session_ids') = 'array'
+                 AND (context->'retired_session_ids') @> to_jsonb(sqlc.narg('retired_session_id')::text)
+            THEN context
+            ELSE jsonb_set(
+                CASE WHEN jsonb_typeof(context) = 'object' THEN context ELSE '{}'::jsonb END,
+                '{retired_session_ids}',
+                (CASE WHEN jsonb_typeof(context->'retired_session_ids') = 'array'
+                      THEN context->'retired_session_ids'
+                      ELSE '[]'::jsonb
+                 END) || to_jsonb(sqlc.narg('retired_session_id')::text),
+                true
+            )
+        END
+        ELSE context
+    END,
     prepare_lease_expires_at = NULL
 WHERE id = $1 AND status = 'running'
 RETURNING *;
@@ -1466,8 +1487,9 @@ LIMIT 1;
 -- the COALESCE that would otherwise preserve a stale mid-flight pin — and flag
 -- the row, in the SAME transaction that creates and wakes the auto-retry, so the
 -- retry can never claim the bad pointer or miss the continuity gap. An existing
--- retired_session_id marker wins over the callback's report for the same reason
--- as CompleteAgentTask.
+-- retired_session_id marker is preserved for the same reason as
+-- CompleteAgentTask; a different callback report is appended to the
+-- retired_session_ids ledger so neither ID stays resumable.
 UPDATE agent_task_queue
 SET status = 'failed',
     completed_at = now(),
@@ -1479,6 +1501,26 @@ SET status = 'failed',
     branch_name = COALESCE(sqlc.narg('branch_name'), branch_name),
     session_rollout_missing = sqlc.arg('session_rollout_missing'),
     retired_session_id = COALESCE(retired_session_id, sqlc.narg('retired_session_id')),
+    context = CASE
+        WHEN sqlc.narg('retired_session_id')::text IS NOT NULL
+             AND retired_session_id IS NOT NULL
+             AND retired_session_id <> sqlc.narg('retired_session_id')::text
+        THEN CASE
+            WHEN jsonb_typeof(context->'retired_session_ids') = 'array'
+                 AND (context->'retired_session_ids') @> to_jsonb(sqlc.narg('retired_session_id')::text)
+            THEN context
+            ELSE jsonb_set(
+                CASE WHEN jsonb_typeof(context) = 'object' THEN context ELSE '{}'::jsonb END,
+                '{retired_session_ids}',
+                (CASE WHEN jsonb_typeof(context->'retired_session_ids') = 'array'
+                      THEN context->'retired_session_ids'
+                      ELSE '[]'::jsonb
+                 END) || to_jsonb(sqlc.narg('retired_session_id')::text),
+                true
+            )
+        END
+        ELSE context
+    END,
     prepare_lease_expires_at = NULL
 WHERE id = $1 AND status IN ('dispatched', 'running', 'waiting_local_directory')
 RETURNING *;
@@ -1498,17 +1540,17 @@ RETURNING *;
 -- from being an overwrite, and completed/failed rows stay untouchable so a
 -- straggler goroutine can never contradict a terminal report.
 --
--- A cancelled row that already carries a retirement marker must not accept the
--- pin either: its session (or the newer cold-start session recorded on it) was
--- retired by a model/runtime change, and writing the session back would revive
--- the transcript the change invalidated. work_dir still lands so the next run
--- can reuse the directory with a fresh session.
+-- A cancelled row must reject a late pin whose session ID matches either its
+-- retirement marker or its retired_session_ids ledger: that transcript was
+-- retired by a model/runtime change or a cancel-ack, and writing it back would
+-- revive it. A different, healthy cold-start session still fills the empty
+-- slot. work_dir always lands so the next run can reuse the directory.
 UPDATE agent_task_queue
 SET session_id = CASE
         WHEN sqlc.narg('session_id')::text IS NULL THEN session_id
         WHEN status = 'cancelled'
              AND (
-                 retired_session_id IS NOT NULL
+                 retired_session_id = sqlc.narg('session_id')::text
                  OR (
                      jsonb_typeof(context->'retired_session_ids') = 'array'
                      AND (context->'retired_session_ids') @> to_jsonb(sqlc.narg('session_id')::text)

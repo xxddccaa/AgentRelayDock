@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -5214,6 +5215,44 @@ func (s *TaskService) CompleteTask(ctx context.Context, taskID pgtype.UUID, resu
 	return task, err
 }
 
+// taskRetiredSessionIDs returns the complete set of sessions the task has
+// retired: the scalar marker, the context ledger, and any callback report not
+// yet reflected in the loaded row. Callers use it to keep pointer updates from
+// reviving a session retired before or during the callback.
+func taskRetiredSessionIDs(task db.AgentTaskQueue, extra ...string) []string {
+	ids := make([]string, 0, len(extra)+1)
+	seen := make(map[string]struct{}, len(extra)+1)
+	add := func(id string) {
+		if id == "" {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if task.RetiredSessionID.Valid {
+		add(task.RetiredSessionID.String)
+	}
+	if len(task.Context) > 0 {
+		var payload struct {
+			RetiredSessionIDs []any `json:"retired_session_ids"`
+		}
+		if err := json.Unmarshal(task.Context, &payload); err == nil {
+			for _, value := range payload.RetiredSessionIDs {
+				if id, ok := value.(string); ok {
+					add(id)
+				}
+			}
+		}
+	}
+	for _, id := range extra {
+		add(id)
+	}
+	return ids
+}
+
 // CompleteTaskWithTransition reports whether this call won the running ->
 // completed compare-and-swap. Callers with transaction-external side effects
 // must only run them when transitioned is true; a replay against an already
@@ -5261,9 +5300,11 @@ func (s *TaskService) CompleteTaskWithTransition(ctx context.Context, taskID pgt
 			// still running — must not write that dead session back. The claim
 			// reads this pointer before any history filter, so promoting it
 			// would resume the transcript the retirement just removed. A
-			// genuinely new id recorded by the run still wins.
+			// genuinely new id recorded by the run still wins. Check the full
+			// retirement set, including IDs appended to the context ledger.
+			retiredSessions := taskRetiredSessionIDs(t, retiredSessionID)
 			promotedSessionID := sessionID
-			if t.RetiredSessionID.Valid && promotedSessionID == t.RetiredSessionID.String {
+			if slices.Contains(retiredSessions, promotedSessionID) {
 				promotedSessionID = ""
 			}
 			// Pin the chat_session's runtime_id alongside the session_id so the
@@ -5288,14 +5329,11 @@ func (s *TaskService) CompleteTaskWithTransition(ctx context.Context, taskID pgt
 			// retire it here. The COALESCE above cannot: a fresh retry that
 			// succeeds without emitting a new id passes sessionID == "", which
 			// preserves the pointer — and the pointer is the poisoned session
-			// (GH #6066). The same applies to a retirement this task row already
-			// carried when the callback arrived. Runs after the update so a real
-			// new id wins first and the match guard then finds nothing to clear.
-			retired := retiredSessionID
-			if retired == "" && t.RetiredSessionID.Valid {
-				retired = t.RetiredSessionID.String
-			}
-			if retired != "" {
+			// (GH #6066). The same applies to every retirement this task row
+			// already carried (scalar marker or ledger) when the callback
+			// arrived. Runs after the update so a real new id wins first and the
+			// match guard then finds nothing to clear.
+			for _, retired := range retiredSessions {
 				if err := qtx.ClearChatSessionSessionIfMatches(ctx, db.ClearChatSessionSessionIfMatchesParams{
 					ID:        t.ChatSessionID,
 					SessionID: pgtype.Text{String: retired, Valid: true},
@@ -5816,9 +5854,11 @@ func (s *TaskService) failTaskWithTransition(ctx context.Context, taskID pgtype.
 		// still running — must not write that dead session back. The claim
 		// reads this pointer before any history filter, so promoting it would
 		// resume the transcript the retirement just removed. A genuinely new
-		// id recorded by the run still wins.
+		// id recorded by the run still wins. Check the full retirement set,
+		// including IDs appended to the context ledger.
+		retiredSessions := taskRetiredSessionIDs(t, report.RetiredSessionID)
 		promotedSessionID := report.SessionID
-		if t.RetiredSessionID.Valid && promotedSessionID == t.RetiredSessionID.String {
+		if slices.Contains(retiredSessions, promotedSessionID) {
 			promotedSessionID = ""
 		}
 
@@ -5853,19 +5893,17 @@ func (s *TaskService) failTaskWithTransition(ctx context.Context, taskID pgtype.
 		// terminal status: the fresh-session retry that replaced it may well
 		// have succeeded, and the pointer would otherwise still name the
 		// transcript it retried away from. The task row may also already carry
-		// a retirement this callback did not report (a model change during the
-		// run), so consult that as well.
-		retired := report.RetiredSessionID
-		if retired == "" && t.RetiredSessionID.Valid {
-			retired = t.RetiredSessionID.String
-		}
-		if t.ChatSessionID.Valid && retired != "" {
-			if err := qtx.ClearChatSessionSessionIfMatches(ctx, db.ClearChatSessionSessionIfMatchesParams{
-				ID:        t.ChatSessionID,
-				SessionID: pgtype.Text{String: retired, Valid: true},
-				RuntimeID: t.RuntimeID,
-			}); err != nil {
-				return fmt.Errorf("clear retired chat session resume pointer: %w", err)
+		// retirements this callback did not report (a model change during the
+		// run), so clear every ID in the full retirement set.
+		if t.ChatSessionID.Valid {
+			for _, retired := range retiredSessions {
+				if err := qtx.ClearChatSessionSessionIfMatches(ctx, db.ClearChatSessionSessionIfMatchesParams{
+					ID:        t.ChatSessionID,
+					SessionID: pgtype.Text{String: retired, Valid: true},
+					RuntimeID: t.RuntimeID,
+				}); err != nil {
+					return fmt.Errorf("clear retired chat session resume pointer: %w", err)
+				}
 			}
 		}
 

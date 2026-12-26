@@ -2173,6 +2173,26 @@ SET status = 'completed', completed_at = now(), result = $2,
     branch_name = COALESCE($7, branch_name),
     session_rollout_missing = $5,
     retired_session_id = COALESCE(retired_session_id, $8),
+    context = CASE
+        WHEN $8::text IS NOT NULL
+             AND retired_session_id IS NOT NULL
+             AND retired_session_id <> $8::text
+        THEN CASE
+            WHEN jsonb_typeof(context->'retired_session_ids') = 'array'
+                 AND (context->'retired_session_ids') @> to_jsonb($8::text)
+            THEN context
+            ELSE jsonb_set(
+                CASE WHEN jsonb_typeof(context) = 'object' THEN context ELSE '{}'::jsonb END,
+                '{retired_session_ids}',
+                (CASE WHEN jsonb_typeof(context->'retired_session_ids') = 'array'
+                      THEN context->'retired_session_ids'
+                      ELSE '[]'::jsonb
+                 END) || to_jsonb($8::text),
+                true
+            )
+        END
+        ELSE context
+    END,
     prepare_lease_expires_at = NULL
 WHERE id = $1 AND status = 'running'
 RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step, usage_squad_id, doc_id, doc_thread_id, doc_comment_id, transcript_purged_at, transcript_purged_by, first_dispatched_at
@@ -2200,8 +2220,9 @@ type CompleteAgentTaskParams struct {
 // resume lookups could not see — a fresh-session retry that SUCCEEDS still has
 // to retire the transcript it retried away from, or an older completed row
 // pointing at the same id resurrects it on the next run. An existing marker
-// wins over the callback's report, so a retirement recorded while the run was
-// in flight (a model change) cannot be erased by a later terminal callback.
+// is preserved, so a retirement recorded while the run was in flight (a model
+// change) cannot be erased by a later terminal callback; a different callback
+// report is appended to the retired_session_ids ledger instead.
 func (q *Queries) CompleteAgentTask(ctx context.Context, arg CompleteAgentTaskParams) (AgentTaskQueue, error) {
 	row := q.db.QueryRow(ctx, completeAgentTask,
 		arg.ID,
@@ -3834,6 +3855,26 @@ SET status = 'failed',
     branch_name = COALESCE($8, branch_name),
     session_rollout_missing = $4,
     retired_session_id = COALESCE(retired_session_id, $9),
+    context = CASE
+        WHEN $9::text IS NOT NULL
+             AND retired_session_id IS NOT NULL
+             AND retired_session_id <> $9::text
+        THEN CASE
+            WHEN jsonb_typeof(context->'retired_session_ids') = 'array'
+                 AND (context->'retired_session_ids') @> to_jsonb($9::text)
+            THEN context
+            ELSE jsonb_set(
+                CASE WHEN jsonb_typeof(context) = 'object' THEN context ELSE '{}'::jsonb END,
+                '{retired_session_ids}',
+                (CASE WHEN jsonb_typeof(context->'retired_session_ids') = 'array'
+                      THEN context->'retired_session_ids'
+                      ELSE '[]'::jsonb
+                 END) || to_jsonb($9::text),
+                true
+            )
+        END
+        ELSE context
+    END,
     prepare_lease_expires_at = NULL
 WHERE id = $1 AND status IN ('dispatched', 'running', 'waiting_local_directory')
 RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step, usage_squad_id, doc_id, doc_thread_id, doc_comment_id, transcript_purged_at, transcript_purged_by, first_dispatched_at
@@ -3866,8 +3907,9 @@ type FailAgentTaskParams struct {
 // the COALESCE that would otherwise preserve a stale mid-flight pin — and flag
 // the row, in the SAME transaction that creates and wakes the auto-retry, so the
 // retry can never claim the bad pointer or miss the continuity gap. An existing
-// retired_session_id marker wins over the callback's report for the same reason
-// as CompleteAgentTask.
+// retired_session_id marker is preserved for the same reason as
+// CompleteAgentTask; a different callback report is appended to the
+// retired_session_ids ledger so neither ID stays resumable.
 func (q *Queries) FailAgentTask(ctx context.Context, arg FailAgentTaskParams) (AgentTaskQueue, error) {
 	row := q.db.QueryRow(ctx, failAgentTask,
 		arg.ID,
@@ -10752,7 +10794,7 @@ SET session_id = CASE
         WHEN $2::text IS NULL THEN session_id
         WHEN status = 'cancelled'
              AND (
-                 retired_session_id IS NOT NULL
+                 retired_session_id = $2::text
                  OR (
                      jsonb_typeof(context->'retired_session_ids') = 'array'
                      AND (context->'retired_session_ids') @> to_jsonb($2::text)
@@ -10789,11 +10831,11 @@ type UpdateAgentTaskSessionParams struct {
 // from being an overwrite, and completed/failed rows stay untouchable so a
 // straggler goroutine can never contradict a terminal report.
 //
-// A cancelled row that already carries a retirement marker must not accept the
-// pin either: its session (or the newer cold-start session recorded on it) was
-// retired by a model/runtime change, and writing the session back would revive
-// the transcript the change invalidated. work_dir still lands so the next run
-// can reuse the directory with a fresh session.
+// A cancelled row must reject a late pin whose session ID matches either its
+// retirement marker or its retired_session_ids ledger: that transcript was
+// retired by a model/runtime change or a cancel-ack, and writing it back would
+// revive it. A different, healthy cold-start session still fills the empty
+// slot. work_dir always lands so the next run can reuse the directory.
 func (q *Queries) UpdateAgentTaskSession(ctx context.Context, arg UpdateAgentTaskSessionParams) error {
 	_, err := q.db.Exec(ctx, updateAgentTaskSession, arg.ID, arg.SessionID, arg.WorkDir)
 	return err

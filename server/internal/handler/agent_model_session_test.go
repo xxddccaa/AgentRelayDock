@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -760,6 +761,61 @@ func TestUpdateAgentModelLateCancelledPinKeepsChatPointer(t *testing.T) {
 	})
 }
 
+// On the same binding, a cancel-ack retires session A and clears its chat
+// pointer while the daemon's asynchronous pin for a healthy cold-start session
+// B is still in flight. A's scalar marker must reject only A: B fills the empty
+// cancelled slot, is not directly promoted onto the chat pointer, and remains
+// resumable through task-history fallback on the next claim.
+func TestUpdateAgentModelSameBindingAckAllowsHealthyLatePin(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+	agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+	chatSessionID := dbfx.ChatSession(t, agentID, testutil.Cols{
+		"title":      "healthy late pin chat",
+		"session_id": "ses-ack-retired",
+		"runtime_id": runtimeID,
+	})
+	taskID := dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id":      runtimeID,
+		"chat_session_id": chatSessionID,
+		"status":          "cancelled",
+		"work_dir":        "/tmp/healthy-late-pin",
+		"started_at":      testutil.Raw("now() - interval '4 minutes'"),
+		"completed_at":    testutil.Raw("now() - interval '3 minutes'"),
+	})
+
+	ackCancelled(t, taskID, map[string]any{"retired_session_id": "ses-ack-retired"})
+	if retired := retiredSessionOf(t, taskID); retired != "ses-ack-retired" {
+		t.Fatalf("ack retirement marker = %q, want ses-ack-retired", retired)
+	}
+	if pointer, _ := chatResumePointer(t, chatSessionID); pointer != "" {
+		t.Fatalf("ack kept retired chat pointer %q, want cleared", pointer)
+	}
+
+	pinTaskSessionViaAPI(t, taskID, daemonID, "ses-healthy-cold-start", "/tmp/healthy-late-pin")
+	if got := taskSessionOf(t, taskID); got != "ses-healthy-cold-start" {
+		t.Fatalf("late pin session = %q, want ses-healthy-cold-start", got)
+	}
+	if pointer, _ := chatResumePointer(t, chatSessionID); pointer != "" {
+		t.Fatalf("late pin promoted cold-start session: pointer=%q, want empty", pointer)
+	}
+
+	dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id":      runtimeID,
+		"chat_session_id": chatSessionID,
+		"priority":        1000,
+	})
+	claimed := claimOneChatTask(t, runtimeID, daemonID)
+	if claimed.PriorSessionID != "ses-healthy-cold-start" {
+		t.Fatalf("claim after late pin PriorSessionID=%q, want ses-healthy-cold-start", claimed.PriorSessionID)
+	}
+	if claimed.PriorWorkDir != "/tmp/healthy-late-pin" {
+		t.Fatalf("claim after late pin PriorWorkDir=%q, want /tmp/healthy-late-pin", claimed.PriorWorkDir)
+	}
+}
+
 // The direct chat claim reads chat_session.session_id before consulting any
 // task history, so a retired pointer must be skipped there or the next turn
 // resumes the transcript the model switch removed.
@@ -845,65 +901,223 @@ func TestUpdateAgentModelDirectChatClaimIgnoresTriageRetirement(t *testing.T) {
 	}
 }
 
-// Complete and fail callbacks must preserve an existing retirement marker: a
-// model change during the run records it first, and the terminal report must
-// not replace it with a different session id.
+// Complete and fail callbacks must preserve an existing retirement marker and
+// keep every different callback report in the context ledger. A model change
+// during the run records the first marker, and the terminal report must leave
+// both the stored and newly reported sessions unresumable.
 func TestUpdateAgentModelCallbacksKeepStoredRetirement(t *testing.T) {
 	if testHandler == nil || testPool == nil {
 		t.Skip("database not available")
 	}
 	ctx := context.Background()
+	const (
+		storedRetired   = "ses-callback-stored"
+		ledgerRetired   = "ses-callback-ledger"
+		reportedRetired = "ses-callback-reported"
+		healthySession  = "ses-callback-healthy"
+	)
 	cases := []struct {
-		name     string
-		existing string
-		reported string
-		want     string
+		name       string
+		existing   string
+		hasLedger  bool
+		reported   string
+		wantScalar string
+		wantLedger []string
 	}{
-		{name: "keeps stored marker", existing: "ses-model-change", reported: "ses-callback-retire", want: "ses-model-change"},
-		{name: "records callback marker when none stored", reported: "ses-callback-retire", want: "ses-callback-retire"},
+		{
+			name:       "keeps stored marker and appends reported marker",
+			existing:   storedRetired,
+			reported:   reportedRetired,
+			wantScalar: storedRetired,
+			wantLedger: []string{reportedRetired},
+		},
+		{
+			name:       "appends reported marker beside stored scalar and ledger",
+			existing:   storedRetired,
+			hasLedger:  true,
+			reported:   reportedRetired,
+			wantScalar: storedRetired,
+			wantLedger: []string{ledgerRetired, reportedRetired},
+		},
+		{
+			name:       "dedupes reported marker already in ledger",
+			existing:   storedRetired,
+			hasLedger:  true,
+			reported:   ledgerRetired,
+			wantScalar: storedRetired,
+			wantLedger: []string{ledgerRetired},
+		},
+		{
+			name:       "dedupes reported marker equal to stored scalar",
+			existing:   storedRetired,
+			hasLedger:  true,
+			reported:   storedRetired,
+			wantScalar: storedRetired,
+			wantLedger: []string{ledgerRetired},
+		},
+		{
+			name:       "records callback marker when none stored",
+			reported:   reportedRetired,
+			wantScalar: reportedRetired,
+			wantLedger: []string{},
+		},
 	}
 	for _, callback := range []string{"complete", "fail"} {
 		for _, tc := range cases {
 			t.Run(callback+"/"+tc.name, func(t *testing.T) {
 				agentID := createHandlerTestAgent(t, "callback-retire-"+uuid.NewString()[:8], nil)
+				runtimeID := handlerTestRuntimeID(t)
 				issueID := dbfx.Issue(t, "callback retire issue", testutil.Cols{"status": "in_progress"})
+				candidates := append([]string{tc.wantScalar}, tc.wantLedger...)
+				for _, sessionID := range candidates {
+					dbfx.Task(t, agentID, testutil.Cols{
+						"runtime_id":   runtimeID,
+						"issue_id":     issueID,
+						"status":       "completed",
+						"session_id":   sessionID,
+						"work_dir":     "/tmp/callback-retire-candidate",
+						"started_at":   testutil.Raw("now() - interval '3 minutes'"),
+						"completed_at": testutil.Raw("now() - interval '2 minutes'"),
+					})
+				}
+				dbfx.Task(t, agentID, testutil.Cols{
+					"runtime_id":   runtimeID,
+					"issue_id":     issueID,
+					"status":       "completed",
+					"session_id":   healthySession,
+					"work_dir":     "/tmp/callback-retire-healthy",
+					"started_at":   testutil.Raw("now() - interval '11 minutes'"),
+					"completed_at": testutil.Raw("now() - interval '10 minutes'"),
+				})
 				cols := testutil.Cols{
-					"runtime_id": handlerTestRuntimeID(t),
+					"runtime_id": runtimeID,
 					"issue_id":   issueID,
 					"status":     "running",
-					"session_id": "ses-model-change",
+					"session_id": tc.reported,
 					"started_at": testutil.Raw("now()"),
 				}
 				if tc.existing != "" {
 					cols["retired_session_id"] = tc.existing
 				}
+				if tc.hasLedger {
+					cols["context"] = testutil.Raw(`'{"retired_session_ids":["ses-callback-ledger"]}'::jsonb`)
+				}
 				taskID := dbfx.Task(t, agentID, cols)
 				var gotRetired string
 				if callback == "complete" {
 					completed, err := testHandler.TaskService.CompleteTask(ctx, parseUUID(taskID),
-						[]byte(`{"output":"done"}`), "ses-model-change", "/tmp/callback-retire", "", false, tc.reported, "")
+						[]byte(`{"output":"done"}`), tc.reported, "/tmp/callback-retire", "", false, tc.reported, "")
 					if err != nil {
 						t.Fatalf("complete task: %v", err)
 					}
 					gotRetired = completed.RetiredSessionID.String
 				} else {
 					failed, err := testHandler.TaskService.FailTask(ctx, parseUUID(taskID),
-						"run died", "ses-model-change", "/tmp/callback-retire", "", "", false, tc.reported, "")
+						"run died", tc.reported, "/tmp/callback-retire", "", "", false, tc.reported, "")
 					if err != nil {
 						t.Fatalf("fail task: %v", err)
 					}
 					gotRetired = failed.RetiredSessionID.String
 				}
-				if gotRetired != tc.want {
-					t.Fatalf("%s returned retired_session_id=%q, want %q", callback, gotRetired, tc.want)
+				if gotRetired != tc.wantScalar {
+					t.Fatalf("%s returned retired_session_id=%q, want %q", callback, gotRetired, tc.wantScalar)
 				}
 				var stored string
 				dbfx.QueryRow(t, `SELECT COALESCE(retired_session_id, '') FROM agent_task_queue WHERE id = $1`, taskID).Scan(&stored)
-				if stored != tc.want {
-					t.Fatalf("%s stored retired_session_id=%q, want %q", callback, stored, tc.want)
+				if stored != tc.wantScalar {
+					t.Fatalf("%s stored retired_session_id=%q, want %q", callback, stored, tc.wantScalar)
+				}
+				if ledger := retiredSessionLedgerOf(t, taskID); !slices.Equal(ledger, tc.wantLedger) {
+					t.Fatalf("%s retired ledger = %v, want %v", callback, ledger, tc.wantLedger)
+				}
+				if got := priorSessionForIssue(t, agentID, issueID); got != healthySession {
+					t.Fatalf("%s left a retired session resumable: %q (want healthy %q; stored=%q ledger=%v)", callback, got, healthySession, tc.wantScalar, tc.wantLedger)
 				}
 			})
 		}
+	}
+}
+
+// A running task may already have retired A and a live session B when a model
+// switch also retires B into the ledger and clears the chat pointer. A late
+// complete or fail callback reporting B must keep work_dir updated without
+// promoting B back onto chat_session.session_id.
+func TestUpdateAgentModelCallbacksKeepLedgerRetirementOutOfChatPointer(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+	for _, callback := range []string{"complete", "fail"} {
+		t.Run(callback, func(t *testing.T) {
+			agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+			dbfx.Exec(t, `UPDATE agent SET model = 'model-a' WHERE id = $1`, agentID)
+			chatSessionID := dbfx.ChatSession(t, agentID, testutil.Cols{
+				"title":      "ledger callback chat",
+				"session_id": "ses-ledger-b",
+				"runtime_id": runtimeID,
+				"work_dir":   "/tmp/ledger-b-before",
+			})
+			taskID := dbfx.Task(t, agentID, testutil.Cols{
+				"runtime_id":         runtimeID,
+				"chat_session_id":    chatSessionID,
+				"status":             "running",
+				"session_id":         "ses-ledger-b",
+				"retired_session_id": "ses-ledger-a",
+				"work_dir":           "/tmp/ledger-b-before",
+				"started_at":         testutil.Raw("now() - interval '4 minutes'"),
+			})
+			if w := updateAgentForTest(t, agentID, map[string]any{"model": "model-b"}); w.Code != http.StatusOK {
+				t.Fatalf("update model: %d %s", w.Code, w.Body.String())
+			}
+			if retired := retiredSessionOf(t, taskID); retired != "ses-ledger-a" {
+				t.Fatalf("retirement marker after model switch = %q, want ses-ledger-a", retired)
+			}
+			if ledger := retiredSessionLedgerOf(t, taskID); len(ledger) != 1 || ledger[0] != "ses-ledger-b" {
+				t.Fatalf("retired ledger after model switch = %v, want [ses-ledger-b]", ledger)
+			}
+			if pointer, _ := chatResumePointer(t, chatSessionID); pointer != "" {
+				t.Fatalf("precondition: model switch kept chat pointer %q", pointer)
+			}
+
+			afterWorkDir := "/tmp/ledger-b-after-" + callback
+			if callback == "complete" {
+				completed, err := testHandler.TaskService.CompleteTask(ctx, parseUUID(taskID),
+					[]byte(`{"output":"done"}`), "ses-ledger-b", afterWorkDir, "", false, "", "")
+				if err != nil {
+					t.Fatalf("complete ledger-retired task: %v", err)
+				}
+				if completed.RetiredSessionID.String != "ses-ledger-a" {
+					t.Fatalf("completion replaced scalar marker: %q", completed.RetiredSessionID.String)
+				}
+			} else {
+				failed, err := testHandler.TaskService.FailTask(ctx, parseUUID(taskID),
+					"run died", "ses-ledger-b", afterWorkDir, "", "", false, "", "")
+				if err != nil {
+					t.Fatalf("fail ledger-retired task: %v", err)
+				}
+				if failed.RetiredSessionID.String != "ses-ledger-a" {
+					t.Fatalf("failure replaced scalar marker: %q", failed.RetiredSessionID.String)
+				}
+			}
+			if pointer, workDir := chatResumePointer(t, chatSessionID); pointer != "" {
+				t.Fatalf("%s re-promoted ledger-retired session: pointer=%q", callback, pointer)
+			} else if workDir != afterWorkDir {
+				t.Fatalf("%s lost chat work_dir: %q, want %q", callback, workDir, afterWorkDir)
+			}
+
+			dbfx.Task(t, agentID, testutil.Cols{
+				"runtime_id":      runtimeID,
+				"chat_session_id": chatSessionID,
+				"priority":        1000,
+			})
+			claimed := claimOneChatTask(t, runtimeID, daemonID)
+			if claimed.PriorSessionID != "" {
+				t.Fatalf("%s let claim resume ledger-retired session: PriorSessionID=%q", callback, claimed.PriorSessionID)
+			}
+			if claimed.PriorWorkDir != afterWorkDir {
+				t.Fatalf("%s claim PriorWorkDir=%q, want %q", callback, claimed.PriorWorkDir, afterWorkDir)
+			}
+		})
 	}
 }
 
