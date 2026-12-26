@@ -34,11 +34,19 @@ vi.mock("@multica/core/workspace/hooks", () => ({
 vi.mock("../../common/task-transcript/agent-transcript-dialog", () => ({
   AgentTranscriptDialog: (props: {
     open: boolean;
-    task: { id: string };
+    task: { id: string; status?: string };
+    isLive?: boolean;
     finalFocus?: boolean;
   }) => {
     transcriptSpy(props);
-    return <div role="dialog" data-transcript-task={props.task.id} />;
+    return (
+      <div
+        role="dialog"
+        data-transcript-task={props.task.id}
+        data-transcript-status={props.task.status}
+        data-transcript-live={String(props.isLive)}
+      />
+    );
   },
 }));
 
@@ -295,7 +303,9 @@ describe("deriveIssueWorkflowModel", () => {
     expect(coding.branches).toEqual([]);
     expect(coding.hint.kind).toBe("coding");
 
-    const reviewing = expectRelay(deriveIssueWorkflowModel({ run: relayRun({ stage: "reviewing" }) }));
+    const reviewing = expectRelay(deriveIssueWorkflowModel({
+      run: relayRun({ stage: "reviewing", full_test_cmd: "pnpm test" }),
+    }));
     expect(stepState(reviewing, "coding")).toBe("done");
     expect(stepState(reviewing, "reviewing")).toBe("active");
     expect(stepState(reviewing, "full_testing")).toBe("next");
@@ -359,6 +369,169 @@ describe("deriveIssueWorkflowModel", () => {
       { category: "b1", state: "resolved", pendingCount: 0 },
       { category: "b2", state: "resolved", pendingCount: 0 },
     ]);
+  });
+
+  it("derives full-test outcome from configuration and as-is decisions", () => {
+    const reviewingDirect = expectRelay(deriveIssueWorkflowModel({
+      run: relayRun({ stage: "reviewing", full_test_cmd: null, force_fresh_session: true }),
+    }));
+    expect(stepState(reviewingDirect, "full_testing")).toBe("skipped");
+    expect(reviewingDirect.steps.find((step) => step.id === "full_testing")).toMatchObject({
+      skipped: true,
+      skipReason: "direct",
+    });
+    expect(stepState(reviewingDirect, "delivery")).toBe("next");
+    expect(reviewingDirect.hint).toMatchObject({
+      kind: "reviewing_direct",
+      tone: "info",
+      next: "delivery",
+      fresh: true,
+    });
+
+    const directApproved = expectRelay(deriveIssueWorkflowModel({
+      run: relayRun({
+        stage: "approved",
+        full_test_cmd: null,
+        delivery: delivery({ status: "delivered" }),
+      }),
+    }));
+    expect(directApproved.fullTestOutcome).toBe("direct");
+    expect(stepState(directApproved, "full_testing")).toBe("skipped");
+    expect(stepState(directApproved, "delivery")).toBe("done");
+
+    const passedApproved = expectRelay(deriveIssueWorkflowModel({
+      run: relayRun({ stage: "approved", full_test_cmd: "make check" }),
+    }));
+    expect(passedApproved.fullTestOutcome).toBe("passed");
+    expect(stepState(passedApproved, "full_testing")).toBe("done");
+
+    const waivedPending = expectRelay(deriveIssueWorkflowModel({
+      run: relayRun({
+        stage: "approved",
+        full_test_cmd: "make check",
+        delivery: delivery({ status: "pending_review" }),
+      }),
+      decisions: [decision({
+        category: "b1",
+        status: "resolved",
+        chosen_option: "APPROVE_AS_IS",
+      })],
+    }));
+    expect(waivedPending.fullTestOutcome).toBe("waived");
+    expect(stepState(waivedPending, "full_testing")).toBe("waived");
+    expect(waivedPending.steps.find((step) => step.id === "full_testing")).toMatchObject({
+      skipped: true,
+      skipReason: "waived",
+    });
+    expect(stepState(waivedPending, "delivery")).toBe("active");
+    expect(waivedPending.hint).toMatchObject({
+      kind: "approved_waived_pending_review",
+      tone: "warning",
+      next: "confirm_delivery",
+    });
+
+    const waivedDelivered = expectRelay(deriveIssueWorkflowModel({
+      run: relayRun({
+        stage: "approved",
+        full_test_cmd: "make check",
+        delivery: delivery({ status: "delivered" }),
+      }),
+      decisions: [decision({ category: "b1", status: "resolved", chosen_option: "approve_as_is" })],
+    }));
+    expect(waivedDelivered.hint).toMatchObject({
+      kind: "approved_waived_delivered",
+      tone: "success",
+      next: null,
+    });
+
+    const waivedOnly = expectRelay(deriveIssueWorkflowModel({
+      run: relayRun({ stage: "approved", full_test_cmd: "make check" }),
+      decisions: [decision({ category: "b1", status: "resolved", chosen_option: "approve_as_is" })],
+    }));
+    expect(waivedOnly.hint).toMatchObject({
+      kind: "approved_waived",
+      tone: "success",
+      next: null,
+    });
+  });
+
+  it("reconstructs blocked and failed stage progress from task evidence", () => {
+    const firstRoundBlocked = expectRelay(deriveIssueWorkflowModel({
+      run: relayRun({ stage: "b2_blocked", round: 1, active_task_id: "task-coder" }),
+      tasks: [task({
+        id: "task-coder",
+        agent_id: "agent-coder",
+        status: "failed",
+        workflow_step: "in_progress",
+        created_at: "2026-12-26T00:01:00Z",
+      })],
+      decisions: [decision({ category: "b2", status: "pending" })],
+    }));
+    expect(stepState(firstRoundBlocked, "coding")).toBe("danger");
+    expect(stepState(firstRoundBlocked, "reviewing")).toBe("pending");
+    expect(stepState(firstRoundBlocked, "full_testing")).toBe("pending");
+    expect(stepState(firstRoundBlocked, "delivery")).toBe("pending");
+    expect(firstRoundBlocked.hint).toMatchObject({ kind: "b2_blocked", tone: "danger" });
+
+    const noEvidence = expectRelay(deriveIssueWorkflowModel({
+      run: relayRun({ stage: "b2_blocked", round: 1 }),
+      tasks: [],
+    }));
+    expect(stepState(noEvidence, "coding")).toBe("pending");
+    expect(stepState(noEvidence, "reviewing")).toBe("pending");
+    expect(stepState(noEvidence, "full_testing")).toBe("pending");
+    expect(stepState(noEvidence, "delivery")).toBe("pending");
+
+    const reviewFailed = expectRelay(deriveIssueWorkflowModel({
+      run: relayRun({ stage: "failed", round: 1 }),
+      tasks: [
+        task({
+          id: "task-coder",
+          agent_id: "agent-coder",
+          status: "completed",
+          workflow_step: "in_progress",
+          created_at: "2026-12-26T00:01:00Z",
+        }),
+        task({
+          id: "task-reviewer",
+          agent_id: "agent-reviewer",
+          status: "failed",
+          created_at: "2026-12-26T00:02:00Z",
+        }),
+      ],
+    }));
+    expect(stepState(reviewFailed, "coding")).toBe("done");
+    expect(stepState(reviewFailed, "reviewing")).toBe("danger");
+    expect(stepState(reviewFailed, "full_testing")).toBe("pending");
+
+    const fullTestFailed = expectRelay(deriveIssueWorkflowModel({
+      run: relayRun({ stage: "b1_pending", round: 1, full_test_cmd: "make check" }),
+      tasks: [
+        task({
+          id: "task-coder",
+          agent_id: "agent-coder",
+          status: "completed",
+          created_at: "2026-12-26T00:01:00Z",
+        }),
+        task({
+          id: "task-reviewer",
+          agent_id: "agent-reviewer",
+          status: "completed",
+          created_at: "2026-12-26T00:02:00Z",
+        }),
+        task({
+          id: "task-full-test",
+          agent_id: "agent-coder",
+          status: "failed",
+          workflow_step: "full_test",
+          created_at: "2026-12-26T00:03:00Z",
+        }),
+      ],
+    }));
+    expect(stepState(fullTestFailed, "coding")).toBe("done");
+    expect(stepState(fullTestFailed, "reviewing")).toBe("done");
+    expect(stepState(fullTestFailed, "full_testing")).toBe("danger");
+    expect(stepState(fullTestFailed, "delivery")).toBe("pending");
   });
 
   it("sorts chain steps, computes durations, collapses earlier steps, and picks the hint", () => {
@@ -520,6 +693,179 @@ describe("deriveIssueWorkflowModel", () => {
       tone: "danger",
       next: "rerun",
     });
+  });
+
+  it("orders mixed live steps like the workbench and collapses retry lineage", () => {
+    const mixed = expectChain(deriveIssueWorkflowModel({
+      mode: "chain",
+      tasks: [
+        task({
+          id: "running",
+          agent_id: "agent-coder",
+          status: "running",
+          workflow_step: "review",
+          priority: 0,
+          created_at: "2026-12-26T01:00:00Z",
+        }),
+        task({
+          id: "queued",
+          agent_id: "agent-builder",
+          status: "queued",
+          workflow_step: "implement",
+          priority: 3,
+          created_at: "2026-12-26T02:00:00Z",
+        }),
+        task({
+          id: "starting",
+          agent_id: "agent-tester",
+          status: "dispatched",
+          workflow_step: "test",
+          created_at: "2026-12-26T03:00:00Z",
+        }),
+      ],
+    }));
+    expect(mixed.steps.map((step) => [step.task.id, step.state])).toEqual([
+      ["running", "active"],
+      ["queued", "queued"],
+      ["starting", "starting"],
+    ]);
+    expect(mixed.hint).toMatchObject({
+      kind: "chain_running",
+      agentId: "agent-coder",
+      stepLabel: "review",
+    });
+
+    const starting = expectChain(deriveIssueWorkflowModel({
+      mode: "chain",
+      tasks: [
+        task({
+          id: "starting",
+          status: "waiting_local_directory",
+          workflow_step: "test",
+          priority: 0,
+          created_at: "2026-12-26T03:00:00Z",
+        }),
+        task({
+          id: "queued",
+          status: "queued",
+          workflow_step: "implement",
+          priority: 5,
+          created_at: "2026-12-26T02:00:00Z",
+        }),
+      ],
+    }));
+    expect(starting.hint).toMatchObject({ kind: "chain_starting", next: "output", stepLabel: "test" });
+
+    const queued = expectChain(deriveIssueWorkflowModel({
+      mode: "chain",
+      tasks: [
+        task({ id: "done", status: "completed", created_at: "2026-12-26T01:00:00Z" }),
+        task({ id: "queued", status: "queued", workflow_step: "implement", created_at: "2026-12-26T02:00:00Z" }),
+      ],
+    }));
+    expect(queued.hint).toMatchObject({ kind: "chain_queued", next: "start", stepLabel: "implement" });
+
+    const retried = expectChain(deriveIssueWorkflowModel({
+      mode: "chain",
+      tasks: [
+        task({
+          id: "failed",
+          agent_id: "agent-tester",
+          status: "failed",
+          workflow_step: "test",
+          created_at: "2026-12-26T01:00:00Z",
+        }),
+        task({
+          id: "retry",
+          agent_id: "agent-tester",
+          status: "completed",
+          workflow_step: "test",
+          parent_task_id: "failed",
+          created_at: "2026-12-26T02:00:00Z",
+          started_at: "2026-12-26T02:00:00Z",
+          completed_at: "2026-12-26T02:00:30Z",
+        }),
+      ],
+    }));
+    expect(retried.steps.map((step) => step.task.id)).toEqual(["retry"]);
+    expect(retried.steps[0]?.state).toBe("done");
+    expect(retried.hint).toMatchObject({ kind: "chain_completed", tone: "success", next: null });
+
+    const rerun = expectChain(deriveIssueWorkflowModel({
+      mode: "chain",
+      tasks: [
+        task({
+          id: "failed",
+          agent_id: "agent-tester",
+          status: "failed",
+          workflow_step: "test",
+          created_at: "2026-12-26T01:00:00Z",
+        }),
+        task({
+          id: "rerun",
+          agent_id: "agent-tester",
+          status: "running",
+          workflow_step: "test",
+          created_at: "2026-12-26T02:00:00Z",
+          attribution: { source: "direct_human", precise: true, rerun_of_task_id: "failed" },
+        }),
+      ],
+    }));
+    expect(rerun.steps.map((step) => step.task.id)).toEqual(["rerun"]);
+    expect(rerun.steps[0]?.state).toBe("active");
+    expect(rerun.hint).toMatchObject({ kind: "chain_running", stepLabel: "test" });
+  });
+
+  it("distinguishes queued and starting single runs and prefers running tasks", () => {
+    const queued = expectSingle(deriveIssueWorkflowModel({
+      mode: "single",
+      tasks: [task({ id: "queued", agent_id: "agent-builder", status: "queued", workflow_step: "implement" })],
+    }));
+    expect(queued.segments).toEqual({
+      dispatched: "pending",
+      run: "queued",
+      conclusion: "pending",
+    });
+    expect(queued.hint).toMatchObject({
+      kind: "single_queued",
+      tone: "info",
+      next: "start",
+      stepLabel: "implement",
+    });
+
+    const starting = expectSingle(deriveIssueWorkflowModel({
+      mode: "single",
+      tasks: [task({ id: "starting", agent_id: "agent-builder", status: "waiting_local_directory" })],
+    }));
+    expect(starting.segments).toEqual({
+      dispatched: "done",
+      run: "starting",
+      conclusion: "next",
+    });
+    expect(starting.hint).toMatchObject({
+      kind: "single_starting",
+      tone: "info",
+      next: "output",
+    });
+
+    const picked = expectSingle(deriveIssueWorkflowModel({
+      mode: "single",
+      tasks: [
+        task({
+          id: "queued",
+          status: "queued",
+          priority: 5,
+          created_at: "2026-12-26T02:00:00Z",
+        }),
+        task({
+          id: "running",
+          status: "running",
+          priority: 0,
+          created_at: "2026-12-26T01:00:00Z",
+        }),
+      ],
+    }));
+    expect(picked.task.id).toBe("running");
   });
 });
 
@@ -863,5 +1209,358 @@ describe("IssueWorkflowFlow", () => {
       "当前：已交付 → 下一步：无，接力已完成",
     );
     expect(flow.textContent).not.toMatch(/\b(approved|delivered|in_progress|in_review)\b/);
+  });
+
+  it("refreshes an open transcript when its task reaches a terminal state", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const running = task({
+      id: TASK_IDS.singleRun,
+      agent_id: "agent-builder",
+      status: "running",
+      workflow_step: "implement",
+    });
+    const tree = (current: AgentTask) => (
+      <QueryClientProvider client={client}>
+        <IssueWorkflowFlow mode="single" tasks={[current]} />
+      </QueryClientProvider>
+    );
+    const view = renderWithI18n(tree(running));
+
+    const runButton = view.container.querySelector(
+      `[data-workflow-single-node="${TASK_IDS.singleRun}"]`,
+    ) as HTMLElement;
+    await userEvent.click(runButton);
+
+    await waitFor(() => expect(api.listTaskMessages).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("dialog")).toHaveAttribute("data-transcript-status", "running");
+    expect(transcriptSpy).toHaveBeenLastCalledWith(expect.objectContaining({
+      isLive: true,
+      task: expect.objectContaining({ status: "running" }),
+    }));
+
+    const completed = task({
+      id: TASK_IDS.singleRun,
+      agent_id: "agent-builder",
+      status: "completed",
+      workflow_step: "implement",
+      started_at: "2026-12-26T02:00:00Z",
+      completed_at: "2026-12-26T02:01:05Z",
+    });
+    view.rerender(tree(completed));
+
+    await waitFor(() => expect(api.listTaskMessages).toHaveBeenCalledTimes(2));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveAttribute("data-transcript-status", "completed");
+    expect(dialog).toHaveAttribute("data-transcript-live", "false");
+    expect(transcriptSpy).toHaveBeenLastCalledWith(expect.objectContaining({
+      isLive: false,
+      task: expect.objectContaining({ status: "completed" }),
+    }));
+  });
+
+  it("marks direct-pass and waived full tests distinctly in both locales", () => {
+    renderFlow({
+      mode: "relay",
+      run: relayRun({ stage: "reviewing", full_test_cmd: null }),
+      tasks: [],
+    });
+    let flow = screen.getByRole("region", { name: "Workflow flow" });
+    expect(flow.querySelector('[data-workflow-step="full_testing"]')).toHaveAttribute("data-workflow-state", "skipped");
+    expect(flow.querySelector('[data-workflow-step="delivery"]')).toHaveAttribute("data-workflow-state", "next");
+    expect(flow.querySelector("[data-workflow-next-step]")).toHaveTextContent(
+      "Now: reviewing R1/10 → next: delivery confirmation (full test not configured)",
+    );
+    cleanup();
+
+    renderFlow({
+      mode: "relay",
+      run: relayRun({ stage: "reviewing", full_test_cmd: null, force_fresh_session: true }),
+      tasks: [],
+    });
+    flow = screen.getByRole("region", { name: "Workflow flow" });
+    expect(flow.querySelector("[data-workflow-next-step]")).toHaveTextContent(
+      "Now: R1 fresh review → next: delivery confirmation (full test not configured)",
+    );
+    cleanup();
+
+    renderFlow({
+      mode: "relay",
+      run: relayRun({ stage: "approved", full_test_cmd: "make check" }),
+      decisions: [decision({ category: "b1", status: "resolved", chosen_option: "APPROVE_AS_IS" })],
+      tasks: [],
+    });
+    flow = screen.getByRole("region", { name: "Workflow flow" });
+    const fullTesting = flow.querySelector('[data-workflow-step="full_testing"]');
+    expect(fullTesting).toHaveAttribute("data-workflow-state", "waived");
+    expect(fullTesting).toHaveTextContent("Approved as-is");
+    expect(fullTesting?.querySelector("[data-workflow-check]")).toBeNull();
+    expect(fullTesting?.querySelector("[data-workflow-skip]")).toBeInTheDocument();
+    expect(flow.querySelector('[data-workflow-step="delivery"]')).toHaveAttribute("data-workflow-state", "done");
+    expect(flow.querySelector("[data-workflow-next-step]")).toHaveTextContent(
+      "Now: approved as-is → next: none, relay complete",
+    );
+    cleanup();
+
+    renderFlow({
+      mode: "relay",
+      run: relayRun({
+        stage: "approved",
+        full_test_cmd: "make check",
+        delivery: delivery({ status: "pending_review" }),
+      }),
+      decisions: [decision({ category: "b1", status: "resolved", chosen_option: "APPROVE_AS_IS" })],
+      tasks: [],
+    }, "zh-Hans");
+    flow = screen.getByRole("region", { name: "工作流流程" });
+    const zhFullTesting = flow.querySelector('[data-workflow-step="full_testing"]');
+    expect(zhFullTesting).toHaveAttribute("data-workflow-state", "waived");
+    expect(zhFullTesting).toHaveTextContent("裁决放行");
+    expect(zhFullTesting?.querySelector("[data-workflow-check]")).toBeNull();
+    expect(flow.querySelector('[data-workflow-step="delivery"]')).toHaveAttribute("data-workflow-state", "active");
+    expect(flow.querySelector("[data-workflow-next-step]")).toHaveTextContent(
+      "当前：经裁决放行，等待签收 → 下一步：确认交付",
+    );
+    cleanup();
+
+    renderFlow({
+      mode: "relay",
+      run: relayRun({ stage: "reviewing", full_test_cmd: null }),
+      tasks: [],
+    }, "zh-Hans");
+    flow = screen.getByRole("region", { name: "工作流流程" });
+    expect(flow.querySelector('[data-workflow-step="full_testing"]')).toHaveAttribute("data-workflow-state", "skipped");
+    expect(flow.querySelector("[data-workflow-next-step]")).toHaveTextContent(
+      "当前：评审 R1/10 → 下一步：交付确认（未配置全量验收）",
+    );
+    expect(flow.textContent).not.toMatch(/\b(in_progress|in_review)\b/);
+  });
+
+  it("does not draw completion checks for a first-round blocked failure", () => {
+    renderFlow({
+      mode: "relay",
+      run: relayRun({ stage: "b2_blocked", round: 1, active_task_id: "task-failed" }),
+      tasks: [task({
+        id: "task-failed",
+        agent_id: "agent-coder",
+        status: "failed",
+        workflow_step: "in_progress",
+        created_at: "2026-12-26T00:01:00Z",
+      })],
+    });
+
+    const flow = screen.getByRole("region", { name: "Workflow flow" });
+    expect(flow.querySelector('[data-workflow-step="coding"]')).toHaveAttribute("data-workflow-state", "danger");
+    expect(flow.querySelector('[data-workflow-step="reviewing"]')).toHaveAttribute("data-workflow-state", "pending");
+    expect(flow.querySelector('[data-workflow-step="full_testing"]')).toHaveAttribute("data-workflow-state", "pending");
+    expect(flow.querySelector('[data-workflow-step="delivery"]')).toHaveAttribute("data-workflow-state", "pending");
+    expect(flow.querySelectorAll("[data-workflow-check]")).toHaveLength(0);
+    expect(flow.querySelector("[data-workflow-next-step]")).toHaveAttribute("data-workflow-next-kind", "b2_blocked");
+  });
+
+  it("shows queued and starting states distinctly and keeps the running step in the hint", () => {
+    renderFlow({
+      mode: "chain",
+      tasks: [
+        task({
+          id: "step-running",
+          agent_id: "agent-coder",
+          status: "running",
+          workflow_step: "review",
+          created_at: "2026-12-26T01:00:00Z",
+        }),
+        task({
+          id: "step-queued",
+          agent_id: "agent-builder",
+          status: "queued",
+          workflow_step: "implement",
+          priority: 3,
+          created_at: "2026-12-26T02:00:00Z",
+        }),
+      ],
+    });
+    let flow = screen.getByRole("region", { name: "Workflow flow" });
+    expect(flow.querySelector('[data-workflow-chain-step="step-running"]')).toHaveAttribute("data-workflow-state", "active");
+    expect(flow.querySelector('[data-workflow-chain-step="step-queued"]')).toHaveAttribute("data-workflow-state", "queued");
+    expect(flow.querySelector('[data-workflow-chain-step="step-queued"] [data-workflow-check]')).toBeNull();
+    expect(flow.querySelector("[data-workflow-next-step]")).toHaveTextContent(
+      "Now: review is running → next: output conclusion",
+    );
+    cleanup();
+
+    renderFlow({
+      mode: "chain",
+      tasks: [
+        task({
+          id: "step-queued",
+          agent_id: "agent-builder",
+          status: "queued",
+          workflow_step: "implement",
+          created_at: "2026-12-26T01:00:00Z",
+        }),
+        task({
+          id: "step-starting",
+          agent_id: "agent-tester",
+          status: "dispatched",
+          workflow_step: "test",
+          created_at: "2026-12-26T02:00:00Z",
+        }),
+      ],
+    });
+    flow = screen.getByRole("region", { name: "Workflow flow" });
+    expect(flow.querySelector('[data-workflow-chain-step="step-starting"]')).toHaveAttribute("data-workflow-state", "starting");
+    expect(flow.querySelector("[data-workflow-next-step]")).toHaveTextContent(
+      "Now: test is starting → next: output conclusion",
+    );
+    cleanup();
+
+    renderFlow({
+      mode: "single",
+      tasks: [task({ id: "single-queued", agent_id: "agent-builder", status: "queued", workflow_step: "implement" })],
+    });
+    flow = screen.getByRole("region", { name: "Workflow flow" });
+    expect(flow.querySelector('[data-workflow-segment="dispatched"]')).toHaveAttribute("data-workflow-state", "pending");
+    expect(flow.querySelector('[data-workflow-segment="run"]')).toHaveAttribute("data-workflow-state", "queued");
+    expect(flow.querySelector("[data-workflow-check]")).toBeNull();
+    expect(flow.querySelector("[data-workflow-next-step]")).toHaveTextContent(
+      "Now: implement is queued → next: start when a runtime is free",
+    );
+  });
+
+  it("animates relay details with the shared collapsible and keeps keyboard focus after +N", async () => {
+    renderFlow({
+      mode: "relay",
+      run: relayRun({ stage: "coding", full_test_cmd: "pnpm test" }),
+      tasks: [task({
+        id: TASK_IDS.coder,
+        agent_id: "agent-coder",
+        status: "running",
+        created_at: "2026-12-26T00:01:00Z",
+      })],
+    });
+    let flow = screen.getByRole("region", { name: "Workflow flow" });
+    const expand = screen.getByRole("button", { name: "Expand workflow details" });
+    await userEvent.click(expand);
+
+    const panel = flow.querySelector('[data-slot="collapsible-content"]');
+    expect(panel).toHaveClass(
+      "transition-[height,opacity]",
+      "duration-[180ms]",
+      "motion-reduce:transition-none",
+    );
+    expect(flow.querySelector("[data-workflow-expanded]")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Collapse workflow details" }).querySelector("svg")).toHaveClass(
+      "transition-transform",
+      "motion-reduce:transition-none",
+    );
+    cleanup();
+
+    const tasks = [1, 2, 3, 4, 5].map((index) => task({
+      id: `chain-step-${index}`,
+      agent_id: "agent-builder",
+      status: "completed",
+      workflow_step: `step-${index}`,
+      created_at: `2026-12-26T0${index}:00:00Z`,
+    }));
+    renderFlow({ mode: "chain", tasks });
+    flow = screen.getByRole("region", { name: "Workflow flow" });
+
+    const collapsed = screen.getByRole("button", { name: "Show 1 more" });
+    collapsed.focus();
+    await userEvent.keyboard("{Enter}");
+
+    await waitFor(() => expect(
+      screen.getByRole("button", { name: "Collapse workflow details" }),
+    ).toHaveFocus());
+    expect(screen.queryByRole("button", { name: "Show 1 more" })).toBeNull();
+    expect(flow.querySelector("[data-workflow-collapsed]")).toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it("localizes built-in workflow step statuses in nodes, history, and hints", async () => {
+    const chainTasks = [
+      task({
+        id: "step-in-review",
+        agent_id: "agent-planner",
+        status: "completed",
+        workflow_step: "in_review",
+        created_at: "2026-12-26T01:00:00Z",
+      }),
+      task({
+        id: "step-in-progress",
+        agent_id: "agent-builder",
+        status: "running",
+        workflow_step: "in_progress",
+        created_at: "2026-12-26T02:00:00Z",
+      }),
+      task({
+        id: "step-custom",
+        agent_id: "agent-tester",
+        status: "completed",
+        workflow_step: "quality_gate",
+        created_at: "2026-12-26T03:00:00Z",
+      }),
+      task({
+        id: "step-in-review-2",
+        agent_id: "agent-deployer",
+        status: "completed",
+        workflow_step: "in_review",
+        created_at: "2026-12-26T04:00:00Z",
+      }),
+    ];
+
+    renderFlow({ mode: "chain", tasks: chainTasks });
+    let flow = screen.getByRole("region", { name: "Workflow flow" });
+    expect(flow.querySelector('[data-workflow-chain-step="step-in-review"]')).toHaveTextContent("In Review");
+    expect(flow.querySelector('[data-workflow-chain-step="step-in-progress"]')).toHaveTextContent("In Progress");
+    expect(flow.querySelector('[data-workflow-chain-step="step-custom"]')).toHaveTextContent("quality_gate");
+    expect(flow.querySelector("[data-workflow-next-step]")).toHaveTextContent(
+      "Now: In Progress is running → next: output conclusion",
+    );
+    expect(flow.textContent).not.toMatch(/\b(in_progress|in_review)\b/);
+    cleanup();
+
+    renderFlow({ mode: "chain", tasks: chainTasks }, "zh-Hans");
+    flow = screen.getByRole("region", { name: "工作流流程" });
+    expect(flow.querySelector('[data-workflow-chain-step="step-in-review"]')).toHaveTextContent("审核中");
+    expect(flow.querySelector('[data-workflow-chain-step="step-in-progress"]')).toHaveTextContent("进行中");
+    expect(flow.querySelector('[data-workflow-chain-step="step-custom"]')).toHaveTextContent("quality_gate");
+    expect(flow.querySelector("[data-workflow-next-step]")).toHaveTextContent(
+      "当前：进行中 运行中 → 下一步：输出结论",
+    );
+    expect(flow.textContent).not.toMatch(/\b(in_progress|in_review)\b/);
+    cleanup();
+
+    renderFlow({
+      mode: "single",
+      tasks: [task({
+        id: "single-step",
+        agent_id: "agent-builder",
+        status: "running",
+        workflow_step: "in_review",
+      })],
+    }, "zh-Hans");
+    flow = screen.getByRole("region", { name: "工作流流程" });
+    expect(flow).toHaveTextContent("审核中");
+    expect(flow).not.toHaveTextContent("in_review");
+    cleanup();
+
+    renderFlow({
+      mode: "relay",
+      run: relayRun({ stage: "coding", full_test_cmd: "pnpm test" }),
+      tasks: [task({
+        id: TASK_IDS.coder,
+        agent_id: "agent-coder",
+        status: "completed",
+        workflow_step: "in_review",
+        created_at: "2026-12-26T00:01:00Z",
+      })],
+    }, "zh-Hans");
+    flow = screen.getByRole("region", { name: "工作流流程" });
+    await userEvent.click(screen.getByRole("button", { name: "展开工作流详情" }));
+    const historyRow = flow.querySelector("[data-workflow-history-row]");
+    expect(historyRow).toHaveTextContent("审核中");
+    expect(historyRow).not.toHaveTextContent("in_review");
   });
 });

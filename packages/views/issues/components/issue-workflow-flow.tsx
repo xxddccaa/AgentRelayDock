@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -16,11 +16,13 @@ import {
 import type { AgentTask, RelayDecision, RelayRun } from "@multica/core/types";
 import { useTaskMessages } from "@multica/core/chat/queries";
 import { useActorName } from "@multica/core/workspace/hooks";
-import { Button } from "@multica/ui/components/ui/button";
+import { buttonVariants } from "@multica/ui/components/ui/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@multica/ui/components/ui/collapsible";
 import { cn } from "@multica/ui/lib/utils";
 import { AgentTranscriptDialog } from "../../common/task-transcript/agent-transcript-dialog";
 import { buildTimeline } from "../../common/task-transcript/build-timeline";
 import { useT } from "../../i18n";
+import { compareActiveIssueTasks } from "./active-task-order";
 import {
   formatRelayDuration,
   relayHistoryTasks,
@@ -35,9 +37,12 @@ export type IssueWorkflowMode = "relay" | "chain" | "single";
 export type WorkflowStepState =
   | "done"
   | "active"
+  | "starting"
+  | "queued"
   | "next"
   | "pending"
   | "skipped"
+  | "waived"
   | "warning"
   | "danger";
 
@@ -47,18 +52,26 @@ export type WorkflowHintKind =
   | "queued_dependency"
   | "coding"
   | "reviewing"
+  | "reviewing_direct"
   | "b1_pending"
   | "b2_blocked"
   | "full_testing"
   | "approved_pending_review"
   | "approved_delivered"
   | "approved"
+  | "approved_waived"
+  | "approved_waived_pending_review"
+  | "approved_waived_delivered"
   | "paused"
   | "failed"
   | "chain_running"
+  | "chain_starting"
+  | "chain_queued"
   | "chain_completed"
   | "chain_failed"
   | "single_running"
+  | "single_starting"
+  | "single_queued"
   | "single_completed"
   | "single_failed";
 
@@ -79,6 +92,12 @@ export interface WorkflowHint {
 
 export type WorkflowRelayStepId = "blockers" | "coding" | "reviewing" | "full_testing" | "delivery";
 
+export type WorkflowFullTestOutcome = "passed" | "direct" | "waived";
+
+type RelayStageStates = Record<"coding" | "reviewing" | "full_testing" | "delivery", WorkflowStepState>;
+
+type RelayPipelineStep = "coding" | "reviewing" | "full_testing";
+
 export interface WorkflowRelayStep {
   id: WorkflowRelayStepId;
   state: WorkflowStepState;
@@ -87,6 +106,7 @@ export interface WorkflowRelayStep {
   maxRounds?: number;
   freshReview?: boolean;
   skipped?: boolean;
+  skipReason?: "direct" | "waived";
   blockerIds?: string[];
   deliveryStatus?: "pending_review" | "delivered" | "approved";
 }
@@ -106,6 +126,7 @@ export interface WorkflowRelayModel {
   branches: WorkflowRelayBranch[];
   history: AgentTask[];
   hint: WorkflowHint;
+  fullTestOutcome?: WorkflowFullTestOutcome;
 }
 
 export interface WorkflowChainStep {
@@ -163,13 +184,18 @@ const LIVE_TASK_STATUSES = new Set<AgentTask["status"]>([
 
 const COLLAPSED_CHAIN_TAIL = 4;
 
+const FULL_TEST_STEP_TOKENS = new Set(["full_test", "full-test", "fulltest", "full_testing"]);
+
 const NODE_STATE_CLASS: Record<WorkflowStepState, string> = {
   done: "border-success/35 bg-success/5",
   active: "border-info/60 bg-info/10",
+  starting: "border-info/50 bg-info/5",
+  queued: "border-dashed border-info/50 bg-background/60",
   warning: "border-warning/60 bg-warning/10",
   danger: "border-destructive/60 bg-destructive/10 text-destructive",
   next: "border-dashed border-info/50 bg-background/60",
   skipped: "border-success/30 bg-success/5",
+  waived: "border-warning/50 bg-warning/5",
   pending: "border-border bg-background/60 text-muted-foreground",
 };
 
@@ -204,10 +230,17 @@ function taskDuration(task: AgentTask): string | null {
 }
 
 function chainStepState(status: AgentTask["status"]): WorkflowStepState {
-  if (status === "completed") return "done";
-  if (LIVE_TASK_STATUSES.has(status)) return "active";
-  if (status === "failed" || status === "cancelled") return "danger";
-  return "pending";
+  switch (status) {
+    case "completed": return "done";
+    case "running": return "active";
+    case "dispatched":
+    case "waiting_local_directory": return "starting";
+    case "queued":
+    case "deferred": return "queued";
+    case "failed":
+    case "cancelled": return "danger";
+    default: return "pending";
+  }
 }
 
 function workflowStepLabel(task: AgentTask): string | null {
@@ -215,27 +248,66 @@ function workflowStepLabel(task: AgentTask): string | null {
   return step ? step : null;
 }
 
+function lineageParentId(task: AgentTask): string | null {
+  return task.parent_task_id
+    || task.attribution?.retry_of_task_id
+    || task.attribution?.rerun_of_task_id
+    || null;
+}
+
+/** Keep only the latest attempt of each retry/rerun lineage. */
+function collapseRetryLineage(tasks: readonly AgentTask[]): AgentTask[] {
+  const ordered = sortTasksByCreated(tasks);
+  const byId = new Map(ordered.map((task) => [task.id, task]));
+  const rootOf = (task: AgentTask): string => {
+    const seen = new Set<string>([task.id]);
+    let current = task;
+    while (true) {
+      const parentId = lineageParentId(current);
+      if (!parentId || seen.has(parentId)) return current.id;
+      seen.add(parentId);
+      const parent = byId.get(parentId);
+      if (!parent) return parentId;
+      current = parent;
+    }
+  };
+  const latestByRoot = new Map<string, AgentTask>();
+  for (const task of ordered) {
+    latestByRoot.set(rootOf(task), task);
+  }
+  return ordered.filter((task) => latestByRoot.get(rootOf(task))?.id === task.id);
+}
+
 function relayProgressStates(
   stage: string,
   hasFullTestCmd: boolean,
-): Record<"coding" | "reviewing" | "full_testing" | "delivery", WorkflowStepState> {
+  fullTestOutcome: WorkflowFullTestOutcome | undefined,
+): RelayStageStates {
   switch (stage) {
     case "queued_dependency":
       return { coding: "next", reviewing: "pending", full_testing: "pending", delivery: "pending" };
     case "coding":
       return { coding: "active", reviewing: "next", full_testing: "pending", delivery: "pending" };
     case "reviewing":
-      return { coding: "done", reviewing: "active", full_testing: "next", delivery: "pending" };
+      return hasFullTestCmd
+        ? { coding: "done", reviewing: "active", full_testing: "next", delivery: "pending" }
+        : { coding: "done", reviewing: "active", full_testing: "skipped", delivery: "next" };
     case "b1_pending":
     case "b2_blocked":
-      return { coding: "done", reviewing: "done", full_testing: "pending", delivery: "pending" };
+    case "failed":
+      // The caller replaces blocked and failed states with task evidence.
+      return { coding: "pending", reviewing: "pending", full_testing: "pending", delivery: "pending" };
     case "full_testing":
       return { coding: "done", reviewing: "done", full_testing: "active", delivery: "next" };
     case "approved":
       return {
         coding: "done",
         reviewing: "done",
-        full_testing: hasFullTestCmd ? "done" : "skipped",
+        full_testing: fullTestOutcome === "direct"
+          ? "skipped"
+          : fullTestOutcome === "waived"
+            ? "waived"
+            : "done",
         delivery: "done",
       };
     default:
@@ -243,17 +315,49 @@ function relayProgressStates(
   }
 }
 
-function failedRelayStep(history: readonly AgentTask[], run: RelayRun): "coding" | "reviewing" {
-  const last = history.at(-1);
-  if (!last) return "coding";
-  return last.agent_id === run.reviewer_agent_id || last.agent_id === run.lead_agent_id
-    ? "reviewing"
-    : "coding";
+/**
+ * Reconstruct reached stages from the tasks that actually ran so a blocked or
+ * failed run never marks a stage complete without completion evidence.
+ */
+function relayEvidenceStates(history: readonly AgentTask[], run: RelayRun): RelayStageStates {
+  const states: RelayStageStates = {
+    coding: "pending",
+    reviewing: "pending",
+    full_testing: "pending",
+    delivery: "pending",
+  };
+  let reviewerCount = 0;
+  for (const task of collapseRetryLineage(history)) {
+    const role = relayRoleForAgent(task.agent_id, run);
+    if (role === "lead") continue;
+    let step: RelayPipelineStep;
+    if (role === "reviewer") {
+      step = "reviewing";
+      reviewerCount += 1;
+    } else if (role === "coder") {
+      const explicitStep = task.workflow_step?.trim().toLowerCase() ?? "";
+      step = FULL_TEST_STEP_TOKENS.has(explicitStep) || reviewerCount >= run.round
+        ? "full_testing"
+        : "coding";
+    } else {
+      continue;
+    }
+    if (task.status === "completed") {
+      // A completed full test at a blocked stage did not pass: PASS moves the
+      // run straight to approval.
+      states[step] = step === "full_testing" ? "warning" : "done";
+    } else if (task.status === "failed" || task.status === "cancelled") {
+      states[step] = "danger";
+    } else if (LIVE_TASK_STATUSES.has(task.status)) {
+      states[step] = "active";
+    }
+  }
+  return states;
 }
 
 function pauseStates(
-  states: Record<"coding" | "reviewing" | "full_testing" | "delivery", WorkflowStepState>,
-): Record<"coding" | "reviewing" | "full_testing" | "delivery", WorkflowStepState> {
+  states: RelayStageStates,
+): RelayStageStates {
   return {
     coding: states.coding === "active" ? "warning" : states.coding,
     reviewing: states.reviewing === "active" ? "warning" : states.reviewing,
@@ -262,7 +366,7 @@ function pauseStates(
   };
 }
 
-function deriveRelayHint(run: RelayRun): WorkflowHint {
+function deriveRelayHint(run: RelayRun, hasFullTestCmd: boolean, waived: boolean): WorkflowHint {
   const roundInfo = { round: run.round, maxRounds: run.max_total_rounds };
   switch (run.stage) {
     case "queued_dependency":
@@ -271,10 +375,10 @@ function deriveRelayHint(run: RelayRun): WorkflowHint {
       return { kind: "coding", tone: "info", current: "coding", next: "reviewing", agentId: run.coder_agent_id, ...roundInfo };
     case "reviewing":
       return {
-        kind: "reviewing",
+        kind: hasFullTestCmd ? "reviewing" : "reviewing_direct",
         tone: "info",
         current: "reviewing",
-        next: "full_testing",
+        next: hasFullTestCmd ? "full_testing" : "delivery",
         fresh: run.force_fresh_session,
         agentId: run.reviewer_agent_id,
         ...roundInfo,
@@ -287,6 +391,27 @@ function deriveRelayHint(run: RelayRun): WorkflowHint {
       return { kind: "full_testing", tone: "info", current: "full_testing", next: "delivery", ...roundInfo };
     case "approved": {
       const deliveryStatus = run.delivery?.status;
+      if (waived) {
+        if (deliveryStatus === "pending_review") {
+          return {
+            kind: "approved_waived_pending_review",
+            tone: "warning",
+            current: "approved",
+            next: "confirm_delivery",
+            ...roundInfo,
+          };
+        }
+        if (deliveryStatus === "delivered") {
+          return {
+            kind: "approved_waived_delivered",
+            tone: "success",
+            current: "approved",
+            next: null,
+            ...roundInfo,
+          };
+        }
+        return { kind: "approved_waived", tone: "success", current: "approved", next: null, ...roundInfo };
+      }
       if (deliveryStatus === "pending_review") {
         return {
           kind: "approved_pending_review",
@@ -317,6 +442,14 @@ function deriveRelayHint(run: RelayRun): WorkflowHint {
   }
 }
 
+function hasApprovedAsIsDecision(decisions: readonly RelayDecision[]): boolean {
+  return decisions.some(
+    (decision) =>
+      decision.status === "resolved" &&
+      decision.chosen_option?.trim().toLowerCase() === "approve_as_is",
+  );
+}
+
 function deriveRelayModel(
   run: RelayRun,
   tasks: readonly AgentTask[],
@@ -327,19 +460,23 @@ function deriveRelayModel(
   const hasFullTestCmd = Boolean(run.full_test_cmd?.trim());
   const history = relayHistoryTasks(tasks, run);
   const waiting = run.waiting_on_blockers ?? [];
-  const storedStates = relayProgressStates(effectiveStage, hasFullTestCmd);
+  const waived = hasFullTestCmd && hasApprovedAsIsDecision(decisions);
+  const fullTestOutcome: WorkflowFullTestOutcome | undefined = effectiveStage === "approved"
+    ? !hasFullTestCmd
+      ? "direct"
+      : waived
+        ? "waived"
+        : "passed"
+    : undefined;
+  const blockedOrFailed =
+    effectiveStage === "b1_pending" || effectiveStage === "b2_blocked" || effectiveStage === "failed";
+  const storedStates = blockedOrFailed
+    ? relayEvidenceStates(history, run)
+    : relayProgressStates(effectiveStage, hasFullTestCmd, fullTestOutcome);
   const progressedStates = effectiveStage === "approved" && run.delivery?.status === "pending_review"
     ? { ...storedStates, delivery: "active" as const }
     : storedStates;
-  let states = paused ? pauseStates(progressedStates) : progressedStates;
-
-  if (run.stage === "failed") {
-    const failed = failedRelayStep(history, run);
-    states =
-      failed === "reviewing"
-        ? { coding: "done", reviewing: "danger", full_testing: "pending", delivery: "pending" }
-        : { coding: "danger", reviewing: "pending", full_testing: "pending", delivery: "pending" };
-  }
+  const states = paused ? pauseStates(progressedStates) : progressedStates;
 
   const steps: WorkflowRelayStep[] = [];
   if (waiting.length > 0 || effectiveStage === "queued_dependency") {
@@ -367,7 +504,12 @@ function deriveRelayModel(
     {
       id: "full_testing",
       state: states.full_testing,
-      skipped: run.stage === "approved" && !hasFullTestCmd,
+      skipped: states.full_testing === "skipped" || states.full_testing === "waived",
+      skipReason: states.full_testing === "skipped"
+        ? "direct"
+        : states.full_testing === "waived"
+          ? "waived"
+          : undefined,
     },
     {
       id: "delivery",
@@ -414,20 +556,44 @@ function deriveRelayModel(
     reworkCount: Math.max(0, run.round - 1),
     branches,
     history,
-    hint: deriveRelayHint(run),
+    hint: deriveRelayHint(run, hasFullTestCmd, fullTestOutcome === "waived"),
+    fullTestOutcome,
   };
 }
 
 function deriveChainHint(steps: readonly WorkflowChainStep[]): WorkflowHint {
-  const active = steps.findLast((step) => step.state === "active");
-  if (active) {
+  const pending = steps.filter(
+    (step) => step.state === "active" || step.state === "starting" || step.state === "queued",
+  );
+  if (pending.length > 0) {
+    const next = pending.toSorted((a, b) => compareActiveIssueTasks(a.task, b.task))[0]!;
+    if (next.state === "active") {
+      return {
+        kind: "chain_running",
+        tone: "info",
+        current: "running",
+        next: "output",
+        agentId: next.task.agent_id,
+        stepLabel: next.workflowStep,
+      };
+    }
+    if (next.state === "starting") {
+      return {
+        kind: "chain_starting",
+        tone: "info",
+        current: "starting",
+        next: "output",
+        agentId: next.task.agent_id,
+        stepLabel: next.workflowStep,
+      };
+    }
     return {
-      kind: "chain_running",
+      kind: "chain_queued",
       tone: "info",
-      current: "running",
-      next: "output",
-      agentId: active.task.agent_id,
-      stepLabel: active.workflowStep,
+      current: "queued",
+      next: "start",
+      agentId: next.task.agent_id,
+      stepLabel: next.workflowStep,
     };
   }
   const failed = steps.findLast((step) => step.state === "danger");
@@ -449,7 +615,7 @@ function deriveChainModel(
   expanded: boolean,
   limit: number,
 ): WorkflowChainModel {
-  const steps: WorkflowChainStep[] = sortTasksByCreated(tasks).map((task) => ({
+  const steps: WorkflowChainStep[] = collapseRetryLineage(tasks).map((task) => ({
     task,
     workflowStep: workflowStepLabel(task),
     state: chainStepState(task.status),
@@ -466,28 +632,22 @@ function deriveChainModel(
 }
 
 function deriveSingleModel(task: AgentTask): WorkflowSingleModel {
-  const live = LIVE_TASK_STATUSES.has(task.status);
   const completed = task.status === "completed";
+  const running = task.status === "running";
+  const starting = task.status === "dispatched" || task.status === "waiting_local_directory";
   const failed = task.status === "failed" || task.status === "cancelled";
   const segments = completed
     ? { dispatched: "done" as const, run: "done" as const, conclusion: "done" as const }
-    : live
+    : running
       ? { dispatched: "done" as const, run: "active" as const, conclusion: "next" as const }
-      : failed
-        ? { dispatched: "done" as const, run: "danger" as const, conclusion: "pending" as const }
-        : { dispatched: "pending" as const, run: "pending" as const, conclusion: "pending" as const };
+      : starting
+        ? { dispatched: "done" as const, run: "starting" as const, conclusion: "next" as const }
+        : failed
+          ? { dispatched: "done" as const, run: "danger" as const, conclusion: "pending" as const }
+          : { dispatched: "pending" as const, run: "queued" as const, conclusion: "pending" as const };
   const stepLabel = workflowStepLabel(task);
-  const hint: WorkflowHint = live
+  const hint: WorkflowHint = completed
     ? {
-        kind: "single_running",
-        tone: "info",
-        current: "running",
-        next: "output",
-        agentId: task.agent_id,
-        stepLabel,
-      }
-    : completed
-      ? {
           kind: "single_completed",
           tone: "success",
           current: "completed",
@@ -495,15 +655,49 @@ function deriveSingleModel(task: AgentTask): WorkflowSingleModel {
           agentId: task.agent_id,
           stepLabel,
         }
-      : {
-          kind: "single_failed",
-          tone: "danger",
-          current: "failed",
-          next: "rerun",
+    : running
+      ? {
+          kind: "single_running",
+          tone: "info",
+          current: "running",
+          next: "output",
           agentId: task.agent_id,
           stepLabel,
-        };
+        }
+      : starting
+        ? {
+            kind: "single_starting",
+            tone: "info",
+            current: "starting",
+            next: "output",
+            agentId: task.agent_id,
+            stepLabel,
+          }
+        : failed
+          ? {
+              kind: "single_failed",
+              tone: "danger",
+              current: "failed",
+              next: "rerun",
+              agentId: task.agent_id,
+              stepLabel,
+            }
+          : {
+              kind: "single_queued",
+              tone: "info",
+              current: "queued",
+              next: "start",
+              agentId: task.agent_id,
+              stepLabel,
+            };
   return { mode: "single", task, duration: taskDuration(task), segments, hint };
+}
+
+function pickSingleTask(tasks: readonly AgentTask[]): AgentTask {
+  const active = tasks
+    .filter((task) => LIVE_TASK_STATUSES.has(task.status))
+    .toSorted(compareActiveIssueTasks);
+  return active[0] ?? sortTasksByCreated(tasks).at(-1)!;
 }
 
 /** Derives the compact workflow model for a relay run, a multi-step chain, or a single run. */
@@ -521,16 +715,24 @@ export function deriveIssueWorkflowModel(input: IssueWorkflowInput): IssueWorkfl
     return deriveChainModel(tasks, input.expanded ?? false, input.chainCollapseLimit ?? COLLAPSED_CHAIN_TAIL);
   }
   if (tasks.length === 0) return null;
-  const sorted = sortTasksByCreated(tasks);
-  return deriveSingleModel(sorted[sorted.length - 1]!);
+  return deriveSingleModel(pickSingleTask(tasks));
 }
 
 function StateMark({ state }: { state: WorkflowStepState }) {
   if (state === "done") {
     return <Check aria-hidden data-workflow-check className="size-3.5 shrink-0 text-success" />;
   }
-  if (state === "skipped") {
-    return <SkipForward aria-hidden data-workflow-skip className="size-3.5 shrink-0 text-success" />;
+  if (state === "skipped" || state === "waived") {
+    return (
+      <SkipForward
+        aria-hidden
+        data-workflow-skip
+        className={cn("size-3.5 shrink-0", state === "waived" ? "text-warning" : "text-success")}
+      />
+    );
+  }
+  if (state === "starting") {
+    return <span aria-hidden data-workflow-starting className="size-2 shrink-0 rounded-full bg-info/60" />;
   }
   if (state === "active" || state === "warning" || state === "danger") {
     return (
@@ -547,9 +749,30 @@ function StateMark({ state }: { state: WorkflowStepState }) {
   return (
     <Circle
       aria-hidden
-      className={cn("size-3 shrink-0", state === "next" ? "text-info/70" : "text-muted-foreground/50")}
+      className={cn(
+        "size-3 shrink-0",
+        state === "next" || state === "queued" ? "text-info/70" : "text-muted-foreground/50",
+      )}
     />
   );
+}
+
+function useWorkflowStepLabel(): (step: string | null | undefined) => string | null {
+  const { t } = useT("issues");
+  return (step) => {
+    const trimmed = step?.trim();
+    if (!trimmed) return null;
+    switch (trimmed.toLowerCase()) {
+      case "backlog": return t(($) => $.status.backlog);
+      case "todo": return t(($) => $.status.todo);
+      case "in_progress": return t(($) => $.status.in_progress);
+      case "in_review": return t(($) => $.status.in_review);
+      case "done": return t(($) => $.status.done);
+      case "blocked": return t(($) => $.status.blocked);
+      case "cancelled": return t(($) => $.status.cancelled);
+      default: return trimmed;
+    }
+  };
 }
 
 function RelayStepNode({ step }: { step: WorkflowRelayStep }) {
@@ -611,9 +834,17 @@ function RelayStepNode({ step }: { step: WorkflowRelayStep }) {
       {step.skipped && (
         <span
           data-workflow-skipped
-          className="rounded-full border border-success/40 px-1.5 text-micro text-success"
+          data-workflow-skip-reason={step.skipReason}
+          className={cn(
+            "rounded-full border px-1.5 text-micro",
+            step.skipReason === "waived"
+              ? "border-warning/40 text-warning"
+              : "border-success/40 text-success",
+          )}
         >
-          {t(($) => $.relay_workbench.flow.skipped_direct)}
+          {step.skipReason === "waived"
+            ? t(($) => $.relay_workbench.flow.skipped_waived)
+            : t(($) => $.relay_workbench.flow.skipped_direct)}
         </span>
       )}
       {deliveryLabel && step.deliveryStatus && (
@@ -705,6 +936,7 @@ function HistoryRow({ task, index, run, onOpen }: {
   const statusLabel = useStatusLabel(task.status);
   const role = relayRoleForAgent(task.agent_id, run);
   const agentName = getActorName("agent", task.agent_id);
+  const workflowStep = useWorkflowStepLabel()(task.workflow_step);
   const duration = taskDuration(task);
   return (
     <button
@@ -724,9 +956,9 @@ function HistoryRow({ task, index, run, onOpen }: {
       )}
       <span className="min-w-0 max-w-40 truncate text-foreground">{agentName}</span>
       <span className="shrink-0 text-muted-foreground">{statusLabel}</span>
-      {task.workflow_step && (
+      {workflowStep && (
         <span className="shrink-0 rounded-full border px-1.5 py-0.5 text-micro text-muted-foreground">
-          {task.workflow_step}
+          {workflowStep}
         </span>
       )}
       <span className="ml-auto flex shrink-0 items-center gap-1.5 text-muted-foreground">
@@ -795,7 +1027,7 @@ function ChainStepNode({ step, onOpen }: {
   const { t } = useT("issues");
   const { getActorName } = useActorName();
   const statusLabel = useStatusLabel(step.task.status);
-  const label = step.workflowStep ?? getActorName("agent", step.task.agent_id);
+  const label = useWorkflowStepLabel()(step.workflowStep) ?? getActorName("agent", step.task.agent_id);
   return (
     <button
       type="button"
@@ -825,7 +1057,7 @@ function ChainStepNode({ step, onOpen }: {
 function ChainStrip({ model, onOpen, onExpand }: {
   model: WorkflowChainModel;
   onOpen: (task: AgentTask, fromKeyboard: boolean) => void;
-  onExpand: () => void;
+  onExpand: (fromKeyboard: boolean) => void;
 }) {
   const { t } = useT("issues");
   return (
@@ -836,7 +1068,7 @@ function ChainStrip({ model, onOpen, onExpand }: {
             type="button"
             data-workflow-collapsed={model.collapsedCount}
             aria-label={t(($) => $.relay_workbench.flow.show_earlier, { count: model.collapsedCount })}
-            onClick={onExpand}
+            onClick={(event) => onExpand(event.detail === 0)}
             className="shrink-0 rounded-md border border-dashed px-2 py-1 text-caption text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring motion-reduce:transition-none"
           >
             {t(($) => $.relay_workbench.flow.collapsed_more, { count: model.collapsedCount })}
@@ -863,7 +1095,7 @@ function SingleStrip({ model, onOpen }: {
   const { t } = useT("issues");
   const { getActorName } = useActorName();
   const statusLabel = useStatusLabel(model.task.status);
-  const workflowStep = workflowStepLabel(model.task);
+  const workflowStep = useWorkflowStepLabel()(model.task.workflow_step);
   const agentName = getActorName("agent", model.task.agent_id);
   const runLabel = workflowStep ? `${agentName} · ${workflowStep}` : agentName;
   return (
@@ -930,7 +1162,7 @@ function NextStepHint({ hint }: { hint: WorkflowHint }) {
   const { t } = useT("issues");
   const { getActorName } = useActorName();
   const stageLabel = useStageLabel();
-  const stepName = hint.stepLabel
+  const stepName = useWorkflowStepLabel()(hint.stepLabel)
     ?? (hint.agentId ? getActorName("agent", hint.agentId) : t(($) => $.relay_workbench.flow.step_fallback));
   let text: string;
   switch (hint.kind) {
@@ -947,6 +1179,14 @@ function NextStepHint({ hint }: { hint: WorkflowHint }) {
       text = hint.fresh
         ? t(($) => $.relay_workbench.flow.hint_reviewing_fresh, { round: hint.round ?? 0 })
         : t(($) => $.relay_workbench.flow.hint_reviewing, {
+            round: hint.round ?? 0,
+            total: hint.maxRounds ?? 0,
+          });
+      break;
+    case "reviewing_direct":
+      text = hint.fresh
+        ? t(($) => $.relay_workbench.flow.hint_reviewing_direct_fresh, { round: hint.round ?? 0 })
+        : t(($) => $.relay_workbench.flow.hint_reviewing_direct, {
             round: hint.round ?? 0,
             total: hint.maxRounds ?? 0,
           });
@@ -972,6 +1212,15 @@ function NextStepHint({ hint }: { hint: WorkflowHint }) {
     case "approved":
       text = t(($) => $.relay_workbench.flow.hint_approved);
       break;
+    case "approved_waived_pending_review":
+      text = t(($) => $.relay_workbench.flow.hint_approved_waived_pending_review);
+      break;
+    case "approved_waived_delivered":
+      text = t(($) => $.relay_workbench.flow.hint_approved_waived_delivered);
+      break;
+    case "approved_waived":
+      text = t(($) => $.relay_workbench.flow.hint_approved_waived);
+      break;
     case "paused":
       text = hint.pausedFrom
         ? t(($) => $.relay_workbench.flow.hint_paused_from, { stage: stageLabel(hint.pausedFrom) })
@@ -983,6 +1232,12 @@ function NextStepHint({ hint }: { hint: WorkflowHint }) {
     case "chain_running":
       text = t(($) => $.relay_workbench.flow.hint_chain_running, { step: stepName });
       break;
+    case "chain_starting":
+      text = t(($) => $.relay_workbench.flow.hint_chain_starting, { step: stepName });
+      break;
+    case "chain_queued":
+      text = t(($) => $.relay_workbench.flow.hint_chain_queued, { step: stepName });
+      break;
     case "chain_completed":
       text = t(($) => $.relay_workbench.flow.hint_chain_completed);
       break;
@@ -991,6 +1246,12 @@ function NextStepHint({ hint }: { hint: WorkflowHint }) {
       break;
     case "single_running":
       text = t(($) => $.relay_workbench.flow.hint_single_running, { step: stepName });
+      break;
+    case "single_starting":
+      text = t(($) => $.relay_workbench.flow.hint_single_starting, { step: stepName });
+      break;
+    case "single_queued":
+      text = t(($) => $.relay_workbench.flow.hint_single_queued, { step: stepName });
       break;
     case "single_completed":
       text = t(($) => $.relay_workbench.flow.hint_single_completed);
@@ -1013,27 +1274,28 @@ function NextStepHint({ hint }: { hint: WorkflowHint }) {
 }
 
 interface TranscriptRequest {
-  task: AgentTask;
+  taskId: string;
   fromKeyboard: boolean;
 }
 
-function FlowTranscriptDialog({ request, onClose }: {
-  request: TranscriptRequest;
+function FlowTranscriptDialog({ task, fromKeyboard, onClose }: {
+  task: AgentTask;
+  fromKeyboard: boolean;
   onClose: () => void;
 }) {
-  const isLive = request.task.status === "running";
-  const { data } = useTaskMessages(request.task.id, isLive, true);
+  const isLive = task.status === "running";
+  const { data } = useTaskMessages(task.id, isLive, true);
   const items = useMemo(() => buildTimeline(data ?? []), [data]);
   const { getActorName } = useActorName();
   return (
     <AgentTranscriptDialog
       open
       onOpenChange={(open) => { if (!open) onClose(); }}
-      task={request.task}
+      task={task}
       items={items}
-      agentName={getActorName("agent", request.task.agent_id)}
+      agentName={getActorName("agent", task.agent_id)}
       isLive={isLive}
-      finalFocus={request.fromKeyboard}
+      finalFocus={fromKeyboard}
     />
   );
 }
@@ -1048,66 +1310,92 @@ export function IssueWorkflowFlow({
   const { t } = useT("issues");
   const [expanded, setExpanded] = useState(false);
   const [transcriptRequest, setTranscriptRequest] = useState<TranscriptRequest | null>(null);
+  const expandRef = useRef<HTMLButtonElement>(null);
+  const focusExpandRef = useRef(false);
   const model = useMemo(
     () => deriveIssueWorkflowModel({ mode, run, tasks, decisions, expanded }),
     [mode, run, tasks, decisions, expanded],
   );
+  useEffect(() => {
+    if (expanded && focusExpandRef.current) {
+      focusExpandRef.current = false;
+      expandRef.current?.focus();
+    }
+  }, [expanded]);
   if (!model) return null;
 
   const openTranscript = (task: AgentTask, fromKeyboard: boolean) => {
-    setTranscriptRequest({ task, fromKeyboard });
+    setTranscriptRequest({ taskId: task.id, fromKeyboard });
   };
+  const expandFromKeyboard = (fromKeyboard: boolean) => {
+    focusExpandRef.current = fromKeyboard;
+    setExpanded(true);
+  };
+  const transcriptTask = transcriptRequest
+    ? tasks.find((task) => task.id === transcriptRequest.taskId && !task.restricted) ?? null
+    : null;
   const canExpand = model.mode === "relay"
     || (model.mode === "chain" && model.steps.length > COLLAPSED_CHAIN_TAIL);
 
   return (
-    <section
-      aria-label={t(($) => $.relay_workbench.flow.label)}
-      data-workflow-flow=""
-      data-workflow-mode={model.mode}
-      className={cn("min-w-0 space-y-1.5 rounded-md border bg-background/60 px-2 py-1.5", className)}
+    <Collapsible
+      open={expanded}
+      onOpenChange={setExpanded}
+      render={
+        <section
+          aria-label={t(($) => $.relay_workbench.flow.label)}
+          data-workflow-flow=""
+          data-workflow-mode={model.mode}
+          className={cn("min-w-0 space-y-1.5 rounded-md border bg-background/60 px-2 py-1.5", className)}
+        />
+      }
     >
       <div className="flex min-w-0 items-start gap-1.5">
         <div className="min-w-0 flex-1 overflow-x-auto" data-workflow-strip>
           {model.mode === "relay" && <RelayStrip model={model} />}
           {model.mode === "chain" && (
-            <ChainStrip model={model} onOpen={openTranscript} onExpand={() => setExpanded(true)} />
+            <ChainStrip model={model} onOpen={openTranscript} onExpand={expandFromKeyboard} />
           )}
           {model.mode === "single" && <SingleStrip model={model} onOpen={openTranscript} />}
         </div>
         {canExpand && (
-          <Button
+          <CollapsibleTrigger
+            ref={expandRef}
             type="button"
-            size="icon-xs"
-            variant="ghost"
             data-workflow-expand=""
-            aria-expanded={expanded}
             aria-label={expanded
               ? t(($) => $.relay_workbench.flow.collapse)
               : t(($) => $.relay_workbench.flow.expand)}
-            onClick={() => setExpanded((value) => !value)}
-            className="shrink-0 text-muted-foreground"
+            className={cn(
+              buttonVariants({ variant: "ghost", size: "icon-xs" }),
+              "shrink-0 text-muted-foreground",
+            )}
           >
             <ChevronRight
               aria-hidden
               className={cn(
-                "transition-transform duration-200 ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none",
+                "transition-transform duration-[180ms] ease-[cubic-bezier(0.23,1,0.32,1)] motion-reduce:transition-none",
                 expanded && "rotate-90",
               )}
             />
-          </Button>
+          </CollapsibleTrigger>
         )}
       </div>
       {model.mode === "relay" && <RelaySidepaths model={model} />}
       <NextStepHint hint={model.hint} />
-      {expanded && model.mode === "relay" && <RelayExpanded model={model} onOpen={openTranscript} />}
-      {transcriptRequest && (
+      {model.mode === "relay" && (
+        <CollapsibleContent>
+          <RelayExpanded model={model} onOpen={openTranscript} />
+        </CollapsibleContent>
+      )}
+      {transcriptRequest && transcriptTask && (
         <FlowTranscriptDialog
-          key={transcriptRequest.task.id}
-          request={transcriptRequest}
+          key={transcriptTask.id}
+          task={transcriptTask}
+          fromKeyboard={transcriptRequest.fromKeyboard}
           onClose={() => setTranscriptRequest(null)}
         />
       )}
-    </section>
+    </Collapsible>
   );
 }
