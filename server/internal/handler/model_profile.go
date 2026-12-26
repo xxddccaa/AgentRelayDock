@@ -315,9 +315,9 @@ func (h *Handler) UpsertWorkspaceModelProfile(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
-	var req modelProfileUpsertRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	req, bodyErr := parseModelProfileUpsertRequest(r)
+	if bodyErr != "" {
+		writeError(w, http.StatusBadRequest, bodyErr)
 		return
 	}
 	var runtimeUUID pgtype.UUID
@@ -406,13 +406,95 @@ func (h *Handler) UpsertWorkspaceModelProfile(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, modelProfileToResponse(row, actsAsAgent(r, actorType)))
 }
 
+func parseModelProfileUpsertRequest(r *http.Request) (modelProfileUpsertRequest, string) {
+	var req modelProfileUpsertRequest
+	if r.Body == nil {
+		return req, "invalid request body"
+	}
+	dec := json.NewDecoder(r.Body)
+	token, err := dec.Token()
+	if err != nil {
+		return req, "invalid request body"
+	}
+	if delim, ok := token.(json.Delim); !ok || delim != '{' {
+		return req, "invalid request body"
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		keyToken, err := dec.Token()
+		if err != nil {
+			return req, "invalid request body"
+		}
+		key, ok := keyToken.(string)
+		if !ok || seen[key] {
+			return req, "invalid request body"
+		}
+		seen[key] = true
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return req, "invalid request body"
+		}
+		if key == "runtime_id" {
+			req.RuntimeID = raw
+			continue
+		}
+		var dest any
+		switch key {
+		case "model":
+			dest = &req.Model
+		case "speed_tier":
+			dest = &req.SpeedTier
+		case "speed_note":
+			dest = &req.SpeedNote
+		case "reasoning_tier":
+			dest = &req.ReasoningTier
+		case "best_roles":
+			dest = &req.BestRoles
+		case "personality":
+			dest = &req.Personality
+		case "strengths":
+			dest = &req.Strengths
+		case "weaknesses":
+			dest = &req.Weaknesses
+		case "quota_note":
+			dest = &req.QuotaNote
+		case "avoid_by_default":
+			dest = &req.AvoidByDefault
+		case "priority":
+			dest = &req.Priority
+		case "steer_after_tool_calls":
+			dest = &req.SteerAfterToolCalls
+		case "escalate_after_tool_calls":
+			dest = &req.EscalateAfterToolCalls
+		default:
+			return req, "invalid request body"
+		}
+		if err := json.Unmarshal(raw, dest); err != nil {
+			return req, "invalid request body"
+		}
+	}
+	closing, err := dec.Token()
+	if err != nil {
+		return req, "invalid request body"
+	}
+	if delim, ok := closing.(json.Delim); !ok || delim != '}' {
+		return req, "invalid request body"
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return req, "invalid request body"
+	}
+	return req, ""
+}
+
 func parseModelProfileDeleteQuery(r *http.Request) (model string, hasModel bool, runtimeUUID pgtype.UUID, hasRuntime bool, errMsg string) {
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		return "", false, pgtype.UUID{}, false, "invalid query string"
 	}
 	for key := range query {
-		if key != "model" && key != "runtime_id" {
+		// workspace_id and workspace_slug are workspace selectors handled by
+		// middleware, not model-profile scope fields.
+		if key != "model" && key != "runtime_id" && key != "workspace_id" && key != "workspace_slug" {
 			return "", false, pgtype.UUID{}, false, "invalid query string"
 		}
 	}
