@@ -364,6 +364,66 @@ describe("ChatInput workspace input history", () => {
     expect(useChatStore.getState().inputDrafts["session-b"]).toBe("newest");
   });
 
+  it("isolates history browsing across a workspace switch on the same mounted composer", async () => {
+    useChatStore.setState({
+      inputDrafts: { __new__: "A unsent draft" },
+      inputHistory: ["A history"],
+    });
+    chatStorage.values.set(
+      "multica:chat:drafts:beta",
+      JSON.stringify({ __new__: "B original draft" }),
+    );
+    chatStorage.values.set(
+      `${INPUT_HISTORY_STORAGE_PREFIX}:beta`,
+      JSON.stringify(["B history"]),
+    );
+    renderInput();
+
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("A history");
+
+    await act(async () => {
+      setCurrentWorkspace("beta", "ws_b");
+      await flush();
+    });
+    await waitFor(() => expect(editor().value).toBe("B original draft"));
+    expect(useChatStore.getState().inputHistory).toEqual(["B history"]);
+
+    // The previous workspace's stashed draft must not restore into this one.
+    expect(pressHistoryKey("ArrowDown")).toBe(true);
+    expect(editor().value).toBe("B original draft");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("B original draft");
+
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("B history");
+    expect(pressHistoryKey("ArrowDown")).toBe(false);
+    expect(editor().value).toBe("B original draft");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("B original draft");
+  });
+
+  it("keeps a stable history snapshot when another send is accepted mid-browse", () => {
+    useChatStore.setState({ inputHistory: ["newer", "older"] });
+    renderInput();
+
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("newer");
+
+    act(() => {
+      useChatStore.getState().addInputHistory("brand new");
+    });
+    expect(useChatStore.getState().inputHistory).toEqual(["brand new", "newer", "older"]);
+
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("older");
+    expect(pressHistoryKey("ArrowDown")).toBe(false);
+    expect(editor().value).toBe("newer");
+    expect(pressHistoryKey("ArrowDown")).toBe(false);
+    expect(editor().value).toBe("");
+
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("brand new");
+  });
+
   it("does not consume arrows when no history exists", () => {
     renderInput();
 
@@ -562,6 +622,27 @@ describe("ChatInput workspace input history", () => {
     expect(editor().value).toBe("newer edited");
   });
 
+  it("disables send when a cleared recalled item is flushed by ArrowDown before onUpdate", () => {
+    useChatStore.setState({ inputHistory: ["newer", "older"] });
+    renderInput();
+
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("newer");
+    expect(sendButton()).not.toBeDisabled();
+
+    editorState.deferUpdates = true;
+    fireEvent.change(editor(), { target: { value: "" } });
+    expect(sendButton()).not.toBeDisabled();
+
+    expect(pressHistoryKey("ArrowDown")).toBe(true);
+    expect(editor().value).toBe("");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("");
+    expect(sendButton()).toBeDisabled();
+
+    expect(pressHistoryKey("ArrowDown")).toBe(true);
+    expect(sendButton()).toBeDisabled();
+  });
+
   it("does not reset another session's history browsing when a late send completes", async () => {
     useChatStore.setState({ inputHistory: ["newest"] });
     useChatStore.getState().setActiveSession("session-a");
@@ -599,6 +680,39 @@ describe("ChatInput workspace input history", () => {
     expect(pressHistoryKey("ArrowDown")).toBe(false);
     expect(editor().value).toBe("B unsent draft");
     expect(useChatStore.getState().inputDrafts["session-b"]).toBe("B unsent draft");
+  });
+
+  it("preserves a draft stashed after an earlier send started", async () => {
+    useChatStore.setState({ inputHistory: ["old template"] });
+    let finishSend!: () => void;
+    const onSend = vi.fn<ChatInputOnSend>((_content, _ids, commitInput) =>
+      new Promise<boolean>((resolve) => {
+        finishSend = () => {
+          commitInput?.();
+          resolve(true);
+        };
+      }),
+    );
+    renderInput({ onSend });
+
+    fireEvent.change(editor(), { target: { value: "old message" } });
+    await waitFor(() => expect(sendButton()).not.toBeDisabled());
+    fireEvent.click(sendButton());
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+
+    fireEvent.change(editor(), { target: { value: "new draft" } });
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("old template");
+
+    await act(async () => {
+      finishSend();
+      await flush();
+    });
+    expect(editor().value).toBe("old template");
+
+    expect(pressHistoryKey("ArrowDown")).toBe(false);
+    expect(editor().value).toBe("new draft");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("new draft");
   });
 
   it("records the submitted body when a second shortcut is blocked by single-flight", async () => {

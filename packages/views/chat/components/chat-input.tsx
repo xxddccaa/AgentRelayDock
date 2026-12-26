@@ -1,7 +1,15 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { useReducedMotion } from "@multica/core/appearance";
 import { UI_EASE_IN, UI_EASE_OUT, UI_MOTION_DURATION } from "@multica/ui/lib/motion";
@@ -24,7 +32,7 @@ import {
   type UploadDraftBinding,
 } from "../../editor/use-coordinated-uploads";
 import { SubmitButton } from "@multica/ui/components/common/submit-button";
-import { getCurrentSlug } from "@multica/core/platform";
+import { getCurrentSlug, subscribeToCurrentSlug } from "@multica/core/platform";
 import { ChatAddMenu } from "./chat-add-menu";
 import { CHAT_COLUMN, CHAT_GUTTER } from "./chat-column";
 import { useChatStore, DRAFT_NEW_SESSION } from "@multica/core/chat";
@@ -293,10 +301,21 @@ export function ChatInput({
   const appliedDraftInsertIdRef = useRef<number | null>(null);
   const inputHistoryRef = useRef(inputHistory);
   inputHistoryRef.current = inputHistory;
+  const activeWorkspaceSlug = useSyncExternalStore(
+    subscribeToCurrentSlug,
+    getCurrentSlug,
+    () => null,
+  );
+  const workspaceSlugRef = useRef(activeWorkspaceSlug);
   const historyCursorRef = useRef(-1);
+  // One browse session pins the history list it started with, so a message
+  // accepted mid-browse cannot shift cursor positions or repeat an entry.
+  const historySnapshotRef = useRef<string[] | null>(null);
   const draftStashRef = useRef<string | null>(null);
   const lastAppliedHistoryRef = useRef<string | null>(null);
-  const historyOwnerKeyRef = useRef<string | null>(null);
+  // Identity token for the active browse session, bound to the workspace and
+  // draft it started in so switching either one rejects its stale stash.
+  const historyOwnerRef = useRef<{ workspaceSlug: string | null; draftKey: string } | null>(null);
   const editorKey = editorKeyOverride ?? CHAT_COMPOSER_EDITOR_KEY;
 
   // Leaving the page drops what was attached to it, so coming back later
@@ -354,12 +373,12 @@ export function ChatInput({
     [setInputDraft, setInputDraftAttachments],
   );
 
-  const resetHistoryNavigation = useCallback((draftKeyToReset?: string) => {
-    if (draftKeyToReset !== undefined && historyOwnerKeyRef.current !== draftKeyToReset) return;
+  const resetHistoryNavigation = useCallback(() => {
     historyCursorRef.current = -1;
+    historySnapshotRef.current = null;
     draftStashRef.current = null;
     lastAppliedHistoryRef.current = null;
-    historyOwnerKeyRef.current = null;
+    historyOwnerRef.current = null;
   }, []);
 
   const applyHistoryContent = useCallback(
@@ -426,14 +445,30 @@ export function ChatInput({
     (direction, info) => {
       if (disabled || noAgent || editorDraftKeyRef.current !== draftKey) return false;
       if (gate.uploading || editorRef.current?.hasActiveUploads() === true) return false;
-      const history = inputHistoryRef.current;
+
+      const owner = historyOwnerRef.current;
+      if (
+        owner &&
+        (owner.workspaceSlug !== getCurrentSlug() ||
+          owner.draftKey !== editorDraftKeyRef.current)
+      ) {
+        resetHistoryNavigation();
+      }
+
+      const browsing = historyCursorRef.current >= 0;
+      const history = browsing
+        ? (historySnapshotRef.current ?? inputHistoryRef.current)
+        : inputHistoryRef.current;
       if (history.length === 0) return false;
 
       // An in-progress edit to a recalled item exits browsing before the
       // debounced onUpdate lands, so ArrowDown cannot restore over it.
-      if (historyCursorRef.current >= 0) {
+      if (browsing) {
         const pending = editorRef.current?.flushPendingUpdate?.();
         if (pending != null) {
+          // Flushing cancels the debounced onUpdate, so sync the empty state
+          // here as well or Send stays enabled over a cleared composer.
+          setIsEmpty(!pending.trim());
           commitDraft(editorDraftKeyRef.current, pending);
           resetHistoryNavigation();
           return false;
@@ -443,15 +478,25 @@ export function ChatInput({
       if (direction === "prev") {
         if (!(info.isEmpty || info.atStart)) return false;
         const cursor = historyCursorRef.current;
-        if (cursor + 1 >= history.length) return false;
         if (cursor === -1) {
           const loadedKey = editorDraftKeyRef.current;
           const pending = editorRef.current?.flushPendingUpdate?.();
           if (pending != null) commitDraft(loadedKey, pending);
+          const snapshot = [...inputHistoryRef.current];
+          const first = snapshot[0];
+          if (first === undefined) return false;
           draftStashRef.current =
             pending ?? useChatStore.getState().inputDrafts[loadedKey] ?? "";
-          historyOwnerKeyRef.current = loadedKey;
+          historySnapshotRef.current = snapshot;
+          historyOwnerRef.current = {
+            workspaceSlug: getCurrentSlug(),
+            draftKey: loadedKey,
+          };
+          applyHistoryContent(first);
+          historyCursorRef.current = 0;
+          return true;
         }
+        if (cursor + 1 >= history.length) return false;
         const nextCursor = cursor + 1;
         const next = history[nextCursor];
         if (next === undefined) return false;
@@ -470,10 +515,8 @@ export function ChatInput({
         historyCursorRef.current = nextCursor;
         return true;
       }
-      historyCursorRef.current = -1;
-      historyOwnerKeyRef.current = null;
       const restore = draftStashRef.current ?? "";
-      draftStashRef.current = null;
+      resetHistoryNavigation();
       applyHistoryContent(restore);
       return true;
     },
@@ -511,6 +554,16 @@ export function ChatInput({
   // run child-first, so a passive flush here would land AFTER ContentEditor's
   // sync effect had already skipped on a dirty editor; and a layout effect is
   // part of the commit, so no pending debounce timer can fire ahead of it.
+  //
+  // Workspace switches can keep this composer mounted (desktop floating chat)
+  // while both workspaces use the same draft key, so reset browsing here as
+  // well and never let the old workspace's stash restore into the new one.
+  useLayoutEffect(() => {
+    if (workspaceSlugRef.current === activeWorkspaceSlug) return;
+    workspaceSlugRef.current = activeWorkspaceSlug;
+    resetHistoryNavigation();
+  }, [activeWorkspaceSlug, resetHistoryNavigation]);
+
   const deferredAdoptRef = useRef(false);
   useLayoutEffect(() => {
     const loadedKey = editorDraftKeyRef.current;
@@ -636,6 +689,7 @@ export function ChatInput({
       // and must not overwrite this send's history entry or workspace binding.
       const rawAtSend = editorRef.current?.getMarkdown() ?? "";
       const workspaceSlugAtSend = getCurrentSlug();
+      const historyBrowseAtSend = historyOwnerRef.current;
       // Same tick as `normalize`, so this is exactly what `content` quotes.
       const annotationKeyAtSend = annotationDraftKey;
       const sentAnnotationIds = annotationKeyAtSend
@@ -698,7 +752,17 @@ export function ChatInput({
             logger.warn("input.history.persist.error", { err });
           }
         }
-        resetHistoryNavigation(keyAtSend);
+        // Reset only the browse session that existed when this send started.
+        // A stash started while the request was in flight is newer work and
+        // must stay recoverable when the user presses ArrowDown.
+        if (
+          historyBrowseAtSend !== null &&
+          historyOwnerRef.current === historyBrowseAtSend &&
+          historyBrowseAtSend.workspaceSlug === workspaceSlugAtSend &&
+          historyBrowseAtSend.draftKey === keyAtSend
+        ) {
+          resetHistoryNavigation();
+        }
         // `clearEditor === false` means the owner sent fire-and-forget while the
         // user had already navigated to another session. The editor instance is
         // shared across sessions, so it now shows (and the user may be typing
@@ -708,7 +772,10 @@ export function ChatInput({
         // Flush typing still inside the debounce window before judging: it
         // belongs to the LOADED document and must count as a mid-flight edit.
         const lateMd = editorRef.current?.flushPendingUpdate?.();
-        if (lateMd != null) commitDraft(editorDraftKeyRef.current, lateMd);
+        if (lateMd != null) {
+          setIsEmpty(!lateMd.trim());
+          commitDraft(editorDraftKeyRef.current, lateMd);
+        }
         const liveDraft = useChatStore.getState().inputDrafts[keyAtSend];
         const untouched = liveDraft === undefined || liveDraft === draftValueAtSend;
         if (options?.clearEditor !== false && untouched) {
