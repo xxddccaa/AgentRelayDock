@@ -1006,7 +1006,7 @@ export function RelayUpstreamAuditDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         data-testid="relay-upstream-audit-dialog"
-        className="flex max-h-[85vh] min-w-0 flex-col gap-3 overflow-x-hidden sm:max-w-4xl"
+        className="flex max-h-[85%] min-w-0 flex-col gap-3 overflow-x-hidden sm:max-w-4xl"
       >
         <DialogHeader className="min-w-0 shrink-0 pr-8">
           <DialogTitle className="flex min-w-0 items-center gap-2">

@@ -194,7 +194,7 @@ export function PitfallLearnDialog({
         onOpenChange(next);
       }}
     >
-      <DialogContent className="flex max-h-[85vh] w-full min-w-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl">
+      <DialogContent className="flex max-h-[85%] w-full min-w-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl">
         <DialogHeader className="shrink-0 border-b px-5 py-4">
           <DialogTitle className="flex items-center gap-2">
             <Sparkles className="size-4 text-muted-foreground" />

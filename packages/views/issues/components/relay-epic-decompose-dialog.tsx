@@ -338,7 +338,7 @@ export function RelayEpicDecomposeDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       {trigger && <DialogTrigger render={trigger} />}
       <DialogContent
-        className="flex max-h-[85vh] min-w-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl"
+        className="flex max-h-[85%] min-w-0 flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl"
         data-testid="relay-epic-decompose-dialog"
       >
         <DialogHeader className="border-b px-5 py-4">

@@ -74,6 +74,7 @@ const WORKSPACE_ROUTES: readonly RoutePattern[] = [
   ["chat"],
   ["my-issues"],
   ["views"],
+  ["relay"],
   ["usage"],
   ["billing"],
   ["runtimes"],
