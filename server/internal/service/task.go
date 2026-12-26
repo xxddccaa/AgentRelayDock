@@ -1652,6 +1652,7 @@ func (s *TaskService) enqueueMentionTaskWithCommentPlanAt(ctx context.Context, i
 		TriggerSummary:       s.buildCommentTriggerSummary(ctx, issue.WorkspaceID, triggerCommentID),
 		IsLeaderTask:         pgtype.Bool{Bool: isLeader, Valid: isLeader},
 		ForceFreshSession:    pgtype.Bool{Bool: forceFreshSession, Valid: forceFreshSession},
+		RelayTask:            pgtype.Bool{Bool: origin == OriginRelayStage || origin == OriginRelayRelease, Valid: true},
 		HandoffNote:          pgtype.Text{String: handoffNote, Valid: handoffNote != ""},
 		SquadID:              squadID,
 		UsageSquadID:         resolvedSquadID,

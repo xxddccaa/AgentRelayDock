@@ -441,6 +441,10 @@ SELECT
         WHEN sqlc.narg(workflow_handoff_revision)::bigint IS NOT NULL
         THEN jsonb_build_object('workflow_handoff_revision', sqlc.narg(workflow_handoff_revision)::bigint)
         ELSE '{}'::jsonb
+    END || CASE
+        WHEN COALESCE(sqlc.narg('relay_task')::boolean, FALSE)
+        THEN '{"relay_task":true}'::jsonb
+        ELSE '{}'::jsonb
     END, '{}'::jsonb),
     sqlc.narg(originator_user_id),
     sqlc.narg(accountable_user_id),
@@ -607,6 +611,10 @@ WHERE id = $1 AND issue_id IS NULL
 -- the parent's timeline, and copied onto the child they would look like a new
 -- retirement newer than a healthy replacement session. The parent row keeps
 -- the ledger, so every retired session stays protected from resume.
+-- Server-enqueued relay tasks carry context.relay_task; a relay retry stamps
+-- that marker onto its child and follows retry_of_task_id to any relay run,
+-- submission, or server-enqueued ancestor, so handoff and fresh-session reset
+-- survive recovery chains before active_task_id is repointed.
 -- Composio uses the agent owner's connection; originator remains audit provenance.
 --
 -- Owner-row locks fence workspace teardown. Slot conflicts yield no row instead
@@ -616,6 +624,17 @@ WHERE id = $1 AND issue_id IS NULL
 -- Chat retry priority keeps older input ahead of newer turns. A non-NULL fire_at
 -- defers dispatch until promotion. max_attempts optionally persists the effective
 -- ceiling; it does not re-enable tasks whose retry budget was disabled.
+WITH RECURSIVE retry_lineage(id, retry_of_task_id, context) AS (
+    SELECT task.id, task.retry_of_task_id, task.context
+    FROM agent_task_queue task
+    WHERE task.id = $1
+
+    UNION
+
+    SELECT parent.id, parent.retry_of_task_id, parent.context
+    FROM agent_task_queue parent
+    JOIN retry_lineage child ON parent.id = child.retry_of_task_id
+)
 INSERT INTO agent_task_queue (
     agent_id, runtime_id, issue_id, chat_session_id, autopilot_run_id,
     doc_id, doc_thread_id, doc_comment_id,
@@ -635,6 +654,11 @@ SELECT
     CASE WHEN p.chat_session_id IS NOT NULL THEN GREATEST(p.priority, 3) ELSE p.priority END,
     p.trigger_comment_id, p.coalesced_comment_ids, p.trigger_summary,
     CASE
+        WHEN relay_parent.is_relay
+        THEN (CASE
+            WHEN jsonb_typeof(p.context) = 'object' THEN p.context
+            ELSE '{}'::jsonb
+        END || '{"relay_task":true}'::jsonb) - 'retired_session_ids'
         WHEN jsonb_typeof(p.context) = 'object'
         THEN p.context - 'retired_session_ids'
         ELSE p.context
@@ -659,8 +683,9 @@ SELECT
     p.channel_context_revision,
     -- Carried for a wakeup's prompt, a workflow handoff's brief (MUL-7420), and
     -- an 8+2 relay step whose retry must keep the full-test command and reset
-    -- flag. Relay membership comes from issue_relay_run / issue_relay_submission
-    -- provenance, never the handoff text: an ordinary task may carry a legacy
+    -- flag. Relay membership comes from server-enqueued relay_task context,
+    -- issue_relay_run / issue_relay_submission provenance on any attempt in the
+    -- retry lineage, never the handoff text: an ordinary task may carry a legacy
     -- client's note that starts like a relay round. Rows from before
     -- workflow_step existed may hold a retired note.
     CASE WHEN p.context->>'wakeup_id' IS NOT NULL
@@ -676,13 +701,21 @@ LEFT JOIN agent a ON a.id = p.agent_id
 LEFT JOIN LATERAL (
     SELECT (
         EXISTS (
-            SELECT 1 FROM issue_relay_run r
-            WHERE r.issue_id = p.issue_id
-              AND (r.active_task_id = p.id OR r.last_processed_task_id = p.id)
+            SELECT 1
+            FROM retry_lineage lineage
+            WHERE lineage.context->>'relay_task' = 'true'
         )
         OR EXISTS (
-            SELECT 1 FROM issue_relay_submission s
-            WHERE s.task_id = p.id
+            SELECT 1
+            FROM retry_lineage lineage
+            JOIN issue_relay_run r ON r.issue_id = p.issue_id
+            WHERE r.active_task_id = lineage.id
+               OR r.last_processed_task_id = lineage.id
+        )
+        OR EXISTS (
+            SELECT 1
+            FROM retry_lineage lineage
+            JOIN issue_relay_submission s ON s.task_id = lineage.id
         )
     ) AS is_relay
 ) relay_parent ON TRUE

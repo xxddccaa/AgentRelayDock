@@ -3114,9 +3114,15 @@ func rerunSourceMatchesTaskScope(task, source db.AgentTaskQueue) bool {
 // gone. The continuity gap is disclosed only when the failed parent actually
 // had a session or retirement history that this fresh run cannot resume; a
 // task that failed before creating any session loses nothing and stays silent.
-func (h *Handler) applyFreshSessionRetryWorkdir(ctx context.Context, task db.AgentTaskQueue, resp *AgentTaskResponse, daemonKeepsCheckoutWork bool) {
+func (h *Handler) applyFreshSessionRetryWorkdir(ctx context.Context, task db.AgentTaskQueue, resp *AgentTaskResponse, daemonKeepsCheckoutWork, alwaysDisclose bool) {
 	if daemonKeepsCheckoutWork && task.WorkDir.Valid {
 		resp.PriorWorkDir = task.WorkDir.String
+	}
+	// Doc comment retries keep their prior unconditional notice until that path
+	// has the same session-history signal as Issue and Direct Chat.
+	if alwaysDisclose {
+		resp.PriorSessionResumeUnavailable = true
+		return
 	}
 	lostSession := taskHasSessionHistory(task)
 	if !lostSession && task.RetryOfTaskID.Valid {
@@ -4001,7 +4007,7 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 			// Automatic retry that must start a fresh session: continue in the
 			// parent's workdir, never its session. A force_fresh task with no
 			// retry lineage still resumes nothing.
-			h.applyFreshSessionRetryWorkdir(r.Context(), *task, &resp, requestHasClientCapability(r, protocol.DaemonCapabilityCheckoutKeepsWorkV1))
+			h.applyFreshSessionRetryWorkdir(r.Context(), *task, &resp, requestHasClientCapability(r, protocol.DaemonCapabilityCheckoutKeepsWorkV1), false)
 		}
 
 		// MUL-8218: a comment edit cancels the affected run and retriggers from
@@ -4315,7 +4321,7 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 			// Same as the issue branch. The retry lineage is what separates this
 			// from a user-requested fresh start (the Lark fresh-session command),
 			// which still inherits nothing.
-			h.applyFreshSessionRetryWorkdir(r.Context(), *task, &resp, requestHasClientCapability(r, protocol.DaemonCapabilityCheckoutKeepsWorkV1))
+			h.applyFreshSessionRetryWorkdir(r.Context(), *task, &resp, requestHasClientCapability(r, protocol.DaemonCapabilityCheckoutKeepsWorkV1), false)
 		}
 
 		parts := make([]string, 0, len(unanswered))

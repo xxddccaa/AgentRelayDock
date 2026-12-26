@@ -117,6 +117,71 @@ func TestIssueRelayDualReviewDispatchesFreshTaskWithoutTouchingStateMachine(t *t
 	}
 }
 
+func TestIssueRelayDualReviewRetryKeepsFreshSessionAndProvenance(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	f := newRelayFixture(t)
+	t.Cleanup(func() { dbfx.Exec(t, `DELETE FROM comment WHERE issue_id = $1`, f.issueID) })
+	f.start(t, false, "go test ./...")
+	runBefore := f.run(t)
+	secondaryID := dbfx.Agent(t, "dual review retry "+uuid.NewString()[:8], f.runtimeID)
+
+	w := httptest.NewRecorder()
+	testHandler.DispatchIssueRelayDualReview(w, dualReviewReq("", testWorkspaceID, f.issueID, map[string]any{
+		"secondary_reviewer_agent_id": secondaryID,
+		"note":                        "Check retry semantics.",
+	}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("dispatch dual review: %d %s", w.Code, w.Body.String())
+	}
+	var resp DispatchIssueRelayDualReviewResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	parent, err := testHandler.Queries.GetAgentTask(context.Background(), parseUUID(resp.TaskID))
+	if err != nil {
+		t.Fatalf("load secondary review task: %v", err)
+	}
+	if !parent.ForceFreshSession {
+		t.Fatal("secondary review must start fresh")
+	}
+
+	// The secondary reviewer is deliberately unbound. A timeout must still keep
+	// its fresh-session requirement and server-enqueued relay provenance.
+	failRelayTaskWithError(t, resp.TaskID, "secondary review timed out", "timeout")
+
+	var childID string
+	dbfx.QueryRow(t, `SELECT id::text FROM agent_task_queue WHERE retry_of_task_id = $1`, resp.TaskID).Scan(&childID)
+	child, err := testHandler.Queries.GetAgentTask(context.Background(), parseUUID(childID))
+	if err != nil {
+		t.Fatalf("load secondary review retry: %v", err)
+	}
+	if !child.ForceFreshSession {
+		t.Fatal("secondary review retry lost force_fresh_session=true")
+	}
+	if !child.HandoffNote.Valid || child.HandoffNote.String != parent.HandoffNote.String {
+		t.Fatalf("secondary review retry lost handoff_note: got %q, want %q", child.HandoffNote.String, parent.HandoffNote.String)
+	}
+	runAfter := f.run(t)
+	if runAfter.Stage != runBefore.Stage || !sameUUID(runAfter.ActiveTaskID, runBefore.ActiveTaskID) {
+		t.Fatalf("secondary review retry altered main relay: before=%+v after=%+v", runBefore, runAfter)
+	}
+
+	// Provenance must survive another retry of the child as well.
+	dbfx.Exec(t, `UPDATE agent_task_queue SET max_attempts = 3 WHERE id = $1`, childID)
+	failRelayTaskWithError(t, childID, "secondary review timed out again", "timeout")
+	var grandchildID string
+	dbfx.QueryRow(t, `SELECT id::text FROM agent_task_queue WHERE retry_of_task_id = $1`, childID).Scan(&grandchildID)
+	grandchild, err := testHandler.Queries.GetAgentTask(context.Background(), parseUUID(grandchildID))
+	if err != nil {
+		t.Fatalf("load second secondary review retry: %v", err)
+	}
+	if !grandchild.ForceFreshSession || grandchild.HandoffNote.String != parent.HandoffNote.String {
+		t.Fatalf("second secondary review retry lost relay provenance: fresh=%v note=%q", grandchild.ForceFreshSession, grandchild.HandoffNote.String)
+	}
+}
+
 func TestIssueRelayDualReviewAntiSelfReviewAndValidation(t *testing.T) {
 	if testHandler == nil || testPool == nil {
 		t.Skip("database not available")

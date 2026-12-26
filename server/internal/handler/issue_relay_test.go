@@ -2876,6 +2876,9 @@ func TestIssueRelayCreateRetryTaskPreservesRelayContext(t *testing.T) {
 		f.start(t, false, "go test ./...")
 		parent := f.latestTaskFor(t, f.coderID)
 		note := issuerelay.FullTestNote(4, 10, "go test ./...")
+		// Simulate a task enqueued before relay_task context existed: only the
+		// relay run's last_processed_task_id proves provenance.
+		dbfx.Exec(t, `UPDATE agent_task_queue SET context = NULL WHERE id = $1`, uuidToString(parent.ID))
 		dbfx.Exec(t, `UPDATE issue_relay_run SET active_task_id = NULL, last_processed_task_id = $2 WHERE issue_id = $1`, f.issueID, uuidToString(parent.ID))
 		dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'failed', completed_at = now(), handoff_note = $2, force_fresh_session = FALSE WHERE id = $1`, uuidToString(parent.ID), note)
 		child, err := testHandler.Queries.CreateRetryTask(ctx, db.CreateRetryTaskParams{ID: parent.ID})
@@ -3026,6 +3029,62 @@ func TestIssueRelayCreateRetryTaskPreservesRelayContext(t *testing.T) {
 		}
 		if !child.ForceFreshSession {
 			t.Fatal("submitted relay retry lost force_fresh_session=true")
+		}
+	})
+
+	t.Run("daemon recovery retry chain keeps provenance before repointing", func(t *testing.T) {
+		f := newRelayFixture(t)
+		t.Cleanup(func() { dbfx.Exec(t, `DELETE FROM comment WHERE issue_id = $1`, f.issueID) })
+		f.start(t, false, "")
+		run := f.run(t)
+		dbfx.Exec(t, `UPDATE issue_relay_run SET round = 9 WHERE id = $1`, uuidToString(run.ID))
+		completeRelayTask(t, uuidToString(f.run(t).ActiveTaskID), "round 9 changes")
+
+		reviewTask := f.latestTaskFor(t, f.reviewerID)
+		if !reviewTask.ForceFreshSession || !reviewTask.HandoffNote.Valid {
+			t.Fatalf("round 9 review must start fresh with a handoff: fresh=%v note=%q", reviewTask.ForceFreshSession, reviewTask.HandoffNote.String)
+		}
+		// Simulate a task enqueued before relay_task context existed: the relay
+		// run's active_task_id is its only provenance for the first retry.
+		dbfx.Exec(t, `UPDATE agent_task_queue SET context = NULL WHERE id = $1`, uuidToString(reviewTask.ID))
+		markRelayTaskRunning(t, uuidToString(reviewTask.ID))
+
+		recoverReq := withURLParam(newOwnerDaemonRequest("POST", "/api/daemon/runtimes/"+f.runtimeID+"/recover-orphans", nil), "runtimeId", f.runtimeID)
+		testutil.Call(t, testHandler.RecoverOrphanedTasks, recoverReq).Want(http.StatusOK)
+
+		var attempt2ID string
+		dbfx.QueryRow(t, `SELECT id::text FROM agent_task_queue WHERE retry_of_task_id = $1`, uuidToString(reviewTask.ID)).Scan(&attempt2ID)
+		attempt2, err := testHandler.Queries.GetAgentTask(ctx, parseUUID(attempt2ID))
+		if err != nil {
+			t.Fatalf("load recovery retry: %v", err)
+		}
+		if !attempt2.ForceFreshSession || attempt2.HandoffNote.String != reviewTask.HandoffNote.String {
+			t.Fatalf("recovery retry lost relay context: fresh=%v note=%q", attempt2.ForceFreshSession, attempt2.HandoffNote.String)
+		}
+		afterRecovery := f.run(t)
+		if !sameUUID(afterRecovery.ActiveTaskID, reviewTask.ID) {
+			t.Fatalf("recovery repointed active_task_id to %s; want %s", uuidToString(afterRecovery.ActiveTaskID), uuidToString(reviewTask.ID))
+		}
+
+		// Drop the marker from the intermediate attempt too, so attempt 3 can find
+		// provenance only by following retry_of_task_id back to the active task.
+		dbfx.Exec(t, `UPDATE agent_task_queue SET context = NULL WHERE id = $1`, attempt2ID)
+		failRelayTaskWithError(t, attempt2ID, "stream closed mid-response", "agent_error.provider_network")
+
+		var attempt3ID string
+		dbfx.QueryRow(t, `SELECT id::text FROM agent_task_queue WHERE retry_of_task_id = $1`, attempt2ID).Scan(&attempt3ID)
+		attempt3, err := testHandler.Queries.GetAgentTask(ctx, parseUUID(attempt3ID))
+		if err != nil {
+			t.Fatalf("load second retry: %v", err)
+		}
+		if !attempt3.ForceFreshSession {
+			t.Fatal("attempt 3 lost force_fresh_session before active_task_id repointed")
+		}
+		if attempt3.HandoffNote.String != reviewTask.HandoffNote.String {
+			t.Fatalf("attempt 3 lost handoff_note: got %q, want %q", attempt3.HandoffNote.String, reviewTask.HandoffNote.String)
+		}
+		if after := f.run(t); !sameUUID(after.ActiveTaskID, reviewTask.ID) {
+			t.Fatalf("failure repointed active_task_id to %s; want %s", uuidToString(after.ActiveTaskID), uuidToString(reviewTask.ID))
 		}
 	})
 }

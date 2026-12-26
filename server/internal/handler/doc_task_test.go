@@ -212,6 +212,28 @@ func TestDocCommentClaimCarriesDiscussionAndResumesDocSession(t *testing.T) {
 		t.Fatalf("claim should resume the agent's session on this doc: session=%q workdir=%q", resp.PriorSessionID, resp.PriorWorkDir)
 	}
 
+	// A fresh retry with no recorded session on either attempt still discloses
+	// the gap for Doc comment runs, as the prior helper always did.
+	dbfx.Exec(t, `UPDATE agent_task_queue SET session_id = NULL, retired_session_id = NULL, session_rollout_missing = FALSE WHERE id = $1`, tasks[0].ID)
+	dbfx.Exec(t, `UPDATE agent_task_queue SET session_id = NULL, retired_session_id = NULL, session_rollout_missing = FALSE,
+		force_fresh_session = TRUE, retry_of_task_id = $2, work_dir = '/tmp/doc-retry-workdir' WHERE id = $1`, tasks[1].ID, tasks[0].ID)
+	freshRetry, err := testHandler.Queries.GetAgentTask(context.Background(), parseUUID(tasks[1].ID))
+	if err != nil {
+		t.Fatalf("load fresh retry task: %v", err)
+	}
+	freshResp := taskToResponse(freshRetry, testWorkspaceID)
+	freshReq := newRequest("POST", "/claim", nil)
+	freshReq.Header.Set("X-Client-Capabilities", protocol.DaemonCapabilityDocCommentV1+","+protocol.DaemonCapabilityCheckoutKeepsWorkV1)
+	if failure := testHandler.applyDocCommentClaim(freshReq, &freshRetry, &freshResp, uuidToString(freshRetry.RuntimeID), testWorkspaceID); failure != nil {
+		t.Fatalf("fresh retry claim failed: %+v", failure)
+	}
+	if !freshResp.PriorSessionResumeUnavailable {
+		t.Fatal("Doc comment fresh retry without session history must keep disclosing the gap")
+	}
+	if freshResp.PriorSessionID != "" || freshResp.PriorWorkDir != "/tmp/doc-retry-workdir" {
+		t.Fatalf("Doc comment fresh retry claim: prior=%q workdir=%q", freshResp.PriorSessionID, freshResp.PriorWorkDir)
+	}
+
 	// A run whose doc is gone is cancelled instead of dispatched.
 	testPool.Exec(context.Background(), "UPDATE agent_task_queue SET doc_id = gen_random_uuid() WHERE id = $1", tasks[1].ID)
 	orphan, err := testHandler.Queries.GetAgentTask(context.Background(), parseUUID(tasks[1].ID))

@@ -2533,10 +2533,10 @@ func (q *Queries) CreateAgentBuilder(ctx context.Context, arg CreateAgentBuilder
 
 const createAgentTask = `-- name: CreateAgentTask :one
 WITH enqueue_agent AS MATERIALIZED (
-    SELECT a.id, COALESCE(a.runtime_id, $28::uuid) AS runtime_id
+    SELECT a.id, COALESCE(a.runtime_id, $29::uuid) AS runtime_id
     FROM agent a
     WHERE a.id = $1
-      AND lock_task_owner_rows(a.id, $2, COALESCE(a.runtime_id, $28::uuid))
+      AND lock_task_owner_rows(a.id, $2, COALESCE(a.runtime_id, $29::uuid))
     FOR KEY SHARE OF a
 )
 INSERT INTO agent_task_queue (
@@ -2569,8 +2569,11 @@ SELECT
         WHEN $15::bigint IS NOT NULL
         THEN jsonb_build_object('workflow_handoff_revision', $15::bigint)
         ELSE '{}'::jsonb
+    END || CASE
+        WHEN COALESCE($16::boolean, FALSE)
+        THEN '{"relay_task":true}'::jsonb
+        ELSE '{}'::jsonb
     END, '{}'::jsonb),
-    $16,
     $17,
     $18,
     $19,
@@ -2580,10 +2583,11 @@ SELECT
     $23,
     $24,
     $25,
+    $26,
     -- The issue's status as this task is queued: the workflow step it works on (MUL-7420).
-    COALESCE($26::text, (SELECT i.status FROM issue i WHERE i.id = $2)),
+    COALESCE($27::text, (SELECT i.status FROM issue i WHERE i.id = $2)),
     $3,
-    COALESCE($27::uuid, gen_random_uuid())
+    COALESCE($28::uuid, gen_random_uuid())
 FROM enqueue_agent
 RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step, usage_squad_id, doc_id, doc_thread_id, doc_comment_id, transcript_purged_at, transcript_purged_by, first_dispatched_at
 `
@@ -2604,6 +2608,7 @@ type CreateAgentTaskParams struct {
 	HeadSha                 pgtype.Text        `json:"head_sha"`
 	FreshRerun              pgtype.Bool        `json:"fresh_rerun"`
 	WorkflowHandoffRevision pgtype.Int8        `json:"workflow_handoff_revision"`
+	RelayTask               pgtype.Bool        `json:"relay_task"`
 	OriginatorUserID        pgtype.UUID        `json:"originator_user_id"`
 	AccountableUserID       pgtype.UUID        `json:"accountable_user_id"`
 	RuntimeMcpOverlay       []byte             `json:"runtime_mcp_overlay"`
@@ -2660,6 +2665,7 @@ func (q *Queries) CreateAgentTask(ctx context.Context, arg CreateAgentTaskParams
 		arg.HeadSha,
 		arg.FreshRerun,
 		arg.WorkflowHandoffRevision,
+		arg.RelayTask,
 		arg.OriginatorUserID,
 		arg.AccountableUserID,
 		arg.RuntimeMcpOverlay,
@@ -3295,6 +3301,17 @@ func (q *Queries) CreateRelayTeamAgent(ctx context.Context, arg CreateRelayTeamA
 }
 
 const createRetryTask = `-- name: CreateRetryTask :one
+WITH RECURSIVE retry_lineage(id, retry_of_task_id, context) AS (
+    SELECT task.id, task.retry_of_task_id, task.context
+    FROM agent_task_queue task
+    WHERE task.id = $1
+
+    UNION
+
+    SELECT parent.id, parent.retry_of_task_id, parent.context
+    FROM agent_task_queue parent
+    JOIN retry_lineage child ON parent.id = child.retry_of_task_id
+)
 INSERT INTO agent_task_queue (
     agent_id, runtime_id, issue_id, chat_session_id, autopilot_run_id,
     doc_id, doc_thread_id, doc_comment_id,
@@ -3314,6 +3331,11 @@ SELECT
     CASE WHEN p.chat_session_id IS NOT NULL THEN GREATEST(p.priority, 3) ELSE p.priority END,
     p.trigger_comment_id, p.coalesced_comment_ids, p.trigger_summary,
     CASE
+        WHEN relay_parent.is_relay
+        THEN (CASE
+            WHEN jsonb_typeof(p.context) = 'object' THEN p.context
+            ELSE '{}'::jsonb
+        END || '{"relay_task":true}'::jsonb) - 'retired_session_ids'
         WHEN jsonb_typeof(p.context) = 'object'
         THEN p.context - 'retired_session_ids'
         ELSE p.context
@@ -3338,8 +3360,9 @@ SELECT
     p.channel_context_revision,
     -- Carried for a wakeup's prompt, a workflow handoff's brief (MUL-7420), and
     -- an 8+2 relay step whose retry must keep the full-test command and reset
-    -- flag. Relay membership comes from issue_relay_run / issue_relay_submission
-    -- provenance, never the handoff text: an ordinary task may carry a legacy
+    -- flag. Relay membership comes from server-enqueued relay_task context,
+    -- issue_relay_run / issue_relay_submission provenance on any attempt in the
+    -- retry lineage, never the handoff text: an ordinary task may carry a legacy
     -- client's note that starts like a relay round. Rows from before
     -- workflow_step existed may hold a retired note.
     CASE WHEN p.context->>'wakeup_id' IS NOT NULL
@@ -3355,13 +3378,21 @@ LEFT JOIN agent a ON a.id = p.agent_id
 LEFT JOIN LATERAL (
     SELECT (
         EXISTS (
-            SELECT 1 FROM issue_relay_run r
-            WHERE r.issue_id = p.issue_id
-              AND (r.active_task_id = p.id OR r.last_processed_task_id = p.id)
+            SELECT 1
+            FROM retry_lineage lineage
+            WHERE lineage.context->>'relay_task' = 'true'
         )
         OR EXISTS (
-            SELECT 1 FROM issue_relay_submission s
-            WHERE s.task_id = p.id
+            SELECT 1
+            FROM retry_lineage lineage
+            JOIN issue_relay_run r ON r.issue_id = p.issue_id
+            WHERE r.active_task_id = lineage.id
+               OR r.last_processed_task_id = lineage.id
+        )
+        OR EXISTS (
+            SELECT 1
+            FROM retry_lineage lineage
+            JOIN issue_relay_submission s ON s.task_id = lineage.id
         )
     ) AS is_relay
 ) relay_parent ON TRUE
@@ -3402,6 +3433,10 @@ type CreateRetryTaskParams struct {
 // the parent's timeline, and copied onto the child they would look like a new
 // retirement newer than a healthy replacement session. The parent row keeps
 // the ledger, so every retired session stays protected from resume.
+// Server-enqueued relay tasks carry context.relay_task; a relay retry stamps
+// that marker onto its child and follows retry_of_task_id to any relay run,
+// submission, or server-enqueued ancestor, so handoff and fresh-session reset
+// survive recovery chains before active_task_id is repointed.
 // Composio uses the agent owner's connection; originator remains audit provenance.
 //
 // Owner-row locks fence workspace teardown. Slot conflicts yield no row instead

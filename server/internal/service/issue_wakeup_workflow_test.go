@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/testutil"
 	"github.com/multica-ai/multica/server/internal/util"
@@ -77,11 +78,39 @@ func TestRetryKeepsWorkflowHandoffBrief(t *testing.T) {
 	if got := retry(testutil.Cols{"handoff_note": "retired assignment note"}); got.HandoffNote.Valid {
 		t.Fatalf("retry revived a retired note: %q", got.HandoffNote.String)
 	}
-	// Relay retries keep their handoff note and round-9 fresh-session reset;
-	// ordinary tasks keep the existing semantics.
+	// Relay retries keep their handoff note and round-9 fresh-session reset when
+	// the task has real relay provenance; ordinary tasks, including a relay-like
+	// note without provenance, keep the existing semantics.
 	relayNote := "Relay round 9/10 — Review\n\nFresh diff review"
-	if got := retry(testutil.Cols{"handoff_note": relayNote, "force_fresh_session": true}); got.HandoffNote != (pgtype.Text{String: relayNote, Valid: true}) || !got.ForceFreshSession {
-		t.Fatalf("relay retry lost handoff or fresh flag: %+v / fresh=%v", got.HandoffNote, got.ForceFreshSession)
+	relayParent := f.Task(t, agent, testutil.Cols{
+		"issue_id":            issue,
+		"status":              "failed",
+		"runtime_id":          runtime,
+		"handoff_note":        relayNote,
+		"force_fresh_session": true,
+	})
+	f.Insert(t, "issue_relay_run", testutil.Cols{
+		"id":                 uuid.NewString(),
+		"workspace_id":       f.WorkspaceID,
+		"issue_id":           issue,
+		"coder_agent_id":     agent,
+		"reviewer_agent_id":  agent,
+		"stage":              "reviewing",
+		"round":              9,
+		"created_by_user_id": f.UserID,
+		"active_task_id":     relayParent,
+	})
+	relayChild, err := f.q.CreateRetryTask(ctx, db.CreateRetryTaskParams{ID: parseTestUUID(t, relayParent)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Cleanup(t, "DELETE FROM agent_task_queue WHERE id=$1", relayChild.ID)
+	f.Exec(t, "UPDATE agent_task_queue SET status='cancelled' WHERE id=$1", relayChild.ID)
+	if relayChild.HandoffNote != (pgtype.Text{String: relayNote, Valid: true}) || !relayChild.ForceFreshSession {
+		t.Fatalf("relay retry lost handoff or fresh flag: %+v / fresh=%v", relayChild.HandoffNote, relayChild.ForceFreshSession)
+	}
+	if got := retry(testutil.Cols{"handoff_note": relayNote, "force_fresh_session": true}); got.HandoffNote.Valid || got.ForceFreshSession {
+		t.Fatalf("relay-like note without provenance changed ordinary retry semantics: note=%q fresh=%v", got.HandoffNote.String, got.ForceFreshSession)
 	}
 	if got := retry(testutil.Cols{"handoff_note": "ordinary note", "force_fresh_session": true}); got.HandoffNote.Valid || got.ForceFreshSession {
 		t.Fatalf("ordinary retry changed semantics: note=%q fresh=%v", got.HandoffNote.String, got.ForceFreshSession)
