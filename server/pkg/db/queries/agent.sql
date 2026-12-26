@@ -635,7 +635,8 @@ SELECT
          ELSE p.session_id END,
     p.work_dir,
     p.attempt + 1, COALESCE(sqlc.narg(max_attempts)::int, p.max_attempts), p.id,
-    p.failure_reason IS NOT DISTINCT FROM 'codex_semantic_inactivity',
+    p.failure_reason IS NOT DISTINCT FROM 'codex_semantic_inactivity'
+      OR (relay_parent.is_relay AND p.force_fresh_session),
     p.is_leader_task,
     p.squad_id,
     p.usage_squad_id,
@@ -647,15 +648,29 @@ SELECT
     p.trigger_evidence_kind, p.trigger_evidence_ref_id, p.id,
     p.chat_input_task_id, sqlc.narg(fire_at),
     p.channel_context_revision,
-    -- Carried for a wakeup's prompt and a workflow handoff's brief (MUL-7420);
-    -- rows from before workflow_step existed may hold a retired assignment note.
-    CASE WHEN p.context->>'wakeup_id' IS NOT NULL OR p.workflow_step IS NOT NULL THEN p.handoff_note END,
+    -- Carried for a wakeup's prompt, a workflow handoff's brief (MUL-7420), and
+    -- an 8+2 relay step whose retry must keep the full-test command and reset
+    -- flag; rows from before workflow_step existed may hold a retired note.
+    CASE WHEN p.context->>'wakeup_id' IS NOT NULL
+              OR p.workflow_step IS NOT NULL
+              OR relay_parent.is_relay
+         THEN p.handoff_note END,
     -- A retry continues its parent's work, so it keeps the parent's step (MUL-7420).
     p.workflow_step,
     -- Named new_task_id, not id: $1 above is the PARENT task's id.
     COALESCE(sqlc.narg('new_task_id')::uuid, gen_random_uuid())
 FROM agent_task_queue p
 LEFT JOIN agent a ON a.id = p.agent_id
+LEFT JOIN LATERAL (
+    SELECT (
+        EXISTS (
+            SELECT 1 FROM issue_relay_run r
+            WHERE r.issue_id = p.issue_id
+              AND (r.active_task_id = p.id OR r.last_processed_task_id = p.id)
+        )
+        OR COALESCE(p.handoff_note, '') LIKE 'Relay round %'
+    ) AS is_relay
+) relay_parent ON TRUE
 WHERE p.id = $1
   AND lock_task_owner_rows(p.agent_id, p.issue_id, COALESCE(a.runtime_id, p.runtime_id))
 ON CONFLICT (issue_id, agent_id, (COALESCE(comment_thread_id, '00000000-0000-0000-0000-000000000000'::uuid))) WHERE status IN ('queued', 'dispatched')
@@ -1376,7 +1391,7 @@ WITH retired_sessions AS (
 -- and retired sessions, so it can legitimately return an OLDER run than the
 -- newest one. Measuring against the newest one would then tell an agent whose
 -- resumed memory predates an edit that the issue is unchanged.
-SELECT session_id, work_dir, runtime_id, status, started_at, issue_snapshot FROM latest_per_session
+SELECT session_id, work_dir, runtime_id, status, started_at, issue_snapshot, terminal_at FROM latest_per_session
 WHERE session_id NOT IN (SELECT session_id FROM retired_sessions)
   AND (
     status IN ('completed', 'cancelled')
@@ -1455,6 +1470,26 @@ WHERE agent_id = $1 AND issue_id = $2
 ORDER BY COALESCE(completed_at, started_at, dispatched_at, created_at) DESC
 LIMIT 1;
 
+-- name: GetLatestTaskSessionRetirementAt :one
+-- Newest terminal activity among this agent/issue's non-triage rows that
+-- actively retired a session (scalar marker or context ledger), or NULL when
+-- none has. Compare it with the resumable session the claim picked: a later
+-- retirement means the newest turn's memory was dropped even when an older
+-- healthy session is resumed, while a later healthy session clears the gap.
+SELECT MAX(COALESCE(r.completed_at, r.started_at, r.dispatched_at, r.created_at))::timestamptz AS retired_at
+FROM agent_task_queue r
+WHERE r.agent_id = $1
+  AND r.issue_id = $2
+  AND COALESCE(r.context->>'type', '') <> 'triage'
+  AND (
+    r.retired_session_id IS NOT NULL
+    OR CASE
+        WHEN jsonb_typeof(r.context->'retired_session_ids') = 'array'
+        THEN jsonb_array_length(r.context->'retired_session_ids') > 0
+        ELSE FALSE
+    END
+  );
+
 -- name: GetLatestChatTaskRolloutMissing :one
 -- Chat-session counterpart of GetLatestTaskRolloutMissing (MUL-5305): reports
 -- whether the most recent terminal task on this chat session withheld its Codex
@@ -1470,6 +1505,43 @@ WHERE chat_session_id = sqlc.arg('chat_session_id')
   AND started_at IS NOT NULL
 ORDER BY COALESCE(completed_at, started_at, dispatched_at, created_at) DESC
 LIMIT 1;
+
+-- name: GetLatestChatTaskSessionRetirementAt :one
+-- Chat-session counterpart of GetLatestTaskSessionRetirementAt. Triage rows
+-- never cross into execution sessions and channel generations retire
+-- independently, so both filters match the chat resume queries.
+SELECT MAX(COALESCE(r.completed_at, r.started_at, r.dispatched_at, r.created_at))::timestamptz AS retired_at
+FROM agent_task_queue r
+WHERE r.chat_session_id = sqlc.arg('chat_session_id')
+  AND (
+    sqlc.narg('channel_context_revision')::bigint IS NULL
+    OR COALESCE(r.channel_context_revision, 1) = sqlc.narg('channel_context_revision')::bigint
+  )
+  AND COALESCE(r.context->>'type', '') <> 'triage'
+  AND (
+    r.retired_session_id IS NOT NULL
+    OR CASE
+        WHEN jsonb_typeof(r.context->'retired_session_ids') = 'array'
+        THEN jsonb_array_length(r.context->'retired_session_ids') > 0
+        ELSE FALSE
+    END
+  );
+
+-- name: GetChatTaskSessionLatestTerminalAt :one
+-- Latest terminal activity for one recorded chat session in the same channel
+-- generation. The claim compares it with GetLatestChatTaskSessionRetirementAt
+-- to tell a later healthy session (which clears the gap) from a chat whose
+-- latest memory was actively retired (which must disclose the gap).
+SELECT MAX(COALESCE(t.completed_at, t.started_at, t.dispatched_at, t.created_at))::timestamptz AS terminal_at
+FROM agent_task_queue t
+WHERE t.chat_session_id = sqlc.arg('chat_session_id')
+  AND (
+    sqlc.narg('channel_context_revision')::bigint IS NULL
+    OR COALESCE(t.channel_context_revision, 1) = sqlc.narg('channel_context_revision')::bigint
+  )
+  AND t.session_id = sqlc.arg('session_id')::text
+  AND COALESCE(t.context->>'type', '') <> 'triage'
+  AND t.status IN ('completed', 'failed', 'cancelled');
 
 -- name: FailAgentTask :one
 -- Marks a task as failed. session_id and work_dir are merged via COALESCE so

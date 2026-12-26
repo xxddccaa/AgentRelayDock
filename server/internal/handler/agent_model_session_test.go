@@ -280,6 +280,9 @@ func TestUpdateAgentModelChangeClearsChatSessionResumePointer(t *testing.T) {
 	if claimed.Task.PriorSessionID != "" {
 		t.Fatalf("chat claim resumed the retired old-model session: PriorSessionID=%q", claimed.Task.PriorSessionID)
 	}
+	if !claimed.Task.PriorSessionResumeUnavailable {
+		t.Fatal("chat claim after a model change must disclose the retired-session continuity gap")
+	}
 }
 
 // The resume queries mirror taskfailure.crossModelHistoryRe in SQL, so the two
@@ -814,6 +817,9 @@ func TestUpdateAgentModelSameBindingAckAllowsHealthyLatePin(t *testing.T) {
 	if claimed.PriorWorkDir != "/tmp/healthy-late-pin" {
 		t.Fatalf("claim after late pin PriorWorkDir=%q, want /tmp/healthy-late-pin", claimed.PriorWorkDir)
 	}
+	if claimed.PriorSessionResumeUnavailable {
+		t.Fatal("a healthy session recorded on the same cancelled row must not trigger a retirement gap")
+	}
 }
 
 // The direct chat claim reads chat_session.session_id before consulting any
@@ -865,6 +871,9 @@ func TestUpdateAgentModelDirectChatClaimSkipsRetiredSessionPointer(t *testing.T)
 	if claimed.PriorWorkDir != "/tmp/healthy-history-workdir" {
 		t.Fatalf("claim lost work_dir fallback: PriorWorkDir=%q, want /tmp/healthy-history-workdir", claimed.PriorWorkDir)
 	}
+	if !claimed.PriorSessionResumeUnavailable {
+		t.Fatal("a retired pointer newer than the healthy fallback must disclose the continuity gap")
+	}
 }
 
 // Triage rows never mark execution sessions, so a triage retirement must not
@@ -898,6 +907,8 @@ func TestUpdateAgentModelDirectChatClaimIgnoresTriageRetirement(t *testing.T) {
 	})
 	if claimed := claimOneChatTask(t, runtimeID, daemonID); claimed.PriorSessionID != "ses-triage-retired" {
 		t.Fatalf("triage retirement suppressed the chat pointer: PriorSessionID=%q", claimed.PriorSessionID)
+	} else if claimed.PriorSessionResumeUnavailable {
+		t.Fatal("triage retirement must not trigger a chat continuity notice")
 	}
 }
 

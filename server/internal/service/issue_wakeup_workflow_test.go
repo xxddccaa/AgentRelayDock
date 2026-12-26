@@ -77,6 +77,18 @@ func TestRetryKeepsWorkflowHandoffBrief(t *testing.T) {
 	if got := retry(testutil.Cols{"handoff_note": "retired assignment note"}); got.HandoffNote.Valid {
 		t.Fatalf("retry revived a retired note: %q", got.HandoffNote.String)
 	}
+	// Relay retries keep their handoff note and round-9 fresh-session reset;
+	// ordinary tasks keep the existing semantics.
+	relayNote := "Relay round 9/10 — Review\n\nFresh diff review"
+	if got := retry(testutil.Cols{"handoff_note": relayNote, "force_fresh_session": true}); got.HandoffNote != (pgtype.Text{String: relayNote, Valid: true}) || !got.ForceFreshSession {
+		t.Fatalf("relay retry lost handoff or fresh flag: %+v / fresh=%v", got.HandoffNote, got.ForceFreshSession)
+	}
+	if got := retry(testutil.Cols{"handoff_note": "ordinary note", "force_fresh_session": true}); got.HandoffNote.Valid || got.ForceFreshSession {
+		t.Fatalf("ordinary retry changed semantics: note=%q fresh=%v", got.HandoffNote.String, got.ForceFreshSession)
+	}
+	if got := retry(testutil.Cols{"handoff_note": "ordinary note", "failure_reason": "codex_semantic_inactivity"}); got.HandoffNote.Valid || !got.ForceFreshSession {
+		t.Fatalf("semantic inactivity retry changed semantics: note=%q fresh=%v", got.HandoffNote.String, got.ForceFreshSession)
+	}
 }
 
 func TestManualRerunBindsToCurrentWorkflowStep(t *testing.T) {

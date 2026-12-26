@@ -1065,6 +1065,58 @@ func TestBackendResumeContinuityNoticeSuppressedWhenPromptAlreadyHasIt(t *testin
 	}
 }
 
+// A prompt that already carries the continuity notice (for example an
+// inherited handoff or a user message quoting it) must not get a second copy
+// appended by the per-turn context blocks.
+func TestSessionContinuityNoticeDeduplicatedWhenPromptAlreadyHasIt(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		task   Task
+		notice string
+	}{
+		{
+			name: "issue trigger comment already carries it",
+			task: Task{
+				IssueID:                       "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+				TriggerCommentID:              "comment-1",
+				TriggerCommentContent:         execenv.SessionContinuityNoticeIssue,
+				PriorSessionResumeUnavailable: true,
+			},
+			notice: execenv.SessionContinuityNoticeIssue,
+		},
+		{
+			name: "issue assignment handoff already carries it",
+			task: Task{
+				IssueID:                       "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+				HandoffNote:                   execenv.SessionContinuityNoticeIssue,
+				PriorSessionResumeUnavailable: true,
+			},
+			notice: execenv.SessionContinuityNoticeIssue,
+		},
+		{
+			name: "chat message already carries it",
+			task: Task{
+				ChatSessionID:                 "chat-1",
+				ChatMessage:                   execenv.SessionContinuityNoticeChatTranscript,
+				PriorSessionResumeUnavailable: true,
+			},
+			notice: execenv.SessionContinuityNoticeChatTranscript,
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			out := BuildPrompt(tc.task, "claude")
+			if got := strings.Count(out, tc.notice); got != 1 {
+				t.Fatalf("prompt carries %d copies of the continuity notice, want 1\n--- output ---\n%s", got, out)
+			}
+		})
+	}
+}
+
 // TestReconcileFreshRetryResult locks the GH #5975 review must-fix: the
 // poisoned prior session id (carried only on the first result) must never be
 // grafted onto the fresh retry's result, and a fresh retry that does not

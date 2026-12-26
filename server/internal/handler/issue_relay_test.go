@@ -2815,6 +2815,9 @@ func TestIssueRelayTransientRetryPreservesReviewStageAndFreshSession(t *testing.
 	completeRelayTask(t, uuidToString(f.latestTaskFor(t, f.coderID).ID), "round 9 changes")
 
 	reviewTask := f.latestTaskFor(t, f.reviewerID)
+	if !reviewTask.HandoffNote.Valid || !strings.Contains(reviewTask.HandoffNote.String, "Relay round 9/10 — Review") {
+		t.Fatalf("round 9 review task missing its relay handoff note: %q", reviewTask.HandoffNote.String)
+	}
 	failRelayTaskWithError(t, uuidToString(reviewTask.ID), "The stream was interrupted. Please continue the task you were working on.", "agent_error")
 
 	retriedRun := f.run(t)
@@ -2828,6 +2831,9 @@ func TestIssueRelayTransientRetryPreservesReviewStageAndFreshSession(t *testing.
 	if !retriedTask.ForceFreshSession {
 		t.Fatalf("round 9 review retry must preserve force_fresh_session=true")
 	}
+	if !retriedTask.HandoffNote.Valid || retriedTask.HandoffNote.String != reviewTask.HandoffNote.String {
+		t.Fatalf("round 9 review retry lost handoff_note: got %q, want %q", retriedTask.HandoffNote.String, reviewTask.HandoffNote.String)
+	}
 	comments := f.relaySystemComments(t)
 	if len(comments) != 1 || !strings.Contains(comments[0], "第 1/3 次") {
 		t.Fatalf("unexpected retry comments: %v", comments)
@@ -2836,6 +2842,97 @@ func TestIssueRelayTransientRetryPreservesReviewStageAndFreshSession(t *testing.
 	if final := f.run(t); final.Stage != issuerelay.StageApproved || final.Round != 9 {
 		t.Fatalf("expected approved round 9 after retry succeeded, got %+v", final)
 	}
+}
+
+// Automatic retries of relay tasks must keep both the handoff note (the
+// full-test command or review protocol) and the round-9 fresh-session reset;
+// ordinary issue tasks keep the previous retry semantics.
+func TestIssueRelayCreateRetryTaskPreservesRelayContext(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+
+	t.Run("relay round 9 review keeps handoff and fresh flag", func(t *testing.T) {
+		f := newRelayFixture(t)
+		f.start(t, false, "go test ./...")
+		parent := f.latestTaskFor(t, f.coderID)
+		note := issuerelay.ReviewNote(9, 10, 8, "coder summary")
+		dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'failed', completed_at = now(), handoff_note = $2, force_fresh_session = TRUE WHERE id = $1`, uuidToString(parent.ID), note)
+		child, err := testHandler.Queries.CreateRetryTask(ctx, db.CreateRetryTaskParams{ID: parent.ID})
+		if err != nil {
+			t.Fatalf("CreateRetryTask: %v", err)
+		}
+		if !child.HandoffNote.Valid || child.HandoffNote.String != note {
+			t.Fatalf("relay retry handoff_note = %q, want preserved note", child.HandoffNote.String)
+		}
+		if !child.ForceFreshSession {
+			t.Fatal("relay retry lost force_fresh_session=true")
+		}
+	})
+
+	t.Run("relay full test keeps handoff via last processed task", func(t *testing.T) {
+		f := newRelayFixture(t)
+		f.start(t, false, "go test ./...")
+		parent := f.latestTaskFor(t, f.coderID)
+		note := issuerelay.FullTestNote(4, 10, "go test ./...")
+		dbfx.Exec(t, `UPDATE issue_relay_run SET active_task_id = NULL, last_processed_task_id = $2 WHERE issue_id = $1`, f.issueID, uuidToString(parent.ID))
+		dbfx.Exec(t, `UPDATE agent_task_queue SET status = 'failed', completed_at = now(), handoff_note = $2, force_fresh_session = FALSE WHERE id = $1`, uuidToString(parent.ID), note)
+		child, err := testHandler.Queries.CreateRetryTask(ctx, db.CreateRetryTaskParams{ID: parent.ID})
+		if err != nil {
+			t.Fatalf("CreateRetryTask: %v", err)
+		}
+		if !child.HandoffNote.Valid || child.HandoffNote.String != note {
+			t.Fatalf("full-test retry handoff_note = %q, want preserved note", child.HandoffNote.String)
+		}
+		if child.ForceFreshSession {
+			t.Fatal("non-round-9 relay retry must not invent force_fresh_session=true")
+		}
+	})
+
+	t.Run("ordinary issue keeps prior retry semantics", func(t *testing.T) {
+		agentID := createHandlerTestAgent(t, "retry semantics "+uuid.NewString()[:8], nil)
+		runtimeID := handlerTestRuntimeID(t)
+		issueID := dbfx.Issue(t, "retry semantics issue "+uuid.NewString()[:8], testutil.Cols{"status": "in_progress"})
+		parentID := dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":          runtimeID,
+			"issue_id":            issueID,
+			"status":              "failed",
+			"completed_at":        testutil.Raw("now()"),
+			"handoff_note":        "ordinary handoff",
+			"force_fresh_session": true,
+		})
+		child, err := testHandler.Queries.CreateRetryTask(ctx, db.CreateRetryTaskParams{ID: parseUUID(parentID)})
+		if err != nil {
+			t.Fatalf("CreateRetryTask: %v", err)
+		}
+		if child.HandoffNote.Valid {
+			t.Fatalf("ordinary retry revived handoff_note %q", child.HandoffNote.String)
+		}
+		if child.ForceFreshSession {
+			t.Fatal("ordinary retry must keep the prior force_fresh_session semantics")
+		}
+
+		inactiveIssueID := dbfx.Issue(t, "retry semantics inactive "+uuid.NewString()[:8], testutil.Cols{"status": "in_progress"})
+		inactiveID := dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":     runtimeID,
+			"issue_id":       inactiveIssueID,
+			"status":         "failed",
+			"completed_at":   testutil.Raw("now()"),
+			"failure_reason": "codex_semantic_inactivity",
+			"handoff_note":   "ordinary handoff",
+		})
+		inactiveChild, err := testHandler.Queries.CreateRetryTask(ctx, db.CreateRetryTaskParams{ID: parseUUID(inactiveID)})
+		if err != nil {
+			t.Fatalf("CreateRetryTask (semantic inactivity): %v", err)
+		}
+		if !inactiveChild.ForceFreshSession {
+			t.Fatal("codex_semantic_inactivity must still force a fresh retry")
+		}
+		if inactiveChild.HandoffNote.Valid {
+			t.Fatalf("ordinary semantic-inactivity retry revived handoff_note %q", inactiveChild.HandoffNote.String)
+		}
+	})
 }
 
 func TestIssueRelayTransientFailureReasonOnlyRetriesCapAtThree(t *testing.T) {

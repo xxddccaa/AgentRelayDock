@@ -3318,7 +3318,8 @@ SELECT
          ELSE p.session_id END,
     p.work_dir,
     p.attempt + 1, COALESCE($3::int, p.max_attempts), p.id,
-    p.failure_reason IS NOT DISTINCT FROM 'codex_semantic_inactivity',
+    p.failure_reason IS NOT DISTINCT FROM 'codex_semantic_inactivity'
+      OR (relay_parent.is_relay AND p.force_fresh_session),
     p.is_leader_task,
     p.squad_id,
     p.usage_squad_id,
@@ -3330,15 +3331,29 @@ SELECT
     p.trigger_evidence_kind, p.trigger_evidence_ref_id, p.id,
     p.chat_input_task_id, $2,
     p.channel_context_revision,
-    -- Carried for a wakeup's prompt and a workflow handoff's brief (MUL-7420);
-    -- rows from before workflow_step existed may hold a retired assignment note.
-    CASE WHEN p.context->>'wakeup_id' IS NOT NULL OR p.workflow_step IS NOT NULL THEN p.handoff_note END,
+    -- Carried for a wakeup's prompt, a workflow handoff's brief (MUL-7420), and
+    -- an 8+2 relay step whose retry must keep the full-test command and reset
+    -- flag; rows from before workflow_step existed may hold a retired note.
+    CASE WHEN p.context->>'wakeup_id' IS NOT NULL
+              OR p.workflow_step IS NOT NULL
+              OR relay_parent.is_relay
+         THEN p.handoff_note END,
     -- A retry continues its parent's work, so it keeps the parent's step (MUL-7420).
     p.workflow_step,
     -- Named new_task_id, not id: $1 above is the PARENT task's id.
     COALESCE($6::uuid, gen_random_uuid())
 FROM agent_task_queue p
 LEFT JOIN agent a ON a.id = p.agent_id
+LEFT JOIN LATERAL (
+    SELECT (
+        EXISTS (
+            SELECT 1 FROM issue_relay_run r
+            WHERE r.issue_id = p.issue_id
+              AND (r.active_task_id = p.id OR r.last_processed_task_id = p.id)
+        )
+        OR COALESCE(p.handoff_note, '') LIKE 'Relay round %'
+    ) AS is_relay
+) relay_parent ON TRUE
 WHERE p.id = $1
   AND lock_task_owner_rows(p.agent_id, p.issue_id, COALESCE(a.runtime_id, p.runtime_id))
 ON CONFLICT (issue_id, agent_id, (COALESCE(comment_thread_id, '00000000-0000-0000-0000-000000000000'::uuid))) WHERE status IN ('queued', 'dispatched')
@@ -5036,6 +5051,36 @@ func (q *Queries) GetAgentToolDetailsReaders(ctx context.Context, id pgtype.UUID
 	return i, err
 }
 
+const getChatTaskSessionLatestTerminalAt = `-- name: GetChatTaskSessionLatestTerminalAt :one
+SELECT MAX(COALESCE(t.completed_at, t.started_at, t.dispatched_at, t.created_at))::timestamptz AS terminal_at
+FROM agent_task_queue t
+WHERE t.chat_session_id = $1
+  AND (
+    $2::bigint IS NULL
+    OR COALESCE(t.channel_context_revision, 1) = $2::bigint
+  )
+  AND t.session_id = $3::text
+  AND COALESCE(t.context->>'type', '') <> 'triage'
+  AND t.status IN ('completed', 'failed', 'cancelled')
+`
+
+type GetChatTaskSessionLatestTerminalAtParams struct {
+	ChatSessionID          pgtype.UUID `json:"chat_session_id"`
+	ChannelContextRevision pgtype.Int8 `json:"channel_context_revision"`
+	SessionID              string      `json:"session_id"`
+}
+
+// Latest terminal activity for one recorded chat session in the same channel
+// generation. The claim compares it with GetLatestChatTaskSessionRetirementAt
+// to tell a later healthy session (which clears the gap) from a chat whose
+// latest memory was actively retired (which must disclose the gap).
+func (q *Queries) GetChatTaskSessionLatestTerminalAt(ctx context.Context, arg GetChatTaskSessionLatestTerminalAtParams) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, getChatTaskSessionLatestTerminalAt, arg.ChatSessionID, arg.ChannelContextRevision, arg.SessionID)
+	var terminal_at pgtype.Timestamptz
+	err := row.Scan(&terminal_at)
+	return terminal_at, err
+}
+
 const getCommentThreadRootID = `-- name: GetCommentThreadRootID :one
 SELECT comment_thread_root_id($1::uuid)::uuid AS id
 `
@@ -5091,7 +5136,7 @@ WITH retired_sessions AS (
       AND t.status IN ('completed', 'failed', 'cancelled')
     ORDER BY t.session_id, COALESCE(t.completed_at, t.started_at, t.dispatched_at, t.created_at) DESC
 )
-SELECT session_id, work_dir, runtime_id, status, started_at, issue_snapshot FROM latest_per_session
+SELECT session_id, work_dir, runtime_id, status, started_at, issue_snapshot, terminal_at FROM latest_per_session
 WHERE session_id NOT IN (SELECT session_id FROM retired_sessions)
   AND (
     status IN ('completed', 'cancelled')
@@ -5162,6 +5207,7 @@ type GetLastTaskSessionRow struct {
 	Status        string             `json:"status"`
 	StartedAt     pgtype.Timestamptz `json:"started_at"`
 	IssueSnapshot []byte             `json:"issue_snapshot"`
+	TerminalAt    pgtype.Timestamptz `json:"terminal_at"`
 }
 
 // Find resume context for an agent/issue from completed, failed, or cancelled
@@ -5198,6 +5244,7 @@ func (q *Queries) GetLastTaskSession(ctx context.Context, arg GetLastTaskSession
 		&i.Status,
 		&i.StartedAt,
 		&i.IssueSnapshot,
+		&i.TerminalAt,
 	)
 	return i, err
 }
@@ -5229,6 +5276,40 @@ func (q *Queries) GetLatestChatTaskRolloutMissing(ctx context.Context, arg GetLa
 	var session_rollout_missing bool
 	err := row.Scan(&session_rollout_missing)
 	return session_rollout_missing, err
+}
+
+const getLatestChatTaskSessionRetirementAt = `-- name: GetLatestChatTaskSessionRetirementAt :one
+SELECT MAX(COALESCE(r.completed_at, r.started_at, r.dispatched_at, r.created_at))::timestamptz AS retired_at
+FROM agent_task_queue r
+WHERE r.chat_session_id = $1
+  AND (
+    $2::bigint IS NULL
+    OR COALESCE(r.channel_context_revision, 1) = $2::bigint
+  )
+  AND COALESCE(r.context->>'type', '') <> 'triage'
+  AND (
+    r.retired_session_id IS NOT NULL
+    OR CASE
+        WHEN jsonb_typeof(r.context->'retired_session_ids') = 'array'
+        THEN jsonb_array_length(r.context->'retired_session_ids') > 0
+        ELSE FALSE
+    END
+  )
+`
+
+type GetLatestChatTaskSessionRetirementAtParams struct {
+	ChatSessionID          pgtype.UUID `json:"chat_session_id"`
+	ChannelContextRevision pgtype.Int8 `json:"channel_context_revision"`
+}
+
+// Chat-session counterpart of GetLatestTaskSessionRetirementAt. Triage rows
+// never cross into execution sessions and channel generations retire
+// independently, so both filters match the chat resume queries.
+func (q *Queries) GetLatestChatTaskSessionRetirementAt(ctx context.Context, arg GetLatestChatTaskSessionRetirementAtParams) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, getLatestChatTaskSessionRetirementAt, arg.ChatSessionID, arg.ChannelContextRevision)
+	var retired_at pgtype.Timestamptz
+	err := row.Scan(&retired_at)
+	return retired_at, err
 }
 
 const getLatestTaskRoleForIssueAndAgent = `-- name: GetLatestTaskRoleForIssueAndAgent :one
@@ -5291,6 +5372,39 @@ func (q *Queries) GetLatestTaskRolloutMissing(ctx context.Context, arg GetLatest
 	var session_rollout_missing bool
 	err := row.Scan(&session_rollout_missing)
 	return session_rollout_missing, err
+}
+
+const getLatestTaskSessionRetirementAt = `-- name: GetLatestTaskSessionRetirementAt :one
+SELECT MAX(COALESCE(r.completed_at, r.started_at, r.dispatched_at, r.created_at))::timestamptz AS retired_at
+FROM agent_task_queue r
+WHERE r.agent_id = $1
+  AND r.issue_id = $2
+  AND COALESCE(r.context->>'type', '') <> 'triage'
+  AND (
+    r.retired_session_id IS NOT NULL
+    OR CASE
+        WHEN jsonb_typeof(r.context->'retired_session_ids') = 'array'
+        THEN jsonb_array_length(r.context->'retired_session_ids') > 0
+        ELSE FALSE
+    END
+  )
+`
+
+type GetLatestTaskSessionRetirementAtParams struct {
+	AgentID pgtype.UUID `json:"agent_id"`
+	IssueID pgtype.UUID `json:"issue_id"`
+}
+
+// Newest terminal activity among this agent/issue's non-triage rows that
+// actively retired a session (scalar marker or context ledger), or NULL when
+// none has. Compare it with the resumable session the claim picked: a later
+// retirement means the newest turn's memory was dropped even when an older
+// healthy session is resumed, while a later healthy session clears the gap.
+func (q *Queries) GetLatestTaskSessionRetirementAt(ctx context.Context, arg GetLatestTaskSessionRetirementAtParams) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, getLatestTaskSessionRetirementAt, arg.AgentID, arg.IssueID)
+	var retired_at pgtype.Timestamptz
+	err := row.Scan(&retired_at)
+	return retired_at, err
 }
 
 const getWorkspaceAgentActivity30d = `-- name: GetWorkspaceAgentActivity30d :many

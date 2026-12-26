@@ -338,12 +338,12 @@ type DaemonRegisterRequest struct {
 	// may have registered under before switching to a persistent UUID. The
 	// handler merges any matching runtime rows into the new row so agents
 	// and tasks keep working without manual intervention.
-	LegacyDaemonIDs []string `json:"legacy_daemon_ids"`
-	DeviceName      string   `json:"device_name"`
-	CLIVersion               string `json:"cli_version"` // multica CLI version
-	LaunchedBy               string `json:"launched_by"` // "desktop" when spawned by the Electron app
-	DaemonMaxConcurrentTasks *int   `json:"daemon_max_concurrent_tasks,omitempty"`
-	Runtimes        []struct {
+	LegacyDaemonIDs          []string `json:"legacy_daemon_ids"`
+	DeviceName               string   `json:"device_name"`
+	CLIVersion               string   `json:"cli_version"` // multica CLI version
+	LaunchedBy               string   `json:"launched_by"` // "desktop" when spawned by the Electron app
+	DaemonMaxConcurrentTasks *int     `json:"daemon_max_concurrent_tasks,omitempty"`
+	Runtimes                 []struct {
 		Name        string `json:"name"`
 		RuntimeMode string `json:"runtime_mode,omitempty"`
 		Type        string `json:"type"`
@@ -3085,11 +3085,12 @@ func rerunSourceMatchesTaskScope(task, source db.AgentTaskQueue) bool {
 }
 
 // applyFreshSessionRetryWorkdir resolves the prior pointers for an automatic
-// retry that must start a fresh session. CreateRetryTask forces one only when
-// the parent's failure poisoned the conversation (currently
-// codex_semantic_inactivity), and still copies the parent's work_dir onto the
-// child: a poisoned conversation says nothing about the files it left behind,
-// the same contract the manual-retry branch applies (MUL-4869, MUL-7034).
+// retry that must start a fresh session. CreateRetryTask forces one when the
+// parent's failure poisoned the conversation (codex_semantic_inactivity) or
+// when an 8+2 relay parent required a fresh round (round-9 re-review), and
+// still copies the parent's work_dir onto the child: a discarded conversation
+// says nothing about the files it left behind, the same contract the
+// manual-retry branch applies (MUL-4869, MUL-7034).
 //
 // The workdir is offered only to a daemon whose `multica repo checkout` keeps
 // an existing checkout's work (DaemonCapabilityCheckoutKeepsWorkV1). The fresh
@@ -3894,10 +3895,12 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 			// context across turns. The "Focus on the comment below" guard in
 			// prompt.go defends against inheriting the prior turn's "Done."
 			// marker, and GetLastTaskSession already excludes poisoned sessions.
+			var priorTerminalAt pgtype.Timestamptz
 			if prior, err := h.Queries.GetLastTaskSession(r.Context(), db.GetLastTaskSessionParams{
 				AgentID: task.AgentID,
 				IssueID: task.IssueID,
 			}); err == nil && prior.SessionID.Valid {
+				priorTerminalAt = prior.TerminalAt
 				if prior.RuntimeID == task.RuntimeID {
 					resp.PriorSessionID = prior.SessionID.String
 					resumedRunStartedAt = prior.StartedAt
@@ -3924,6 +3927,20 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 				IssueID: task.IssueID,
 			}); err == nil && missing {
 				resp.PriorSessionResumeUnavailable = true
+			}
+			// A model/runtime change or an explicit retirement drops a session
+			// instead of leaving a rollout to recover. When no healthy session
+			// terminated at or after the latest retirement, the run starts from
+			// lost working memory and must disclose the gap. A brand-new issue
+			// has no retirement timestamp and therefore never emits a notice.
+			if retiredAt, err := h.Queries.GetLatestTaskSessionRetirementAt(r.Context(), db.GetLatestTaskSessionRetirementAtParams{
+				AgentID: task.AgentID,
+				IssueID: task.IssueID,
+			}); err == nil && retiredAt.Valid {
+				newerHealthy := priorTerminalAt.Valid && !priorTerminalAt.Time.Before(retiredAt.Time)
+				if !newerHealthy {
+					resp.PriorSessionResumeUnavailable = true
+				}
 			}
 		} else if task.RetryOfTaskID.Valid {
 			// Automatic retry that must start a fresh session: continue in the
@@ -4160,12 +4177,14 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 			if task.ChannelContextRevision.Valid {
 				contextRevision = task.ChannelContextRevision
 			}
-			// GetLastChatTaskSession currently has exactly two consumers: the
-			// prior session and prior workdir fields. Keep this guard coupled to
-			// both so adding a third consumer cannot silently skip its fallback.
-			// Context-scoped channel tasks always resolve both fields from task
-			// rows in their own generation; the Chat-wide pointer may belong to a
-			// different generation when independent debounce timers race.
+			// The fallback supplies the session and workdir fields when the
+			// direct pointer cannot, and its session also tells the retirement
+			// check below whether a healthy session outlived the latest
+			// retirement. Context-scoped channel tasks always resolve both
+			// fields from task rows in their own generation; the Chat-wide
+			// pointer may belong to a different generation when independent
+			// debounce timers race.
+			fallbackSessionID := ""
 			if task.ChannelContextRevision.Valid || chatSessionResumeFallbackNeeded(resp.PriorSessionID, resp.PriorWorkDir) {
 				h.Metrics.RecordChatClaimSessionFallbackNeeded()
 				started := time.Now()
@@ -4177,6 +4196,7 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 				switch {
 				case err == nil && prior.SessionID.Valid:
 					h.Metrics.RecordChatClaimSessionFallbackHit()
+					fallbackSessionID = prior.SessionID.String
 					if resp.PriorSessionID == "" && !suppressSessionHistory && prior.RuntimeID == task.RuntimeID {
 						resp.PriorSessionID = prior.SessionID.String
 					}
@@ -4205,6 +4225,45 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 			h.Metrics.ObserveChatClaimRolloutMissingQuery(time.Since(started).Seconds())
 			if err == nil && missing {
 				resp.PriorSessionResumeUnavailable = true
+			}
+
+			// Active retirement (model/runtime change or cancel-ack) removes
+			// the old provider session instead of leaving a rollout to recover.
+			// When no healthy session terminated at or after the latest
+			// retirement, the run starts from lost working memory and must
+			// disclose the gap. A brand-new chat has no retirement timestamp
+			// and therefore never emits the notice.
+			if retiredAt, err := h.Queries.GetLatestChatTaskSessionRetirementAt(r.Context(), db.GetLatestChatTaskSessionRetirementAtParams{
+				ChatSessionID:          cs.ID,
+				ChannelContextRevision: contextRevision,
+			}); err == nil && retiredAt.Valid {
+				newerHealthy := false
+				checkedSessionID := ""
+				for _, sessionID := range []string{resp.PriorSessionID, fallbackSessionID} {
+					if sessionID == "" || sessionID == checkedSessionID {
+						continue
+					}
+					checkedSessionID = sessionID
+					at, atErr := h.Queries.GetChatTaskSessionLatestTerminalAt(r.Context(), db.GetChatTaskSessionLatestTerminalAtParams{
+						ChatSessionID:          cs.ID,
+						ChannelContextRevision: contextRevision,
+						SessionID:              sessionID,
+					})
+					if atErr != nil {
+						slog.Warn("chat claim: retired-session terminal lookup failed",
+							"task_id", uuidToString(task.ID),
+							"chat_session_id", uuidToString(cs.ID),
+							"error", atErr)
+						continue
+					}
+					if at.Valid && !at.Time.Before(retiredAt.Time) {
+						newerHealthy = true
+						break
+					}
+				}
+				if !newerHealthy {
+					resp.PriorSessionResumeUnavailable = true
+				}
 			}
 		} else if task.RetryOfTaskID.Valid {
 			// Same as the issue branch. The retry lineage is what separates this

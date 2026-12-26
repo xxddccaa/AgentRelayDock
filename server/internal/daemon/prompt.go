@@ -64,11 +64,15 @@ func backendResumeContinuityNotice(task Task) string {
 //
 // Returns "" when none of the blocks apply.
 func perTurnContextBlocks(task Task, opts promptOpts) string {
+	return perTurnContextBlocksForBody(task, opts, false)
+}
+
+func perTurnContextBlocksForBody(task Task, opts promptOpts, bodyHasContinuityNotice bool) string {
 	var b strings.Builder
 	b.WriteString(buildSharedLocalDirectoryBlock(opts.sharedLocalDirectory))
 	b.WriteString(buildWorktreeReplayConflictBlock(opts.worktreeReplayConflicts))
 	b.WriteString(buildWorktreeBranchBlock(opts.worktreeBranch, opts.worktreeBase, opts.worktreeCommitsAllLeftovers, opts.worktreeReadOnly))
-	if task.PriorSessionResumeUnavailable {
+	if task.PriorSessionResumeUnavailable && !bodyHasContinuityNotice {
 		b.WriteString(sessionContinuityNoticeFor(task))
 	}
 	b.WriteString(execenv.BuildOnBehalfOfBlock(task.InitiatorName, task.InitiatorEmail))
@@ -363,7 +367,10 @@ func BuildPrompt(task Task, provider string, options ...PromptOption) string {
 	// Run-scoped context is appended, never prepended: everything ahead of it
 	// is stable across runs of a resumed session, and appending keeps it after
 	// the cached prefix (MUL-5377).
-	if blocks := perTurnContextBlocks(task, opts); blocks != "" {
+	// A body that already carries this run's notice (for example an inherited
+	// handoff or user message quoting it) must not get a second copy appended.
+	bodyHasNotice := task.PriorSessionResumeUnavailable && strings.Contains(body, sessionContinuityNoticeFor(task))
+	if blocks := perTurnContextBlocksForBody(task, opts, bodyHasNotice); blocks != "" {
 		if !strings.HasSuffix(body, "\n\n") {
 			body += "\n"
 		}
