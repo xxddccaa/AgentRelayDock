@@ -1096,6 +1096,17 @@ func TestSessionContinuityNoticeDeduplicatedWhenPromptAlreadyHasIt(t *testing.T)
 			notice: execenv.SessionContinuityNoticeIssue,
 		},
 		{
+			name: "coalesced comment already carries it",
+			task: Task{
+				IssueID:                       "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+				TriggerCommentID:              "comment-1",
+				TriggerCommentContent:         "please read the folded comment",
+				CoalescedComments:             []CoalescedCommentData{{ID: "comment-0", Content: execenv.SessionContinuityNoticeIssue}},
+				PriorSessionResumeUnavailable: true,
+			},
+			notice: execenv.SessionContinuityNoticeIssue,
+		},
+		{
 			name: "chat message already carries it",
 			task: Task{
 				ChatSessionID:                 "chat-1",
@@ -1110,8 +1121,14 @@ func TestSessionContinuityNoticeDeduplicatedWhenPromptAlreadyHasIt(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			out := BuildPrompt(tc.task, "claude")
-			if got := strings.Count(out, tc.notice); got != 1 {
-				t.Fatalf("prompt carries %d copies of the continuity notice, want 1\n--- output ---\n%s", got, out)
+			// Count heading occurrences in the rendered prompt: blockquote
+			// prefixes (handoff lines, folded comments) still carry the heading,
+			// so both quoted and unquoted copies must count toward the total.
+			if got := strings.Count(out, "## Session Continuity Notice"); got != 1 {
+				t.Fatalf("prompt carries %d rendered copies of the continuity notice, want 1\n--- output ---\n%s", got, out)
+			}
+			if got := strings.Count(stripBlockquoteMarkers(out), strings.TrimSpace(tc.notice)); got != 1 {
+				t.Fatalf("prompt carries %d full copies of the continuity notice after quote normalization, want 1\n--- output ---\n%s", got, out)
 			}
 		})
 	}

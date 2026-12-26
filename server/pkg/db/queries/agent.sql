@@ -603,6 +603,10 @@ WHERE id = $1 AND issue_id IS NULL
 --
 -- Keep work_dir for every retry, but clear resume context for unsafe sessions.
 -- Keep failure predicates aligned with resumeUnsafeFailureReason and resume lookups.
+-- Drop the parent's retired_session_ids ledger: those retirements happened on
+-- the parent's timeline, and copied onto the child they would look like a new
+-- retirement newer than a healthy replacement session. The parent row keeps
+-- the ledger, so every retired session stays protected from resume.
 -- Composio uses the agent owner's connection; originator remains audit provenance.
 --
 -- Owner-row locks fence workspace teardown. Slot conflicts yield no row instead
@@ -629,7 +633,12 @@ SELECT
     p.doc_id, p.doc_thread_id, p.doc_comment_id,
     CASE WHEN sqlc.narg(fire_at)::timestamptz IS NOT NULL THEN 'deferred' ELSE 'queued' END,
     CASE WHEN p.chat_session_id IS NOT NULL THEN GREATEST(p.priority, 3) ELSE p.priority END,
-    p.trigger_comment_id, p.coalesced_comment_ids, p.trigger_summary, p.context,
+    p.trigger_comment_id, p.coalesced_comment_ids, p.trigger_summary,
+    CASE
+        WHEN jsonb_typeof(p.context) = 'object'
+        THEN p.context - 'retired_session_ids'
+        ELSE p.context
+    END,
     CASE WHEN p.failure_reason IS NOT DISTINCT FROM 'codex_semantic_inactivity'
               OR COALESCE(a.runtime_id, p.runtime_id) IS DISTINCT FROM p.runtime_id THEN NULL
          ELSE p.session_id END,
@@ -1476,6 +1485,9 @@ LIMIT 1;
 -- none has. Compare it with the resumable session the claim picked: a later
 -- retirement means the newest turn's memory was dropped even when an older
 -- healthy session is resumed, while a later healthy session clears the gap.
+-- A retry child can carry a copied ledger from its parent without having
+-- retired anything itself; genuine retirements always leave the scalar marker,
+-- so a ledger alone on a retry row is inherited history, not a new event.
 SELECT MAX(COALESCE(r.completed_at, r.started_at, r.dispatched_at, r.created_at))::timestamptz AS retired_at
 FROM agent_task_queue r
 WHERE r.agent_id = $1
@@ -1483,11 +1495,14 @@ WHERE r.agent_id = $1
   AND COALESCE(r.context->>'type', '') <> 'triage'
   AND (
     r.retired_session_id IS NOT NULL
-    OR CASE
-        WHEN jsonb_typeof(r.context->'retired_session_ids') = 'array'
-        THEN jsonb_array_length(r.context->'retired_session_ids') > 0
-        ELSE FALSE
-    END
+    OR (
+      r.retry_of_task_id IS NULL
+      AND CASE
+          WHEN jsonb_typeof(r.context->'retired_session_ids') = 'array'
+          THEN jsonb_array_length(r.context->'retired_session_ids') > 0
+          ELSE FALSE
+      END
+    )
   );
 
 -- name: GetLatestChatTaskRolloutMissing :one
@@ -1509,7 +1524,8 @@ LIMIT 1;
 -- name: GetLatestChatTaskSessionRetirementAt :one
 -- Chat-session counterpart of GetLatestTaskSessionRetirementAt. Triage rows
 -- never cross into execution sessions and channel generations retire
--- independently, so both filters match the chat resume queries.
+-- independently, so both filters match the chat resume queries. The retry-row
+-- ledger rule mirrors the issue-side query for the same inherited-history case.
 SELECT MAX(COALESCE(r.completed_at, r.started_at, r.dispatched_at, r.created_at))::timestamptz AS retired_at
 FROM agent_task_queue r
 WHERE r.chat_session_id = sqlc.arg('chat_session_id')
@@ -1520,11 +1536,14 @@ WHERE r.chat_session_id = sqlc.arg('chat_session_id')
   AND COALESCE(r.context->>'type', '') <> 'triage'
   AND (
     r.retired_session_id IS NOT NULL
-    OR CASE
-        WHEN jsonb_typeof(r.context->'retired_session_ids') = 'array'
-        THEN jsonb_array_length(r.context->'retired_session_ids') > 0
-        ELSE FALSE
-    END
+    OR (
+      r.retry_of_task_id IS NULL
+      AND CASE
+          WHEN jsonb_typeof(r.context->'retired_session_ids') = 'array'
+          THEN jsonb_array_length(r.context->'retired_session_ids') > 0
+          ELSE FALSE
+      END
+    )
   );
 
 -- name: GetChatTaskSessionLatestTerminalAt :one

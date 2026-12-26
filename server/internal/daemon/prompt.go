@@ -369,7 +369,7 @@ func BuildPrompt(task Task, provider string, options ...PromptOption) string {
 	// the cached prefix (MUL-5377).
 	// A body that already carries this run's notice (for example an inherited
 	// handoff or user message quoting it) must not get a second copy appended.
-	bodyHasNotice := task.PriorSessionResumeUnavailable && strings.Contains(body, sessionContinuityNoticeFor(task))
+	bodyHasNotice := task.PriorSessionResumeUnavailable && bodyCarriesContinuityNotice(body, sessionContinuityNoticeFor(task))
 	if blocks := perTurnContextBlocksForBody(task, opts, bodyHasNotice); blocks != "" {
 		if !strings.HasSuffix(body, "\n\n") {
 			body += "\n"
@@ -377,6 +377,34 @@ func BuildPrompt(task Task, provider string, options ...PromptOption) string {
 		body += blocks
 	}
 	return body
+}
+
+// bodyCarriesContinuityNotice matches the notice after blockquote rendering.
+// Handoffs quote every line and folded comments nest their quote markers, so
+// the raw notice text is split by prefixes even though the model still sees it.
+func bodyCarriesContinuityNotice(body, notice string) bool {
+	if strings.Contains(body, notice) {
+		return true
+	}
+	return strings.Contains(stripBlockquoteMarkers(body), strings.TrimSpace(stripBlockquoteMarkers(notice)))
+}
+
+func stripBlockquoteMarkers(text string) string {
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		for {
+			trimmed := strings.TrimLeft(line, " \t")
+			if !strings.HasPrefix(trimmed, ">") {
+				break
+			}
+			line = trimmed[1:]
+			if strings.HasPrefix(line, " ") {
+				line = line[1:]
+			}
+		}
+		lines[i] = strings.TrimRight(line, " \t")
+	}
+	return strings.Join(lines, "\n")
 }
 
 func buildPromptBody(task Task, provider string) string {

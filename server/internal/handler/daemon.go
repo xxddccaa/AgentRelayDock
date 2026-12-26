@@ -3062,6 +3062,19 @@ func (h *Handler) rerunSessionRetired(ctx context.Context, agentID pgtype.UUID, 
 	return retired
 }
 
+func taskContextHasRetiredSessionIDs(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var payload struct {
+		RetiredSessionIDs []json.RawMessage `json:"retired_session_ids"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return false
+	}
+	return len(payload.RetiredSessionIDs) > 0
+}
+
 func rerunSourceMatchesTaskScope(task, source db.AgentTaskQueue) bool {
 	if task.AgentID != source.AgentID {
 		return false
@@ -3855,8 +3868,17 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 				if src.WorkDir.Valid {
 					resp.PriorWorkDir = src.WorkDir.String
 				}
-				sourceSessionRetired := src.SessionID.Valid &&
-					h.rerunSessionRetired(r.Context(), task.AgentID, src.SessionID.String)
+				// With no session_id left on the row (a model switch moved a
+				// later session into the context ledger and cleared the
+				// pointer), the source's own retirement records still prove
+				// its conversation is gone. Keep the exact source: never look
+				// up another run's session to replace it.
+				sourceSessionRetired := false
+				if src.SessionID.Valid {
+					sourceSessionRetired = h.rerunSessionRetired(r.Context(), task.AgentID, src.SessionID.String)
+				} else {
+					sourceSessionRetired = src.RetiredSessionID.Valid || taskContextHasRetiredSessionIDs(src.Context)
+				}
 				if sourceSessionRetired {
 					// The source's own conversation is gone for good; tell the
 					// agent rather than letting it assume continuity.
@@ -3900,8 +3922,11 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 				AgentID: task.AgentID,
 				IssueID: task.IssueID,
 			}); err == nil && prior.SessionID.Valid {
-				priorTerminalAt = prior.TerminalAt
 				if prior.RuntimeID == task.RuntimeID {
+					// Only a session this claim can actually resume may clear
+					// a later retirement gap. A newer row from another runtime
+					// is rejected below and leaves the run cold.
+					priorTerminalAt = prior.TerminalAt
 					resp.PriorSessionID = prior.SessionID.String
 					resumedRunStartedAt = prior.StartedAt
 					// Same rule as the rerun path: date the deltas from the run
@@ -4178,13 +4203,13 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 				contextRevision = task.ChannelContextRevision
 			}
 			// The fallback supplies the session and workdir fields when the
-			// direct pointer cannot, and its session also tells the retirement
-			// check below whether a healthy session outlived the latest
-			// retirement. Context-scoped channel tasks always resolve both
-			// fields from task rows in their own generation; the Chat-wide
-			// pointer may belong to a different generation when independent
-			// debounce timers race.
-			fallbackSessionID := ""
+			// direct pointer cannot. Only a session adopted as this claim's
+			// resumable session may clear the retirement check below; a newer
+			// row from another runtime is rejected by the adoption guard.
+			// Context-scoped channel tasks always resolve both fields from
+			// task rows in their own generation; the Chat-wide pointer may
+			// belong to a different generation when independent debounce
+			// timers race.
 			if task.ChannelContextRevision.Valid || chatSessionResumeFallbackNeeded(resp.PriorSessionID, resp.PriorWorkDir) {
 				h.Metrics.RecordChatClaimSessionFallbackNeeded()
 				started := time.Now()
@@ -4196,7 +4221,6 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 				switch {
 				case err == nil && prior.SessionID.Valid:
 					h.Metrics.RecordChatClaimSessionFallbackHit()
-					fallbackSessionID = prior.SessionID.String
 					if resp.PriorSessionID == "" && !suppressSessionHistory && prior.RuntimeID == task.RuntimeID {
 						resp.PriorSessionID = prior.SessionID.String
 					}
@@ -4238,27 +4262,19 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 				ChannelContextRevision: contextRevision,
 			}); err == nil && retiredAt.Valid {
 				newerHealthy := false
-				checkedSessionID := ""
-				for _, sessionID := range []string{resp.PriorSessionID, fallbackSessionID} {
-					if sessionID == "" || sessionID == checkedSessionID {
-						continue
-					}
-					checkedSessionID = sessionID
+				if resp.PriorSessionID != "" {
 					at, atErr := h.Queries.GetChatTaskSessionLatestTerminalAt(r.Context(), db.GetChatTaskSessionLatestTerminalAtParams{
 						ChatSessionID:          cs.ID,
 						ChannelContextRevision: contextRevision,
-						SessionID:              sessionID,
+						SessionID:              resp.PriorSessionID,
 					})
 					if atErr != nil {
 						slog.Warn("chat claim: retired-session terminal lookup failed",
 							"task_id", uuidToString(task.ID),
 							"chat_session_id", uuidToString(cs.ID),
 							"error", atErr)
-						continue
-					}
-					if at.Valid && !at.Time.Before(retiredAt.Time) {
+					} else if at.Valid && !at.Time.Before(retiredAt.Time) {
 						newerHealthy = true
-						break
 					}
 				}
 				if !newerHealthy {

@@ -2,10 +2,12 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"testing"
 
 	"github.com/multica-ai/multica/server/internal/testutil"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
 func claimSessionContinuityTask(t *testing.T, runtimeID, daemonID string) *AgentTaskResponse {
@@ -101,6 +103,37 @@ func TestGetLastTaskSession_RetirementContinuityGap(t *testing.T) {
 		}
 		if claimed.PriorSessionResumeUnavailable {
 			t.Fatal("a healthy session newer than the retirement must clear the gap")
+		}
+	})
+
+	t.Run("old runtime late healthy session does not clear gap", func(t *testing.T) {
+		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+		otherRuntimeID := createRuntimeGuardRuntime(t, ctx, "kimi")
+		issueID := dbfx.Issue(t, "old runtime late healthy issue", testutil.Cols{"status": "in_progress"})
+		dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":         runtimeID,
+			"issue_id":           issueID,
+			"status":             "completed",
+			"session_id":         "ses-retired-model",
+			"retired_session_id": "ses-retired-model",
+			"started_at":         testutil.Raw("now() - interval '6 minutes'"),
+			"completed_at":       testutil.Raw("now() - interval '5 minutes'"),
+		})
+		dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":   otherRuntimeID,
+			"issue_id":     issueID,
+			"status":       "completed",
+			"session_id":   "ses-old-runtime-newer",
+			"started_at":   testutil.Raw("now() - interval '2 minutes'"),
+			"completed_at": testutil.Raw("now() - interval '1 minute'"),
+		})
+		queueSessionContinuityTask(t, agentID, runtimeID, issueID, "")
+		claimed := claimSessionContinuityTask(t, runtimeID, daemonID)
+		if claimed.PriorSessionID != "" {
+			t.Fatalf("claim resumed session from another runtime: PriorSessionID=%q", claimed.PriorSessionID)
+		}
+		if !claimed.PriorSessionResumeUnavailable {
+			t.Fatal("a late session on another runtime must not clear the retirement gap")
 		}
 	})
 
@@ -267,6 +300,37 @@ func TestUpdateAgentModelRetiredChatContinuityGap(t *testing.T) {
 		}
 	})
 
+	t.Run("old runtime late healthy session does not clear gap", func(t *testing.T) {
+		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+		otherRuntimeID := createRuntimeGuardRuntime(t, ctx, "kimi")
+		chatSessionID := dbfx.ChatSession(t, agentID, testutil.Cols{"title": "old runtime late healthy chat"})
+		dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":         runtimeID,
+			"chat_session_id":    chatSessionID,
+			"status":             "completed",
+			"session_id":         "ses-retired-model",
+			"retired_session_id": "ses-retired-model",
+			"started_at":         testutil.Raw("now() - interval '6 minutes'"),
+			"completed_at":       testutil.Raw("now() - interval '5 minutes'"),
+		})
+		dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":      otherRuntimeID,
+			"chat_session_id": chatSessionID,
+			"status":          "completed",
+			"session_id":      "ses-old-runtime-newer",
+			"started_at":      testutil.Raw("now() - interval '2 minutes'"),
+			"completed_at":    testutil.Raw("now() - interval '1 minute'"),
+		})
+		queueSessionContinuityTask(t, agentID, runtimeID, "", chatSessionID)
+		claimed := claimSessionContinuityTask(t, runtimeID, daemonID)
+		if claimed.PriorSessionID != "" {
+			t.Fatalf("chat claim resumed session from another runtime: PriorSessionID=%q", claimed.PriorSessionID)
+		}
+		if !claimed.PriorSessionResumeUnavailable {
+			t.Fatal("a late chat session on another runtime must not clear the retirement gap")
+		}
+	})
+
 	t.Run("retirement ledger discloses gap", func(t *testing.T) {
 		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
 		chatSessionID := dbfx.ChatSession(t, agentID, testutil.Cols{"title": "ledger retirement chat"})
@@ -282,6 +346,340 @@ func TestUpdateAgentModelRetiredChatContinuityGap(t *testing.T) {
 		claimed := claimSessionContinuityTask(t, runtimeID, daemonID)
 		if !claimed.PriorSessionResumeUnavailable {
 			t.Fatal("chat claim must disclose a retirement recorded in the context ledger")
+		}
+	})
+}
+
+// Manual Continue selects one exact source run. When that run recorded a
+// retirement (scalar marker or context ledger) and its session pointer was
+// cleared, the cold start must disclose the gap without borrowing another
+// run's healthy session. An explicitly fresh rerun stays silent.
+func TestGetLastTaskSession_ManualContinueRetirementGap(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+
+	claimManualContinue := func(t *testing.T, agentID, runtimeID, daemonID, issueID string, sourceCols testutil.Cols, fresh bool) *AgentTaskResponse {
+		t.Helper()
+		sourceCols["agent_id"] = agentID
+		sourceCols["runtime_id"] = runtimeID
+		sourceCols["issue_id"] = issueID
+		if _, ok := sourceCols["status"]; !ok {
+			sourceCols["status"] = "failed"
+		}
+		if _, ok := sourceCols["failure_reason"]; !ok {
+			sourceCols["failure_reason"] = "timeout"
+		}
+		sourceID := dbfx.Task(t, agentID, sourceCols)
+		childCols := testutil.Cols{
+			"runtime_id":          runtimeID,
+			"issue_id":            issueID,
+			"priority":            1000,
+			"rerun_of_task_id":    sourceID,
+			"force_fresh_session": true,
+		}
+		if fresh {
+			childCols["context"] = testutil.Raw(`'{"fresh_rerun":true}'::jsonb`)
+		}
+		dbfx.Task(t, agentID, childCols)
+		return claimSessionContinuityTask(t, runtimeID, daemonID)
+	}
+
+	t.Run("ledger retirement with cleared session discloses gap", func(t *testing.T) {
+		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+		issueID := dbfx.Issue(t, "manual continue ledger issue", testutil.Cols{"status": "in_progress"})
+		dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":   runtimeID,
+			"issue_id":     issueID,
+			"status":       "completed",
+			"session_id":   "ses-other-healthy",
+			"started_at":   testutil.Raw("now() - interval '2 minutes'"),
+			"completed_at": testutil.Raw("now() - interval '1 minute'"),
+		})
+		claimed := claimManualContinue(t, agentID, runtimeID, daemonID, issueID, testutil.Cols{
+			"work_dir":           "/tmp/manual-continue-ledger",
+			"retired_session_id": "ses-source-first",
+			"context":            testutil.Raw(`'{"retired_session_ids":["ses-source-second"]}'::jsonb`),
+		}, false)
+		if claimed.PriorSessionID != "" {
+			t.Fatalf("manual Continue borrowed a session: PriorSessionID=%q", claimed.PriorSessionID)
+		}
+		if claimed.PriorWorkDir != "/tmp/manual-continue-ledger" {
+			t.Fatalf("manual Continue PriorWorkDir=%q, want source workdir", claimed.PriorWorkDir)
+		}
+		if !claimed.PriorSessionResumeUnavailable {
+			t.Fatal("manual Continue of a retired source must disclose the continuity gap")
+		}
+	})
+
+	t.Run("scalar retirement with cleared session discloses gap", func(t *testing.T) {
+		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+		issueID := dbfx.Issue(t, "manual continue scalar issue", testutil.Cols{"status": "in_progress"})
+		claimed := claimManualContinue(t, agentID, runtimeID, daemonID, issueID, testutil.Cols{
+			"retired_session_id": "ses-source-retired",
+		}, false)
+		if claimed.PriorSessionID != "" {
+			t.Fatalf("manual Continue resumed cleared session: PriorSessionID=%q", claimed.PriorSessionID)
+		}
+		if !claimed.PriorSessionResumeUnavailable {
+			t.Fatal("manual Continue of a scalar-retired source must disclose the continuity gap")
+		}
+	})
+
+	t.Run("explicit fresh rerun stays silent", func(t *testing.T) {
+		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+		issueID := dbfx.Issue(t, "manual continue fresh issue", testutil.Cols{"status": "in_progress"})
+		claimed := claimManualContinue(t, agentID, runtimeID, daemonID, issueID, testutil.Cols{
+			"work_dir":           "/tmp/manual-continue-fresh",
+			"retired_session_id": "ses-source-first",
+			"context":            testutil.Raw(`'{"retired_session_ids":["ses-source-second"]}'::jsonb`),
+		}, true)
+		if claimed.PriorSessionID != "" || claimed.PriorWorkDir != "" {
+			t.Fatalf("fresh rerun inherited source pointers: session=%q workdir=%q", claimed.PriorSessionID, claimed.PriorWorkDir)
+		}
+		if claimed.PriorSessionResumeUnavailable {
+			t.Fatal("an explicitly fresh rerun must not emit a continuity notice")
+		}
+	})
+
+	t.Run("newer source session still resumes past older retirement marker", func(t *testing.T) {
+		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+		issueID := dbfx.Issue(t, "manual continue healthy issue", testutil.Cols{"status": "in_progress"})
+		claimed := claimManualContinue(t, agentID, runtimeID, daemonID, issueID, testutil.Cols{
+			"session_id":         "ses-new-model",
+			"retired_session_id": "ses-old-model",
+		}, false)
+		if claimed.PriorSessionID != "ses-new-model" {
+			t.Fatalf("manual Continue resumed %q, want ses-new-model", claimed.PriorSessionID)
+		}
+		if claimed.PriorSessionResumeUnavailable {
+			t.Fatal("a resumable source session must not be reported as retired")
+		}
+	})
+}
+
+func createContinuityRetryTask(t *testing.T, parentID string) db.AgentTaskQueue {
+	t.Helper()
+	child, err := testHandler.Queries.CreateRetryTask(context.Background(), db.CreateRetryTaskParams{ID: parseUUID(parentID)})
+	if err != nil {
+		t.Fatalf("CreateRetryTask: %v", err)
+	}
+	dbfx.Cleanup(t, `DELETE FROM agent_task_queue WHERE id = $1`, uuidToString(child.ID))
+	return child
+}
+
+func assertRetryChildDroppedInheritedLedger(t *testing.T, child db.AgentTaskQueue) {
+	t.Helper()
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(child.Context, &payload); err != nil {
+		t.Fatalf("decode retry child context: %v (%s)", err, child.Context)
+	}
+	if _, ok := payload["retired_session_ids"]; ok {
+		t.Fatalf("retry child inherited parent's retirement ledger: %s", child.Context)
+	}
+	if string(payload["handoff_marker"]) != `"keep-context"` {
+		t.Fatalf("retry child lost unrelated context: %s", child.Context)
+	}
+}
+
+func TestGetLastTaskSession_RetryChildInheritedRetirementLedger(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+
+	t.Run("issue retry keeps healthy replacement without gap", func(t *testing.T) {
+		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+		issueID := dbfx.Issue(t, "retry inherited ledger issue", testutil.Cols{"status": "in_progress"})
+		parentID := dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":     runtimeID,
+			"issue_id":       issueID,
+			"status":         "failed",
+			"failure_reason": "timeout",
+			"session_id":     "ses-healthy-replacement",
+			"work_dir":       "/tmp/retry-inherited-ledger",
+			"context":        testutil.Raw(`'{"retired_session_ids":["ses-old-retired"],"handoff_marker":"keep-context"}'::jsonb`),
+			"started_at":     testutil.Raw("now() - interval '3 minutes'"),
+			"completed_at":   testutil.Raw("now() - interval '2 minutes'"),
+		})
+		child := createContinuityRetryTask(t, parentID)
+		assertRetryChildDroppedInheritedLedger(t, child)
+		claimed := claimSessionContinuityTask(t, runtimeID, daemonID)
+		if claimed.PriorSessionID != "ses-healthy-replacement" {
+			t.Fatalf("retry child resumed %q, want ses-healthy-replacement", claimed.PriorSessionID)
+		}
+		if claimed.PriorSessionResumeUnavailable {
+			t.Fatal("an inherited retirement ledger must not hide the newer healthy session")
+		}
+	})
+
+	t.Run("issue child genuine retirement still discloses gap", func(t *testing.T) {
+		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+		issueID := dbfx.Issue(t, "retry genuine retirement issue", testutil.Cols{"status": "in_progress"})
+		parentID := dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":     runtimeID,
+			"issue_id":       issueID,
+			"status":         "failed",
+			"failure_reason": "timeout",
+			"session_id":     "ses-healthy-replacement",
+			"context":        testutil.Raw(`'{"retired_session_ids":["ses-old-retired"]}'::jsonb`),
+			"started_at":     testutil.Raw("now() - interval '3 minutes'"),
+			"completed_at":   testutil.Raw("now() - interval '2 minutes'"),
+		})
+		child := createContinuityRetryTask(t, parentID)
+		dbfx.Exec(t, `
+			UPDATE agent_task_queue
+			SET status = 'failed', completed_at = now(), failure_reason = 'timeout',
+				retired_session_id = 'ses-healthy-replacement', session_id = NULL
+			WHERE id = $1
+		`, uuidToString(child.ID))
+		queueSessionContinuityTask(t, agentID, runtimeID, issueID, "")
+		claimed := claimSessionContinuityTask(t, runtimeID, daemonID)
+		if claimed.PriorSessionID != "" {
+			t.Fatalf("claim resumed a genuinely retired session: PriorSessionID=%q", claimed.PriorSessionID)
+		}
+		if !claimed.PriorSessionResumeUnavailable {
+			t.Fatal("a genuine retirement on the retry child must still disclose the gap")
+		}
+	})
+
+	t.Run("legacy retry child inherited ledger does not count as retirement", func(t *testing.T) {
+		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+		issueID := dbfx.Issue(t, "legacy inherited ledger issue", testutil.Cols{"status": "in_progress"})
+		parentID := dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":     runtimeID,
+			"issue_id":       issueID,
+			"status":         "failed",
+			"failure_reason": "timeout",
+			"session_id":     "ses-healthy-replacement",
+			"context":        testutil.Raw(`'{"retired_session_ids":["ses-old-retired"]}'::jsonb`),
+			"started_at":     testutil.Raw("now() - interval '3 minutes'"),
+			"completed_at":   testutil.Raw("now() - interval '2 minutes'"),
+		})
+		dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":       runtimeID,
+			"issue_id":         issueID,
+			"priority":         1000,
+			"retry_of_task_id": parentID,
+			"session_id":       "ses-healthy-replacement",
+			"context":          testutil.Raw(`'{"retired_session_ids":["ses-old-retired"]}'::jsonb`),
+		})
+		claimed := claimSessionContinuityTask(t, runtimeID, daemonID)
+		if claimed.PriorSessionID != "ses-healthy-replacement" {
+			t.Fatalf("legacy retry child resumed %q, want ses-healthy-replacement", claimed.PriorSessionID)
+		}
+		if claimed.PriorSessionResumeUnavailable {
+			t.Fatal("a legacy retry child's inherited ledger must not count as a fresh retirement")
+		}
+	})
+}
+
+func TestUpdateAgentModelRetryChildInheritedRetirementLedger(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+
+	t.Run("chat retry keeps healthy pointer without gap", func(t *testing.T) {
+		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+		chatSessionID := dbfx.ChatSession(t, agentID, testutil.Cols{
+			"title":      "retry inherited ledger chat",
+			"session_id": "ses-healthy-replacement",
+			"runtime_id": runtimeID,
+			"work_dir":   "/tmp/chat-retry-inherited",
+		})
+		parentID := dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":      runtimeID,
+			"chat_session_id": chatSessionID,
+			"status":          "failed",
+			"failure_reason":  "timeout",
+			"session_id":      "ses-healthy-replacement",
+			"work_dir":        "/tmp/chat-retry-inherited",
+			"context":         testutil.Raw(`'{"retired_session_ids":["ses-old-retired"],"handoff_marker":"keep-context"}'::jsonb`),
+			"started_at":      testutil.Raw("now() - interval '3 minutes'"),
+			"completed_at":    testutil.Raw("now() - interval '2 minutes'"),
+		})
+		child := createContinuityRetryTask(t, parentID)
+		assertRetryChildDroppedInheritedLedger(t, child)
+		claimed := claimSessionContinuityTask(t, runtimeID, daemonID)
+		if claimed.PriorSessionID != "ses-healthy-replacement" {
+			t.Fatalf("chat retry claim resumed %q, want ses-healthy-replacement", claimed.PriorSessionID)
+		}
+		if claimed.PriorSessionResumeUnavailable {
+			t.Fatal("an inherited chat retirement ledger must not hide the newer healthy pointer")
+		}
+	})
+
+	t.Run("chat child genuine retirement still discloses gap", func(t *testing.T) {
+		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+		chatSessionID := dbfx.ChatSession(t, agentID, testutil.Cols{
+			"title":      "retry genuine retirement chat",
+			"session_id": "ses-healthy-replacement",
+			"runtime_id": runtimeID,
+			"work_dir":   "/tmp/chat-retry-genuine",
+		})
+		parentID := dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":      runtimeID,
+			"chat_session_id": chatSessionID,
+			"status":          "failed",
+			"failure_reason":  "timeout",
+			"session_id":      "ses-healthy-replacement",
+			"work_dir":        "/tmp/chat-retry-genuine",
+			"context":         testutil.Raw(`'{"retired_session_ids":["ses-old-retired"]}'::jsonb`),
+			"started_at":      testutil.Raw("now() - interval '3 minutes'"),
+			"completed_at":    testutil.Raw("now() - interval '2 minutes'"),
+		})
+		child := createContinuityRetryTask(t, parentID)
+		dbfx.Exec(t, `
+			UPDATE agent_task_queue
+			SET status = 'failed', completed_at = now(), failure_reason = 'timeout',
+				retired_session_id = 'ses-healthy-replacement', session_id = NULL
+			WHERE id = $1
+		`, uuidToString(child.ID))
+		queueSessionContinuityTask(t, agentID, runtimeID, "", chatSessionID)
+		claimed := claimSessionContinuityTask(t, runtimeID, daemonID)
+		if claimed.PriorSessionID != "" {
+			t.Fatalf("chat claim resumed a genuinely retired session: PriorSessionID=%q", claimed.PriorSessionID)
+		}
+		if !claimed.PriorSessionResumeUnavailable {
+			t.Fatal("a genuine retirement on the chat retry child must still disclose the gap")
+		}
+	})
+
+	t.Run("legacy chat retry child inherited ledger does not count as retirement", func(t *testing.T) {
+		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+		chatSessionID := dbfx.ChatSession(t, agentID, testutil.Cols{
+			"title":      "legacy inherited ledger chat",
+			"session_id": "ses-healthy-replacement",
+			"runtime_id": runtimeID,
+			"work_dir":   "/tmp/legacy-chat-inherited",
+		})
+		parentID := dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":      runtimeID,
+			"chat_session_id": chatSessionID,
+			"status":          "failed",
+			"failure_reason":  "timeout",
+			"session_id":      "ses-healthy-replacement",
+			"work_dir":        "/tmp/legacy-chat-inherited",
+			"context":         testutil.Raw(`'{"retired_session_ids":["ses-old-retired"]}'::jsonb`),
+			"started_at":      testutil.Raw("now() - interval '3 minutes'"),
+			"completed_at":    testutil.Raw("now() - interval '2 minutes'"),
+		})
+		dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":       runtimeID,
+			"chat_session_id":  chatSessionID,
+			"priority":         1000,
+			"retry_of_task_id": parentID,
+			"session_id":       "ses-healthy-replacement",
+			"context":          testutil.Raw(`'{"retired_session_ids":["ses-old-retired"]}'::jsonb`),
+		})
+		claimed := claimSessionContinuityTask(t, runtimeID, daemonID)
+		if claimed.PriorSessionID != "ses-healthy-replacement" {
+			t.Fatalf("legacy chat retry child resumed %q, want ses-healthy-replacement", claimed.PriorSessionID)
+		}
+		if claimed.PriorSessionResumeUnavailable {
+			t.Fatal("a legacy chat retry child's inherited ledger must not count as a fresh retirement")
 		}
 	})
 }
