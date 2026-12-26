@@ -17,6 +17,7 @@ import {
   useUploadGate,
   useComposerSubmit,
 } from "../../editor";
+import type { InputHistoryKeyHandler } from "../../editor/extensions/input-history-shortcut";
 import { PASTE_AS_FILE_THRESHOLD } from "../../editor/paste-as-file";
 import {
   useCoordinatedUploads,
@@ -53,6 +54,7 @@ import type { ChatAnnotations } from "./use-chat-annotations";
 
 const logger = createLogger("chat.ui");
 const EMPTY_UPLOADS: DraftUpload[] = [];
+const EMPTY_INPUT_HISTORY: string[] = [];
 /** Editor identity for the chat composer — see the editorKey note below. */
 const CHAT_COMPOSER_EDITOR_KEY = "chat-composer";
 
@@ -262,6 +264,8 @@ export function ChatInput({
   const draftKey = draftKeyOverride ?? activeSessionId ?? DRAFT_NEW_SESSION;
   // Select a primitive — empty-string fallback keeps referential stability.
   const inputDraft = useChatStore((s) => s.inputDrafts[draftKey] ?? "");
+  const inputHistory = useChatStore((s) => s.inputHistory ?? EMPTY_INPUT_HISTORY);
+  const addInputHistory = useChatStore((s) => s.addInputHistory);
   const storeUploads = useChatStore(
     (s) => s.inputDraftAttachments[draftKey] ?? EMPTY_UPLOADS,
   );
@@ -286,6 +290,12 @@ export function ChatInput({
   const appliedRestoreIdRef = useRef<string | null>(null);
   const appliedConversationStarterIdRef = useRef<number | null>(null);
   const appliedDraftInsertIdRef = useRef<number | null>(null);
+  const inputHistoryRef = useRef(inputHistory);
+  inputHistoryRef.current = inputHistory;
+  const historyCursorRef = useRef(-1);
+  const draftStashRef = useRef<string | null>(null);
+  const lastAppliedHistoryRef = useRef<string | null>(null);
+  const rawAtSendRef = useRef("");
   const editorKey = editorKeyOverride ?? CHAT_COMPOSER_EDITOR_KEY;
 
   // Leaving the page drops what was attached to it, so coming back later
@@ -341,6 +351,23 @@ export function ChatInput({
     },
     [setInputDraft, setInputDraftAttachments],
   );
+
+  const resetHistoryNavigation = useCallback(() => {
+    historyCursorRef.current = -1;
+    draftStashRef.current = null;
+    lastAppliedHistoryRef.current = null;
+  }, []);
+
+  const applyHistoryContent = useCallback(
+    (next: string) => {
+      lastAppliedHistoryRef.current = next;
+      editorRef.current?.adoptContent(next);
+      editorRef.current?.focus("end");
+      setIsEmpty(!next.trim());
+      commitDraft(draftKey, next);
+    },
+    [commitDraft, draftKey],
+  );
   // Submit gate. `uploading` disables the SubmitButton the instant an upload
   // starts; `isBlocked()` is re-read inside handleSend for the paths that skip
   // the button entirely (Mod+Enter mid-paste, drag-drop racing the keyboard).
@@ -389,6 +416,51 @@ export function ChatInput({
     liveRegistryKey: `chat:${loadedDraftKey}`,
   });
 
+  const handleHistoryKey = useCallback<InputHistoryKeyHandler>(
+    (direction, info) => {
+      if (disabled || noAgent || editorDraftKeyRef.current !== draftKey) return false;
+      if (gate.uploading || editorRef.current?.hasActiveUploads() === true) return false;
+      const history = inputHistoryRef.current;
+      if (history.length === 0) return false;
+
+      if (direction === "prev") {
+        if (!(info.isEmpty || info.atStart)) return false;
+        const cursor = historyCursorRef.current;
+        if (cursor + 1 >= history.length) return false;
+        if (cursor === -1) {
+          const loadedKey = editorDraftKeyRef.current;
+          const pending = editorRef.current?.flushPendingUpdate?.();
+          if (pending != null) commitDraft(loadedKey, pending);
+          draftStashRef.current =
+            pending ?? useChatStore.getState().inputDrafts[loadedKey] ?? "";
+        }
+        const nextCursor = cursor + 1;
+        const next = history[nextCursor];
+        if (next === undefined) return false;
+        applyHistoryContent(next);
+        historyCursorRef.current = nextCursor;
+        return true;
+      }
+
+      const cursor = historyCursorRef.current;
+      if (cursor < 0 || !(info.isEmpty || info.atEnd)) return false;
+      if (cursor > 0) {
+        const nextCursor = cursor - 1;
+        const next = history[nextCursor];
+        if (next === undefined) return false;
+        applyHistoryContent(next);
+        historyCursorRef.current = nextCursor;
+        return true;
+      }
+      historyCursorRef.current = -1;
+      const restore = draftStashRef.current ?? "";
+      draftStashRef.current = null;
+      applyHistoryContent(restore);
+      return true;
+    },
+    [applyHistoryContent, commitDraft, disabled, draftKey, gate.uploading, noAgent],
+  );
+
   // Move the editor from the draft it holds to the draft that is selected.
   //
   // Two hazards make this more than "let the value sync handle it":
@@ -416,6 +488,7 @@ export function ChatInput({
   useLayoutEffect(() => {
     const loadedKey = editorDraftKeyRef.current;
     if (loadedKey === draftKey) return;
+    resetHistoryNavigation();
     if (editorRef.current?.hasActiveUploads() === true) {
       // Pinned. Stay bound to the source draft until the upload settles.
       deferredAdoptRef.current = true;
@@ -438,7 +511,7 @@ export function ChatInput({
     logger.debug("input.draft adopting after upload settled", { key: draftKey });
     editorRef.current?.adoptContent(incoming);
     setIsEmpty(!incoming.trim());
-  }, [draftKey, uploadGate.uploading, commitDraft]);
+  }, [draftKey, uploadGate.uploading, commitDraft, resetHistoryNavigation]);
 
   // Grab keyboard focus when the owner bumps `focusRequest` (a new chat was
   // started) so the user can type immediately. The editor's `focus()` latches
@@ -524,6 +597,7 @@ export function ChatInput({
     // `editorScrubbedRef`.
     afterAccepted: () => (editorScrubbedRef.current ? "refocus" : "none"),
     normalize: (raw) => {
+      rawAtSendRef.current = raw;
       const current = annotationDraftKey
         ? useCommentDraftStore.getState().getAnnotations(annotationDraftKey)
         : EMPTY_REPLY_ANNOTATIONS;
@@ -586,6 +660,8 @@ export function ChatInput({
       const commitInput = (options?: { extraDraftKeys?: string[]; clearEditor?: boolean }) => {
         if (committed) return;
         committed = true;
+        addInputHistory?.(rawAtSendRef.current);
+        resetHistoryNavigation();
         // `clearEditor === false` means the owner sent fire-and-forget while the
         // user had already navigated to another session. The editor instance is
         // shared across sessions, so it now shows (and the user may be typing
@@ -920,12 +996,16 @@ export function ChatInput({
             placeholder={placeholder}
             onUpdate={(md) => {
               setIsEmpty(!md.trim());
+              if (md.trim() !== (lastAppliedHistoryRef.current ?? "").trim()) {
+                resetHistoryNavigation();
+              }
               // The LOADED key, not the selected one: while an upload pins the
               // document this fires for the source draft's body — including the
               // upload's own completion dispatch.
               commitDraft(editorDraftKeyRef.current, md);
             }}
             onSubmit={submit}
+            onHistoryKey={handleHistoryKey}
             onUploadFile={uploadEnabled ? handleUpload : undefined}
             pasteAsFileThreshold={PASTE_AS_FILE_THRESHOLD}
             onUploadingChange={uploadGate.onUploadingChange}

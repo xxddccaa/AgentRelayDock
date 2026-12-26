@@ -60,6 +60,7 @@ import type { MentionItem } from "./extensions/mention-suggestion";
 import type { IssueIdentifierResolver } from "./extensions/issue-identifier-autolink";
 import type { BuiltinCommandSuggestionOptions } from "./extensions/slash-command-suggestion";
 import { createEditorExtensions, type EditorCollaboration } from "./extensions";
+import type { InputHistoryKeyHandler } from "./extensions/input-history-shortcut";
 import {
   uploadAndInsertFile,
   insertUploadPlaceholder,
@@ -161,6 +162,11 @@ interface ContentEditorBaseProps {
   onSubmit?: () => void;
   /** Fixed annotation keys: Enter saves, Shift+Enter breaks, Mod+Enter submits. */
   onEnter?: () => void;
+  /**
+   * Lets the host claim ArrowUp/ArrowDown while the caret is on the first/last
+   * line (chat input-history browsing). Return true when the key was handled.
+   */
+  onHistoryKey?: InputHistoryKeyHandler;
   onBlur?: () => void;
   /**
    * Upload transport. `uploadId` is minted by the editor when it inserts the
@@ -425,6 +431,7 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
       debounceMs = 300,
       onSubmit,
       onEnter,
+      onHistoryKey,
       onBlur,
       onUploadFile,
       pasteAsFileThreshold,
@@ -459,6 +466,7 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
     const onUpdateRef = useRef(onUpdate);
     const onSubmitRef = useRef(onSubmit);
     const onEnterRef = useRef(onEnter);
+    const onHistoryKeyRef = useRef(onHistoryKey);
     const onBlurRef = useRef(onBlur);
     const onReadyRef = useRef(onReady);
     const onUploadingChangeRef = useRef(onUploadingChange);
@@ -582,6 +590,7 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
     onUpdateRef.current = onUpdate;
     onSubmitRef.current = onSubmit;
     onEnterRef.current = onEnter;
+    onHistoryKeyRef.current = onHistoryKey;
     onBlurRef.current = onBlur;
     onReadyRef.current = onReady;
     onUploadingChangeRef.current = onUploadingChange;
@@ -664,6 +673,7 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
         queryClient,
         onSubmitRef,
         onEnterRef,
+        onHistoryKeyRef,
         onUploadFileRef,
         pasteAsFileThresholdRef,
         disableMentions,

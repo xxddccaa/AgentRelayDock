@@ -20,6 +20,9 @@ const SESSION_STORAGE_KEY = "multica:chat:activeSessionId";
 const DRAFTS_KEY = "multica:chat:drafts";
 /** Draft attachment records per workspace: { [sessionId]: Attachment[] }. */
 const DRAFT_ATTACHMENTS_KEY = "multica:chat:draft-attachments";
+/** Sent messages shared by every chat composer in the workspace, newest first. */
+export const INPUT_HISTORY_KEY = "multica:chat:input-history";
+export const INPUT_HISTORY_MAX = 100;
 /**
  * Ids of durable draft restores (#5219) this client has already written into a
  * composer. Persisted, because the server-side consume that follows can be lost
@@ -196,6 +199,28 @@ function readAppliedRestores(storage: StorageAdapter, key: string): string[] {
 function writeAppliedRestores(storage: StorageAdapter, key: string, ids: string[]) {
   if (ids.length === 0) storage.removeItem(key);
   else storage.setItem(key, JSON.stringify(ids));
+}
+
+function readInputHistory(storage: StorageAdapter, key: string): string[] {
+  const raw = storage.getItem(key);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const history: string[] = [];
+    for (const item of parsed) {
+      if (typeof item !== "string") return [];
+      history.push(item);
+    }
+    return history.slice(0, INPUT_HISTORY_MAX);
+  } catch {
+    return [];
+  }
+}
+
+function writeInputHistory(storage: StorageAdapter, key: string, history: string[]) {
+  if (history.length === 0) storage.removeItem(key);
+  else storage.setItem(key, JSON.stringify(history));
 }
 
 function isPendingSendRestore(value: unknown): value is PendingSendRestore {
@@ -376,6 +401,8 @@ export interface ChatState {
   appliedDraftRestoreIds: string[];
   /** Server-less restores waiting for their session's composer, per session (#5219). */
   pendingSendRestores: Record<string, PendingSendRestore[]>;
+  /** Sent chat messages in this workspace, newest first, shared by every composer. */
+  inputHistory: string[];
   /** Raw user-chosen size — no clamp applied. UI layer clamps at render time. */
   chatWidth: number;
   chatHeight: number;
@@ -409,6 +436,8 @@ export interface ChatState {
   /** Drop a placeholder (dismiss a failure / interrupted). */
   removeInputDraftUpload: (sessionId: string, clientUploadId: string) => void;
   clearInputDraft: (sessionId: string) => void;
+  /** Record a sent message at the front of the workspace history. */
+  addInputHistory: (entry: string) => void;
   /** Record that a durable restore reached the composer; survives a reload. */
   markDraftRestoreApplied: (restoreId: string) => void;
   /** Drop the ledger entry once the server row is confirmed gone. */
@@ -469,6 +498,7 @@ export function createChatStore(options: ChatStoreOptions) {
     inputDraftAttachments: initialDraftSlots.inputDraftAttachments,
     appliedDraftRestoreIds: readAppliedRestores(storage, wsKey(APPLIED_RESTORES_KEY)),
     pendingSendRestores: readPendingSendRestores(storage, wsKey(PENDING_SEND_RESTORES_KEY)),
+    inputHistory: readInputHistory(storage, wsKey(INPUT_HISTORY_KEY)),
     chatWidth: Number(storage.getItem(CHAT_WIDTH_KEY)) || CHAT_DEFAULT_W,
     chatHeight: Number(storage.getItem(CHAT_HEIGHT_KEY)) || CHAT_DEFAULT_H,
     isExpanded: storage.getItem(wsKey(CHAT_EXPANDED_KEY)) === "true",
@@ -710,6 +740,17 @@ export function createChatStore(options: ChatStoreOptions) {
       writeDraftAttachments(storage, wsKey(DRAFT_ATTACHMENTS_KEY), nextAttachments);
       set({ inputDrafts: nextDrafts, inputDraftAttachments: nextAttachments });
     },
+    addInputHistory: (raw) => {
+      const normalized = raw.trim();
+      if (!normalized) return;
+      const prev = get().inputHistory;
+      const inputHistory = [normalized, ...prev.filter((item) => item !== normalized)].slice(
+        0,
+        INPUT_HISTORY_MAX,
+      );
+      writeInputHistory(storage, wsKey(INPUT_HISTORY_KEY), inputHistory);
+      set({ inputHistory });
+    },
     setChatSize: (w, h) => {
       logger.debug("setChatSize", { w, h });
       storage.setItem(CHAT_WIDTH_KEY, String(w));
@@ -756,6 +797,11 @@ export function createChatStore(options: ChatStoreOptions) {
     workspaceScoped: true,
     resetInMemory: () => store.setState({ pendingSendRestores: {} }),
   });
+  registerDraftCleanup({
+    storageKey: INPUT_HISTORY_KEY,
+    workspaceScoped: true,
+    resetInMemory: () => store.setState({ inputHistory: [] }),
+  });
 
   registerForWorkspaceRehydration(() => {
     const nextSession = storage.getItem(wsKey(SESSION_STORAGE_KEY));
@@ -792,6 +838,7 @@ export function createChatStore(options: ChatStoreOptions) {
       inputDraftAttachments: nextDraftAttachments,
       appliedDraftRestoreIds: readAppliedRestores(storage, wsKey(APPLIED_RESTORES_KEY)),
       pendingSendRestores: readPendingSendRestores(storage, wsKey(PENDING_SEND_RESTORES_KEY)),
+      inputHistory: readInputHistory(storage, wsKey(INPUT_HISTORY_KEY)),
     });
   });
 

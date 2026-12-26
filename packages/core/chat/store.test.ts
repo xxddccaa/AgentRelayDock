@@ -1,7 +1,19 @@
-import { beforeEach, describe, expect, it } from "vitest";
-import { createChatStore, DRAFT_NEW_SESSION } from "./store";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  createChatStore,
+  DRAFT_NEW_SESSION,
+  INPUT_HISTORY_KEY,
+  INPUT_HISTORY_MAX,
+} from "./store";
+import { setCurrentWorkspace } from "../platform/workspace-storage";
+import {
+  clearRegisteredWorkspaceDrafts,
+  resetAllRegisteredDrafts,
+} from "../drafts/cleanup-registry";
 import type { StorageAdapter } from "../types";
 import type { Attachment } from "../types";
+
+const flush = () => new Promise((resolve) => queueMicrotask(() => resolve(null)));
 
 function memStorage(): StorageAdapter {
   const m = new Map<string, string>();
@@ -496,5 +508,105 @@ describe("chat store — draft upload ops", () => {
     expect(store.getState().inputDrafts["session-2"]).toBe(
       "[doc.pdf](/api/attachments/att-2/download)",
     );
+  });
+});
+
+describe("chat store — workspace input history", () => {
+  afterEach(async () => {
+    setCurrentWorkspace(null, null);
+    await flush();
+  });
+
+  it("persists sent messages newest-first and rehydrates on reload", () => {
+    const storage = memStorage();
+    const store = createChatStore({ storage });
+
+    store.getState().addInputHistory("first");
+    store.getState().addInputHistory("second");
+
+    expect(INPUT_HISTORY_KEY).toBe("multica:chat:input-history");
+    expect(INPUT_HISTORY_MAX).toBe(100);
+    expect(store.getState().inputHistory).toEqual(["second", "first"]);
+    expect(JSON.parse(storage.getItem(INPUT_HISTORY_KEY) ?? "[]")).toEqual(["second", "first"]);
+    expect(createChatStore({ storage }).getState().inputHistory).toEqual(["second", "first"]);
+  });
+
+  it("trims entries, skips blanks, and moves duplicates to the front", () => {
+    const storage = memStorage();
+    const store = createChatStore({ storage });
+
+    store.getState().addInputHistory("   ");
+    expect(store.getState().inputHistory).toEqual([]);
+    expect(storage.getItem(INPUT_HISTORY_KEY)).toBeNull();
+
+    store.getState().addInputHistory("  hello  ");
+    store.getState().addInputHistory("world");
+    store.getState().addInputHistory("hello");
+
+    expect(store.getState().inputHistory).toEqual(["hello", "world"]);
+    expect(JSON.parse(storage.getItem(INPUT_HISTORY_KEY) ?? "[]")).toEqual(["hello", "world"]);
+  });
+
+  it("caps the pool at INPUT_HISTORY_MAX entries and drops the oldest", () => {
+    const store = createChatStore({ storage: memStorage() });
+
+    for (let index = 0; index < INPUT_HISTORY_MAX + 5; index++) {
+      store.getState().addInputHistory(`message-${index}`);
+    }
+
+    const history = store.getState().inputHistory;
+    expect(history).toHaveLength(INPUT_HISTORY_MAX);
+    expect(history[0]).toBe(`message-${INPUT_HISTORY_MAX + 4}`);
+    expect(history).not.toContain("message-0");
+  });
+
+  it.each([
+    ["malformed JSON", "{not json"],
+    ["a non-array payload", JSON.stringify({ entries: ["ok"] })],
+    ["non-string array elements", JSON.stringify(["ok", 1])],
+  ])("falls back to an empty pool for %s", (_label, stored) => {
+    const storage = memStorage();
+    storage.setItem(INPUT_HISTORY_KEY, stored);
+
+    expect(createChatStore({ storage }).getState().inputHistory).toEqual([]);
+  });
+
+  it("clears the in-memory and persisted pool on logout", async () => {
+    setCurrentWorkspace("acme", "ws_a");
+    await flush();
+
+    const storage = memStorage();
+    const store = createChatStore({ storage });
+    store.getState().addInputHistory("secret wip");
+    const scopedKey = `${INPUT_HISTORY_KEY}:acme`;
+    expect(JSON.parse(storage.getItem(scopedKey) ?? "[]")).toEqual(["secret wip"]);
+
+    resetAllRegisteredDrafts();
+    expect(store.getState().inputHistory).toEqual([]);
+
+    clearRegisteredWorkspaceDrafts(storage, "acme");
+    expect(storage.getItem(scopedKey)).toBeNull();
+  });
+
+  it("keeps each workspace's pool isolated and rehydrates on switch", async () => {
+    setCurrentWorkspace("acme", "ws_a");
+    await flush();
+
+    const storage = memStorage();
+    const store = createChatStore({ storage });
+    store.getState().addInputHistory("from acme");
+    expect(store.getState().inputHistory).toEqual(["from acme"]);
+
+    setCurrentWorkspace("beta", "ws_b");
+    await flush();
+    expect(store.getState().inputHistory).toEqual([]);
+    store.getState().addInputHistory("from beta");
+
+    expect(JSON.parse(storage.getItem(`${INPUT_HISTORY_KEY}:acme`) ?? "[]")).toEqual(["from acme"]);
+    expect(JSON.parse(storage.getItem(`${INPUT_HISTORY_KEY}:beta`) ?? "[]")).toEqual(["from beta"]);
+
+    setCurrentWorkspace("acme", "ws_a");
+    await flush();
+    expect(store.getState().inputHistory).toEqual(["from acme"]);
   });
 });

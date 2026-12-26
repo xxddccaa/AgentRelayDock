@@ -67,6 +67,7 @@ import { createMarkdownPasteExtension } from "./markdown-paste";
 import { createMarkdownCopyExtension } from "./markdown-copy";
 import { createBlurShortcutExtension } from "./blur-shortcut";
 import { createSubmitShortcutExtension } from "./submit-shortcut";
+import { createInputHistoryShortcutExtension, type InputHistoryKeyHandler } from "./input-history-shortcut";
 import { createFileUploadExtension } from "./file-upload";
 import { FileCardExtension } from "./file-card";
 import { ImageView } from "./image-view";
@@ -107,6 +108,12 @@ export interface EditorExtensionsOptions {
   queryClient?: import("@tanstack/react-query").QueryClient;
   onSubmitRef?: RefObject<(() => void) | undefined>;
   onEnterRef?: RefObject<(() => void) | undefined>;
+  /**
+   * Lets a host composer browse previously sent input with ArrowUp/ArrowDown
+   * while the caret sits on the first/last line. Read through a ref so the
+   * handler stays live without recreating the editor.
+   */
+  onHistoryKeyRef?: RefObject<InputHistoryKeyHandler | undefined>;
   onUploadFileRef?: RefObject<
     ((file: File, uploadId: string) => Promise<UploadResult | null>) | undefined
   >;
@@ -262,6 +269,9 @@ export function createEditorExtensions(
       fn();
       return true;
     }, () => options.onEnterRef?.current),
+    ...(options.onHistoryKeyRef
+      ? [createInputHistoryShortcutExtension(options.onHistoryKeyRef)]
+      : []),
     createBlurShortcutExtension(),
     createFileUploadExtension(options.onUploadFileRef!, options.pasteAsFileThresholdRef),
     ...(options.collaboration
