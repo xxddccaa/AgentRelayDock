@@ -522,9 +522,6 @@ func hasManagedCodexMcpConfig(raw json.RawMessage) bool {
 // `$CODEX_HOME/config.toml`.
 var codexManagedMcpConfigKeyRe = regexp.MustCompile(`^\s*mcp_servers(?:\s*\.|\s*=|\s*$)`)
 
-var codexManagedModelConfigKeyRe = regexp.MustCompile(
-	`^\s*(?:"model"|'model'|model|"model_provider"|'model_provider'|model_provider)\s*=`)
-
 var codexManagedFastModeConfigKeyRe = regexp.MustCompile(
 	`^\s*features\s*\.\s*fast_mode\s*(?:=|$)`)
 
@@ -551,8 +548,18 @@ func filterCodexCustomConfigOverrides(args []string, logger *slog.Logger) []stri
 	return filterCodexConfigOverrides(args, codexManagedMcpConfigKeyRe, "mcp_servers", logger)
 }
 
+// filterCodexModelConfigOverrides removes config assignments that would
+// override or reroute a managed agent.model. Legacy profiles may be selected
+// from config.toml, so root and every profile binding key must be dropped.
 func filterCodexModelConfigOverrides(args []string, logger *slog.Logger) []string {
-	return filterCodexConfigOverrides(args, codexManagedModelConfigKeyRe, "model", logger)
+	return filterCodexConfigOverridesMatch(args, "model", logger, func(value string) bool {
+		key, _, ok := splitCodexConfigAssignment(value)
+		if !ok {
+			return false
+		}
+		_, ok = parseCodexModelConfigKey(key)
+		return ok
+	})
 }
 
 func filterCodexShellEnvConfigOverrides(args []string, logger *slog.Logger) []string {
@@ -562,6 +569,10 @@ func filterCodexShellEnvConfigOverrides(args []string, logger *slog.Logger) []st
 const shellEnvironmentPolicyConfigNamespace = "shell_environment_policy"
 
 func filterCodexConfigOverrides(args []string, managedKeyRe *regexp.Regexp, namespace string, logger *slog.Logger) []string {
+	return filterCodexConfigOverridesMatch(args, namespace, logger, managedKeyRe.MatchString)
+}
+
+func filterCodexConfigOverridesMatch(args []string, namespace string, logger *slog.Logger, match func(string) bool) []string {
 	if len(args) == 0 {
 		return args
 	}
@@ -573,7 +584,7 @@ func filterCodexConfigOverrides(args []string, managedKeyRe *regexp.Regexp, name
 			i++
 			continue
 		}
-		if !managedKeyRe.MatchString(configArg.value) {
+		if !match(configArg.value) {
 			filtered = append(filtered, args[i:configArg.next]...)
 			i = configArg.next
 			continue

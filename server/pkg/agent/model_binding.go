@@ -129,80 +129,150 @@ func opencodeModelFlagValues(args []string) []string {
 
 func codexModelConfigValues(args []string) []string {
 	var out []string
-	for i := 0; i < len(args); {
-		configArg, ok := parseCodexConfigArg(args, i)
-		if !ok {
-			i++
-			continue
-		}
-		i = configArg.next
+	for _, configArg := range codexConfigArgs(args) {
 		key, rawValue, ok := splitCodexConfigAssignment(configArg.value)
-		if !ok || (key != "model" && key != "model_provider") {
+		if !ok {
 			continue
 		}
-		out = append(out, key+"="+canonicalModelValue(rawValue))
+		bindingKey, ok := parseCodexModelConfigKey(key)
+		if !ok {
+			continue
+		}
+		name := bindingKey.field
+		if bindingKey.profile != "" {
+			name = "profiles." + bindingKey.profile + "." + bindingKey.field
+		}
+		out = append(out, name+"="+canonicalModelValue(rawValue))
 	}
 	return out
 }
 
-// CodexModelOverrides is the effective model binding selected by known Codex
-// launch arguments. Root `-c` model/provider overrides are merged into the
-// config before Codex selects a legacy profile, while `-m/--model` is a direct
-// CLI override applied after the profile. Keeping them separate lets the
-// daemon mirror that precedence without false retirements.
+// CodexProfileModelOverrides holds dotted `-c profiles.<name>.*` binding
+// overrides that merge into Codex's config tree before a legacy profile is
+// selected.
+type CodexProfileModelOverrides struct {
+	Model         string
+	ModelProvider string
+}
+
+// CodexModelOverrides is the effective model binding selected by Codex
+// app-server config overrides. Root `-c` model/provider overrides merge into
+// the config before Codex selects a legacy profile; dotted
+// `profiles.<name>.model[_provider]` overrides merge into that profile and only
+// affect the binding when that profile is selected.
 type CodexModelOverrides struct {
 	Model         string
 	ModelProvider string
-	DirectModel   string
 	Profile       string
+	Profiles      map[string]CodexProfileModelOverrides
 }
 
-// CodexModelArgumentOverrides scans argument regions in launch order (runtime
-// launch prefix, daemon extra args, agent custom_args). Root config overrides
-// and direct model flags are tracked separately because Codex layers a legacy
-// profile over merged root config but applies `-m/--model` afterward. Config
-// values are consumed before checking model/profile flags so a value such as
-// `-c -p=ignored` cannot be mistaken for a selector.
-func CodexModelArgumentOverrides(argSets ...[]string) CodexModelOverrides {
+// CodexConfigModelOverrides parses model binding config overrides from one
+// Clap argv scope. Codex's built-in app-server forwards `-c/--config` values,
+// not the interactive `-m/--model` or legacy `-p/--profile` flags. `-m` and
+// `-p` values are still consumed so a value such as `-c -p=ignored` is not
+// mistaken for a config option.
+func CodexConfigModelOverrides(args []string) CodexModelOverrides {
+	return codexConfigModelOverrides(args, false)
+}
+
+// CodexAppServerModelOverrides returns the model binding config overrides the
+// launched app-server will actually use. Launch prefix args sit before
+// `app-server` (root Clap scope); daemon ExtraArgs and agent custom_args follow
+// it (child scope). Clap's global `-c` option keeps only the child list when
+// any `-c` follows the subcommand, otherwise the root prefix list applies.
+// When a managed model is active, the backend strips model/provider `-c`
+// assignments before launch, so they do not participate in scope detection or
+// the effective binding.
+func CodexAppServerModelOverrides(prefixArgs, extraArgs, customArgs []string, managedModel bool) CodexModelOverrides {
+	invocationArgs := make([]string, 0, len(extraArgs)+len(customArgs))
+	invocationArgs = append(invocationArgs, extraArgs...)
+	invocationArgs = append(invocationArgs, customArgs...)
+	if codexHasEffectiveConfigArg(invocationArgs, managedModel) {
+		return codexConfigModelOverrides(invocationArgs, managedModel)
+	}
+	return codexConfigModelOverrides(prefixArgs, managedModel)
+}
+
+func codexConfigModelOverrides(args []string, managedModel bool) CodexModelOverrides {
 	var overrides CodexModelOverrides
-	for _, args := range argSets {
-		for i := 0; i < len(args); {
-			if configArg, ok := parseCodexConfigArg(args, i); ok {
-				i = configArg.next
-				key, rawValue, ok := splitCodexConfigAssignment(configArg.value)
-				if !ok {
-					continue
-				}
-				switch key {
+	for _, configArg := range codexConfigArgs(args) {
+		key, rawValue, ok := splitCodexConfigAssignment(configArg.value)
+		if !ok {
+			continue
+		}
+		if bindingKey, ok := parseCodexModelConfigKey(key); ok {
+			if managedModel {
+				continue
+			}
+			value := canonicalModelValue(rawValue)
+			if bindingKey.profile == "" {
+				switch bindingKey.field {
 				case "model":
-					overrides.Model = canonicalModelValue(rawValue)
+					overrides.Model = value
 				case "model_provider":
-					overrides.ModelProvider = canonicalModelValue(rawValue)
-				case "profile":
-					overrides.Profile = canonicalModelValue(rawValue)
+					overrides.ModelProvider = value
 				}
 				continue
 			}
-			if value, next, ok := matchCodexOption(args, i, "-m", "--model"); ok {
-				overrides.DirectModel = canonicalModelValue(value)
-				i = next
-				continue
+			profile := overrides.Profiles[bindingKey.profile]
+			switch bindingKey.field {
+			case "model":
+				profile.Model = value
+			case "model_provider":
+				profile.ModelProvider = value
 			}
-			if value, next, ok := matchCodexOption(args, i, "-p", "--profile"); ok {
-				overrides.Profile = canonicalModelValue(value)
-				i = next
-				continue
+			if overrides.Profiles == nil {
+				overrides.Profiles = map[string]CodexProfileModelOverrides{}
 			}
-			i++
+			overrides.Profiles[bindingKey.profile] = profile
+			continue
+		}
+		if key == "profile" {
+			overrides.Profile = canonicalModelValue(rawValue)
 		}
 	}
 	return overrides
 }
 
-// CodexProfileArg returns the profile selected by the last -p/--profile option
-// in args, accepting Codex's separate, =value, and attached short spellings.
-func CodexProfileArg(args []string) string {
-	return CodexModelArgumentOverrides(args).Profile
+func codexHasEffectiveConfigArg(args []string, managedModel bool) bool {
+	for _, configArg := range codexConfigArgs(args) {
+		if !managedModel {
+			return true
+		}
+		key, _, ok := splitCodexConfigAssignment(configArg.value)
+		if !ok {
+			return true
+		}
+		if _, managed := parseCodexModelConfigKey(key); !managed {
+			return true
+		}
+	}
+	return false
+}
+
+// codexConfigArgs returns every -c/--config option in one argv scope while
+// consuming interactive -m/--model and -p/--profile values that app-server
+// ignores, so their values cannot be mistaken for config assignments.
+func codexConfigArgs(args []string) []codexConfigArg {
+	var configArgs []codexConfigArg
+	for i := 0; i < len(args); {
+		if configArg, ok := parseCodexConfigArg(args, i); ok {
+			configArgs = append(configArgs, configArg)
+			i = configArg.next
+			continue
+		}
+		if _, next, ok := matchCodexOption(args, i, "-m", "--model"); ok {
+			i = next
+			continue
+		}
+		if _, next, ok := matchCodexOption(args, i, "-p", "--profile"); ok {
+			i = next
+			continue
+		}
+		i++
+	}
+	return configArgs
 }
 
 type codexConfigArg struct {
@@ -270,6 +340,44 @@ func splitCodexConfigAssignment(value string) (key, rawValue string, ok bool) {
 		key = unquoted
 	}
 	return strings.TrimSpace(key), strings.TrimSpace(value[idx+1:]), true
+}
+
+type codexModelConfigKey struct {
+	profile string
+	field   string
+}
+
+// parseCodexModelConfigKey mirrors Codex's dotted `-c` key path for model
+// binding fields. It accepts root keys and legacy profile keys, including
+// quoted key segments, without matching unrelated nested fields.
+func parseCodexModelConfigKey(key string) (codexModelConfigKey, bool) {
+	parts := strings.Split(key, ".")
+	for i := range parts {
+		parts[i] = normalizeCodexConfigKeySegment(parts[i])
+	}
+	switch len(parts) {
+	case 1:
+		if isCodexModelBindingField(parts[0]) {
+			return codexModelConfigKey{field: parts[0]}, true
+		}
+	case 3:
+		if parts[0] == "profiles" && parts[1] != "" && isCodexModelBindingField(parts[2]) {
+			return codexModelConfigKey{profile: parts[1], field: parts[2]}, true
+		}
+	}
+	return codexModelConfigKey{}, false
+}
+
+func isCodexModelBindingField(field string) bool {
+	return field == "model" || field == "model_provider"
+}
+
+func normalizeCodexConfigKeySegment(segment string) string {
+	segment = strings.TrimSpace(segment)
+	if unquoted, quoted := stripSurroundingQuotes(segment); quoted {
+		return strings.TrimSpace(unquoted)
+	}
+	return segment
 }
 
 func canonicalModelValue(value string) string {

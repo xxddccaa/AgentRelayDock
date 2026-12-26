@@ -37,6 +37,7 @@ func TestValidateCustomArgsRejectsSessionAndModelBypasses(t *testing.T) {
 		{name: "opencode grouped session then continue", provider: "opencode", args: []string{"-sc", "old"}, wantFlag: "-s"},
 		{name: "opencode grouped session value", provider: "opencode", args: []string{"-ics", "old"}, wantFlag: "-c"},
 		{name: "opencode grouped inline session", provider: "opencode", args: []string{"-ics=old"}, wantFlag: "-c"},
+		{name: "opencode grouped inline continue boolean", provider: "opencode", args: []string{"-ic=true"}, wantFlag: "-c"},
 		{name: "opencode unicode inline continue", provider: "opencode", args: []string{"-cf=résumé.txt"}, wantFlag: "-c"},
 		{name: "opencode grouped unicode inline continue", provider: "opencode", args: []string{"-icf=résumé.txt"}, wantFlag: "-c"},
 		{name: "opencode grouped model then continue", provider: "opencode", args: []string{"-mc"}, wantFlag: "-c"},
@@ -290,6 +291,16 @@ func TestOpenCodeShortGroupSelectorsPreserveSafeOptions(t *testing.T) {
 			args: []string{"-ci", "false", "--keep", "value"},
 			want: []string{"-i", "false", "--keep", "value"},
 		},
+		{
+			name: "inline blocked selector pins moved boolean before positional literal",
+			args: []string{"-ic=true", "false", "--keep"},
+			want: []string{"-i=true", "false", "--keep"},
+		},
+		{
+			name: "blocked final bool consumption pins moved boolean before positional literal",
+			args: []string{"-ic", "false", "true", "--keep"},
+			want: []string{"-i=true", "true", "--keep"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := filterOpenCodeCustomArgs(tc.args, tc.managed, slog.Default())
@@ -367,6 +378,8 @@ func TestCodexLaunchPrefixFiltersManagedModelConfigOverrides(t *testing.T) {
 		"proxy", "run",
 		"-c", `model="o3"`,
 		"--config", `model_provider="custom"`,
+		"-c", `profiles.work.model="profile-model"`,
+		"-c", `profiles.work.model_provider="profile-provider"`,
 		"-c", `sandbox="workspace-write"`,
 		"--keep",
 	}}
@@ -379,6 +392,53 @@ func TestCodexLaunchPrefixFiltersManagedModelConfigOverrides(t *testing.T) {
 	}
 }
 
+func TestCodexManagedModelFilterDropsProfileBindingOverrides(t *testing.T) {
+	t.Parallel()
+	args := buildCodexArgs(ExecOptions{
+		Model: "gpt-managed",
+		ExtraArgs: []string{
+			"-c", `profiles.work.model_provider="extra-profile-provider"`,
+			"-c", `model_reasoning_effort="high"`,
+		},
+		CustomArgs: []string{
+			"-c", `profile="work"`,
+			"-c", `profiles.work.model="profile-model"`,
+			"-c", `profiles.work.model_provider="profile-provider"`,
+			`-cprofiles.work.model="attached-profile-model"`,
+			`--config=profiles.work.model_provider="inline-profile-provider"`,
+			"-c", `profiles.work."model_provider"="quoted-profile-provider"`,
+			"-c", `profiles.other.model_provider="other-profile-provider"`,
+			"-c", `profiles.work.model_reasoning_effort="low"`,
+			"-c", `sandbox="workspace-write"`,
+			"--keep",
+		},
+	}, slog.Default())
+
+	for _, forbidden := range []string{
+		"extra-profile-provider", "profile-model", "profile-provider",
+		"attached-profile-model", "inline-profile-provider", "quoted-profile-provider",
+		"other-profile-provider",
+	} {
+		for _, arg := range args {
+			if strings.Contains(arg, forbidden) {
+				t.Fatalf("managed launch kept profile binding override %q: %v", forbidden, args)
+			}
+		}
+	}
+	if !containsAdjacent(args, "-c", `profile="work"`) {
+		t.Fatalf("profile selection was dropped: %v", args)
+	}
+	if !containsAdjacent(args, "-c", `profiles.work.model_reasoning_effort="low"`) {
+		t.Fatalf("unrelated profile setting was dropped: %v", args)
+	}
+	if !containsAdjacent(args, "-c", `sandbox="workspace-write"`) || indexOf(args, "--keep") < 0 {
+		t.Fatalf("unrelated args were dropped: %v", args)
+	}
+	if !containsAdjacent(args, "-c", `model_reasoning_effort="high"`) {
+		t.Fatalf("unrelated extra args were dropped: %v", args)
+	}
+}
+
 func TestCodexAttachedConfigFlagsShareFilteringAndDigestParsing(t *testing.T) {
 	t.Parallel()
 
@@ -387,6 +447,8 @@ func TestCodexAttachedConfigFlagsShareFilteringAndDigestParsing(t *testing.T) {
 		`-cmodel_provider="custom"`,
 		"-c=model=o4",
 		`'-cmodel_provider="quoted"'`,
+		"-cprofiles.work.model=profile-model",
+		`--config=profiles.work.model_provider="profile-provider"`,
 		"-csandbox=workspace-write",
 		"--keep",
 	}, slog.Default())
@@ -431,98 +493,156 @@ func TestCodexAttachedConfigFlagsShareFilteringAndDigestParsing(t *testing.T) {
 	if got := ModelCustomArgsDigest("codex", []string{"-c=sandbox=workspace-write"}, false); got != "" {
 		t.Fatalf("non-model attached config produced digest %q", got)
 	}
+
+	profileBase := ModelCustomArgsDigest("codex", []string{"-c", `profiles.work.model="o3"`, "-c", `profiles.work.model_provider="openai"`}, false)
+	if profileBase == "" || profileBase == base {
+		t.Fatalf("profile model args produced digest %q, want distinct non-empty digest", profileBase)
+	}
+	for _, args := range [][]string{
+		{"-cprofiles.work.model=o3", "-cprofiles.work.model_provider=openai"},
+		{"-c=profiles.work.model=o3", `--config=profiles.work.model_provider="openai"`},
+		{"-c", `profiles.work."model"="o3"`, "--config", "profiles.work.model_provider = 'openai'"},
+	} {
+		if got := ModelCustomArgsDigest("codex", args, false); got != profileBase {
+			t.Fatalf("equivalent profile config args %v produced digest %q, want %q", args, got, profileBase)
+		}
+	}
+	if got := ModelCustomArgsDigest("codex", []string{"-c", `profiles.work.model="o4"`}, false); got == profileBase {
+		t.Fatalf("changed profile model value kept digest %q", got)
+	}
 }
 
-func TestCodexProfileArg(t *testing.T) {
+func TestCodexConfigModelOverrides(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		args []string
-		want string
+		want CodexModelOverrides
 	}{
-		{name: "separate", args: []string{"-p", "work"}, want: "work"},
-		{name: "long separate", args: []string{"--profile", "work"}, want: "work"},
-		{name: "attached", args: []string{"-pwork"}, want: "work"},
-		{name: "inline", args: []string{"--profile=work"}, want: "work"},
-		{name: "short inline", args: []string{"-p=work"}, want: "work"},
-		{name: "last wins", args: []string{"-p", "first", "--profile=second"}, want: "second"},
-		{name: "config value skipped", args: []string{"-c", "-p=wrong", "-p", "right"}, want: "right"},
-		{name: "config value not a profile", args: []string{"-c", "--profile=wrong"}, want: ""},
-		{name: "none", args: []string{"--keep", "value"}, want: ""},
+		{
+			name: "separate config flags",
+			args: []string{"-c", `model="o3"`, "-c", `model_provider="openai"`},
+			want: CodexModelOverrides{Model: "o3", ModelProvider: "openai"},
+		},
+		{
+			name: "attached config flags",
+			args: []string{"-cmodel=o3", `-cmodel_provider="openai"`},
+			want: CodexModelOverrides{Model: "o3", ModelProvider: "openai"},
+		},
+		{
+			name: "inline config flags",
+			args: []string{"-c=model=o3", "--config=model_provider=openai"},
+			want: CodexModelOverrides{Model: "o3", ModelProvider: "openai"},
+		},
+		{
+			name: "long separate config flags",
+			args: []string{"--config", "model=o3", "--config", "model_provider='openai'"},
+			want: CodexModelOverrides{Model: "o3", ModelProvider: "openai"},
+		},
+		{
+			name: "dotted profile overrides",
+			args: []string{
+				"-c", `profile="work"`,
+				"-c", `profiles.work.model="o3"`,
+				"--config=profiles.work.model_provider=other",
+			},
+			want: CodexModelOverrides{
+				Profile: "work",
+				Profiles: map[string]CodexProfileModelOverrides{
+					"work": {Model: "o3", ModelProvider: "other"},
+				},
+			},
+		},
+		{
+			name: "quoted profile key segments",
+			args: []string{
+				"-c", `profiles.work."model"="o3"`,
+				"-c", `profiles."work".model_provider="openai"`,
+			},
+			want: CodexModelOverrides{
+				Profiles: map[string]CodexProfileModelOverrides{
+					"work": {Model: "o3", ModelProvider: "openai"},
+				},
+			},
+		},
+		{
+			name: "interactive model and profile flags are ignored",
+			args: []string{"-m", "o3", "--model=o4", "-p", "work", "--profile=other"},
+			want: CodexModelOverrides{},
+		},
+		{
+			name: "config value is not a selector",
+			args: []string{"-c", "-p=wrong", "-p", "right"},
+			want: CodexModelOverrides{},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := CodexProfileArg(tc.args); got != tc.want {
-				t.Fatalf("CodexProfileArg(%v) = %q, want %q", tc.args, got, tc.want)
+			if got := CodexConfigModelOverrides(tc.args); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("CodexConfigModelOverrides(%v) = %+v, want %+v", tc.args, got, tc.want)
 			}
 		})
 	}
 }
 
-func TestCodexModelArgumentOverrides(t *testing.T) {
+func TestCodexAppServerModelOverridesRespectClapScope(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name string
-		sets [][]string
-		want CodexModelOverrides
+		name                string
+		prefix, extra, cust []string
+		managedModel        bool
+		want                CodexModelOverrides
 	}{
 		{
-			name: "separate config flags",
-			sets: [][]string{{"-c", `model="o3"`, "-c", `model_provider="openai"`}},
-			want: CodexModelOverrides{Model: "o3", ModelProvider: "openai"},
-		},
-		{
-			name: "attached config flags",
-			sets: [][]string{{"-cmodel=o3", `-cmodel_provider="openai"`}},
-			want: CodexModelOverrides{Model: "o3", ModelProvider: "openai"},
-		},
-		{
-			name: "inline config flags",
-			sets: [][]string{{"-c=model=o3", "--config=model_provider=openai"}},
-			want: CodexModelOverrides{Model: "o3", ModelProvider: "openai"},
-		},
-		{
-			name: "long separate config flags",
-			sets: [][]string{{"--config", "model=o3", "--config", "model_provider='openai'"}},
-			want: CodexModelOverrides{Model: "o3", ModelProvider: "openai"},
-		},
-		{
-			name: "model flag spellings",
-			sets: [][]string{{"-m", "o3", "--model=o4"}},
-			want: CodexModelOverrides{DirectModel: "o4"},
-		},
-		{
-			name: "config and direct model stay separate",
-			sets: [][]string{{"-c", `model="root"`, "-m", "direct", "--model=direct-2"}},
-			want: CodexModelOverrides{Model: "root", DirectModel: "direct-2"},
-		},
-		{
-			name: "profile flag spellings",
-			sets: [][]string{{"-p", "work", "--profile=other", "-plast"}},
-			want: CodexModelOverrides{Profile: "last"},
-		},
-		{
-			name: "config profile key",
-			sets: [][]string{{"-c", `profile="work"`, "-c", `model="o3"`}},
-			want: CodexModelOverrides{Model: "o3", Profile: "work"},
-		},
-		{
-			name: "config value is not a selector",
-			sets: [][]string{{"-c", "-p=wrong", "-p", "right"}},
-			want: CodexModelOverrides{Profile: "right"},
-		},
-		{
-			name: "later launch regions win",
-			sets: [][]string{
-				{"-c", `model="prefix"`, "-c", `model_provider="prefix-provider"`, "-p", "work"},
-				{"-c", `model="extra"`, "-p", "extra-profile"},
-				{"-c", `model="custom"`, "-c", `model_provider="custom-provider"`},
+			name:   "root prefix applies without child config override",
+			prefix: []string{"-c", `model="prefix-model"`, "-c", `profiles.work.model_provider="prefix-provider"`},
+			want: CodexModelOverrides{
+				Model: "prefix-model",
+				Profiles: map[string]CodexProfileModelOverrides{
+					"work": {ModelProvider: "prefix-provider"},
+				},
 			},
-			want: CodexModelOverrides{Model: "custom", ModelProvider: "custom-provider", Profile: "extra-profile"},
+		},
+		{
+			name:   "child config list replaces prefix list",
+			prefix: []string{"-c", `model="prefix-model"`, "-c", `model_provider="prefix-provider"`},
+			extra:  []string{"-c", `model_reasoning_effort="low"`},
+			want:   CodexModelOverrides{},
+		},
+		{
+			name:   "extra and custom child lists merge in order",
+			prefix: []string{"-c", `model="ignored"`},
+			extra:  []string{"-c", `profiles.work.model="extra-model"`},
+			cust:   []string{"-c", `profiles.work.model_provider="custom-provider"`},
+			want: CodexModelOverrides{
+				Profiles: map[string]CodexProfileModelOverrides{
+					"work": {Model: "extra-model", ModelProvider: "custom-provider"},
+				},
+			},
+		},
+		{
+			name:         "managed model ignores filtered child config override",
+			prefix:       []string{"-c", `profile="work"`},
+			extra:        []string{"-c", `profiles.work.model_provider="other-provider"`},
+			managedModel: true,
+			want:         CodexModelOverrides{Profile: "work"},
+		},
+		{
+			name:         "managed model keeps surviving child config scope",
+			prefix:       []string{"-c", `profile="work"`},
+			extra:        []string{"-c", `model_reasoning_effort="low"`},
+			managedModel: true,
+			want:         CodexModelOverrides{},
+		},
+		{
+			name:   "interactive prefix flags are not config overrides",
+			prefix: []string{"-m", "o3", "--model=o4", "-p", "work", "--profile=other"},
+			want:   CodexModelOverrides{},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := CodexModelArgumentOverrides(tc.sets...); got != tc.want {
-				t.Fatalf("CodexModelArgumentOverrides(%v) = %+v, want %+v", tc.sets, got, tc.want)
+			if got := CodexAppServerModelOverrides(tc.prefix, tc.extra, tc.cust, tc.managedModel); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("CodexAppServerModelOverrides(%v, %v, %v, managed=%v) = %+v, want %+v",
+					tc.prefix, tc.extra, tc.cust, tc.managedModel, got, tc.want)
 			}
 		})
 	}

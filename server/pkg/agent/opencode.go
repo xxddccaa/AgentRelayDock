@@ -382,6 +382,14 @@ trim:
 	if body == "" {
 		return lastIndex, nil
 	}
+	if last.valueSource == opencodeShortValueDefault && last.known && last.spec.kind == opencodeShortBool &&
+		hasNextAfter && (nextAfter == "true" || nextAfter == "false") {
+		// A mid-group boolean defaults to true and never consumes the next
+		// token. Once blocked neighbours are removed it becomes final, where
+		// yargs assigns a following true/false as its value. Pin the surviving
+		// default explicitly so the literal stays positional.
+		body += "=true"
+	}
 	return lastIndex, []string{"-" + body}
 }
 

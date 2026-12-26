@@ -294,13 +294,17 @@ func readCodexConfigModelDefaults(codexHome string) (codexConfigModelDefaults, e
 }
 
 // readEffectiveCodexModelBinding resolves the model and provider that the
-// launched Codex process will use. Config.toml supplies the base defaults, root
-// `-c` overrides merge into that config, and the selected legacy profile layers
-// on top of the merged root values. A direct `-m/--model` launch flag overrides
-// the profile. Model/provider `-c` overrides are removed by the Codex backend
-// when a managed agent.model is active, so they only affect the effective
-// binding when managedModel is false. Only the two binding fields leave this
-// function; the rest of the config and credentials are never persisted.
+// launched Codex app-server will use. Config.toml supplies the base defaults
+// and legacy profiles; `-c` overrides reach app-server, with the child list
+// replacing prefix overrides once any `-c` follows the subcommand. Dotted
+// `profiles.<name>.model[_provider]` overrides merge into the config tree
+// before the selected legacy profile layers over the merged root values.
+// Interactive `-m/--model` and `-p/--profile` flags are root TUI options that
+// app-server ignores, so they never select the binding. Model/provider `-c`
+// overrides are removed by the Codex backend when a managed agent.model is
+// active, so they only affect the effective binding when managedModel is false.
+// Only the two binding fields leave this function; the rest of the config and
+// credentials are never persisted.
 func readEffectiveCodexModelBinding(codexHome string, prefixArgs, extraArgs, customArgs []string, managedModel bool) (model, modelProvider string, err error) {
 	cfg, err := readCodexConfigModelDefaults(codexHome)
 	if err != nil {
@@ -308,7 +312,7 @@ func readEffectiveCodexModelBinding(codexHome string, prefixArgs, extraArgs, cus
 	}
 	model = strings.TrimSpace(cfg.Model)
 	modelProvider = strings.TrimSpace(cfg.ModelProvider)
-	overrides := agent.CodexModelArgumentOverrides(prefixArgs, extraArgs, customArgs)
+	overrides := agent.CodexAppServerModelOverrides(prefixArgs, extraArgs, customArgs, managedModel)
 	if !managedModel {
 		if value := strings.TrimSpace(overrides.Model); value != "" {
 			model = value
@@ -330,12 +334,16 @@ func readEffectiveCodexModelBinding(codexHome string, prefixArgs, extraArgs, cus
 				modelProvider = value
 			}
 		}
-	}
-	if managedModel {
-		return model, modelProvider, nil
-	}
-	if value := strings.TrimSpace(overrides.DirectModel); value != "" {
-		model = value
+		if !managedModel {
+			if selected, ok := overrides.Profiles[profile]; ok {
+				if value := strings.TrimSpace(selected.Model); value != "" {
+					model = value
+				}
+				if value := strings.TrimSpace(selected.ModelProvider); value != "" {
+					modelProvider = value
+				}
+			}
+		}
 	}
 	return model, modelProvider, nil
 }

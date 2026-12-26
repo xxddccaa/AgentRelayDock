@@ -20,6 +20,7 @@ import (
 
 const fakeXdcodeAppServerScript = `#!/bin/sh
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+all_args="$*"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --version|models|app-server) break ;;
@@ -54,6 +55,7 @@ app-server)
   ;;
 esac
 
+printf 'argv:%s\n' "$all_args" >> "$dir/app-server.log"
 IFS= read -r line || exit 1
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
 IFS= read -r line || exit 1
@@ -848,6 +850,215 @@ func TestRunTaskCodexProfilePrecedenceModelBindingResumeGate(t *testing.T) {
 	removeTestFile(t, f.logPath)
 	rootProviderChanged := f.runTask(t, f.taskFor("task-shadow-provider", providerChanged))
 	f.requireResumed(t, rootProviderChanged, "thread-profile-provider-changed")
+}
+
+func TestRunTaskCodexDottedProfileModelBindingResumeGate(t *testing.T) {
+	writeProfileConfig := func(sharedHome, workModel, workProvider string) {
+		t.Helper()
+		config := fmt.Sprintf("model = \"root-model\"\nmodel_provider = \"root-provider\"\nprofile = \"work\"\n\n[profiles.work]\nmodel = %q\nmodel_provider = %q\n\n[profiles.other]\nmodel = \"other-model\"\nmodel_provider = \"other-provider\"\n", workModel, workProvider)
+		writeTestTextFile(t, filepath.Join(sharedHome, "config.toml"), config)
+	}
+	f := newCodexDefaultBindingFixture(t, "codex", func(d *Daemon, _ string, _ *Task) {
+		writeProfileConfig(os.Getenv("CODEX_HOME"), "work-config-a", "work-provider-a")
+		d.cfg.CodexArgs = []string{
+			"-c", `profiles.work.model="dotted-model-a"`,
+			"-c", `profiles.work.model_provider="dotted-provider-a"`,
+			"-c", `profiles.other.model="other-dotted-a"`,
+		}
+	})
+	f.requireFingerprint(t, "thread-seed", "dotted-model-a", "dotted-provider-a")
+
+	// Changing only the selected profile's dotted model retires the old thread.
+	f.daemon.cfg.CodexArgs = []string{
+		"-c", `profiles.work.model="dotted-model-b"`,
+		"-c", `profiles.work.model_provider="dotted-provider-a"`,
+		"-c", `profiles.other.model="other-dotted-a"`,
+	}
+	writeTestTextFile(t, f.nextSessionPath, "thread-dotted-model")
+	removeTestFile(t, f.logPath)
+	modelChanged := f.runTask(t, f.taskFor("task-dotted-model", f.seedResult))
+	f.requireRetired(t, modelChanged, "thread-seed", "thread-dotted-model")
+	f.requireFingerprint(t, "thread-dotted-model", "dotted-model-b", "dotted-provider-a")
+
+	// Changing only the selected profile's dotted provider retires the old thread.
+	f.daemon.cfg.CodexArgs = []string{
+		"-c", `profiles.work.model="dotted-model-b"`,
+		"-c", `profiles.work.model_provider="dotted-provider-b"`,
+		"-c", `profiles.other.model="other-dotted-a"`,
+	}
+	writeTestTextFile(t, f.nextSessionPath, "thread-dotted-provider")
+	removeTestFile(t, f.logPath)
+	providerChanged := f.runTask(t, f.taskFor("task-dotted-provider", modelChanged))
+	f.requireRetired(t, providerChanged, "thread-dotted-model", "thread-dotted-provider")
+	f.requireFingerprint(t, "thread-dotted-provider", "dotted-model-b", "dotted-provider-b")
+
+	// Changing only an unselected profile's dotted override keeps the binding.
+	f.daemon.cfg.CodexArgs = []string{
+		"-c", `profiles.work.model="dotted-model-b"`,
+		"-c", `profiles.work.model_provider="dotted-provider-b"`,
+		"-c", `profiles.other.model="other-dotted-b"`,
+		"-c", `profiles.other.model_provider="other-provider-b"`,
+	}
+	removeTestFile(t, f.logPath)
+	unselectedChanged := f.runTask(t, f.taskFor("task-dotted-other", providerChanged))
+	f.requireResumed(t, unselectedChanged, "thread-dotted-provider")
+
+	// Changing the shadowed config.toml profile defaults keeps the dotted override binding.
+	writeProfileConfig(f.sharedHome, "work-config-b", "work-provider-b")
+	removeTestFile(t, f.logPath)
+	configChanged := f.runTask(t, f.taskFor("task-dotted-config-shadowed", providerChanged))
+	f.requireResumed(t, configChanged, "thread-dotted-provider")
+}
+
+func TestRunTaskCodexManagedModelFiltersProfileBindingOverrides(t *testing.T) {
+	const (
+		runtimeID = "rt-codex-managed-profile"
+		profileID = "prof-codex-managed-profile"
+	)
+	setProfile := func(d *Daemon, bin string) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.runtimeIndex[runtimeID] = Runtime{ID: runtimeID, Provider: "codex", ProfileID: profileID}
+		if d.profileLaunchSpecs == nil {
+			d.profileLaunchSpecs = make(map[string]profileLaunchSpec)
+		}
+		d.profileLaunchSpecs[profileID] = profileLaunchSpec{
+			path: bin, version: "1.0.0",
+			fixedArgs: []string{"-c", `profiles.work.model_provider="prefix-provider"`},
+		}
+	}
+	f := newCodexDefaultBindingFixture(t, "codex", func(d *Daemon, bin string, seedTask *Task) {
+		writeTestTextFile(t, filepath.Join(os.Getenv("CODEX_HOME"), "config.toml"),
+			"model = \"root-model\"\nmodel_provider = \"root-provider\"\nprofile = \"work\"\n\n[profiles.work]\nmodel = \"work-model\"\nmodel_provider = \"work-provider\"\n")
+		setProfile(d, bin)
+		d.cfg.CodexArgs = []string{"-c", `profiles.work.model_provider="extra-provider"`}
+		seedTask.RuntimeID = runtimeID
+		seedTask.Agent.Model = "gpt-managed"
+		seedTask.Agent.CustomArgs = []string{
+			"-c", `profiles.work.model="custom-model"`,
+			"-c", `profiles.work.model_provider="custom-provider"`,
+			"-c", `model_provider="root-custom-provider"`,
+			"-c", `profile="work"`,
+			"-c", `model_reasoning_effort="low"`,
+		}
+	})
+	fingerprint, ok, err := f.daemon.sessionModelFingerprints.lookup(f.daemon.cfg.WorkspacesRoot, "codex", "thread-seed")
+	if err != nil || !ok || fingerprint.ResolvedModel != "gpt-managed" || fingerprint.DefaultModel != "" ||
+		fingerprint.DefaultModelProvider != "work-provider" || fingerprint.CustomArgsDigest != "" {
+		t.Fatalf("managed fingerprint = (%+v, %v, %v), want managed model with config profile provider", fingerprint, ok, err)
+	}
+	argvLine := ""
+	for _, line := range strings.Split(readTestTextFile(t, f.logPath), "\n") {
+		if strings.HasPrefix(line, "argv:") {
+			argvLine = line
+			break
+		}
+	}
+	if argvLine == "" {
+		t.Fatalf("app-server argv was not logged: %s", readTestTextFile(t, f.logPath))
+	}
+	for _, forbidden := range []string{"extra-provider", "prefix-provider", "custom-provider", "root-custom-provider", "custom-model"} {
+		if strings.Contains(argvLine, forbidden) {
+			t.Fatalf("managed launch kept profile binding override %q: %s", forbidden, argvLine)
+		}
+	}
+	if !strings.Contains(argvLine, "model_reasoning_effort") || !strings.Contains(argvLine, `profile="work"`) {
+		t.Fatalf("managed launch dropped unrelated args: %s", argvLine)
+	}
+}
+
+func TestRunTaskCodexInteractivePrefixFlagsDoNotMaskDefaultModel(t *testing.T) {
+	const (
+		runtimeID = "rt-codex-interactive-prefix"
+		profileID = "prof-codex-interactive-prefix"
+	)
+	setProfile := func(d *Daemon, bin string) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.runtimeIndex[runtimeID] = Runtime{ID: runtimeID, Provider: "codex", ProfileID: profileID}
+		if d.profileLaunchSpecs == nil {
+			d.profileLaunchSpecs = make(map[string]profileLaunchSpec)
+		}
+		d.profileLaunchSpecs[profileID] = profileLaunchSpec{
+			path: bin, version: "1.0.0",
+			fixedArgs: []string{"-m", "o3", "--model=o4", "-p", "other", "--profile=other"},
+		}
+	}
+	f := newCodexDefaultBindingFixture(t, "codex", func(d *Daemon, bin string, seedTask *Task) {
+		writeTestTextFile(t, filepath.Join(os.Getenv("CODEX_HOME"), "config.toml"),
+			"model = \"model-a\"\nmodel_provider = \"provider-a\"\n\n[profiles.other]\nmodel = \"other-model-a\"\nmodel_provider = \"other-provider-a\"\n")
+		setProfile(d, bin)
+		seedTask.RuntimeID = runtimeID
+	})
+	// Interactive root flags do not bind app-server; the config.toml default does.
+	f.requireFingerprint(t, "thread-seed", "model-a", "provider-a")
+
+	// Changing only the config default model must retire even with a fixed -m prefix.
+	writeTestTextFile(t, filepath.Join(f.sharedHome, "config.toml"),
+		"model = \"model-b\"\nmodel_provider = \"provider-a\"\n\n[profiles.other]\nmodel = \"other-model-a\"\nmodel_provider = \"other-provider-a\"\n")
+	writeTestTextFile(t, f.nextSessionPath, "thread-model-changed")
+	removeTestFile(t, f.logPath)
+	modelChanged := f.runTask(t, f.taskFor("task-interactive-prefix-model", f.seedResult))
+	f.requireRetired(t, modelChanged, "thread-seed", "thread-model-changed")
+	f.requireFingerprint(t, "thread-model-changed", "model-b", "provider-a")
+
+	// Changing only the profile that -p names must keep the session resumable.
+	writeTestTextFile(t, filepath.Join(f.sharedHome, "config.toml"),
+		"model = \"model-b\"\nmodel_provider = \"provider-a\"\n\n[profiles.other]\nmodel = \"other-model-b\"\nmodel_provider = \"other-provider-b\"\n")
+	removeTestFile(t, f.logPath)
+	profileChanged := f.runTask(t, f.taskFor("task-interactive-prefix-profile", modelChanged))
+	f.requireResumed(t, profileChanged, "thread-model-changed")
+}
+
+func TestRunTaskCodexAppServerConfigScopeModelBinding(t *testing.T) {
+	const (
+		runtimeID = "rt-codex-config-scope"
+		profileID = "prof-codex-config-scope"
+	)
+	setProfile := func(d *Daemon, bin string, fixedArgs []string) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.runtimeIndex[runtimeID] = Runtime{ID: runtimeID, Provider: "codex", ProfileID: profileID}
+		if d.profileLaunchSpecs == nil {
+			d.profileLaunchSpecs = make(map[string]profileLaunchSpec)
+		}
+		d.profileLaunchSpecs[profileID] = profileLaunchSpec{
+			path: bin, version: "1.0.0", fixedArgs: append([]string(nil), fixedArgs...),
+		}
+	}
+	f := newCodexDefaultBindingFixture(t, "codex", func(d *Daemon, bin string, seedTask *Task) {
+		writeTestTextFile(t, filepath.Join(os.Getenv("CODEX_HOME"), "config.toml"),
+			"model = \"file-model-a\"\nmodel_provider = \"file-provider-a\"\n")
+		setProfile(d, bin, []string{"-c", `model="prefix-model-a"`, "-c", `model_provider="prefix-provider-a"`})
+		d.cfg.CodexArgs = []string{"-c", `model_reasoning_effort="low"`}
+		seedTask.RuntimeID = runtimeID
+	})
+	// The child -c list replaces the root prefix list even when it only sets an
+	// unrelated key, so the file default is the effective binding.
+	f.requireFingerprint(t, "thread-seed", "file-model-a", "file-provider-a")
+
+	// Changing the file default must retire the prior thread.
+	writeTestTextFile(t, filepath.Join(f.sharedHome, "config.toml"),
+		"model = \"file-model-b\"\nmodel_provider = \"file-provider-a\"\n")
+	writeTestTextFile(t, f.nextSessionPath, "thread-file-changed")
+	removeTestFile(t, f.logPath)
+	fileChanged := f.runTask(t, f.taskFor("task-scope-file-changed", f.seedResult))
+	f.requireRetired(t, fileChanged, "thread-seed", "thread-file-changed")
+	f.requireFingerprint(t, "thread-file-changed", "file-model-b", "file-provider-a")
+
+	// Changing only the shadowed prefix override keeps the effective binding.
+	setProfile(f.daemon, f.bin, []string{"-c", `model="prefix-model-b"`, "-c", `model_provider="prefix-provider-a"`})
+	removeTestFile(t, f.logPath)
+	prefixChanged := f.runTask(t, f.taskFor("task-scope-prefix-changed", fileChanged))
+	f.requireResumed(t, prefixChanged, "thread-file-changed")
+
+	// Removing the child -c override exposes the prefix config list.
+	f.daemon.cfg.CodexArgs = nil
+	writeTestTextFile(t, f.nextSessionPath, "thread-prefix-exposed")
+	removeTestFile(t, f.logPath)
+	childRemoved := f.runTask(t, f.taskFor("task-scope-child-removed", fileChanged))
+	f.requireRetired(t, childRemoved, "thread-file-changed", "thread-prefix-exposed")
+	f.requireFingerprint(t, "thread-prefix-exposed", "prefix-model-b", "prefix-provider-a")
 }
 
 func TestRunTaskXdcodeCatalogProbeFailureNeverResumesPriorThread(t *testing.T) {

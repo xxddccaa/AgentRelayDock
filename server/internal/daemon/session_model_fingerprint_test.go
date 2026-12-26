@@ -388,25 +388,40 @@ func TestReadCodexConfigDefaultModelBinding(t *testing.T) {
 		if err != nil || model != "work-model" || provider != "base-provider" {
 			t.Fatalf("config profile = (%q, %q, %v)", model, provider, err)
 		}
-		model, provider, err = readCodexConfigDefaultBinding(home, []string{"-p", "work"})
+		// Interactive -p/-m flags are root TUI options; app-server ignores them.
+		model, provider, err = readCodexConfigDefaultBinding(home, []string{"-p", "other", "-m", "direct-model"})
 		if err != nil || model != "work-model" || provider != "base-provider" {
-			t.Fatalf("separate profile arg = (%q, %q, %v)", model, provider, err)
+			t.Fatalf("interactive flags = (%q, %q, %v), want config profile unchanged", model, provider, err)
 		}
 	})
 
-	t.Run("profile custom arg overrides config profile", func(t *testing.T) {
+	t.Run("config profile override selects profile while interactive flags do not", func(t *testing.T) {
 		home := t.TempDir()
 		config := "model = \"base-model\"\nmodel_provider = \"base-provider\"\n\n[profiles.other]\nmodel = \"other-model\"\nmodel_provider = \"other-provider\"\n"
 		if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		model, provider, err := readCodexConfigDefaultBinding(home, []string{"-pother"})
-		if err != nil || model != "other-model" || provider != "other-provider" {
-			t.Fatalf("attached profile arg = (%q, %q, %v)", model, provider, err)
+		for _, args := range [][]string{
+			{"-c", `profile="other"`},
+			{"-cprofile=other"},
+			{"--config=profile=other"},
+		} {
+			model, provider, err := readCodexConfigDefaultBinding(home, args)
+			if err != nil || model != "other-model" || provider != "other-provider" {
+				t.Fatalf("profile config override %v = (%q, %q, %v), want other-model/other-provider", args, model, provider, err)
+			}
 		}
-		model, provider, err = readCodexConfigDefaultBinding(home, []string{"--profile=other"})
-		if err != nil || model != "other-model" || provider != "other-provider" {
-			t.Fatalf("inline profile arg = (%q, %q, %v)", model, provider, err)
+		for _, args := range [][]string{
+			{"-p", "other"},
+			{"--profile=other"},
+			{"-pother"},
+			{"-m", "other-model"},
+			{"--model=other-model"},
+		} {
+			model, provider, err := readCodexConfigDefaultBinding(home, args)
+			if err != nil || model != "base-model" || provider != "base-provider" {
+				t.Fatalf("interactive flags %v = (%q, %q, %v), want base defaults", args, model, provider, err)
+			}
 		}
 	})
 
@@ -468,11 +483,44 @@ func TestReadEffectiveCodexModelBindingPrecedence(t *testing.T) {
 		}
 	})
 
-	t.Run("direct model flag overrides selected profile", func(t *testing.T) {
-		home := writeConfig(t, "profile = \"work\"\n\n[profiles.work]\nmodel = \"work-model\"\nmodel_provider = \"work-provider\"\n")
-		model, provider, err := readEffectiveCodexModelBinding(home, nil, nil, []string{"-m", "direct-model"}, false)
-		if err != nil || model != "direct-model" || provider != "work-provider" {
-			t.Fatalf("direct model binding = (%q, %q, %v), want direct-model/work-provider", model, provider, err)
+	t.Run("interactive model and profile flags do not affect app-server binding", func(t *testing.T) {
+		home := writeConfig(t, "model = \"base-model\"\nmodel_provider = \"base-provider\"\nprofile = \"work\"\n\n[profiles.work]\nmodel = \"work-model\"\nmodel_provider = \"work-provider\"\n\n[profiles.other]\nmodel = \"other-model\"\nmodel_provider = \"other-provider\"\n")
+		prefix := []string{"-m", "direct-model", "--model=direct-model-2", "-p", "other", "--profile=other"}
+		extra := []string{"-mo3", "-pother"}
+		custom := []string{"--model", "direct-model-3", "--profile", "other"}
+		model, provider, err := readEffectiveCodexModelBinding(home, prefix, extra, custom, false)
+		if err != nil || model != "work-model" || provider != "work-provider" {
+			t.Fatalf("interactive flag binding = (%q, %q, %v), want config profile work-model/work-provider", model, provider, err)
+		}
+	})
+
+	t.Run("child config override list replaces prefix config list", func(t *testing.T) {
+		home := writeConfig(t, "model = \"file-model\"\nmodel_provider = \"file-provider\"\n")
+		prefix := []string{"-c", `model="prefix-model"`, "-c", `model_provider="prefix-provider"`}
+		model, provider, err := readEffectiveCodexModelBinding(home, prefix, []string{"-c", `model_reasoning_effort="low"`}, nil, false)
+		if err != nil || model != "file-model" || provider != "file-provider" {
+			t.Fatalf("mixed-key scope binding = (%q, %q, %v), want file defaults", model, provider, err)
+		}
+		model, provider, err = readEffectiveCodexModelBinding(home, prefix, []string{"-cmodel=child-model"}, []string{"--config=model_provider=child-provider"}, false)
+		if err != nil || model != "child-model" || provider != "child-provider" {
+			t.Fatalf("child scope binding = (%q, %q, %v), want child-model/child-provider", model, provider, err)
+		}
+	})
+
+	t.Run("dotted profile overrides apply only to the selected profile", func(t *testing.T) {
+		home := writeConfig(t, "model = \"base-model\"\nmodel_provider = \"base-provider\"\nprofile = \"work\"\n\n[profiles.work]\nmodel = \"work-model\"\nmodel_provider = \"work-provider\"\n\n[profiles.other]\nmodel = \"other-model\"\nmodel_provider = \"other-provider\"\n")
+		args := []string{
+			"-c", `profiles.work.model="dotted-work-model"`,
+			"-c", `profiles.work.model_provider="dotted-work-provider"`,
+			"-c", `profiles.other.model="dotted-other-model"`,
+		}
+		model, provider, err := readEffectiveCodexModelBinding(home, nil, nil, args, false)
+		if err != nil || model != "dotted-work-model" || provider != "dotted-work-provider" {
+			t.Fatalf("dotted profile binding = (%q, %q, %v)", model, provider, err)
+		}
+		model, provider, err = readEffectiveCodexModelBinding(home, nil, nil, args, true)
+		if err != nil || model != "work-model" || provider != "work-provider" {
+			t.Fatalf("managed dotted profile binding = (%q, %q, %v), want config profile unchanged", model, provider, err)
 		}
 	})
 }
