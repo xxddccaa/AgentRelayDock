@@ -1034,3 +1034,211 @@ func TestUpdateAgentModelConcurrentRevertRetiresSessions(t *testing.T) {
 		t.Fatalf("model after retried explicit A edit = %q, want model-a", model)
 	}
 }
+
+func taskSessionOf(t *testing.T, taskID string) string {
+	t.Helper()
+	var session string
+	dbfx.QueryRow(t, `SELECT COALESCE(session_id, '') FROM agent_task_queue WHERE id = $1`, taskID).Scan(&session)
+	return session
+}
+
+func retiredSessionLedgerOf(t *testing.T, taskID string) []string {
+	t.Helper()
+	var ids []string
+	dbfx.QueryRow(t, `
+		SELECT COALESCE(array_agg(e.session_id ORDER BY e.session_id), '{}')
+		FROM agent_task_queue r,
+		     jsonb_array_elements_text(
+		         CASE WHEN jsonb_typeof(r.context->'retired_session_ids') = 'array'
+		              THEN r.context->'retired_session_ids'
+		              ELSE '[]'::jsonb
+		         END
+		     ) AS e(session_id)
+		WHERE r.id = $1
+	`, taskID).Scan(&ids)
+	return ids
+}
+
+// A cancelled row carrying retirement marker A and cold-start session B must
+// keep A and durably record B as retired. Otherwise a late pin can refill the
+// cleared session slot with B, and history fallback resumes that old-model
+// transcript on the next claim.
+func TestUpdateAgentModelConflictRowRetiresColdStartSessionOnClaim(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+	agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+	dbfx.Exec(t, `UPDATE agent SET model = 'model-a' WHERE id = $1`, agentID)
+	chatSessionID := dbfx.ChatSession(t, agentID, testutil.Cols{
+		"title":      "late pin conflict chat",
+		"runtime_id": runtimeID,
+		"work_dir":   "/tmp/late-pin-conflict",
+	})
+	taskID := dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id":         runtimeID,
+		"chat_session_id":    chatSessionID,
+		"status":             "cancelled",
+		"session_id":         "ses-conflict-b",
+		"retired_session_id": "ses-conflict-a",
+		"work_dir":           "/tmp/late-pin-conflict",
+		"started_at":         testutil.Raw("now() - interval '4 minutes'"),
+		"completed_at":       testutil.Raw("now() - interval '3 minutes'"),
+	})
+
+	if w := updateAgentForTest(t, agentID, map[string]any{"model": "model-b"}); w.Code != http.StatusOK {
+		t.Fatalf("update model: %d %s", w.Code, w.Body.String())
+	}
+	if retired := retiredSessionOf(t, taskID); retired != "ses-conflict-a" {
+		t.Fatalf("retirement marker = %q, want preserved ses-conflict-a", retired)
+	}
+	if got := taskSessionOf(t, taskID); got != "" {
+		t.Fatalf("cold-start session after model change = %q, want cleared", got)
+	}
+	if ledger := retiredSessionLedgerOf(t, taskID); len(ledger) != 1 || ledger[0] != "ses-conflict-b" {
+		t.Fatalf("retired session ledger = %v, want [ses-conflict-b]", ledger)
+	}
+	if pointer, _ := chatResumePointer(t, chatSessionID); pointer != "" {
+		t.Fatalf("model change kept chat pointer %q, want cleared", pointer)
+	}
+
+	// The cleared cancelled row still satisfies the late-pin status guard, but
+	// pinning the retired session must not write B back or promote it.
+	pinTaskSessionViaAPI(t, taskID, daemonID, "ses-conflict-b", "/tmp/late-pin-conflict")
+	if got := taskSessionOf(t, taskID); got != "" {
+		t.Fatalf("late pin restored retired session %q", got)
+	}
+	if pointer, _ := chatResumePointer(t, chatSessionID); pointer != "" {
+		t.Fatalf("late pin promoted retired chat pointer %q", pointer)
+	}
+
+	// A straggler write from an older server version could still put B into
+	// session_id; the ledger must keep history fallback from selecting it.
+	dbfx.Exec(t, `UPDATE agent_task_queue SET session_id = 'ses-conflict-b' WHERE id = $1`, taskID)
+	dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id":      runtimeID,
+		"chat_session_id": chatSessionID,
+		"priority":        1000,
+	})
+	claimed := claimOneChatTask(t, runtimeID, daemonID)
+	if claimed.PriorSessionID != "" {
+		t.Fatalf("claim resumed retired cold-start session: PriorSessionID=%q", claimed.PriorSessionID)
+	}
+	if claimed.PriorWorkDir != "/tmp/late-pin-conflict" {
+		t.Fatalf("claim lost work_dir fallback: PriorWorkDir=%q", claimed.PriorWorkDir)
+	}
+}
+
+// A runtime-only switch preserves the chat resume pointer. Moving back to the
+// original runtime must not let that pointer resume a session the switch
+// durably retired into the row's ledger.
+func TestUpdateAgentModelRuntimeRoundTripSkipsRetiredChatPointer(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+	agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+	otherRuntimeID := createRuntimeGuardRuntime(t, ctx, "opencode")
+
+	chatSessionID := dbfx.ChatSession(t, agentID, testutil.Cols{
+		"title":      "runtime round-trip chat",
+		"session_id": "ses-roundtrip-b",
+		"runtime_id": runtimeID,
+		"work_dir":   "/tmp/runtime-roundtrip",
+	})
+	taskID := dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id":         runtimeID,
+		"chat_session_id":    chatSessionID,
+		"status":             "completed",
+		"session_id":         "ses-roundtrip-b",
+		"retired_session_id": "ses-roundtrip-a",
+		"work_dir":           "/tmp/runtime-roundtrip",
+		"started_at":         testutil.Raw("now() - interval '4 minutes'"),
+		"completed_at":       testutil.Raw("now() - interval '3 minutes'"),
+	})
+	chatPointerAndRuntime := func() (session, runtime string) {
+		t.Helper()
+		dbfx.QueryRow(t, `
+			SELECT COALESCE(session_id, ''), COALESCE(runtime_id::text, '') FROM chat_session WHERE id = $1
+		`, chatSessionID).Scan(&session, &runtime)
+		return session, runtime
+	}
+
+	if w := updateAgentForTest(t, agentID, map[string]any{"runtime_id": otherRuntimeID}); w.Code != http.StatusOK {
+		t.Fatalf("switch runtime away: %d %s", w.Code, w.Body.String())
+	}
+	if retired := retiredSessionOf(t, taskID); retired != "ses-roundtrip-a" {
+		t.Fatalf("retirement marker after switching away = %q, want ses-roundtrip-a", retired)
+	}
+	if got := taskSessionOf(t, taskID); got != "" {
+		t.Fatalf("session after switching away = %q, want cleared", got)
+	}
+	if ledger := retiredSessionLedgerOf(t, taskID); len(ledger) != 1 || ledger[0] != "ses-roundtrip-b" {
+		t.Fatalf("retired session ledger after switching away = %v, want [ses-roundtrip-b]", ledger)
+	}
+	if session, runtime := chatPointerAndRuntime(); session != "ses-roundtrip-b" || runtime != runtimeID {
+		t.Fatalf("chat pointer after switching away = (session=%q, runtime=%q), want preserved (ses-roundtrip-b, %q)", session, runtime, runtimeID)
+	}
+
+	if w := updateAgentForTest(t, agentID, map[string]any{"runtime_id": runtimeID}); w.Code != http.StatusOK {
+		t.Fatalf("switch runtime back: %d %s", w.Code, w.Body.String())
+	}
+	var agentRuntimeID string
+	dbfx.QueryRow(t, `SELECT COALESCE(runtime_id::text, '') FROM agent WHERE id = $1`, agentID).Scan(&agentRuntimeID)
+	if agentRuntimeID != runtimeID {
+		t.Fatalf("agent runtime after round trip = %q, want %q", agentRuntimeID, runtimeID)
+	}
+	if session, runtime := chatPointerAndRuntime(); session != "ses-roundtrip-b" || runtime != runtimeID {
+		t.Fatalf("chat pointer after round trip = (session=%q, runtime=%q), want preserved (ses-roundtrip-b, %q)", session, runtime, runtimeID)
+	}
+	if ledger := retiredSessionLedgerOf(t, taskID); len(ledger) != 1 || ledger[0] != "ses-roundtrip-b" {
+		t.Fatalf("retired session ledger after round trip = %v, want [ses-roundtrip-b]", ledger)
+	}
+
+	dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id":      runtimeID,
+		"chat_session_id": chatSessionID,
+		"priority":        1000,
+	})
+	claimed := claimOneChatTask(t, runtimeID, daemonID)
+	if claimed.PriorSessionID != "" {
+		t.Fatalf("claim after runtime round trip resumed retired session: PriorSessionID=%q", claimed.PriorSessionID)
+	}
+	if claimed.PriorWorkDir != "/tmp/runtime-roundtrip" {
+		t.Fatalf("claim after runtime round trip lost work_dir: PriorWorkDir=%q", claimed.PriorWorkDir)
+	}
+}
+
+// The retired_session_ids ledger in task context must keep a cold-start
+// session out of issue history even when a row still carries its session_id.
+func TestGetLastTaskSessionExcludesContextRetiredSession(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	agentID := createHandlerTestAgent(t, "ledger-history-"+uuid.NewString()[:8], nil)
+	issueID := dbfx.Issue(t, "ledger history issue", testutil.Cols{"status": "in_progress"})
+	dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id":   handlerTestRuntimeID(t),
+		"issue_id":     issueID,
+		"status":       "completed",
+		"session_id":   "ses-ledger-healthy",
+		"work_dir":     "/tmp/ledger-healthy",
+		"started_at":   testutil.Raw("now() - interval '6 minutes'"),
+		"completed_at": testutil.Raw("now() - interval '5 minutes'"),
+	})
+	dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id":         handlerTestRuntimeID(t),
+		"issue_id":           issueID,
+		"status":             "completed",
+		"session_id":         "ses-ledger-b",
+		"retired_session_id": "ses-ledger-a",
+		"context":            testutil.Raw(`'{"retired_session_ids":["ses-ledger-b"]}'::jsonb`),
+		"work_dir":           "/tmp/ledger-b",
+		"started_at":         testutil.Raw("now() - interval '4 minutes'"),
+		"completed_at":       testutil.Raw("now() - interval '3 minutes'"),
+	})
+
+	if got := priorSessionForIssue(t, agentID, issueID); got != "ses-ledger-healthy" {
+		t.Fatalf("prior session = %q, want older healthy ses-ledger-healthy (ledger must exclude ses-ledger-b)", got)
+	}
+}

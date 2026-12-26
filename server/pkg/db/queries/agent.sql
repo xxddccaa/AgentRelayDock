@@ -1307,6 +1307,18 @@ WITH retired_sessions AS (
     WHERE r.agent_id = $1 AND r.issue_id = $2
       AND COALESCE(r.context->>'type', '') <> 'triage'
       AND r.retired_session_id IS NOT NULL
+    UNION
+    SELECT DISTINCT e.session_id
+    FROM agent_task_queue r,
+         jsonb_array_elements_text(
+             CASE WHEN jsonb_typeof(r.context->'retired_session_ids') = 'array'
+                  THEN r.context->'retired_session_ids'
+                  ELSE '[]'::jsonb
+             END
+         ) AS e(session_id)
+    WHERE r.agent_id = $1 AND r.issue_id = $2
+      AND COALESCE(r.context->>'type', '') <> 'triage'
+      AND e.session_id IS NOT NULL
 ), resume_overflow_at AS (
     SELECT MAX(COALESCE(t.completed_at, t.started_at, t.dispatched_at, t.created_at)) AS at
     FROM agent_task_queue t
@@ -1485,8 +1497,26 @@ RETURNING *;
 -- the mid-flight pin is for; the `session_id IS NULL` guard is what keeps this
 -- from being an overwrite, and completed/failed rows stay untouchable so a
 -- straggler goroutine can never contradict a terminal report.
+--
+-- A cancelled row that already carries a retirement marker must not accept the
+-- pin either: its session (or the newer cold-start session recorded on it) was
+-- retired by a model/runtime change, and writing the session back would revive
+-- the transcript the change invalidated. work_dir still lands so the next run
+-- can reuse the directory with a fresh session.
 UPDATE agent_task_queue
-SET session_id = COALESCE(sqlc.narg('session_id'), session_id),
+SET session_id = CASE
+        WHEN sqlc.narg('session_id')::text IS NULL THEN session_id
+        WHEN status = 'cancelled'
+             AND (
+                 retired_session_id IS NOT NULL
+                 OR (
+                     jsonb_typeof(context->'retired_session_ids') = 'array'
+                     AND (context->'retired_session_ids') @> to_jsonb(sqlc.narg('session_id')::text)
+                 )
+             )
+        THEN session_id
+        ELSE sqlc.narg('session_id')::text
+    END,
     work_dir  = COALESCE(sqlc.narg('work_dir'), work_dir)
 WHERE id = $1
   AND (
@@ -1804,7 +1834,13 @@ WHERE id = sqlc.arg('id') AND status = 'cancelled';
 SELECT EXISTS (
     SELECT 1 FROM agent_task_queue r
     WHERE r.agent_id = sqlc.arg('agent_id')
-      AND r.retired_session_id = sqlc.arg('session_id')::text
+      AND (
+        r.retired_session_id = sqlc.arg('session_id')::text
+        OR (
+          jsonb_typeof(r.context->'retired_session_ids') = 'array'
+          AND (r.context->'retired_session_ids') @> to_jsonb(sqlc.arg('session_id')::text)
+        )
+      )
 ) AS retired;
 
 -- name: SetAgentTaskRetiredSessionIDIfCancelled :execrows
@@ -3180,15 +3216,34 @@ SELECT (
 --
 -- A row that already carries a retirement marker may have recorded a different
 -- session afterwards (an old-model cold start while the previous retirement
--- was in flight). Keep that marker and clear the newer session_id: the single
--- marker column cannot name both sessions, and clearing it removes the
--- old-model session from every resume-history query while the original
--- retired ID stays excluded.
+-- was in flight). Keep that marker, append the newer session to the row's
+-- retired_session_ids ledger in context, and clear the newer session_id: the
+-- scalar marker cannot name both sessions, and a cancelled row can otherwise
+-- accept a late pin for the cleared slot. Both IDs must stay excluded from
+-- direct chat pointers and task-history resume lookups.
 UPDATE agent_task_queue
 SET retired_session_id = COALESCE(retired_session_id, session_id),
     session_id = CASE
         WHEN retired_session_id IS NOT NULL AND retired_session_id <> session_id THEN NULL
         ELSE session_id
+    END,
+    context = CASE
+        WHEN retired_session_id IS NOT NULL AND retired_session_id <> session_id THEN
+            CASE
+                WHEN jsonb_typeof(context->'retired_session_ids') = 'array'
+                     AND (context->'retired_session_ids') @> to_jsonb(session_id)
+                THEN context
+                ELSE jsonb_set(
+                    CASE WHEN jsonb_typeof(context) = 'object' THEN context ELSE '{}'::jsonb END,
+                    '{retired_session_ids}',
+                    (CASE WHEN jsonb_typeof(context->'retired_session_ids') = 'array'
+                          THEN context->'retired_session_ids'
+                          ELSE '[]'::jsonb
+                     END) || to_jsonb(session_id),
+                    true
+                )
+            END
+        ELSE context
     END
 WHERE agent_id = sqlc.arg('agent_id')
   AND session_id IS NOT NULL

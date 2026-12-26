@@ -58,7 +58,13 @@ WHERE t.id = $1
       SELECT 1 FROM agent_task_queue retired
       WHERE retired.chat_session_id = t.chat_session_id
         AND retired.agent_id = t.agent_id
-        AND retired.retired_session_id = t.session_id
+        AND (
+            retired.retired_session_id = t.session_id
+            OR (
+                jsonb_typeof(retired.context->'retired_session_ids') = 'array'
+                AND (retired.context->'retired_session_ids') @> to_jsonb(t.session_id)
+            )
+        )
   )
   AND NOT EXISTS (
       SELECT 1 FROM agent_task_queue newer
@@ -102,8 +108,8 @@ WHERE t.id = $1
 // A session the chat already retired must never become the resume pointer
 // again: the cancelled row may carry the retirement marker itself (a model
 // change while that turn was still running), or another run on the same chat
-// may have retired the same provider session after the cancel found nothing to
-// publish.
+// may have retired the same provider session (scalar marker or the
+// retired_session_ids ledger) after the cancel found nothing to publish.
 func (q *Queries) AdvanceCancelledChatSessionPointer(ctx context.Context, taskID pgtype.UUID) error {
 	_, err := q.db.Exec(ctx, advanceCancelledChatSessionPointer, taskID)
 	return err
@@ -1034,6 +1040,21 @@ WITH retired_sessions AS (
         OR COALESCE(r.channel_context_revision, 1) = $2::bigint
       )
       AND r.retired_session_id IS NOT NULL
+    UNION
+    SELECT DISTINCT e.session_id
+    FROM agent_task_queue r,
+         jsonb_array_elements_text(
+             CASE WHEN jsonb_typeof(r.context->'retired_session_ids') = 'array'
+                  THEN r.context->'retired_session_ids'
+                  ELSE '[]'::jsonb
+             END
+         ) AS e(session_id)
+    WHERE r.chat_session_id = $1
+      AND (
+        $2::bigint IS NULL
+        OR COALESCE(r.channel_context_revision, 1) = $2::bigint
+      )
+      AND e.session_id IS NOT NULL
 ), resume_overflow_at AS (
     -- completed_at alone, where the issue-side twin coalesces four columns:
     -- this query already selects and orders by bare completed_at throughout,
@@ -1612,8 +1633,14 @@ SELECT EXISTS (
     SELECT 1 FROM agent_task_queue r
     WHERE r.chat_session_id = $1
       AND r.agent_id = $2
-      AND r.retired_session_id = $3::text
       AND COALESCE(r.context->>'type', '') <> 'triage'
+      AND (
+        r.retired_session_id = $3::text
+        OR (
+          jsonb_typeof(r.context->'retired_session_ids') = 'array'
+          AND (r.context->'retired_session_ids') @> to_jsonb($3::text)
+        )
+      )
 ) AS retired
 `
 

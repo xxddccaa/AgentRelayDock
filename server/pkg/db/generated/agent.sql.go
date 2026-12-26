@@ -5012,6 +5012,18 @@ WITH retired_sessions AS (
     WHERE r.agent_id = $1 AND r.issue_id = $2
       AND COALESCE(r.context->>'type', '') <> 'triage'
       AND r.retired_session_id IS NOT NULL
+    UNION
+    SELECT DISTINCT e.session_id
+    FROM agent_task_queue r,
+         jsonb_array_elements_text(
+             CASE WHEN jsonb_typeof(r.context->'retired_session_ids') = 'array'
+                  THEN r.context->'retired_session_ids'
+                  ELSE '[]'::jsonb
+             END
+         ) AS e(session_id)
+    WHERE r.agent_id = $1 AND r.issue_id = $2
+      AND COALESCE(r.context->>'type', '') <> 'triage'
+      AND e.session_id IS NOT NULL
 ), resume_overflow_at AS (
     SELECT MAX(COALESCE(t.completed_at, t.started_at, t.dispatched_at, t.created_at)) AS at
     FROM agent_task_queue t
@@ -5664,7 +5676,13 @@ const isTaskSessionRetired = `-- name: IsTaskSessionRetired :one
 SELECT EXISTS (
     SELECT 1 FROM agent_task_queue r
     WHERE r.agent_id = $1
-      AND r.retired_session_id = $2::text
+      AND (
+        r.retired_session_id = $2::text
+        OR (
+          jsonb_typeof(r.context->'retired_session_ids') = 'array'
+          AND (r.context->'retired_session_ids') @> to_jsonb($2::text)
+        )
+      )
 ) AS retired
 `
 
@@ -9839,6 +9857,24 @@ SET retired_session_id = COALESCE(retired_session_id, session_id),
     session_id = CASE
         WHEN retired_session_id IS NOT NULL AND retired_session_id <> session_id THEN NULL
         ELSE session_id
+    END,
+    context = CASE
+        WHEN retired_session_id IS NOT NULL AND retired_session_id <> session_id THEN
+            CASE
+                WHEN jsonb_typeof(context->'retired_session_ids') = 'array'
+                     AND (context->'retired_session_ids') @> to_jsonb(session_id)
+                THEN context
+                ELSE jsonb_set(
+                    CASE WHEN jsonb_typeof(context) = 'object' THEN context ELSE '{}'::jsonb END,
+                    '{retired_session_ids}',
+                    (CASE WHEN jsonb_typeof(context->'retired_session_ids') = 'array'
+                          THEN context->'retired_session_ids'
+                          ELSE '[]'::jsonb
+                     END) || to_jsonb(session_id),
+                    true
+                )
+            END
+        ELSE context
     END
 WHERE agent_id = $1
   AND session_id IS NOT NULL
@@ -9872,10 +9908,11 @@ type RetireAgentSessionsForModelChangeParams struct {
 //
 // A row that already carries a retirement marker may have recorded a different
 // session afterwards (an old-model cold start while the previous retirement
-// was in flight). Keep that marker and clear the newer session_id: the single
-// marker column cannot name both sessions, and clearing it removes the
-// old-model session from every resume-history query while the original
-// retired ID stays excluded.
+// was in flight). Keep that marker, append the newer session to the row's
+// retired_session_ids ledger in context, and clear the newer session_id: the
+// scalar marker cannot name both sessions, and a cancelled row can otherwise
+// accept a late pin for the cleared slot. Both IDs must stay excluded from
+// direct chat pointers and task-history resume lookups.
 func (q *Queries) RetireAgentSessionsForModelChange(ctx context.Context, arg RetireAgentSessionsForModelChangeParams) (int64, error) {
 	result, err := q.db.Exec(ctx, retireAgentSessionsForModelChange, arg.AgentID, arg.IncludeActive)
 	if err != nil {
@@ -10711,7 +10748,19 @@ func (q *Queries) UpdateAgentStatus(ctx context.Context, arg UpdateAgentStatusPa
 
 const updateAgentTaskSession = `-- name: UpdateAgentTaskSession :exec
 UPDATE agent_task_queue
-SET session_id = COALESCE($2, session_id),
+SET session_id = CASE
+        WHEN $2::text IS NULL THEN session_id
+        WHEN status = 'cancelled'
+             AND (
+                 retired_session_id IS NOT NULL
+                 OR (
+                     jsonb_typeof(context->'retired_session_ids') = 'array'
+                     AND (context->'retired_session_ids') @> to_jsonb($2::text)
+                 )
+             )
+        THEN session_id
+        ELSE $2::text
+    END,
     work_dir  = COALESCE($3, work_dir)
 WHERE id = $1
   AND (
@@ -10739,6 +10788,12 @@ type UpdateAgentTaskSessionParams struct {
 // the mid-flight pin is for; the `session_id IS NULL` guard is what keeps this
 // from being an overwrite, and completed/failed rows stay untouchable so a
 // straggler goroutine can never contradict a terminal report.
+//
+// A cancelled row that already carries a retirement marker must not accept the
+// pin either: its session (or the newer cold-start session recorded on it) was
+// retired by a model/runtime change, and writing the session back would revive
+// the transcript the change invalidated. work_dir still lands so the next run
+// can reuse the directory with a fresh session.
 func (q *Queries) UpdateAgentTaskSession(ctx context.Context, arg UpdateAgentTaskSessionParams) error {
 	_, err := q.db.Exec(ctx, updateAgentTaskSession, arg.ID, arg.SessionID, arg.WorkDir)
 	return err

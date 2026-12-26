@@ -394,6 +394,17 @@ WITH retired_sessions AS (
     FROM agent_task_queue r
     WHERE r.agent_id = $1 AND r.doc_id = $2
       AND r.retired_session_id IS NOT NULL
+    UNION
+    SELECT DISTINCT e.session_id
+    FROM agent_task_queue r,
+         jsonb_array_elements_text(
+             CASE WHEN jsonb_typeof(r.context->'retired_session_ids') = 'array'
+                  THEN r.context->'retired_session_ids'
+                  ELSE '[]'::jsonb
+             END
+         ) AS e(session_id)
+    WHERE r.agent_id = $1 AND r.doc_id = $2
+      AND e.session_id IS NOT NULL
 ), resume_overflow_at AS (
     SELECT MAX(COALESCE(t.completed_at, t.started_at, t.dispatched_at, t.created_at)) AS at
     FROM agent_task_queue t
