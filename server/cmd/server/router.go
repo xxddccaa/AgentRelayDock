@@ -2907,6 +2907,15 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 				})
 			})
 
+			// Workspace model personality profiles (ARD-24A). Reads are open to
+			// any member (quota_note hidden for plain members); writes are
+			// gated to workspace owners and admins inside the handlers.
+			r.Route("/api/model-profiles", func(r chi.Router) {
+				r.Get("/", h.ListWorkspaceModelProfiles)
+				r.Put("/", h.UpsertWorkspaceModelProfile)
+				r.Delete("/", h.DeleteWorkspaceModelProfile)
+			})
+
 			// Tasks (user-facing, with ownership check)
 			r.Post("/api/tasks/{taskId}/cancel", h.CancelTaskByUser)
 			r.Post("/api/tasks/{taskId}/rerun", h.RerunTaskByUser)

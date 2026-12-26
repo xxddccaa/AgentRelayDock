@@ -71,8 +71,8 @@ func TestManagementRunPermissionsAndToolCalls(t *testing.T) {
 	testutil.Call(t, router.ServeHTTP, wrongWorkspace).Want(http.StatusForbidden)
 	var listed managementTestResponse
 	testutil.Call(t, router.ServeHTTP, request(managerToken, "tools/list", nil)).Want(http.StatusOK).JSON(&listed)
-	if len(listed.Result.Tools) != 45 {
-		t.Fatalf("got %d management tools, want 45", len(listed.Result.Tools))
+	if len(listed.Result.Tools) != 48 {
+		t.Fatalf("got %d management tools, want 48", len(listed.Result.Tools))
 	}
 	listedNames := make(map[string]bool, len(listed.Result.Tools))
 	for _, tool := range listed.Result.Tools {
@@ -83,7 +83,7 @@ func TestManagementRunPermissionsAndToolCalls(t *testing.T) {
 		"comment_list", "squad_list", "task_list", "task_messages", "runtime_update", "agent_archive", "relay_update_commands", "relay_metrics",
 		"relay_queue_list", "relay_queue_reorder", "relay_queue_skip", "relay_batch_action",
 		"autopilot_list", "autopilot_get", "autopilot_create", "autopilot_update", "autopilot_trigger", "autopilot_runs",
-		"usage_summary",
+		"model_profile_list", "model_profile_upsert", "model_profile_delete", "usage_summary",
 	} {
 		if !listedNames[name] {
 			t.Fatalf("management tool %s is not listed", name)
@@ -1801,6 +1801,116 @@ func TestManagementRuntimeModelPricingRefreshesDashboardUsageImmediately(t *test
 	if backfilled != 1 || refreshed {
 		t.Fatalf("lock-busy set: backfilled=%d refreshed=%v, want 1 / false", backfilled, refreshed)
 	}
+}
+
+func TestAgentManagementModelProfileTools(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	manager := createHandlerTestAgent(t, "Model profile management agent", nil)
+	issue := dbfx.Issue(t, "Model profile management issue")
+	runtimeID := dbfx.Runtime(t, "Model profile management runtime")
+	foreignWorkspace := dbfx.Workspace(t, "Model profile management foreign workspace", "model-profile-management-foreign-"+uuid.NewString()[:8])
+	foreignRuntime := dbfx.Runtime(t, "Model profile management foreign runtime", testutil.Cols{"workspace_id": foreignWorkspace})
+	const (
+		model      = "example-fast-coder"
+		otherModel = "example-deep-reviewer"
+	)
+	dbfx.Cleanup(t, `DELETE FROM workspace_model_profile WHERE workspace_id = $1 AND model = ANY($2::text[])`, testWorkspaceID, []string{model, otherModel})
+	managerToken := managementTaskToken(t, manager, issue, testUserID)
+	client := newManagementToolClient(t, manager, managerToken)
+
+	upserted := client.success("model_profile_upsert", map[string]any{
+		"model":                     model,
+		"speed_tier":                "fast",
+		"speed_note":                "~120 tok/s",
+		"reasoning_tier":            "light",
+		"best_roles":                `["coding","audit","coding"]`,
+		"personality":               "Concise implementer",
+		"strengths":                 "Quick edits",
+		"weaknesses":                "Shallow architecture reasoning",
+		"quota_note":                "private quota note",
+		"avoid_by_default":          false,
+		"priority":                  35,
+		"steer_after_tool_calls":    10,
+		"escalate_after_tool_calls": 30,
+	})
+	var generic ModelProfileResponse
+	if err := json.Unmarshal([]byte(upserted), &generic); err != nil {
+		t.Fatalf("decode model_profile_upsert output: %v (%s)", err, upserted)
+	}
+	if generic.ID == "" || generic.RuntimeID != nil || generic.SpeedTier != "fast" || generic.ReasoningTier != "light" ||
+		generic.Priority != 35 || generic.SteerAfterToolCalls == nil || *generic.SteerAfterToolCalls != 10 ||
+		generic.EscalateAfterToolCalls == nil || *generic.EscalateAfterToolCalls != 30 {
+		t.Fatalf("unexpected workspace-wide profile: %+v", generic)
+	}
+	if got := strings.Join(generic.BestRoles, ","); got != "coding,audit" {
+		t.Fatalf("best_roles = %q, want deduplicated coding,audit", got)
+	}
+	if generic.UpdatedByActorType == nil || *generic.UpdatedByActorType != "agent" ||
+		generic.UpdatedByActorID == nil || *generic.UpdatedByActorID != manager {
+		t.Fatalf("MCP upsert did not record the calling agent as actor: %+v", generic)
+	}
+
+	overrideOutput := client.success("model_profile_upsert", map[string]any{
+		"model": model, "runtime_id": runtimeID, "speed_tier": "balanced", "priority": 70,
+	})
+	var override ModelProfileResponse
+	if err := json.Unmarshal([]byte(overrideOutput), &override); err != nil {
+		t.Fatalf("decode runtime override: %v (%s)", err, overrideOutput)
+	}
+	if override.ID == generic.ID || override.RuntimeID == nil || *override.RuntimeID != runtimeID || override.Priority != 70 {
+		t.Fatalf("unexpected runtime override: %+v", override)
+	}
+
+	// Negative priority is a valid signed integer for this tool.
+	var lowered ModelProfileResponse
+	loweredOutput := client.success("model_profile_upsert", map[string]any{"model": otherModel, "priority": -50})
+	if err := json.Unmarshal([]byte(loweredOutput), &lowered); err != nil {
+		t.Fatalf("decode lowered priority profile: %v (%s)", err, loweredOutput)
+	}
+	if lowered.Priority != -50 {
+		t.Fatalf("negative priority = %d, want -50", lowered.Priority)
+	}
+
+	listed := client.success("model_profile_list", map[string]string{"model": model})
+	var profiles []ModelProfileResponse
+	if err := json.Unmarshal([]byte(listed), &profiles); err != nil {
+		t.Fatalf("decode model_profile_list output: %v (%s)", err, listed)
+	}
+	if len(profiles) != 2 || profiles[0].ID != override.ID || profiles[1].ID != generic.ID {
+		t.Fatalf("model_profile_list = %+v, want runtime override before workspace-wide profile", profiles)
+	}
+	runtimeListed := client.success("model_profile_list", map[string]string{"runtime_id": runtimeID})
+	if err := json.Unmarshal([]byte(runtimeListed), &profiles); err != nil {
+		t.Fatalf("decode runtime model_profile_list: %v (%s)", err, runtimeListed)
+	}
+	if len(profiles) != 1 || profiles[0].ID != override.ID {
+		t.Fatalf("runtime filter returned %+v, want only the runtime override", profiles)
+	}
+	if got := client.success("model_profile_list", map[string]string{"runtime_id": foreignRuntime}); strings.TrimSpace(got) != "[]" {
+		t.Fatalf("foreign runtime filter returned %s, want []", got)
+	}
+
+	client.refusedWith("model_profile_upsert", map[string]any{"model": model, "runtime_id": foreignRuntime}, "runtime not found")
+	client.refusedWith("model_profile_upsert", map[string]any{"model": model, "speed_tier": "turbo"}, "speed_tier")
+	client.refusedWith("model_profile_upsert", map[string]any{"model": model, "best_roles": `["coding","ops"]`}, "best_roles")
+	client.refusedWith("model_profile_upsert", map[string]any{"model": model, "steer_after_tool_calls": 40, "escalate_after_tool_calls": 40}, "escalate_after_tool_calls")
+	client.rejected("model_profile_upsert", map[string]any{"speed_tier": "fast"})
+	client.rejected("model_profile_upsert", map[string]any{"model": model, "priority": "high"})
+	client.refusedWith("model_profile_upsert", map[string]any{"model": model, "best_roles": "coding"}, "best_roles must be a JSON array")
+	client.rejected("model_profile_delete", map[string]any{})
+
+	client.success("model_profile_delete", map[string]any{"model": model, "runtime_id": runtimeID})
+	if got := client.success("model_profile_list", map[string]string{"runtime_id": runtimeID}); strings.TrimSpace(got) != "[]" {
+		t.Fatalf("runtime override survived delete: %s", got)
+	}
+	client.refusedWith("model_profile_delete", map[string]any{"model": model, "runtime_id": runtimeID}, "model profile not found")
+	client.success("model_profile_delete", map[string]any{"model": model})
+	if got := client.success("model_profile_list", map[string]string{"model": model}); strings.TrimSpace(got) != "[]" {
+		t.Fatalf("workspace-wide profile survived delete: %s", got)
+	}
+	client.refusedWith("model_profile_delete", map[string]any{"model": model}, "model profile not found")
 }
 
 // managementToolClient calls the management tools the way the server's router

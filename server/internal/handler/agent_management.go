@@ -64,7 +64,11 @@ func newManagementTool(name, description string, properties map[string]string, r
 	schema := map[string]any{"type": "object", "additionalProperties": false}
 	fields := map[string]any{}
 	for field, kind := range properties {
-		fields[field] = map[string]string{"type": kind}
+		schemaType := kind
+		if schemaType == "signed_integer" {
+			schemaType = "integer"
+		}
+		fields[field] = map[string]string{"type": schemaType}
 	}
 	schema["properties"] = fields
 	if len(required) != 0 {
@@ -103,6 +107,14 @@ var managementTools = []managementTool{
 		"runtime_id": "string", "model": "string", "input": "number", "output": "number", "cache_read": "number", "cache_write": "number", "source_url": "string",
 	}, "runtime_id", "model", "input", "output", "cache_read", "cache_write", "source_url"),
 	newManagementTool("runtime_model_pricing_remove", "Clear a runtime model's estimate override and restore the default estimate.", map[string]string{"runtime_id": "string", "model": "string"}, "runtime_id", "model"),
+	newManagementTool("model_profile_list", "Read the workspace model personality profile library used to pick models for agents and schedules. Optional runtime_id shows one runtime's overrides; optional model filters by exact model ID.", map[string]string{"runtime_id": "string", "model": "string"}),
+	newManagementTool("model_profile_upsert", "Create or replace a model personality profile. Omit runtime_id for the workspace-wide profile or set it for a single runtime override. best_roles is a JSON array of roles encoded as a string, for example '[\"coding\",\"audit\"]' (allowed: coding, review, lead, management, research, audit). speed_tier is fast, balanced, slow, or empty; reasoning_tier is light, standard, deep, or empty; priority is -100 to 100. steer_after_tool_calls (1-1000) and escalate_after_tool_calls (1-2000) are optional tool-call thresholds, and when both are set escalate must exceed steer.", map[string]string{
+		"runtime_id": "string", "model": "string", "speed_tier": "string", "speed_note": "string",
+		"reasoning_tier": "string", "best_roles": "string", "personality": "string", "strengths": "string",
+		"weaknesses": "string", "quota_note": "string", "avoid_by_default": "boolean", "priority": "signed_integer",
+		"steer_after_tool_calls": "integer", "escalate_after_tool_calls": "integer",
+	}, "model"),
+	newManagementTool("model_profile_delete", "Delete one model personality profile by exact scope. Omit runtime_id for the workspace-wide profile or set it for a single runtime override.", map[string]string{"model": "string", "runtime_id": "string"}, "model"),
 	newManagementTool("relay_list", "List 8+2 relays in the current workspace, ordered with B2-blocked issues first. Optional stage filter.", map[string]string{"stage": "string"}),
 	newManagementTool("relay_metrics", "Read aggregate 8+2 relay observability for the current workspace: run stages, first-pass and round-9 outcomes, B1/B2 decisions, structured submissions, task duration, and token/cost totals. Private projects you cannot see are excluded.", nil),
 	newManagementTool("relay_get", "Read the 8+2 relay run and B1/B2 decisions for an issue.", map[string]string{"issue_id": "string"}, "issue_id"),
@@ -147,6 +159,11 @@ func (tool managementTool) validArguments(args map[string]json.RawMessage) bool 
 		case "integer":
 			var number int32
 			if json.Unmarshal(value, &number) != nil || number < 0 {
+				return false
+			}
+		case "signed_integer":
+			var number int32
+			if json.Unmarshal(value, &number) != nil {
 				return false
 			}
 		case "number":
@@ -391,6 +408,21 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 			body["blocked_by"] = raw
 		}
 	}
+	if name == "model_profile_upsert" {
+		if _, found := body["best_roles"]; found {
+			// The tool schema types best_roles as a string, so the array arrives
+			// JSON-encoded; the handler reads a real JSON array.
+			var roles []string
+			if json.Unmarshal([]byte(managementString(args, "best_roles")), &roles) != nil {
+				return managementToolRefusal(`best_roles must be a JSON array of role names encoded as a string, for example ["coding","audit"]`)
+			}
+			raw, err := json.Marshal(roles)
+			if err != nil {
+				return managementToolRefusal("best_roles could not be encoded")
+			}
+			body["best_roles"] = raw
+		}
+	}
 	if name == "issue_update" {
 		// Every other argument of this tool goes into the body, so an empty body
 		// is a call that names no field to change. UpdateIssue would still write
@@ -511,6 +543,8 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 		h.UpdateAgentRuntime(result, request)
 	case "runtime_model_pricing_list", "runtime_model_pricing_set", "runtime_model_pricing_remove":
 		h.manageRuntimeModelPricing(result, request, name, args)
+	case "model_profile_list", "model_profile_upsert", "model_profile_delete":
+		h.manageWorkspaceModelProfile(result, request, name, args)
 	case "relay_list":
 		h.ListWorkspaceRelays(result, request)
 	case "relay_metrics":

@@ -1,0 +1,422 @@
+package handler
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/multica-ai/multica/server/internal/util"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
+	"github.com/multica-ai/multica/server/pkg/dbid"
+)
+
+const (
+	modelProfileMaxModelLen     = 256
+	modelProfileMaxSpeedNoteLen = 200
+	modelProfileMaxTextLen      = 1000
+	modelProfileMaxQuotaNoteLen = 500
+	modelProfileMinPriority     = -100
+	modelProfileMaxPriority     = 100
+	modelProfileMinSteer        = 1
+	modelProfileMaxSteer        = 1000
+	modelProfileMinEscalate     = 1
+	modelProfileMaxEscalate     = 2000
+)
+
+var (
+	modelProfileSpeedTiers     = map[string]bool{"": true, "fast": true, "balanced": true, "slow": true}
+	modelProfileReasoningTiers = map[string]bool{"": true, "light": true, "standard": true, "deep": true}
+	modelProfileBestRoles      = map[string]bool{
+		"coding": true, "review": true, "lead": true, "management": true, "research": true, "audit": true,
+	}
+)
+
+// ModelProfileResponse is the model personality profile clients render.
+// QuotaNote is blanked for plain members because it may carry private quota
+// policy notes.
+type ModelProfileResponse struct {
+	ID                     string   `json:"id"`
+	WorkspaceID            string   `json:"workspace_id"`
+	RuntimeID              *string  `json:"runtime_id"`
+	Model                  string   `json:"model"`
+	SpeedTier              string   `json:"speed_tier"`
+	SpeedNote              string   `json:"speed_note"`
+	ReasoningTier          string   `json:"reasoning_tier"`
+	BestRoles              []string `json:"best_roles"`
+	Personality            string   `json:"personality"`
+	Strengths              string   `json:"strengths"`
+	Weaknesses             string   `json:"weaknesses"`
+	QuotaNote              string   `json:"quota_note"`
+	AvoidByDefault         bool     `json:"avoid_by_default"`
+	Priority               int32    `json:"priority"`
+	SteerAfterToolCalls    *int32   `json:"steer_after_tool_calls"`
+	EscalateAfterToolCalls *int32   `json:"escalate_after_tool_calls"`
+	UpdatedByActorType     *string  `json:"updated_by_actor_type"`
+	UpdatedByActorID       *string  `json:"updated_by_actor_id"`
+	CreatedAt              string   `json:"created_at"`
+	UpdatedAt              string   `json:"updated_at"`
+}
+
+type modelProfileUpsertRequest struct {
+	RuntimeID              string   `json:"runtime_id"`
+	Model                  string   `json:"model"`
+	SpeedTier              string   `json:"speed_tier"`
+	SpeedNote              string   `json:"speed_note"`
+	ReasoningTier          string   `json:"reasoning_tier"`
+	BestRoles              []string `json:"best_roles"`
+	Personality            string   `json:"personality"`
+	Strengths              string   `json:"strengths"`
+	Weaknesses             string   `json:"weaknesses"`
+	QuotaNote              string   `json:"quota_note"`
+	AvoidByDefault         bool     `json:"avoid_by_default"`
+	Priority               *int32   `json:"priority"`
+	SteerAfterToolCalls    *int32   `json:"steer_after_tool_calls"`
+	EscalateAfterToolCalls *int32   `json:"escalate_after_tool_calls"`
+}
+
+type modelProfileValues struct {
+	model                  string
+	speedTier              string
+	speedNote              string
+	reasoningTier          string
+	bestRoles              []string
+	personality            string
+	strengths              string
+	weaknesses             string
+	quotaNote              string
+	avoidByDefault         bool
+	priority               int32
+	steerAfterToolCalls    pgtype.Int4
+	escalateAfterToolCalls pgtype.Int4
+}
+
+func modelProfileToResponse(row db.WorkspaceModelProfile, hideQuotaNote bool) ModelProfileResponse {
+	roles := row.BestRoles
+	if roles == nil {
+		roles = []string{}
+	}
+	quotaNote := row.QuotaNote
+	if hideQuotaNote {
+		quotaNote = ""
+	}
+	return ModelProfileResponse{
+		ID:                     uuidToString(row.ID),
+		WorkspaceID:            uuidToString(row.WorkspaceID),
+		RuntimeID:              uuidToPtr(row.RuntimeID),
+		Model:                  row.Model,
+		SpeedTier:              row.SpeedTier,
+		SpeedNote:              row.SpeedNote,
+		ReasoningTier:          row.ReasoningTier,
+		BestRoles:              roles,
+		Personality:            row.Personality,
+		Strengths:              row.Strengths,
+		Weaknesses:             row.Weaknesses,
+		QuotaNote:              quotaNote,
+		AvoidByDefault:         row.AvoidByDefault,
+		Priority:               row.Priority,
+		SteerAfterToolCalls:    int4ToPtr(row.SteerAfterToolCalls),
+		EscalateAfterToolCalls: int4ToPtr(row.EscalateAfterToolCalls),
+		UpdatedByActorType:     textToPtr(row.UpdatedByActorType),
+		UpdatedByActorID:       uuidToPtr(row.UpdatedByActorID),
+		CreatedAt:              timestampToString(row.CreatedAt),
+		UpdatedAt:              timestampToString(row.UpdatedAt),
+	}
+}
+
+func validModelProfileModelID(model string) bool {
+	return model != "" &&
+		strings.TrimSpace(model) == model &&
+		!strings.ContainsRune(model, 0) &&
+		utf8.RuneCountInString(model) <= modelProfileMaxModelLen
+}
+
+func normalizeModelProfileBestRoles(roles []string) ([]string, string) {
+	out := make([]string, 0, len(roles))
+	seen := make(map[string]bool, len(roles))
+	for _, role := range roles {
+		if !modelProfileBestRoles[role] {
+			return nil, "best_roles must contain only coding, review, lead, management, research, or audit"
+		}
+		if seen[role] {
+			continue
+		}
+		seen[role] = true
+		out = append(out, role)
+	}
+	return out, ""
+}
+
+func parseModelProfileRuntimeID(raw string) (pgtype.UUID, string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return pgtype.UUID{}, ""
+	}
+	parsed, err := util.ParseUUID(raw)
+	if err != nil {
+		return pgtype.UUID{}, "invalid runtime_id"
+	}
+	return parsed, ""
+}
+
+func validateModelProfileFields(req modelProfileUpsertRequest) (modelProfileValues, string) {
+	var out modelProfileValues
+	if !validModelProfileModelID(req.Model) {
+		return out, "invalid model ID"
+	}
+	if !modelProfileSpeedTiers[req.SpeedTier] {
+		return out, "speed_tier must be fast, balanced, slow, or empty"
+	}
+	if !modelProfileReasoningTiers[req.ReasoningTier] {
+		return out, "reasoning_tier must be light, standard, deep, or empty"
+	}
+	roles, roleErr := normalizeModelProfileBestRoles(req.BestRoles)
+	if roleErr != "" {
+		return out, roleErr
+	}
+	if utf8.RuneCountInString(req.SpeedNote) > modelProfileMaxSpeedNoteLen {
+		return out, "speed_note must be at most 200 characters"
+	}
+	if utf8.RuneCountInString(req.Personality) > modelProfileMaxTextLen {
+		return out, "personality must be at most 1000 characters"
+	}
+	if utf8.RuneCountInString(req.Strengths) > modelProfileMaxTextLen {
+		return out, "strengths must be at most 1000 characters"
+	}
+	if utf8.RuneCountInString(req.Weaknesses) > modelProfileMaxTextLen {
+		return out, "weaknesses must be at most 1000 characters"
+	}
+	if utf8.RuneCountInString(req.QuotaNote) > modelProfileMaxQuotaNoteLen {
+		return out, "quota_note must be at most 500 characters"
+	}
+	priority := int32(0)
+	if req.Priority != nil {
+		priority = *req.Priority
+	}
+	if priority < modelProfileMinPriority || priority > modelProfileMaxPriority {
+		return out, "priority must be between -100 and 100"
+	}
+	var steer pgtype.Int4
+	if req.SteerAfterToolCalls != nil {
+		if *req.SteerAfterToolCalls < modelProfileMinSteer || *req.SteerAfterToolCalls > modelProfileMaxSteer {
+			return out, "steer_after_tool_calls must be between 1 and 1000"
+		}
+		steer = pgtype.Int4{Int32: *req.SteerAfterToolCalls, Valid: true}
+	}
+	var escalate pgtype.Int4
+	if req.EscalateAfterToolCalls != nil {
+		if *req.EscalateAfterToolCalls < modelProfileMinEscalate || *req.EscalateAfterToolCalls > modelProfileMaxEscalate {
+			return out, "escalate_after_tool_calls must be between 1 and 2000"
+		}
+		escalate = pgtype.Int4{Int32: *req.EscalateAfterToolCalls, Valid: true}
+	}
+	if steer.Valid && escalate.Valid && escalate.Int32 <= steer.Int32 {
+		return out, "escalate_after_tool_calls must be greater than steer_after_tool_calls"
+	}
+	out.model = req.Model
+	out.speedTier = req.SpeedTier
+	out.speedNote = req.SpeedNote
+	out.reasoningTier = req.ReasoningTier
+	out.bestRoles = roles
+	out.personality = req.Personality
+	out.strengths = req.Strengths
+	out.weaknesses = req.Weaknesses
+	out.quotaNote = req.QuotaNote
+	out.avoidByDefault = req.AvoidByDefault
+	out.priority = priority
+	out.steerAfterToolCalls = steer
+	out.escalateAfterToolCalls = escalate
+	return out, ""
+}
+
+// ListWorkspaceModelProfiles returns the workspace model personality profiles
+// ordered by priority, model, and runtime (workspace-wide profiles first).
+func (h *Handler) ListWorkspaceModelProfiles(w http.ResponseWriter, r *http.Request) {
+	workspaceID := h.resolveWorkspaceID(r)
+	member, ok := h.requireWorkspaceRole(w, r, workspaceID, "workspace not found", "owner", "admin", "member")
+	if !ok {
+		return
+	}
+	wsUUID, ok := parseUUIDOrBadRequest(w, workspaceID, "workspace id")
+	if !ok {
+		return
+	}
+	params := db.ListWorkspaceModelProfilesParams{WorkspaceID: wsUUID}
+	if rawRuntimeID := strings.TrimSpace(r.URL.Query().Get("runtime_id")); rawRuntimeID != "" {
+		runtimeUUID, ok := parseUUIDOrBadRequest(w, rawRuntimeID, "runtime_id")
+		if !ok {
+			return
+		}
+		params.RuntimeID = runtimeUUID
+	}
+	if model := strings.TrimSpace(r.URL.Query().Get("model")); model != "" {
+		params.Model = pgtype.Text{String: model, Valid: true}
+	}
+	rows, err := h.Queries.ListWorkspaceModelProfiles(r.Context(), params)
+	if err != nil {
+		slog.Warn("list workspace model profiles failed", "workspace_id", workspaceID, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to list model profiles")
+		return
+	}
+	hideQuotaNote := member.Role != "owner" && member.Role != "admin"
+	out := make([]ModelProfileResponse, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, modelProfileToResponse(row, hideQuotaNote))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// UpsertWorkspaceModelProfile creates or replaces the profile for one
+// (workspace, runtime, model) scope. A NULL runtime_id targets the
+// workspace-wide profile.
+func (h *Handler) UpsertWorkspaceModelProfile(w http.ResponseWriter, r *http.Request) {
+	workspaceID := h.resolveWorkspaceID(r)
+	if _, ok := h.requireWorkspaceRole(w, r, workspaceID, "workspace not found", "owner", "admin"); !ok {
+		return
+	}
+	wsUUID, ok := parseUUIDOrBadRequest(w, workspaceID, "workspace id")
+	if !ok {
+		return
+	}
+	var req modelProfileUpsertRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	runtimeUUID, runtimeErr := parseModelProfileRuntimeID(req.RuntimeID)
+	if runtimeErr != "" {
+		writeError(w, http.StatusBadRequest, runtimeErr)
+		return
+	}
+	if runtimeUUID.Valid {
+		if _, err := h.Queries.GetAgentRuntimeForWorkspace(r.Context(), db.GetAgentRuntimeForWorkspaceParams{
+			ID: runtimeUUID, WorkspaceID: wsUUID,
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "runtime not found")
+				return
+			}
+			slog.Warn("load model profile runtime failed", "workspace_id", workspaceID, "runtime_id", uuidToString(runtimeUUID), "error", err)
+			writeError(w, http.StatusInternalServerError, "failed to load runtime")
+			return
+		}
+	}
+	values, validationErr := validateModelProfileFields(req)
+	if validationErr != "" {
+		writeError(w, http.StatusBadRequest, validationErr)
+		return
+	}
+	actorType, actorID := h.resolveActor(r, requestUserID(r), workspaceID)
+	actorUUID := pgtype.UUID{}
+	if parsed, err := util.ParseUUID(actorID); err == nil {
+		actorUUID = parsed
+	}
+	row, err := h.Queries.UpsertWorkspaceModelProfile(r.Context(), db.UpsertWorkspaceModelProfileParams{
+		ID:                     dbid.NewV7(),
+		WorkspaceID:            wsUUID,
+		RuntimeID:              runtimeUUID,
+		Model:                  values.model,
+		SpeedTier:              values.speedTier,
+		SpeedNote:              values.speedNote,
+		ReasoningTier:          values.reasoningTier,
+		BestRoles:              values.bestRoles,
+		Personality:            values.personality,
+		Strengths:              values.strengths,
+		Weaknesses:             values.weaknesses,
+		QuotaNote:              values.quotaNote,
+		AvoidByDefault:         values.avoidByDefault,
+		Priority:               values.priority,
+		SteerAfterToolCalls:    values.steerAfterToolCalls,
+		EscalateAfterToolCalls: values.escalateAfterToolCalls,
+		UpdatedByActorType:     strToText(actorType),
+		UpdatedByActorID:       actorUUID,
+	})
+	if err != nil {
+		slog.Warn("upsert workspace model profile failed", "workspace_id", workspaceID, "model", values.model, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to save model profile")
+		return
+	}
+	writeJSON(w, http.StatusOK, modelProfileToResponse(row, false))
+}
+
+// DeleteWorkspaceModelProfile removes the profile matching the exact scope.
+// The scope may arrive as query parameters or a JSON body.
+func (h *Handler) DeleteWorkspaceModelProfile(w http.ResponseWriter, r *http.Request) {
+	workspaceID := h.resolveWorkspaceID(r)
+	if _, ok := h.requireWorkspaceRole(w, r, workspaceID, "workspace not found", "owner", "admin"); !ok {
+		return
+	}
+	wsUUID, ok := parseUUIDOrBadRequest(w, workspaceID, "workspace id")
+	if !ok {
+		return
+	}
+	var req struct {
+		Model     string `json:"model"`
+		RuntimeID string `json:"runtime_id"`
+	}
+	if rawModel := r.URL.Query().Get("model"); rawModel != "" {
+		req.Model = rawModel
+		req.RuntimeID = r.URL.Query().Get("runtime_id")
+	} else if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid request body")
+			return
+		}
+	}
+	if !validModelProfileModelID(req.Model) {
+		writeError(w, http.StatusBadRequest, "invalid model ID")
+		return
+	}
+	runtimeUUID, runtimeErr := parseModelProfileRuntimeID(req.RuntimeID)
+	if runtimeErr != "" {
+		writeError(w, http.StatusBadRequest, runtimeErr)
+		return
+	}
+	deleted, err := h.Queries.DeleteWorkspaceModelProfile(r.Context(), db.DeleteWorkspaceModelProfileParams{
+		WorkspaceID: wsUUID,
+		RuntimeID:   runtimeUUID,
+		Model:       req.Model,
+	})
+	if err != nil {
+		slog.Warn("delete workspace model profile failed", "workspace_id", workspaceID, "model", req.Model, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to delete model profile")
+		return
+	}
+	if deleted == 0 {
+		writeError(w, http.StatusNotFound, "model profile not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":    true,
+		"model":      req.Model,
+		"runtime_id": uuidToPtr(runtimeUUID),
+	})
+}
+
+// manageWorkspaceModelProfile adapts the management MCP model_profile_* tools
+// to the REST handlers above.
+func (h *Handler) manageWorkspaceModelProfile(w http.ResponseWriter, r *http.Request, tool string, args map[string]json.RawMessage) {
+	switch tool {
+	case "model_profile_list":
+		query := r.URL.Query()
+		for _, key := range []string{"runtime_id", "model"} {
+			if _, found := args[key]; found {
+				query.Set(key, managementString(args, key))
+			}
+		}
+		r.URL.RawQuery = query.Encode()
+		h.ListWorkspaceModelProfiles(w, r)
+	case "model_profile_upsert":
+		h.UpsertWorkspaceModelProfile(w, r)
+	case "model_profile_delete":
+		h.DeleteWorkspaceModelProfile(w, r)
+	default:
+		writeError(w, http.StatusNotFound, "unknown model profile tool")
+	}
+}

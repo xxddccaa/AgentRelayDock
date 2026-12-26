@@ -1,0 +1,334 @@
+package handler
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+
+	"github.com/multica-ai/multica/server/internal/testutil"
+	db "github.com/multica-ai/multica/server/pkg/db/generated"
+)
+
+func cleanupModelProfileTestModels(t *testing.T, models ...string) {
+	t.Helper()
+	dbfx.Cleanup(t, `DELETE FROM workspace_model_profile WHERE workspace_id = $1 AND model = ANY($2::text[])`, testWorkspaceID, models)
+}
+
+func listModelProfiles(t *testing.T, userID, query string) []ModelProfileResponse {
+	t.Helper()
+	req := newRequestAs(userID, http.MethodGet, "/api/model-profiles"+query, nil)
+	var out []ModelProfileResponse
+	testutil.Call(t, testHandler.ListWorkspaceModelProfiles, req).Want(http.StatusOK).JSON(&out)
+	return out
+}
+
+func TestWorkspaceModelProfileUpsertListScopeAndIdempotency(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	runtimeID := dbfx.Runtime(t, "Model profile scope runtime")
+	const (
+		fastModel    = "example-fast-coder"
+		deepModel    = "example-deep-reviewer"
+		plannerModel = "example-balanced-planner"
+	)
+	cleanupModelProfileTestModels(t, fastModel, deepModel, plannerModel)
+
+	genericBody := map[string]any{
+		"model":                     fastModel,
+		"speed_tier":                "fast",
+		"speed_note":                "~120 tok/s",
+		"reasoning_tier":            "light",
+		"best_roles":                []string{"coding", "audit", "coding", "lead"},
+		"personality":               "Concise implementer",
+		"strengths":                 "Quick edits",
+		"weaknesses":                "Shallow architecture reasoning",
+		"quota_note":                "internal fast lane quota",
+		"avoid_by_default":          false,
+		"priority":                  40,
+		"steer_after_tool_calls":    20,
+		"escalate_after_tool_calls": 60,
+	}
+	var generic ModelProfileResponse
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", genericBody)).Want(http.StatusOK).JSON(&generic)
+	if generic.ID == "" || generic.RuntimeID != nil {
+		t.Fatalf("workspace-wide profile has unexpected scope: %+v", generic)
+	}
+	if got := strings.Join(generic.BestRoles, ","); got != "coding,audit,lead" {
+		t.Fatalf("best_roles = %q, want deduplicated order coding,audit,lead", got)
+	}
+	if generic.Priority != 40 || generic.SpeedTier != "fast" || generic.ReasoningTier != "light" ||
+		generic.SteerAfterToolCalls == nil || *generic.SteerAfterToolCalls != 20 ||
+		generic.EscalateAfterToolCalls == nil || *generic.EscalateAfterToolCalls != 60 ||
+		generic.QuotaNote != "internal fast lane quota" {
+		t.Fatalf("workspace-wide profile did not round-trip: %+v", generic)
+	}
+	if generic.UpdatedByActorType == nil || *generic.UpdatedByActorType != "member" ||
+		generic.UpdatedByActorID == nil || *generic.UpdatedByActorID != testUserID {
+		t.Fatalf("profile actor was not recorded as the member: %+v", generic)
+	}
+	if generic.CreatedAt == "" || generic.UpdatedAt == "" {
+		t.Fatalf("profile timestamps missing: %+v", generic)
+	}
+
+	var runtimeOverride ModelProfileResponse
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", map[string]any{
+		"model":          fastModel,
+		"runtime_id":     runtimeID,
+		"speed_tier":     "balanced",
+		"reasoning_tier": "standard",
+		"best_roles":     []string{"review"},
+		"priority":       40,
+	})).Want(http.StatusOK).JSON(&runtimeOverride)
+	if runtimeOverride.ID == generic.ID || runtimeOverride.RuntimeID == nil || *runtimeOverride.RuntimeID != runtimeID {
+		t.Fatalf("runtime override did not create a distinct scoped row: %+v", runtimeOverride)
+	}
+
+	var deep ModelProfileResponse
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", map[string]any{
+		"model": deepModel, "reasoning_tier": "deep", "best_roles": []string{"review", "research"}, "priority": 40,
+	})).Want(http.StatusOK).JSON(&deep)
+	var planner ModelProfileResponse
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", map[string]any{
+		"model": plannerModel, "priority": 90,
+	})).Want(http.StatusOK).JSON(&planner)
+
+	// Ordering across the rows this test created: priority DESC, model ASC,
+	// runtime NULLS FIRST.
+	all := listModelProfiles(t, testUserID, "")
+	owned := map[string]bool{generic.ID: true, runtimeOverride.ID: true, deep.ID: true, planner.ID: true}
+	order := make([]string, 0, len(owned))
+	for _, profile := range all {
+		if owned[profile.ID] {
+			order = append(order, profile.ID)
+		}
+	}
+	wantOrder := []string{planner.ID, deep.ID, generic.ID, runtimeOverride.ID}
+	if strings.Join(order, ",") != strings.Join(wantOrder, ",") {
+		t.Fatalf("profile order = %v, want %v", order, wantOrder)
+	}
+
+	byRuntime := listModelProfiles(t, testUserID, "?runtime_id="+runtimeID)
+	if len(byRuntime) != 1 || byRuntime[0].ID != runtimeOverride.ID {
+		t.Fatalf("runtime filter returned %+v, want only the runtime override", byRuntime)
+	}
+	byModel := listModelProfiles(t, testUserID, "?model="+fastModel)
+	if len(byModel) != 2 || byModel[0].ID != generic.ID || byModel[1].ID != runtimeOverride.ID {
+		t.Fatalf("model filter returned %+v, want workspace-wide then runtime override", byModel)
+	}
+
+	var updated ModelProfileResponse
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", map[string]any{
+		"model":                  fastModel,
+		"speed_tier":             "slow",
+		"best_roles":             []string{"audit", "audit"},
+		"priority":               45,
+		"steer_after_tool_calls": 5,
+	})).Want(http.StatusOK).JSON(&updated)
+	if updated.ID != generic.ID {
+		t.Fatalf("idempotent upsert replaced row id: got %s want %s", updated.ID, generic.ID)
+	}
+	if updated.Priority != 45 || updated.SpeedTier != "slow" || strings.Join(updated.BestRoles, ",") != "audit" ||
+		updated.SteerAfterToolCalls == nil || *updated.SteerAfterToolCalls != 5 ||
+		updated.EscalateAfterToolCalls != nil || updated.QuotaNote != "" {
+		t.Fatalf("upsert did not replace optional fields: %+v", updated)
+	}
+	var storedCount int
+	dbfx.QueryRow(t, `SELECT count(*) FROM workspace_model_profile WHERE workspace_id = $1 AND model = $2 AND runtime_id IS NULL`, testWorkspaceID, fastModel).Scan(&storedCount)
+	if storedCount != 1 {
+		t.Fatalf("workspace-wide upsert stored %d rows, want 1", storedCount)
+	}
+	stored, err := testHandler.Queries.GetWorkspaceModelProfileByScope(context.Background(), db.GetWorkspaceModelProfileByScopeParams{
+		WorkspaceID: parseUUID(testWorkspaceID),
+		Model:       fastModel,
+	})
+	if err != nil {
+		t.Fatalf("load stored profile: %v", err)
+	}
+	if uuidToString(stored.ID) != generic.ID || stored.Priority != 45 || stored.AvoidByDefault {
+		t.Fatalf("stored profile does not match upsert: %+v", stored)
+	}
+	storedOverride, err := testHandler.Queries.GetWorkspaceModelProfileByScope(context.Background(), db.GetWorkspaceModelProfileByScopeParams{
+		WorkspaceID: parseUUID(testWorkspaceID),
+		RuntimeID:   parseUUID(runtimeID),
+		Model:       fastModel,
+	})
+	if err != nil {
+		t.Fatalf("load stored runtime override: %v", err)
+	}
+	if uuidToString(storedOverride.ID) != runtimeOverride.ID {
+		t.Fatalf("workspace-wide upsert touched the runtime override: %+v", storedOverride)
+	}
+}
+
+func TestWorkspaceModelProfilePermissionsAndQuotaNote(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	const model = "example-fast-coder"
+	cleanupModelProfileTestModels(t, model)
+	memberID := dbfx.User(t, "Model profile member", "model-profile-member-"+uuid.NewString()+"@example.test")
+	dbfx.Member(t, testWorkspaceID, memberID, "member")
+	outsiderID := dbfx.User(t, "Model profile outsider", "model-profile-outsider-"+uuid.NewString()+"@example.test")
+
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", map[string]any{
+		"model": model, "personality": "Concise implementer", "quota_note": "internal quota only for admins", "best_roles": []string{"coding"},
+	})).Want(http.StatusOK)
+
+	ownerList := listModelProfiles(t, testUserID, "?model="+model)
+	if len(ownerList) != 1 || ownerList[0].QuotaNote != "internal quota only for admins" {
+		t.Fatalf("owner should see quota_note, got %+v", ownerList)
+	}
+	memberList := listModelProfiles(t, memberID, "?model="+model)
+	if len(memberList) != 1 || memberList[0].QuotaNote != "" || memberList[0].Personality != "Concise implementer" {
+		t.Fatalf("member list must hide quota_note and keep other fields: %+v", memberList)
+	}
+
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequestAs(memberID, http.MethodPut, "/api/model-profiles", map[string]any{
+		"model": model, "personality": "member overwrite",
+	})).Want(http.StatusForbidden)
+	testutil.Call(t, testHandler.DeleteWorkspaceModelProfile, newRequestAs(memberID, http.MethodDelete, "/api/model-profiles?model="+model, nil)).Want(http.StatusForbidden)
+	testutil.Call(t, testHandler.DeleteWorkspaceModelProfile, newRequestAs(memberID, http.MethodDelete, "/api/model-profiles", map[string]any{"model": model})).Want(http.StatusForbidden)
+	testutil.Call(t, testHandler.ListWorkspaceModelProfiles, newRequestAs(outsiderID, http.MethodGet, "/api/model-profiles", nil)).Want(http.StatusNotFound)
+
+	after := listModelProfiles(t, testUserID, "?model="+model)
+	if len(after) != 1 || after[0].Personality != "Concise implementer" {
+		t.Fatalf("member write attempts changed the profile: %+v", after)
+	}
+	testutil.Call(t, testHandler.ListWorkspaceModelProfiles, newRequestAs(testUserID, http.MethodGet, "/api/model-profiles?runtime_id=not-a-uuid", nil)).Want(http.StatusBadRequest)
+}
+
+func TestWorkspaceModelProfileValidation(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	const model = "example-fast-coder"
+	cleanupModelProfileTestModels(t, model)
+	dbfx.Runtime(t, "Model profile validation runtime")
+	long := func(n int) string { return strings.Repeat("x", n) }
+	invalid := []struct {
+		name string
+		body map[string]any
+	}{
+		{"empty model", map[string]any{"model": ""}},
+		{"padded model", map[string]any{"model": " example-fast-coder "}},
+		{"nul model", map[string]any{"model": "example\x00coder"}},
+		{"long model", map[string]any{"model": strings.Repeat("m", 257)}},
+		{"bad speed tier", map[string]any{"model": model, "speed_tier": "turbo"}},
+		{"bad reasoning tier", map[string]any{"model": model, "reasoning_tier": "extreme"}},
+		{"unknown role", map[string]any{"model": model, "best_roles": []string{"coding", "ops"}}},
+		{"empty role", map[string]any{"model": model, "best_roles": []string{""}}},
+		{"long speed note", map[string]any{"model": model, "speed_note": long(201)}},
+		{"long personality", map[string]any{"model": model, "personality": long(1001)}},
+		{"long strengths", map[string]any{"model": model, "strengths": long(1001)}},
+		{"long weaknesses", map[string]any{"model": model, "weaknesses": long(1001)}},
+		{"long quota note", map[string]any{"model": model, "quota_note": long(501)}},
+		{"priority low", map[string]any{"model": model, "priority": -101}},
+		{"priority high", map[string]any{"model": model, "priority": 101}},
+		{"steer low", map[string]any{"model": model, "steer_after_tool_calls": 0}},
+		{"steer high", map[string]any{"model": model, "steer_after_tool_calls": 1001}},
+		{"escalate low", map[string]any{"model": model, "escalate_after_tool_calls": 0}},
+		{"escalate high", map[string]any{"model": model, "escalate_after_tool_calls": 2001}},
+		{"escalate equals steer", map[string]any{"model": model, "steer_after_tool_calls": 25, "escalate_after_tool_calls": 25}},
+		{"escalate below steer", map[string]any{"model": model, "steer_after_tool_calls": 60, "escalate_after_tool_calls": 20}},
+		{"bad runtime id", map[string]any{"model": model, "runtime_id": "not-a-uuid"}},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", tc.body)).Want(http.StatusBadRequest)
+		})
+	}
+	malformed := testutil.WithHeaders(
+		testutil.JSONRequest(http.MethodPut, "/api/model-profiles", "{not-json"),
+		"X-User-ID", testUserID, "X-Workspace-ID", testWorkspaceID,
+	)
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, malformed).Want(http.StatusBadRequest)
+	var count int
+	dbfx.QueryRow(t, `SELECT count(*) FROM workspace_model_profile WHERE workspace_id = $1 AND model = $2`, testWorkspaceID, model).Scan(&count)
+	if count != 0 {
+		t.Fatalf("rejected upserts wrote %d rows", count)
+	}
+
+	var boundary ModelProfileResponse
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", map[string]any{
+		"model":                     model,
+		"priority":                  -100,
+		"steer_after_tool_calls":    1,
+		"escalate_after_tool_calls": 2,
+		"best_roles":                []string{"audit", "coding", "audit", "management", "lead", "review", "research"},
+	})).Want(http.StatusOK).JSON(&boundary)
+	if boundary.Priority != -100 || boundary.SteerAfterToolCalls == nil || *boundary.SteerAfterToolCalls != 1 ||
+		boundary.EscalateAfterToolCalls == nil || *boundary.EscalateAfterToolCalls != 2 {
+		t.Fatalf("boundary values were not stored: %+v", boundary)
+	}
+	if got := strings.Join(boundary.BestRoles, ","); got != "audit,coding,management,lead,review,research" {
+		t.Fatalf("best_roles = %q, want deduplicated order", got)
+	}
+	var onlySteer ModelProfileResponse
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", map[string]any{
+		"model": model, "priority": 100, "steer_after_tool_calls": 1000,
+	})).Want(http.StatusOK).JSON(&onlySteer)
+	if onlySteer.SteerAfterToolCalls == nil || *onlySteer.SteerAfterToolCalls != 1000 || onlySteer.EscalateAfterToolCalls != nil {
+		t.Fatalf("steer-only boundary was not stored: %+v", onlySteer)
+	}
+	var onlyEscalate ModelProfileResponse
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", map[string]any{
+		"model": model, "escalate_after_tool_calls": 2000,
+	})).Want(http.StatusOK).JSON(&onlyEscalate)
+	if onlyEscalate.EscalateAfterToolCalls == nil || *onlyEscalate.EscalateAfterToolCalls != 2000 || onlyEscalate.SteerAfterToolCalls != nil {
+		t.Fatalf("escalate-only boundary was not stored: %+v", onlyEscalate)
+	}
+}
+
+func TestWorkspaceModelProfileRuntimeOwnershipAndDelete(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	const model = "example-fast-coder"
+	cleanupModelProfileTestModels(t, model)
+	runtimeID := dbfx.Runtime(t, "Model profile delete runtime")
+	foreignWorkspace := dbfx.Workspace(t, "Model profile foreign workspace", "model-profile-foreign-"+uuid.NewString()[:8])
+	foreignRuntime := dbfx.Runtime(t, "Model profile foreign runtime", testutil.Cols{"workspace_id": foreignWorkspace})
+
+	for _, tc := range []struct{ name, runtimeID string }{
+		{"foreign runtime", foreignRuntime},
+		{"missing runtime", uuid.NewString()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", map[string]any{
+				"model": model, "runtime_id": tc.runtimeID,
+			})).Want(http.StatusNotFound)
+		})
+	}
+	if got := listModelProfiles(t, testUserID, "?runtime_id="+foreignRuntime); len(got) != 0 {
+		t.Fatalf("cross-workspace runtime filter leaked %+v", got)
+	}
+
+	var generic, override ModelProfileResponse
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", map[string]any{"model": model})).Want(http.StatusOK).JSON(&generic)
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", map[string]any{"model": model, "runtime_id": runtimeID})).Want(http.StatusOK).JSON(&override)
+
+	testutil.Call(t, testHandler.DeleteWorkspaceModelProfile, newRequest(http.MethodDelete, "/api/model-profiles?model="+model+"&runtime_id="+runtimeID, nil)).Want(http.StatusOK)
+	if got := listModelProfiles(t, testUserID, "?runtime_id="+runtimeID); len(got) != 0 {
+		t.Fatalf("runtime profile survived delete: %+v", got)
+	}
+	remaining := listModelProfiles(t, testUserID, "?model="+model)
+	if len(remaining) != 1 || remaining[0].ID != generic.ID {
+		t.Fatalf("runtime delete touched the workspace-wide profile: %+v", remaining)
+	}
+	testutil.Call(t, testHandler.DeleteWorkspaceModelProfile, newRequest(http.MethodDelete, "/api/model-profiles?model="+model+"&runtime_id="+runtimeID, nil)).Want(http.StatusNotFound)
+
+	testutil.Call(t, testHandler.DeleteWorkspaceModelProfile, newRequest(http.MethodDelete, "/api/model-profiles", map[string]any{"model": model})).Want(http.StatusOK)
+	empty := testutil.Call(t, testHandler.ListWorkspaceModelProfiles, newRequest(http.MethodGet, "/api/model-profiles?model="+model, nil)).Want(http.StatusOK)
+	if strings.TrimSpace(empty.Text()) != "[]" {
+		t.Fatalf("empty list = %s, want []", empty.Text())
+	}
+	testutil.Call(t, testHandler.DeleteWorkspaceModelProfile, newRequest(http.MethodDelete, "/api/model-profiles", map[string]any{"model": model})).Want(http.StatusNotFound)
+
+	testutil.Call(t, testHandler.DeleteWorkspaceModelProfile, newRequest(http.MethodDelete, "/api/model-profiles?model="+model+"&runtime_id=bad", nil)).Want(http.StatusBadRequest)
+	testutil.Call(t, testHandler.DeleteWorkspaceModelProfile, newRequest(http.MethodDelete, "/api/model-profiles", nil)).Want(http.StatusBadRequest)
+	testutil.Call(t, testHandler.DeleteWorkspaceModelProfile, newRequest(http.MethodDelete, "/api/model-profiles", map[string]any{"model": " padded "})).Want(http.StatusBadRequest)
+}

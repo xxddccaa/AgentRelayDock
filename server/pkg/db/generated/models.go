@@ -2513,6 +2513,29 @@ type WorkspaceMcpServer struct {
 	ConfigSealed []byte `json:"config_sealed"`
 }
 
+type WorkspaceModelProfile struct {
+	ID                     pgtype.UUID        `json:"id"`
+	WorkspaceID            pgtype.UUID        `json:"workspace_id"`
+	RuntimeID              pgtype.UUID        `json:"runtime_id"`
+	Model                  string             `json:"model"`
+	SpeedTier              string             `json:"speed_tier"`
+	SpeedNote              string             `json:"speed_note"`
+	ReasoningTier          string             `json:"reasoning_tier"`
+	BestRoles              []string           `json:"best_roles"`
+	Personality            string             `json:"personality"`
+	Strengths              string             `json:"strengths"`
+	Weaknesses             string             `json:"weaknesses"`
+	QuotaNote              string             `json:"quota_note"`
+	AvoidByDefault         bool               `json:"avoid_by_default"`
+	Priority               int32              `json:"priority"`
+	SteerAfterToolCalls    pgtype.Int4        `json:"steer_after_tool_calls"`
+	EscalateAfterToolCalls pgtype.Int4        `json:"escalate_after_tool_calls"`
+	UpdatedByActorType     pgtype.Text        `json:"updated_by_actor_type"`
+	UpdatedByActorID       pgtype.UUID        `json:"updated_by_actor_id"`
+	CreatedAt              pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+}
+
 type WorkspaceObjectPurge struct {
 	WorkspaceID    pgtype.UUID        `json:"workspace_id"`
 	PassesDone     int16              `json:"passes_done"`
