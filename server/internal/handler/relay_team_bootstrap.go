@@ -441,6 +441,20 @@ func (h *Handler) resolveRelayTeamRole(
 
 	var row db.Agent
 	if err == nil {
+		modelChanged := strings.TrimSpace(existing.Model.String) != strings.TrimSpace(model.String)
+		runtimeChanged := existing.RuntimeID != binding.Runtime.ID
+		bindsModel := modelChanged || runtimeChanged
+		if modelChanged {
+			// Sessions before the agent row: the normal chat order is
+			// chat_session -> agent/task, so taking them after the revive UPDATE
+			// would deadlock a concurrent send holding one.
+			if _, err := qtx.LockChatSessionsByAgent(ctx, existing.ID); err != nil {
+				slog.Warn("revive relay team agent: lock chat sessions failed", append(logger.RequestAttrs(r),
+					"error", err, "workspace_id", uuidToString(workspaceID), "system_key", spec.SystemKey)...)
+				writeError(w, http.StatusInternalServerError, "failed to create the relay team agent")
+				return db.Agent{}, false, false
+			}
+		}
 		row, err = qtx.ReviveRelayTeamAgent(ctx, db.ReviveRelayTeamAgentParams{
 			Name:               spec.Name,
 			Description:        spec.Description,
@@ -459,6 +473,25 @@ func (h *Handler) resolveRelayTeamRole(
 			return h.relayTeamRoleAfterLostRevive(w, r, qtx, workspaceID, spec.SystemKey)
 		}
 		if err == nil {
+			if bindsModel {
+				if _, err := qtx.RetireAgentSessionsForModelChange(ctx, db.RetireAgentSessionsForModelChangeParams{
+					AgentID:       existing.ID,
+					IncludeActive: modelChanged,
+				}); err != nil {
+					slog.Warn("revive relay team agent: retire sessions failed", append(logger.RequestAttrs(r),
+						"error", err, "workspace_id", uuidToString(workspaceID), "system_key", spec.SystemKey)...)
+					writeError(w, http.StatusInternalServerError, "failed to create the relay team agent")
+					return db.Agent{}, false, false
+				}
+			}
+			if modelChanged {
+				if _, err := qtx.ClearAgentChatSessionResumePointers(ctx, existing.ID); err != nil {
+					slog.Warn("revive relay team agent: clear chat resume pointers failed", append(logger.RequestAttrs(r),
+						"error", err, "workspace_id", uuidToString(workspaceID), "system_key", spec.SystemKey)...)
+					writeError(w, http.StatusInternalServerError, "failed to create the relay team agent")
+					return db.Agent{}, false, false
+				}
+			}
 			// Attachments are rows, not columns, so the revive cannot reset
 			// them. Left in place, the previous owner's skills and MCP servers
 			// would run under the new owner, and their connected-app grant

@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/testutil"
 )
 
@@ -629,5 +630,399 @@ func TestUpdateAgentModelAndRuntimeEditsShareLockOrder(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal("updates did not finish after the gate released")
 		}
+	}
+}
+
+// A model change during a running chat turn retires that turn's session and
+// clears the chat pointer. Cancelling the turn afterwards must not promote the
+// dead session back onto the chat, whether the retirement marker lives on the
+// cancelled row itself or on another run of the same chat.
+func TestUpdateAgentModelCancelledChatTaskKeepsChatPointer(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+
+	t.Run("same row retirement", func(t *testing.T) {
+		agentID, runtimeID, _ := createRuntimeGuardAgent(t, ctx)
+		chatSessionID := dbfx.ChatSession(t, agentID, testutil.Cols{
+			"title":      "retired cancelled chat",
+			"session_id": "ses-healthy",
+			"runtime_id": runtimeID,
+			"work_dir":   "/tmp/retired-cancel",
+		})
+		taskID := dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":         runtimeID,
+			"chat_session_id":    chatSessionID,
+			"status":             "running",
+			"session_id":         "ses-retired",
+			"retired_session_id": "ses-retired",
+			"work_dir":           "/tmp/retired-cancel",
+			"started_at":         testutil.Raw("now()"),
+		})
+		if _, err := testHandler.TaskService.CancelTaskWithResult(ctx, parseUUID(taskID),
+			service.CancelTaskOptions{ClientSupportsDraftRestore: true}); err != nil {
+			t.Fatalf("cancel retired chat task: %v", err)
+		}
+		if pointer, _ := chatResumePointer(t, chatSessionID); pointer != "ses-healthy" {
+			t.Fatalf("cancel promoted retired session: pointer=%q, want ses-healthy", pointer)
+		}
+	})
+
+	t.Run("retired by another row", func(t *testing.T) {
+		agentID, runtimeID, _ := createRuntimeGuardAgent(t, ctx)
+		chatSessionID := dbfx.ChatSession(t, agentID, testutil.Cols{
+			"title":      "retired by sibling",
+			"runtime_id": runtimeID,
+			"work_dir":   "/tmp/retired-sibling",
+		})
+		dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":         runtimeID,
+			"chat_session_id":    chatSessionID,
+			"status":             "completed",
+			"retired_session_id": "ses-retired-by-sibling",
+			"completed_at":       testutil.Raw("now() - interval '3 minutes'"),
+		})
+		taskID := dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":      runtimeID,
+			"chat_session_id": chatSessionID,
+			"status":          "running",
+			"session_id":      "ses-retired-by-sibling",
+			"work_dir":        "/tmp/retired-sibling",
+			"started_at":      testutil.Raw("now()"),
+		})
+		if _, err := testHandler.TaskService.CancelTaskWithResult(ctx, parseUUID(taskID),
+			service.CancelTaskOptions{ClientSupportsDraftRestore: true}); err != nil {
+			t.Fatalf("cancel sibling-retired chat task: %v", err)
+		}
+		if pointer, _ := chatResumePointer(t, chatSessionID); pointer != "" {
+			t.Fatalf("cancel wrote back sibling-retired session: pointer=%q, want empty", pointer)
+		}
+	})
+}
+
+// A late pin landing on an already-cancelled chat row must not publish a
+// session the chat already retired, either on that row or on a sibling row.
+func TestUpdateAgentModelLateCancelledPinKeepsChatPointer(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+
+	t.Run("same row retirement", func(t *testing.T) {
+		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+		chatSessionID := dbfx.ChatSession(t, agentID, testutil.Cols{
+			"title":      "late pin retired row",
+			"session_id": "ses-healthy",
+			"runtime_id": runtimeID,
+			"work_dir":   "/tmp/late-pin-retired",
+		})
+		taskID := dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":         runtimeID,
+			"chat_session_id":    chatSessionID,
+			"status":             "cancelled",
+			"retired_session_id": "ses-late-retired",
+			"started_at":         testutil.Raw("now()"),
+			"completed_at":       testutil.Raw("now()"),
+		})
+		pinTaskSessionViaAPI(t, taskID, daemonID, "ses-late-retired", "/tmp/late-pin-retired")
+		if pointer, _ := chatResumePointer(t, chatSessionID); pointer != "ses-healthy" {
+			t.Fatalf("late pin promoted retired session: pointer=%q, want ses-healthy", pointer)
+		}
+	})
+
+	t.Run("retired by another row", func(t *testing.T) {
+		agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+		chatSessionID := dbfx.ChatSession(t, agentID, testutil.Cols{
+			"title":      "late pin sibling retired",
+			"session_id": "ses-healthy",
+			"runtime_id": runtimeID,
+			"work_dir":   "/tmp/late-pin-sibling",
+		})
+		dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":         runtimeID,
+			"chat_session_id":    chatSessionID,
+			"status":             "completed",
+			"retired_session_id": "ses-late-sibling",
+			"completed_at":       testutil.Raw("now() - interval '3 minutes'"),
+		})
+		taskID := dbfx.Task(t, agentID, testutil.Cols{
+			"runtime_id":      runtimeID,
+			"chat_session_id": chatSessionID,
+			"status":          "cancelled",
+			"started_at":      testutil.Raw("now()"),
+			"completed_at":    testutil.Raw("now()"),
+		})
+		pinTaskSessionViaAPI(t, taskID, daemonID, "ses-late-sibling", "/tmp/late-pin-sibling")
+		if pointer, _ := chatResumePointer(t, chatSessionID); pointer != "ses-healthy" {
+			t.Fatalf("late pin advertised sibling-retired session: pointer=%q, want ses-healthy", pointer)
+		}
+	})
+}
+
+// The direct chat claim reads chat_session.session_id before consulting any
+// task history, so a retired pointer must be skipped there or the next turn
+// resumes the transcript the model switch removed.
+func TestUpdateAgentModelDirectChatClaimSkipsRetiredSessionPointer(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+	agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+	chatSessionID := dbfx.ChatSession(t, agentID, testutil.Cols{
+		"title":      "retired chat pointer",
+		"session_id": "ses-retired-pointer",
+		"runtime_id": runtimeID,
+		"work_dir":   "/tmp/retired-chat-pointer",
+	})
+	dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id":      runtimeID,
+		"chat_session_id": chatSessionID,
+		"status":          "completed",
+		"session_id":      "ses-retired-pointer",
+		"work_dir":        "/tmp/retired-chat-pointer",
+		"started_at":      testutil.Raw("now() - interval '4 minutes'"),
+		"completed_at":    testutil.Raw("now() - interval '3 minutes'"),
+	})
+	dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id":         runtimeID,
+		"chat_session_id":    chatSessionID,
+		"status":             "failed",
+		"failure_reason":     "codex_resume_oversized",
+		"retired_session_id": "ses-retired-pointer",
+		"started_at":         testutil.Raw("now() - interval '2 minutes'"),
+		"completed_at":       testutil.Raw("now() - interval '1 minute'"),
+	})
+	dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id":      runtimeID,
+		"chat_session_id": chatSessionID,
+		"priority":        1000,
+	})
+	if claimed := claimOneChatTask(t, runtimeID, daemonID); claimed.PriorSessionID != "" {
+		t.Fatalf("claim resumed retired chat pointer: PriorSessionID=%q", claimed.PriorSessionID)
+	}
+}
+
+// Triage rows never mark execution sessions, so a triage retirement must not
+// suppress the chat's own resume pointer.
+func TestUpdateAgentModelDirectChatClaimIgnoresTriageRetirement(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+	agentID, runtimeID, daemonID := createRuntimeGuardAgent(t, ctx)
+	chatSessionID := dbfx.ChatSession(t, agentID, testutil.Cols{
+		"title":      "triage retired pointer",
+		"session_id": "ses-triage-retired",
+		"runtime_id": runtimeID,
+		"work_dir":   "/tmp/triage-retired",
+	})
+	dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id":         runtimeID,
+		"chat_session_id":    chatSessionID,
+		"status":             "completed",
+		"session_id":         "ses-triage-retired",
+		"retired_session_id": "ses-triage-retired",
+		"context":            testutil.Raw(`'{"type":"triage"}'::jsonb`),
+		"started_at":         testutil.Raw("now() - interval '4 minutes'"),
+		"completed_at":       testutil.Raw("now() - interval '3 minutes'"),
+	})
+	dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id":      runtimeID,
+		"chat_session_id": chatSessionID,
+		"priority":        1000,
+	})
+	if claimed := claimOneChatTask(t, runtimeID, daemonID); claimed.PriorSessionID != "ses-triage-retired" {
+		t.Fatalf("triage retirement suppressed the chat pointer: PriorSessionID=%q", claimed.PriorSessionID)
+	}
+}
+
+// Complete and fail callbacks must preserve an existing retirement marker: a
+// model change during the run records it first, and the terminal report must
+// not replace it with a different session id.
+func TestUpdateAgentModelCallbacksKeepStoredRetirement(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+	cases := []struct {
+		name     string
+		existing string
+		reported string
+		want     string
+	}{
+		{name: "keeps stored marker", existing: "ses-model-change", reported: "ses-callback-retire", want: "ses-model-change"},
+		{name: "records callback marker when none stored", reported: "ses-callback-retire", want: "ses-callback-retire"},
+	}
+	for _, callback := range []string{"complete", "fail"} {
+		for _, tc := range cases {
+			t.Run(callback+"/"+tc.name, func(t *testing.T) {
+				agentID := createHandlerTestAgent(t, "callback-retire-"+uuid.NewString()[:8], nil)
+				issueID := dbfx.Issue(t, "callback retire issue", testutil.Cols{"status": "in_progress"})
+				cols := testutil.Cols{
+					"runtime_id": handlerTestRuntimeID(t),
+					"issue_id":   issueID,
+					"status":     "running",
+					"session_id": "ses-model-change",
+					"started_at": testutil.Raw("now()"),
+				}
+				if tc.existing != "" {
+					cols["retired_session_id"] = tc.existing
+				}
+				taskID := dbfx.Task(t, agentID, cols)
+				var gotRetired string
+				if callback == "complete" {
+					completed, err := testHandler.TaskService.CompleteTask(ctx, parseUUID(taskID),
+						[]byte(`{"output":"done"}`), "ses-model-change", "/tmp/callback-retire", "", false, tc.reported, "")
+					if err != nil {
+						t.Fatalf("complete task: %v", err)
+					}
+					gotRetired = completed.RetiredSessionID.String
+				} else {
+					failed, err := testHandler.TaskService.FailTask(ctx, parseUUID(taskID),
+						"run died", "ses-model-change", "/tmp/callback-retire", "", "", false, tc.reported, "")
+					if err != nil {
+						t.Fatalf("fail task: %v", err)
+					}
+					gotRetired = failed.RetiredSessionID.String
+				}
+				if gotRetired != tc.want {
+					t.Fatalf("%s returned retired_session_id=%q, want %q", callback, gotRetired, tc.want)
+				}
+				var stored string
+				dbfx.QueryRow(t, `SELECT COALESCE(retired_session_id, '') FROM agent_task_queue WHERE id = $1`, taskID).Scan(&stored)
+				if stored != tc.want {
+					t.Fatalf("%s stored retired_session_id=%q, want %q", callback, stored, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// Two concurrent edits used to let an explicit write of the old model land on
+// top of a just-committed A -> B switch without retiring sessions: the second
+// request had compared against its pre-lock snapshot. It must now see the
+// locked row, refuse to skip retirement without the chat locks, and retire the
+// B sessions once the caller retries.
+func TestUpdateAgentModelConcurrentRevertRetiresSessions(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	agentID := createHandlerTestAgent(t, "model-concurrent-revert-"+uuid.NewString()[:8], nil)
+	dbfx.Exec(t, `UPDATE agent SET model = 'model-a' WHERE id = $1`, agentID)
+	issueID := dbfx.Issue(t, "concurrent revert issue", testutil.Cols{"status": "in_progress"})
+	oldIssueTaskID := aSessionProducingTask(t, agentID, issueID, "ses-model-a")
+	runtimeID := handlerTestRuntimeID(t)
+	chatSessionID := dbfx.ChatSession(t, agentID, testutil.Cols{
+		"title":      "concurrent revert chat",
+		"session_id": "ses-model-a-chat",
+		"runtime_id": runtimeID,
+		"work_dir":   "/tmp/concurrent-revert",
+	})
+	oldChatTaskID := dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id":      runtimeID,
+		"chat_session_id": chatSessionID,
+		"status":          "completed",
+		"session_id":      "ses-model-a-chat",
+		"work_dir":        "/tmp/concurrent-revert",
+		"started_at":      testutil.Raw("now() - interval '4 minutes'"),
+		"completed_at":    testutil.Raw("now() - interval '3 minutes'"),
+	})
+
+	gate := &updateGateStarter{
+		delegate: testHandler.TxStarter,
+		before:   true,
+		reached:  make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	gatedHandler := *testHandler
+	gatedHandler.TxStarter = gate
+
+	type result struct {
+		name string
+		code int
+		body string
+	}
+	results := make(chan result, 2)
+	go func() {
+		w := httptest.NewRecorder()
+		body := map[string]any{"model": "model-b"}
+		gatedHandler.UpdateAgent(w, withURLParam(newRequest(http.MethodPut, "/api/agents/"+agentID, body), "id", agentID))
+		results <- result{name: "A->B", code: w.Code, body: w.Body.String()}
+	}()
+	select {
+	case <-gate.reached:
+	case r := <-results:
+		t.Fatalf("A->B edit did not reach retirement: %d %s", r.code, r.body)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for A->B edit to reach retirement")
+	}
+
+	go func() {
+		w := updateAgentForTest(t, agentID, map[string]any{"model": "model-a"})
+		results <- result{name: "explicit A", code: w.Code, body: w.Body.String()}
+	}()
+	if pid := waitForWaiterPIDBlockedBy(t, gate.pid, 5*time.Second); pid == 0 {
+		t.Fatal("explicit A edit never blocked behind the in-flight A->B model change")
+	}
+	close(gate.release)
+
+	got := make(map[string]result, 2)
+	for i := 0; i < 2; i++ {
+		select {
+		case r := <-results:
+			got[r.name] = r
+		case <-ctx.Done():
+			t.Fatal("updates did not finish after releasing the gate")
+		}
+	}
+	if got["A->B"].code != http.StatusOK {
+		t.Fatalf("A->B edit failed: %d %s", got["A->B"].code, got["A->B"].body)
+	}
+	if got["explicit A"].code != http.StatusConflict {
+		t.Fatalf("stale explicit A edit = %d %s, want 409 Conflict so the caller retries", got["explicit A"].code, got["explicit A"].body)
+	}
+	var model string
+	dbfx.QueryRow(t, `SELECT COALESCE(model, '') FROM agent WHERE id = $1`, agentID).Scan(&model)
+	if model != "model-b" {
+		t.Fatalf("model after stale explicit A edit = %q, want committed model-b", model)
+	}
+	if retired := retiredSessionOf(t, oldIssueTaskID); retired != "ses-model-a" {
+		t.Fatalf("old issue session retirement = %q, want ses-model-a", retired)
+	}
+	if retired := retiredSessionOf(t, oldChatTaskID); retired != "ses-model-a-chat" {
+		t.Fatalf("old chat session retirement = %q, want ses-model-a-chat", retired)
+	}
+	if pointer, _ := chatResumePointer(t, chatSessionID); pointer != "" {
+		t.Fatalf("A->B edit kept chat pointer %q, want cleared", pointer)
+	}
+
+	// A retry now sees model B committed and is a real model change back to A:
+	// the B session and chat pointer must be retired with it.
+	bTaskID := dbfx.Task(t, agentID, testutil.Cols{
+		"runtime_id":      runtimeID,
+		"chat_session_id": chatSessionID,
+		"status":          "completed",
+		"session_id":      "ses-model-b",
+		"work_dir":        "/tmp/concurrent-revert",
+		"started_at":      testutil.Raw("now() - interval '2 minutes'"),
+		"completed_at":    testutil.Raw("now() - interval '1 minute'"),
+	})
+	dbfx.Exec(t, `UPDATE chat_session SET session_id = 'ses-model-b', runtime_id = $2, work_dir = '/tmp/concurrent-revert' WHERE id = $1`, chatSessionID, runtimeID)
+	if w := updateAgentForTest(t, agentID, map[string]any{"model": "model-a"}); w.Code != http.StatusOK {
+		t.Fatalf("retried explicit A edit: %d %s", w.Code, w.Body.String())
+	}
+	if retired := retiredSessionOf(t, bTaskID); retired != "ses-model-b" {
+		t.Fatalf("B session retirement = %q, want ses-model-b", retired)
+	}
+	if pointer, _ := chatResumePointer(t, chatSessionID); pointer != "" {
+		t.Fatalf("retried explicit A edit kept B chat pointer %q, want cleared", pointer)
+	}
+	dbfx.QueryRow(t, `SELECT COALESCE(model, '') FROM agent WHERE id = $1`, agentID).Scan(&model)
+	if model != "model-a" {
+		t.Fatalf("model after retried explicit A edit = %q, want model-a", model)
 	}
 }

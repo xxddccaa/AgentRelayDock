@@ -464,6 +464,128 @@ func TestRelayTeamBootstrap_BindsEachRoleToItsOwnRuntime(t *testing.T) {
 	}
 }
 
+// Reviving an archived relay role under a different model or runtime must not
+// let its previous owner's sessions leak into the new binding.
+func TestRelayTeamBootstrap_ReviveRetiresSessionsOnModelOrRuntimeChange(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+
+	t.Run("model change", func(t *testing.T) {
+		host := dbfx.Runtime(t, "Relay Revive Model Host")
+		cleanupRelayTeam(t)
+
+		first := bootstrapRelayTeam(t, map[string]any{
+			"coder_runtime_id": host,
+			"coder_model":      "coder-model-a",
+			"language":         "en",
+		})
+		coderID := relayTeamAgent(first.CreatedAgents, service.RelayCoderSystemKey).ID
+		if w := archiveAgentByID(t, coderID); w.Code != http.StatusOK {
+			t.Fatalf("archive coder: expected 200, got %d: %s", w.Code, w.Body.String())
+		}
+
+		completedTaskID := dbfx.Task(t, coderID, testutil.Cols{
+			"runtime_id":   host,
+			"status":       "completed",
+			"session_id":   "ses-revive-model-completed",
+			"started_at":   testutil.Raw("now() - interval '4 minutes'"),
+			"completed_at": testutil.Raw("now() - interval '3 minutes'"),
+		})
+		runningTaskID := dbfx.Task(t, coderID, testutil.Cols{
+			"runtime_id": host,
+			"status":     "running",
+			"session_id": "ses-revive-model-running",
+			"started_at": testutil.Raw("now()"),
+		})
+		chatSessionID := dbfx.ChatSession(t, coderID, testutil.Cols{
+			"session_id": "chat-ses-revive-model",
+			"runtime_id": host,
+			"work_dir":   "/tmp/relay-revive-model",
+		})
+
+		second := bootstrapRelayTeam(t, map[string]any{
+			"coder_runtime_id": host,
+			"coder_model":      "coder-model-b",
+			"language":         "en",
+		})
+		if len(second.CreatedAgents) != 1 || second.CreatedAgents[0].ID != coderID {
+			t.Fatalf("revived coder = %+v, want the archived row %q", second.CreatedAgents, coderID)
+		}
+		if retired := retiredSessionOf(t, completedTaskID); retired != "ses-revive-model-completed" {
+			t.Fatalf("completed task retirement = %q, want ses-revive-model-completed", retired)
+		}
+		if retired := retiredSessionOf(t, runningTaskID); retired != "ses-revive-model-running" {
+			t.Fatalf("running task retirement = %q, want ses-revive-model-running on a model change", retired)
+		}
+		var chatSessionValue, chatRuntimeID string
+		dbfx.QueryRow(t, `
+			SELECT COALESCE(session_id, ''), COALESCE(runtime_id::text, '') FROM chat_session WHERE id = $1
+		`, chatSessionID).Scan(&chatSessionValue, &chatRuntimeID)
+		if chatSessionValue != "" || chatRuntimeID != "" {
+			t.Fatalf("chat resume pointers = (session=%q, runtime=%q), want both cleared", chatSessionValue, chatRuntimeID)
+		}
+	})
+
+	t.Run("runtime change", func(t *testing.T) {
+		hostA := dbfx.Runtime(t, "Relay Revive Runtime Host A")
+		hostB := dbfx.Runtime(t, "Relay Revive Runtime Host B")
+		cleanupRelayTeam(t)
+
+		first := bootstrapRelayTeam(t, map[string]any{
+			"coder_runtime_id": hostA,
+			"coder_model":      "coder-model-a",
+			"language":         "en",
+		})
+		coderID := relayTeamAgent(first.CreatedAgents, service.RelayCoderSystemKey).ID
+		if w := archiveAgentByID(t, coderID); w.Code != http.StatusOK {
+			t.Fatalf("archive coder: expected 200, got %d: %s", w.Code, w.Body.String())
+		}
+
+		completedTaskID := dbfx.Task(t, coderID, testutil.Cols{
+			"runtime_id":   hostA,
+			"status":       "completed",
+			"session_id":   "ses-revive-runtime-completed",
+			"started_at":   testutil.Raw("now() - interval '4 minutes'"),
+			"completed_at": testutil.Raw("now() - interval '3 minutes'"),
+		})
+		runningTaskID := dbfx.Task(t, coderID, testutil.Cols{
+			"runtime_id": hostA,
+			"status":     "running",
+			"session_id": "ses-revive-runtime-running",
+			"started_at": testutil.Raw("now()"),
+		})
+		chatSessionID := dbfx.ChatSession(t, coderID, testutil.Cols{
+			"session_id": "chat-ses-revive-runtime",
+			"runtime_id": hostA,
+			"work_dir":   "/tmp/relay-revive-runtime",
+		})
+
+		second := bootstrapRelayTeam(t, map[string]any{
+			"coder_runtime_id": hostB,
+			"coder_model":      "coder-model-a",
+			"language":         "en",
+		})
+		revived := relayTeamAgent(second.CreatedAgents, service.RelayCoderSystemKey)
+		if len(second.CreatedAgents) != 1 || revived.ID != coderID || revived.RuntimeID != hostB {
+			t.Fatalf("revived coder = %+v, want (%q, %q)", second.CreatedAgents, coderID, hostB)
+		}
+		if retired := retiredSessionOf(t, completedTaskID); retired != "ses-revive-runtime-completed" {
+			t.Fatalf("completed task retirement = %q, want ses-revive-runtime-completed", retired)
+		}
+		if retired := retiredSessionOf(t, runningTaskID); retired != "" {
+			t.Fatalf("running task retirement = %q, want empty on a runtime-only change", retired)
+		}
+		var chatSessionValue, chatRuntimeID string
+		dbfx.QueryRow(t, `
+			SELECT COALESCE(session_id, ''), COALESCE(runtime_id::text, '') FROM chat_session WHERE id = $1
+		`, chatSessionID).Scan(&chatSessionValue, &chatRuntimeID)
+		if chatSessionValue != "chat-ses-revive-runtime" || chatRuntimeID != hostA {
+			t.Fatalf("chat resume pointers = (session=%q, runtime=%q), want them preserved on a runtime-only change", chatSessionValue, chatRuntimeID)
+		}
+	})
+}
+
 func TestRelayTeamBootstrap_RejectsUnusableRequests(t *testing.T) {
 	if testHandler == nil {
 		t.Skip("database not available")

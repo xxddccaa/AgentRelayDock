@@ -366,6 +366,12 @@ WHERE agent_id = sqlc.arg('agent_id')
 -- nor chat_terminal_resume can replace it: this guard spans both in-flight and
 -- terminal tasks and compares created_at; the broader index also serves the
 -- chat_session foreign-key delete lookup.
+--
+-- A session the chat already retired must never become the resume pointer
+-- again: the cancelled row may carry the retirement marker itself (a model
+-- change while that turn was still running), or another run on the same chat
+-- may have retired the same provider session after the cancel found nothing to
+-- publish.
 UPDATE chat_session cs
 SET session_id = t.session_id,
     runtime_id = t.runtime_id,
@@ -377,6 +383,13 @@ WHERE t.id = sqlc.arg('task_id')
   AND t.status = 'cancelled'
   AND t.session_id IS NOT NULL
   AND t.runtime_id IS NOT NULL
+  AND t.retired_session_id IS NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM agent_task_queue retired
+      WHERE retired.chat_session_id = t.chat_session_id
+        AND retired.agent_id = t.agent_id
+        AND retired.retired_session_id = t.session_id
+  )
   AND NOT EXISTS (
       SELECT 1 FROM agent_task_queue newer
       WHERE newer.chat_session_id = t.chat_session_id
@@ -384,6 +397,18 @@ WHERE t.id = sqlc.arg('task_id')
         AND newer.session_id IS NOT NULL
         AND newer.created_at > t.created_at
   );
+
+-- name: IsChatSessionResumePointerRetired :one
+-- The chat claim reads chat_session.session_id before any task-history filter,
+-- so a non-triage retirement recorded on this chat and agent must also keep
+-- that direct pointer from handing a dead transcript to the next turn.
+SELECT EXISTS (
+    SELECT 1 FROM agent_task_queue r
+    WHERE r.chat_session_id = sqlc.arg('chat_session_id')
+      AND r.agent_id = sqlc.arg('agent_id')
+      AND r.retired_session_id = sqlc.arg('session_id')::text
+      AND COALESCE(r.context->>'type', '') <> 'triage'
+) AS retired;
 
 -- name: LockChatSessionForDelete :one
 -- Acquires an exclusive (FOR UPDATE) row lock on chat_session(id). Used by

@@ -2718,9 +2718,13 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Only binding writes need this transaction. Hold the same runtime lock as
-	// revocation until the new binding commits; a preflight-only check is stale
-	// as soon as a public runtime becomes private.
+	// Binding writes take this transaction. Explicit model writes enter it even
+	// when the pre-lock snapshot shows no change: a concurrent writer can move
+	// the stored model between that read and the row lock, and only the locked
+	// row can tell whether this request is really a model change that must
+	// retire sessions. Hold the same runtime lock as revocation until the new
+	// binding commits; a preflight-only check is stale as soon as a public
+	// runtime becomes private.
 	updateQueries := h.Queries
 	var bindingTx pgx.Tx
 	// Set when queued/deferred rows were re-stamped, so the new runtime's daemon
@@ -2732,7 +2736,7 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 	// stored binding and the sessions it never meant to touch intact.
 	bindsModel := agentModelBindingChanged(existing, params, targetRuntimeID)
 	modelChanged := agentModelValueChanged(existing, params)
-	if req.RuntimeID != nil || bindsModel {
+	if req.RuntimeID != nil || params.Model.Valid || bindsModel {
 		bindingTx, err = h.TxStarter.Begin(r.Context())
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to start agent binding transaction")
@@ -2769,6 +2773,7 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 			params.RuntimeMode = pgtype.Text{String: runtime.RuntimeMode, Valid: true}
 		}
 
+		chatSessionsLocked := false
 		if modelChanged {
 			// Sessions before the agent row: the normal chat order is
 			// chat_session -> agent/task, so taking them after the agent lock
@@ -2778,6 +2783,7 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusInternalServerError, "failed to lock the agent's previous sessions")
 				return
 			}
+			chatSessionsLocked = true
 		}
 
 		// Agent row before any task write: a runtime edit and a model-only edit
@@ -2788,6 +2794,22 @@ func (h *Handler) UpdateAgent(w http.ResponseWriter, r *http.Request) {
 		locked, err := updateQueries.GetAgentForUpdate(r.Context(), existing.ID)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to lock agent")
+			return
+		}
+		// Recompute from the locked row: another writer may have committed
+		// between the pre-lock snapshot and this lock, so an explicit write of
+		// the old model can now be a real model change. Chat sessions were only
+		// locked when the pre-lock read predicted a model change; taking them
+		// now would invert the chat_session -> agent lock order, so refuse and
+		// let the caller retry against the committed state.
+		lockedTargetRuntimeID := locked.RuntimeID
+		if req.RuntimeID != nil {
+			lockedTargetRuntimeID = params.RuntimeID
+		}
+		bindsModel = agentModelBindingChanged(locked, params, lockedTargetRuntimeID)
+		modelChanged = agentModelValueChanged(locked, params)
+		if modelChanged && !chatSessionsLocked {
+			writeError(w, http.StatusConflict, "the agent changed while updating; please retry")
 			return
 		}
 		if req.RuntimeID != nil && locked.RuntimeID != params.RuntimeID {

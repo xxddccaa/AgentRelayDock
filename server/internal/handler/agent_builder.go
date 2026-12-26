@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/multica-ai/multica/server/internal/logger"
 
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
@@ -421,11 +423,10 @@ type SwitchAgentBuilderRuntimeResponse struct {
 // returned success — reproducing the exact inconsistency this endpoint exists to
 // remove.
 //
-// chat_session.runtime_id is deliberately left pointing at the old runtime: the
-// daemon only resumes a stored provider session when that pointer matches the
-// claiming task's runtime, so leaving it stale is what makes B start a fresh
-// provider session instead of resuming A's. Multica-side chat history and the
-// draft are untouched.
+// Model ids are per-runtime and the stored provider session was written by the
+// previous binding, so the same transaction retires the carrier's sessions and
+// clears its chat resume pointers. Multica-side chat history and the draft are
+// untouched.
 func (h *Handler) SwitchAgentBuilderRuntime(w http.ResponseWriter, r *http.Request) {
 	workspaceID := h.resolveWorkspaceID(r)
 	userID, ok := requireUserID(w, r)
@@ -536,6 +537,24 @@ func (h *Handler) SwitchAgentBuilderRuntime(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "failed to switch agent builder runtime")
+		return
+	}
+	// Retiring and clearing share the rebind transaction: a session written by
+	// the old model/runtime must never be handed back to the next turn, and a
+	// failed retirement must roll the rebind back.
+	if _, err := qtx.RetireAgentSessionsForModelChange(r.Context(), db.RetireAgentSessionsForModelChangeParams{
+		AgentID:       agent.ID,
+		IncludeActive: true,
+	}); err != nil {
+		slog.Warn("switch agent builder runtime: retire sessions failed",
+			append(logger.RequestAttrs(r), "error", err, "agent_id", uuidToString(agent.ID))...)
+		writeError(w, http.StatusInternalServerError, "failed to retire the agent's previous sessions")
+		return
+	}
+	if _, err := qtx.ClearAgentChatSessionResumePointers(r.Context(), agent.ID); err != nil {
+		slog.Warn("switch agent builder runtime: clear chat resume pointers failed",
+			append(logger.RequestAttrs(r), "error", err, "agent_id", uuidToString(agent.ID))...)
+		writeError(w, http.StatusInternalServerError, "failed to clear the agent's previous chat sessions")
 		return
 	}
 	if err := tx.Commit(r.Context()); err != nil {

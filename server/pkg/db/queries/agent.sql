@@ -1273,7 +1273,9 @@ RETURNING *;
 -- Recorded even on the completed path, because that is exactly the case the
 -- resume lookups could not see — a fresh-session retry that SUCCEEDS still has
 -- to retire the transcript it retried away from, or an older completed row
--- pointing at the same id resurrects it on the next run.
+-- pointing at the same id resurrects it on the next run. An existing marker
+-- wins over the callback's report, so a retirement recorded while the run was
+-- in flight (a model change) cannot be erased by a later terminal callback.
 UPDATE agent_task_queue
 SET status = 'completed', completed_at = now(), result = $2,
     session_id = CASE WHEN sqlc.arg('session_rollout_missing') THEN NULL ELSE $3 END,
@@ -1281,7 +1283,7 @@ SET status = 'completed', completed_at = now(), result = $2,
     durable_work_dir = COALESCE(sqlc.narg('durable_work_dir'), durable_work_dir),
     branch_name = COALESCE(sqlc.narg('branch_name'), branch_name),
     session_rollout_missing = sqlc.arg('session_rollout_missing'),
-    retired_session_id = COALESCE(sqlc.narg('retired_session_id'), retired_session_id),
+    retired_session_id = COALESCE(retired_session_id, sqlc.narg('retired_session_id')),
     prepare_lease_expires_at = NULL
 WHERE id = $1 AND status = 'running'
 RETURNING *;
@@ -1452,7 +1454,9 @@ LIMIT 1;
 -- Codex session (its rollout was missing). Force session_id NULL — overriding
 -- the COALESCE that would otherwise preserve a stale mid-flight pin — and flag
 -- the row, in the SAME transaction that creates and wakes the auto-retry, so the
--- retry can never claim the bad pointer or miss the continuity gap.
+-- retry can never claim the bad pointer or miss the continuity gap. An existing
+-- retired_session_id marker wins over the callback's report for the same reason
+-- as CompleteAgentTask.
 UPDATE agent_task_queue
 SET status = 'failed',
     completed_at = now(),
@@ -1463,7 +1467,7 @@ SET status = 'failed',
     durable_work_dir = COALESCE(sqlc.narg('durable_work_dir'), durable_work_dir),
     branch_name = COALESCE(sqlc.narg('branch_name'), branch_name),
     session_rollout_missing = sqlc.arg('session_rollout_missing'),
-    retired_session_id = COALESCE(sqlc.narg('retired_session_id'), retired_session_id),
+    retired_session_id = COALESCE(retired_session_id, sqlc.narg('retired_session_id')),
     prepare_lease_expires_at = NULL
 WHERE id = $1 AND status IN ('dispatched', 'running', 'waiting_local_directory')
 RETURNING *;
@@ -3169,8 +3173,8 @@ SELECT (
 --
 -- Every row with a session is covered when the model changed, terminal or not:
 -- a running task has already recorded its session_id, and the completion
--- callback only COALESCEs the retirement marker, so marking it now keeps the
--- session out of the next claim once the old-model turn finally ends. A
+-- callback never overwrites a stored retirement marker, so marking it now
+-- keeps the session out of the next claim once the old-model turn finally ends. A
 -- runtime-only change leaves active rows alone: they keep running on the old
 -- runtime, and the claim path already refuses to resume a session recorded on
 -- another runtime, so its retries have to keep the pointer.

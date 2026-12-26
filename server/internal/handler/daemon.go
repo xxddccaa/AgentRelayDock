@@ -4088,7 +4088,19 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 			// conversation memory on the next message. The fallback also
 			// requires runtime to match.
 			if cs.SessionID.Valid && cs.RuntimeID.Valid && cs.RuntimeID == task.RuntimeID {
-				resp.PriorSessionID = cs.SessionID.String
+				retired, retiredErr := h.Queries.IsChatSessionResumePointerRetired(r.Context(), db.IsChatSessionResumePointerRetiredParams{
+					ChatSessionID: cs.ID,
+					AgentID:       task.AgentID,
+					SessionID:     cs.SessionID.String,
+				})
+				if retiredErr != nil {
+					slog.Warn("chat claim: retired-session lookup failed; starting fresh",
+						"task_id", uuidToString(task.ID),
+						"chat_session_id", uuidToString(cs.ID),
+						"error", retiredErr)
+				} else if !retired {
+					resp.PriorSessionID = cs.SessionID.String
+				}
 			}
 			if cs.WorkDir.Valid {
 				resp.PriorWorkDir = cs.WorkDir.String

@@ -53,6 +53,13 @@ WHERE t.id = $1
   AND t.status = 'cancelled'
   AND t.session_id IS NOT NULL
   AND t.runtime_id IS NOT NULL
+  AND t.retired_session_id IS NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM agent_task_queue retired
+      WHERE retired.chat_session_id = t.chat_session_id
+        AND retired.agent_id = t.agent_id
+        AND retired.retired_session_id = t.session_id
+  )
   AND NOT EXISTS (
       SELECT 1 FROM agent_task_queue newer
       WHERE newer.chat_session_id = t.chat_session_id
@@ -91,6 +98,12 @@ WHERE t.id = $1
 // nor chat_terminal_resume can replace it: this guard spans both in-flight and
 // terminal tasks and compares created_at; the broader index also serves the
 // chat_session foreign-key delete lookup.
+//
+// A session the chat already retired must never become the resume pointer
+// again: the cancelled row may carry the retirement marker itself (a model
+// change while that turn was still running), or another run on the same chat
+// may have retired the same provider session after the cancel found nothing to
+// publish.
 func (q *Queries) AdvanceCancelledChatSessionPointer(ctx context.Context, taskID pgtype.UUID) error {
 	_, err := q.db.Exec(ctx, advanceCancelledChatSessionPointer, taskID)
 	return err
@@ -1592,6 +1605,32 @@ func (q *Queries) InitializeChatSessionTitle(ctx context.Context, arg Initialize
 		&i.ExplicitlyCreatedAt,
 	)
 	return i, err
+}
+
+const isChatSessionResumePointerRetired = `-- name: IsChatSessionResumePointerRetired :one
+SELECT EXISTS (
+    SELECT 1 FROM agent_task_queue r
+    WHERE r.chat_session_id = $1
+      AND r.agent_id = $2
+      AND r.retired_session_id = $3::text
+      AND COALESCE(r.context->>'type', '') <> 'triage'
+) AS retired
+`
+
+type IsChatSessionResumePointerRetiredParams struct {
+	ChatSessionID pgtype.UUID `json:"chat_session_id"`
+	AgentID       pgtype.UUID `json:"agent_id"`
+	SessionID     string      `json:"session_id"`
+}
+
+// The chat claim reads chat_session.session_id before any task-history filter,
+// so a non-triage retirement recorded on this chat and agent must also keep
+// that direct pointer from handing a dead transcript to the next turn.
+func (q *Queries) IsChatSessionResumePointerRetired(ctx context.Context, arg IsChatSessionResumePointerRetiredParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isChatSessionResumePointerRetired, arg.ChatSessionID, arg.AgentID, arg.SessionID)
+	var retired bool
+	err := row.Scan(&retired)
+	return retired, err
 }
 
 const linkChatMessageToTask = `-- name: LinkChatMessageToTask :exec

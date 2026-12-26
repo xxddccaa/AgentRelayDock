@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/multica-ai/multica/server/internal/service"
+	"github.com/multica-ai/multica/server/internal/testutil"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 )
 
@@ -231,6 +232,7 @@ func TestSwitchAgentBuilderRuntimeRebindsCarrier(t *testing.T) {
 	ctx := context.Background()
 	session := newBuilderSession(t)
 	target := newTestRuntime(t, "Builder Switch Target", "online")
+	dbfx.Exec(t, `UPDATE chat_session SET session_id = 'ses-builder-switch', work_dir = '/tmp/builder-switch' WHERE id = $1`, session.SessionID)
 
 	w := switchBuilderRuntime(t, session.SessionID, target)
 	if w.Code != http.StatusOK {
@@ -263,17 +265,71 @@ func TestSwitchAgentBuilderRuntimeRebindsCarrier(t *testing.T) {
 		t.Fatalf("carrier model should be cleared on rebind, got %q", boundModel.String)
 	}
 
-	// Left deliberately stale: the daemon only resumes a stored provider session
-	// when this pointer matches the claiming task's runtime, so keeping the old
-	// value is what makes the new runtime start a fresh session.
-	var sessionRuntimeID string
+	// The switch retires the old provider session and clears both resume
+	// pointers, so even a matching runtime cannot replay the old model's
+	// transcript.
+	var sessionIDValue, sessionRuntimeID string
 	if err := testPool.QueryRow(ctx, `
-		SELECT runtime_id::text FROM chat_session WHERE id = $1
-	`, session.SessionID).Scan(&sessionRuntimeID); err != nil {
+		SELECT COALESCE(session_id, ''), COALESCE(runtime_id::text, '') FROM chat_session WHERE id = $1
+	`, session.SessionID).Scan(&sessionIDValue, &sessionRuntimeID); err != nil {
 		t.Fatalf("load chat session: %v", err)
 	}
-	if sessionRuntimeID != testRuntimeID {
-		t.Fatalf("chat_session.runtime_id = %q, want the original %q", sessionRuntimeID, testRuntimeID)
+	if sessionIDValue != "" || sessionRuntimeID != "" {
+		t.Fatalf("chat_session resume pointers = (session=%q, runtime=%q), want both cleared", sessionIDValue, sessionRuntimeID)
+	}
+}
+
+// Switching a builder carrier to another runtime clears its model and must
+// retire every stored session and drop the chat resume pointers in the same
+// transaction; otherwise the next turn replays the old runtime's transcript.
+func TestAgentBuilderSwitchRuntimeRetiresSessions(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+	session := newBuilderSession(t)
+	target := newTestRuntime(t, "Builder Switch Retire Target", "online")
+	dbfx.Exec(t, `
+		UPDATE chat_session SET session_id = 'ses-builder-chat', runtime_id = $2, work_dir = '/tmp/builder-retire'
+		WHERE id = $1
+	`, session.SessionID, testRuntimeID)
+	completedTaskID := dbfx.Task(t, session.BuilderAgentID, testutil.Cols{
+		"runtime_id":      testRuntimeID,
+		"chat_session_id": session.SessionID,
+		"status":          "completed",
+		"session_id":      "ses-builder-completed",
+		"work_dir":        "/tmp/builder-retire",
+		"started_at":      testutil.Raw("now() - interval '4 minutes'"),
+		"completed_at":    testutil.Raw("now() - interval '3 minutes'"),
+	})
+	cancelledTaskID := dbfx.Task(t, session.BuilderAgentID, testutil.Cols{
+		"runtime_id":      testRuntimeID,
+		"chat_session_id": session.SessionID,
+		"status":          "cancelled",
+		"session_id":      "ses-builder-cancelled",
+		"work_dir":        "/tmp/builder-retire",
+		"started_at":      testutil.Raw("now() - interval '2 minutes'"),
+		"completed_at":    testutil.Raw("now() - interval '1 minute'"),
+	})
+
+	if w := switchBuilderRuntime(t, session.SessionID, target); w.Code != http.StatusOK {
+		t.Fatalf("SwitchAgentBuilderRuntime: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if retired := retiredSessionOf(t, completedTaskID); retired != "ses-builder-completed" {
+		t.Fatalf("completed task retirement = %q, want ses-builder-completed", retired)
+	}
+	if retired := retiredSessionOf(t, cancelledTaskID); retired != "ses-builder-cancelled" {
+		t.Fatalf("cancelled task retirement = %q, want ses-builder-cancelled", retired)
+	}
+	var sessionIDValue, sessionRuntimeID string
+	if err := testPool.QueryRow(ctx, `
+		SELECT COALESCE(session_id, ''), COALESCE(runtime_id::text, '')
+		FROM chat_session WHERE id = $1
+	`, session.SessionID).Scan(&sessionIDValue, &sessionRuntimeID); err != nil {
+		t.Fatalf("load chat session: %v", err)
+	}
+	if sessionIDValue != "" || sessionRuntimeID != "" {
+		t.Fatalf("chat_session resume pointers = (session=%q, runtime=%q), want both cleared", sessionIDValue, sessionRuntimeID)
 	}
 }
 
