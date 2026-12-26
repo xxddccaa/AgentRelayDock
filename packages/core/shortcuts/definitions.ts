@@ -206,7 +206,7 @@ export const SHORTCUT_ACTIONS: readonly ShortcutActionDefinition[] = [
     defaultShortcut: createShortcutChord("?", { shift: true }),
     allowInEditable: false,
   },
-  { id: "send", category: "general", defaultShortcut: primary("Enter"), allowInEditable: true },
+  { id: "send", category: "general", defaultShortcut: createShortcutChord("Enter"), allowInEditable: true },
   // Voice input works where the caret is, so it must fire inside editors. It
   // is matched on keydown AND keyup (holding it is push-to-talk), so the voice
   // layer handles it rather than the global dispatcher. Unassigned by default:

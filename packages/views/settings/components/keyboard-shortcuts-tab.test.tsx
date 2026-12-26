@@ -207,9 +207,7 @@ describe("KeyboardShortcutsTab", () => {
 
     fireEvent.click(sendRecorder);
     fireEvent.keyDown(sendRecorder, { key: "Enter", shiftKey: true });
-    expect(getShortcut("send")).toEqual(
-      createShortcutChord("Enter", { primary: true }),
-    );
+    expect(getShortcut("send")).toEqual(createShortcutChord("Enter"));
     expect(screen.getByRole("alert")).toHaveTextContent(
       "Send can only use Enter or Cmd/Ctrl+Enter.",
     );
@@ -218,6 +216,30 @@ describe("KeyboardShortcutsTab", () => {
     expect(getShortcut("send")).toEqual(
       createShortcutChord("Enter", { primary: true }),
     );
+  });
+
+  it("shows the Shift+Enter hint for the default Enter Send shortcut", () => {
+    renderWithI18n(<KeyboardShortcutsTab />);
+    expect(
+      screen.getByText(
+        "Shift+Enter inserts a paragraph, continues a list, or adds a code-block newline.",
+      ),
+    ).toBeInTheDocument();
+
+    const sendRecorder = screen.getByRole("button", {
+      name: "Change shortcut for Send",
+    });
+    fireEvent.click(sendRecorder);
+    fireEvent.keyDown(sendRecorder, { key: "Enter", ctrlKey: true });
+
+    expect(getShortcut("send")).toEqual(
+      createShortcutChord("Enter", { primary: true }),
+    );
+    expect(
+      screen.queryByText(
+        "Shift+Enter inserts a paragraph, continues a list, or adds a code-block newline.",
+      ),
+    ).not.toBeInTheDocument();
   });
 
   it("rejects shortcuts already assigned to another action", () => {

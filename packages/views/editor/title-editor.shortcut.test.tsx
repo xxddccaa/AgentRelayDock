@@ -3,6 +3,7 @@ import { render, screen } from "@testing-library/react";
 import {
   configureShortcutPlatform,
   createShortcutChord,
+  getShortcut,
   useShortcutStore,
 } from "@multica/core/shortcuts";
 import { TitleEditor } from "./title-editor";
@@ -38,7 +39,10 @@ describe("TitleEditor send chord (real editor)", () => {
     useShortcutStore.setState({ overrides: {} });
   });
 
-  it("fires onSubmitShortcut on the default Cmd+Enter chord", async () => {
+  it("fires onSubmitShortcut on Cmd+Enter when send is bound to Cmd+Enter", async () => {
+    useShortcutStore.setState({
+      overrides: { send: createShortcutChord("Enter", { primary: true }) },
+    });
     const onSubmitShortcut = vi.fn();
     render(<TitleEditor defaultValue="A title" onSubmitShortcut={onSubmitShortcut} />);
     await screen.findByText("A title");
@@ -48,7 +52,8 @@ describe("TitleEditor send chord (real editor)", () => {
     expect(onSubmitShortcut).toHaveBeenCalledTimes(1);
   });
 
-  it("leaves plain Enter to the keymap, so it never creates", async () => {
+  it("leaves the default Enter send shortcut to the keymap, so it never creates", async () => {
+    expect(getShortcut("send")).toEqual(createShortcutChord("Enter"));
     const onSubmitShortcut = vi.fn();
     render(<TitleEditor defaultValue="A title" onSubmitShortcut={onSubmitShortcut} />);
     await screen.findByText("A title");

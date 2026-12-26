@@ -103,8 +103,8 @@ beforeEach(() => {
   mockToast.success.mockClear();
   mockToast.warning.mockClear();
   // The real shortcut store drives both the submit chord and the keycap hint,
-  // and jsdom's platform follows the host OS — pin it so the chord is ⌘+Enter
-  // everywhere, not Ctrl+Enter on a Linux CI runner.
+  // and jsdom's platform follows the host OS — pin it so explicit ⌘+Enter
+  // overrides use ⌘ rather than Ctrl on a Linux CI runner.
   configureShortcutPlatform("macos");
   useShortcutStore.setState({ overrides: {} });
 });
@@ -236,10 +236,10 @@ describe("RunConfirmModal", () => {
   // The chord is bound on the dialog, not on a single control, so it confirms
   // wherever focus happens to be.
 
-  it("confirms on the send chord typed anywhere in the dialog", async () => {
+  it("confirms on the default Enter send chord typed anywhere in the dialog", async () => {
     const onClose = vi.fn();
     render(<RunConfirmModal onClose={onClose} data={single} />);
-    fireEvent.keyDown(dialog(), { key: "Enter", metaKey: true });
+    fireEvent.keyDown(dialog(), { key: "Enter" });
     await waitFor(() => expect(mockUpdate).toHaveBeenCalledTimes(1));
     expect(mockUpdate).toHaveBeenCalledWith({
       id: "issue-1",
@@ -249,10 +249,13 @@ describe("RunConfirmModal", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalled());
   });
 
-  it("confirms from a focused footer button, which the chord cannot activate", async () => {
+  it("confirms from a focused footer button when the send chord is Cmd+Enter", async () => {
     // Chromium fires no click for ⌘/Ctrl+Enter on a focused button, so without
     // the dialog handling it there the chord is simply dead. The dialog focuses
     // its first tabbable child, which is now a footer button.
+    useShortcutStore.setState({
+      overrides: { send: createShortcutChord("Enter", { primary: true }) },
+    });
     render(<RunConfirmModal onClose={vi.fn()} data={single} />);
     fireEvent.keyDown(screen.getByText("Don't start yet"), { key: "Enter", metaKey: true });
     await waitFor(() => expect(mockUpdate).toHaveBeenCalledTimes(1));
@@ -260,31 +263,32 @@ describe("RunConfirmModal", () => {
     expect(mockUpdate.mock.calls[0]![0].suppress_run).toBeUndefined();
   });
 
-  it("yields to a focused button when send is remapped to plain Enter", () => {
+  it("yields to a focused button on the default Enter send shortcut", () => {
     // A bare Enter DOES activate a focused button, so confirming here as well
     // would double-write — and on "Don't start yet" the two would disagree.
-    useShortcutStore.setState({ overrides: { send: createShortcutChord("Enter") } });
     render(<RunConfirmModal onClose={vi.fn()} data={single} />);
     fireEvent.keyDown(screen.getByText("Don't start yet"), { key: "Enter" });
     fireEvent.keyDown(confirmButton(), { key: "Enter" });
     expect(mockUpdate).not.toHaveBeenCalled();
   });
 
-  it("submits once for a held chord, and never for an IME's committing Enter", async () => {
+  it("submits once for a held Enter, and never for an IME's committing Enter", async () => {
     render(<RunConfirmModal onClose={vi.fn()} data={single} />);
-    fireEvent.keyDown(dialog(), { key: "Enter", metaKey: true, isComposing: true });
-    fireEvent.keyDown(dialog(), { key: "Enter", metaKey: true, repeat: true });
+    fireEvent.keyDown(dialog(), { key: "Enter", isComposing: true });
+    fireEvent.keyDown(dialog(), { key: "Enter", repeat: true });
     expect(mockUpdate).not.toHaveBeenCalled();
-    fireEvent.keyDown(dialog(), { key: "Enter", metaKey: true });
+    fireEvent.keyDown(dialog(), { key: "Enter" });
     await waitFor(() => expect(mockUpdate).toHaveBeenCalledTimes(1));
   });
 
-  it("follows a remapped send chord instead of hardcoding ⌘+Enter", async () => {
-    useShortcutStore.setState({ overrides: { send: createShortcutChord("Enter") } });
+  it("follows a remapped send chord instead of hardcoding Enter", async () => {
+    useShortcutStore.setState({
+      overrides: { send: createShortcutChord("Enter", { primary: true }) },
+    });
     render(<RunConfirmModal onClose={vi.fn()} data={single} />);
-    fireEvent.keyDown(dialog(), { key: "Enter", metaKey: true });
-    expect(mockUpdate).not.toHaveBeenCalled();
     fireEvent.keyDown(dialog(), { key: "Enter" });
+    expect(mockUpdate).not.toHaveBeenCalled();
+    fireEvent.keyDown(dialog(), { key: "Enter", metaKey: true });
     await waitFor(() => expect(mockUpdate).toHaveBeenCalledTimes(1));
   });
 

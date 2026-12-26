@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { ApiError } from "@multica/core/api";
-import { configureShortcutPlatform } from "@multica/core/shortcuts";
+import {
+  configureShortcutPlatform,
+  createShortcutChord,
+  useShortcutStore,
+} from "@multica/core/shortcuts";
 import { renderWithI18n } from "../../test/i18n";
 import { WakeupCreate } from "./wakeup-create";
 
@@ -55,11 +59,15 @@ async function chooseCondition(label: string) {
 beforeEach(() => {
   assigneeAgent = "emacs";
   create.mockReset().mockResolvedValue(undefined);
-  // The send shortcut is the primary modifier + Enter; pin the platform so
-  // Cmd means primary on every CI runner.
+  // Pin the platform so primary is Cmd on every CI runner for the explicit
+  // Cmd+Enter override.
   configureShortcutPlatform("macos");
+  useShortcutStore.setState({ overrides: {} });
 });
-afterEach(() => configureShortcutPlatform(null));
+afterEach(() => {
+  configureShortcutPlatform(null);
+  useShortcutStore.setState({ overrides: {} });
+});
 
 describe("WakeupCreate", () => {
   it("opens on mount when asked and reports closing", async () => {
@@ -200,11 +208,30 @@ describe("WakeupCreateForm", () => {
     expect(screen.getByRole("form", { name: "新建唤醒" })).toBeVisible();
   });
 
-  it("submits with Cmd+Enter", async () => {
+  it("submits with the default Enter send shortcut, not Shift+Enter or Cmd+Enter", async () => {
     await renderForm();
     await chooseCondition("在某个时间");
     const input = screen.getByLabelText("唤醒后要做什么");
     fireEvent.change(input, { target: { value: "看一下 CI" } });
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+    expect(create).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({ kind: "at", mode: "once" })));
+  });
+
+  it("submits with Cmd+Enter when send is explicitly bound to Cmd+Enter", async () => {
+    useShortcutStore.setState({
+      overrides: { send: createShortcutChord("Enter", { primary: true }) },
+    });
+    await renderForm();
+    await chooseCondition("在某个时间");
+    const input = screen.getByLabelText("唤醒后要做什么");
+    fireEvent.change(input, { target: { value: "看一下 CI" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(create).not.toHaveBeenCalled();
+
     fireEvent.keyDown(input, { key: "Enter", metaKey: true });
     await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({ kind: "at", mode: "once" })));
   });

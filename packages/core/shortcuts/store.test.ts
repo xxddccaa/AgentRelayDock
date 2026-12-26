@@ -21,7 +21,7 @@ describe("shortcut store", () => {
       createShortcutChord("K", { primary: true }),
     );
     expect(getShortcut("send")).toEqual(
-      createShortcutChord("Enter", { primary: true }),
+      createShortcutChord("Enter"),
     );
 
     const custom = createShortcutChord("J", { primary: true });
@@ -59,8 +59,20 @@ describe("shortcut store", () => {
       createShortcutChord("Enter", { primary: true, shift: true }),
     );
     expect(getShortcut("send")).toEqual(
-      createShortcutChord("Enter", { primary: true }),
+      createShortcutChord("Enter"),
     );
+  });
+
+  it("lets Send switch back to Cmd/Ctrl+Enter, then reset to the Enter default", () => {
+    const primaryEnter = createShortcutChord("Enter", { primary: true });
+
+    useShortcutStore.getState().setShortcut("send", primaryEnter);
+    expect(getShortcut("send")).toEqual(primaryEnter);
+    expect(useShortcutStore.getState().overrides.send).toEqual(primaryEnter);
+
+    useShortcutStore.getState().setShortcut("send", createShortcutChord("Enter"));
+    expect(getShortcut("send")).toEqual(createShortcutChord("Enter"));
+    expect(useShortcutStore.getState().overrides.send).toBeUndefined();
   });
 
   it("drops persisted Send overrides outside Enter and Mod+Enter", () => {
