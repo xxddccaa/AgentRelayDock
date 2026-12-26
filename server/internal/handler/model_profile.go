@@ -174,6 +174,17 @@ func parseModelProfileRuntimeID(raw string) (pgtype.UUID, string) {
 	return parsed, ""
 }
 
+func parseModelProfileModelJSON(raw json.RawMessage) (string, bool) {
+	if !utf8.Valid(raw) {
+		return "", false
+	}
+	var model string
+	if err := json.Unmarshal(raw, &model); err != nil || !validModelProfileModelID(model) {
+		return "", false
+	}
+	return model, true
+}
+
 func validateModelProfileFields(req modelProfileUpsertRequest) (modelProfileValues, string) {
 	var out modelProfileValues
 	if !validModelProfileModelID(req.Model) {
@@ -438,10 +449,16 @@ func parseModelProfileUpsertRequest(r *http.Request) (modelProfileUpsertRequest,
 			req.RuntimeID = raw
 			continue
 		}
+		if key == "model" {
+			model, ok := parseModelProfileModelJSON(raw)
+			if !ok {
+				return req, "invalid model ID"
+			}
+			req.Model = model
+			continue
+		}
 		var dest any
 		switch key {
-		case "model":
-			dest = &req.Model
 		case "speed_tier":
 			dest = &req.SpeedTier
 		case "speed_note":
@@ -555,8 +572,8 @@ func parseModelProfileDeleteBody(r *http.Request) (model string, hasModel bool, 
 		}
 		switch key {
 		case "model":
-			var value string
-			if json.Unmarshal(raw, &value) != nil || !validModelProfileModelID(value) {
+			value, ok := parseModelProfileModelJSON(raw)
+			if !ok {
 				return "", false, pgtype.UUID{}, false, "invalid model ID"
 			}
 			model, hasModel = value, true
@@ -609,11 +626,16 @@ func (h *Handler) DeleteWorkspaceModelProfile(w http.ResponseWriter, r *http.Req
 	var model string
 	runtimeUUID := pgtype.UUID{}
 	if queryHasModel {
-		if bodyHasModel && bodyModel != queryModel {
-			writeError(w, http.StatusBadRequest, "conflicting model scope")
-			return
-		}
-		if bodyHasRuntime && (!queryHasRuntime || bodyRuntime != queryRuntime) {
+		if bodyHasModel {
+			if bodyModel != queryModel {
+				writeError(w, http.StatusBadRequest, "conflicting model scope")
+				return
+			}
+			if bodyHasRuntime != queryHasRuntime || (bodyHasRuntime && bodyRuntime != queryRuntime) {
+				writeError(w, http.StatusBadRequest, "conflicting runtime_id scope")
+				return
+			}
+		} else if bodyHasRuntime && (!queryHasRuntime || bodyRuntime != queryRuntime) {
 			writeError(w, http.StatusBadRequest, "conflicting runtime_id scope")
 			return
 		}

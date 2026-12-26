@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -447,6 +448,7 @@ func TestWorkspaceModelProfileRuntimeOwnershipAndDelete(t *testing.T) {
 		{"conflicting model scopes", "model=" + model, map[string]any{"model": "example-other-coder"}},
 		{"conflicting runtime scopes", "model=" + model + "&runtime_id=" + runtimeID, map[string]any{"model": model, "runtime_id": uuid.NewString()}},
 		{"runtime body against generic query", "model=" + model, map[string]any{"model": model, "runtime_id": runtimeID}},
+		{"generic body against runtime query", "model=" + model + "&runtime_id=" + runtimeID, map[string]any{"model": model}},
 		{"unknown delete body field", "", map[string]any{"model": model, "runtimeId": runtimeID}},
 		{"unknown extra delete body field", "", map[string]any{"model": model, "runtime_id": runtimeID, "scope": "runtime"}},
 		{"invalid utf8 delete model", "model=example%FFcoder", nil},
@@ -553,6 +555,63 @@ func TestWorkspaceModelProfileDeleteWithWorkspaceQuerySelectors(t *testing.T) {
 	if strings.TrimSpace(empty.Text()) != "[]" {
 		t.Fatalf("workspace_id delete left profiles: %s", empty.Text())
 	}
+}
+
+func TestWorkspaceModelProfileInvalidUTF8JSONModelRejected(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	const model = "example-fast-coder"
+	const replacementModel = "example\uFFFDcoder"
+	cleanupModelProfileTestModels(t, model, replacementModel)
+	runtimeID := dbfx.Runtime(t, "Model profile invalid UTF-8 runtime")
+
+	var generic, override, replacement ModelProfileResponse
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", map[string]any{
+		"model": model, "personality": "Generic profile", "quota_note": "generic quota",
+	})).Want(http.StatusOK).JSON(&generic)
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", map[string]any{
+		"model": model, "runtime_id": runtimeID, "personality": "Runtime profile", "quota_note": "runtime quota",
+	})).Want(http.StatusOK).JSON(&override)
+	testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, newRequest(http.MethodPut, "/api/model-profiles", map[string]any{
+		"model": replacementModel, "personality": "Replacement profile", "quota_note": "replacement quota",
+	})).Want(http.StatusOK).JSON(&replacement)
+
+	assertUnchanged := func(label string) {
+		t.Helper()
+		scopedAfter := listModelProfiles(t, testUserID, "?model="+model)
+		byID := make(map[string]ModelProfileResponse, len(scopedAfter))
+		for _, profile := range scopedAfter {
+			byID[profile.ID] = profile
+		}
+		if len(scopedAfter) != 2 ||
+			byID[generic.ID].Personality != "Generic profile" || byID[generic.ID].QuotaNote != "generic quota" ||
+			byID[override.ID].Personality != "Runtime profile" || byID[override.ID].QuotaNote != "runtime quota" {
+			t.Fatalf("%s changed scoped profiles: %+v", label, scopedAfter)
+		}
+		replacementAfter := listModelProfiles(t, testUserID, "?model="+url.QueryEscape(replacementModel))
+		if len(replacementAfter) != 1 || replacementAfter[0].ID != replacement.ID ||
+			replacementAfter[0].Personality != "Replacement profile" || replacementAfter[0].QuotaNote != "replacement quota" {
+			t.Fatalf("%s changed replacement-ID profile: %+v", label, replacementAfter)
+		}
+	}
+
+	invalidModel := "example\xffcoder"
+	putReq := newRawModelProfileRequest(http.MethodPut, "/api/model-profiles",
+		`{"model":"`+invalidModel+`","personality":"invalid put overwrite","quota_note":"invalid put quota"}`)
+	putResp := testutil.Call(t, testHandler.UpsertWorkspaceModelProfile, putReq).Want(http.StatusBadRequest)
+	if !strings.Contains(putResp.Text(), "invalid model ID") {
+		t.Fatalf("invalid UTF-8 PUT error = %s, want invalid model ID", putResp.Text())
+	}
+	assertUnchanged("invalid UTF-8 PUT")
+
+	deleteReq := newRawModelProfileRequest(http.MethodDelete, "/api/model-profiles",
+		`{"model":"`+invalidModel+`"}`)
+	deleteResp := testutil.Call(t, testHandler.DeleteWorkspaceModelProfile, deleteReq).Want(http.StatusBadRequest)
+	if !strings.Contains(deleteResp.Text(), "invalid model ID") {
+		t.Fatalf("invalid UTF-8 DELETE error = %s, want invalid model ID", deleteResp.Text())
+	}
+	assertUnchanged("invalid UTF-8 DELETE")
 }
 
 func TestWorkspaceModelProfileDeletedWithWorkspace(t *testing.T) {
