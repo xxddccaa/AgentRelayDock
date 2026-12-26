@@ -4078,6 +4078,10 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 			}
 		}
 		projectCtx.applyTo(&resp)
+		// Set when the chat's stored pointer is retired or unreadable: the
+		// history fallback may still supply work_dir, but must not replace the
+		// retired session ID with another session from the old model.
+		suppressSessionHistory := false
 		if !task.ForceFreshSession && !task.ChannelContextRevision.Valid {
 			// Resume chat sessions only when the stored pointer was produced
 			// by the same runtime as the claiming task. When the chat_session
@@ -4094,11 +4098,14 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 					SessionID:     cs.SessionID.String,
 				})
 				if retiredErr != nil {
+					suppressSessionHistory = true
 					slog.Warn("chat claim: retired-session lookup failed; starting fresh",
 						"task_id", uuidToString(task.ID),
 						"chat_session_id", uuidToString(cs.ID),
 						"error", retiredErr)
-				} else if !retired {
+				} else if retired {
+					suppressSessionHistory = true
+				} else {
 					resp.PriorSessionID = cs.SessionID.String
 				}
 			}
@@ -4170,7 +4177,7 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 				switch {
 				case err == nil && prior.SessionID.Valid:
 					h.Metrics.RecordChatClaimSessionFallbackHit()
-					if resp.PriorSessionID == "" && prior.RuntimeID == task.RuntimeID {
+					if resp.PriorSessionID == "" && !suppressSessionHistory && prior.RuntimeID == task.RuntimeID {
 						resp.PriorSessionID = prior.SessionID.String
 					}
 					if prior.WorkDir.Valid && resp.PriorWorkDir == "" {

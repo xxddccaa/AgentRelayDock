@@ -586,6 +586,82 @@ func TestRelayTeamBootstrap_ReviveRetiresSessionsOnModelOrRuntimeChange(t *testi
 	})
 }
 
+// Reviving a relay role on a new model must not let a claim resume a
+// cold-start session recorded after an earlier retirement marker.
+func TestRelayTeamBootstrap_ReviveBlocksColdStartSessionOnClaim(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	const daemonID = "relay-revive-claim-daemon"
+	host := dbfx.Runtime(t, "Relay Revive Claim Host", testutil.Cols{"daemon_id": daemonID})
+	cleanupRelayTeam(t)
+
+	first := bootstrapRelayTeam(t, map[string]any{
+		"coder_runtime_id": host,
+		"coder_model":      "coder-model-a",
+		"language":         "en",
+	})
+	coderID := relayTeamAgent(first.CreatedAgents, service.RelayCoderSystemKey).ID
+	if w := archiveAgentByID(t, coderID); w.Code != http.StatusOK {
+		t.Fatalf("archive coder: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	chatSessionID := dbfx.ChatSession(t, coderID, testutil.Cols{
+		"title":      "relay revive cold start",
+		"session_id": "ses-revive-b",
+		"runtime_id": host,
+		"work_dir":   "/tmp/relay-revive-cold-start",
+	})
+	// Older session A is already retired. The newer row holds both A's marker
+	// and the cold-start session B the old model recorded afterwards.
+	dbfx.Task(t, coderID, testutil.Cols{
+		"runtime_id":      host,
+		"chat_session_id": chatSessionID,
+		"status":          "completed",
+		"session_id":      "ses-revive-a",
+		"work_dir":        "/tmp/relay-revive-cold-start",
+		"started_at":      testutil.Raw("now() - interval '7 minutes'"),
+		"completed_at":    testutil.Raw("now() - interval '6 minutes'"),
+	})
+	coldStartTaskID := dbfx.Task(t, coderID, testutil.Cols{
+		"runtime_id":         host,
+		"chat_session_id":    chatSessionID,
+		"status":             "completed",
+		"session_id":         "ses-revive-b",
+		"retired_session_id": "ses-revive-a",
+		"work_dir":           "/tmp/relay-revive-cold-start",
+		"started_at":         testutil.Raw("now() - interval '4 minutes'"),
+		"completed_at":       testutil.Raw("now() - interval '3 minutes'"),
+	})
+
+	bootstrapRelayTeam(t, map[string]any{
+		"coder_runtime_id": host,
+		"coder_model":      "coder-model-b",
+		"language":         "en",
+	})
+	var retiredMarker, carriedSession string
+	dbfx.QueryRow(t, `
+		SELECT COALESCE(retired_session_id, ''), COALESCE(session_id, '')
+		FROM agent_task_queue WHERE id = $1
+	`, coldStartTaskID).Scan(&retiredMarker, &carriedSession)
+	if retiredMarker != "ses-revive-a" {
+		t.Fatalf("cold-start row retirement marker = %q, want preserved ses-revive-a", retiredMarker)
+	}
+	if carriedSession != "" {
+		t.Fatalf("cold-start row still carries old-model session %q after revive", carriedSession)
+	}
+
+	dbfx.Task(t, coderID, testutil.Cols{
+		"runtime_id":      host,
+		"chat_session_id": chatSessionID,
+		"priority":        1000,
+	})
+	claimed := claimOneChatTask(t, host, daemonID)
+	if claimed.PriorSessionID != "" {
+		t.Fatalf("claim after revive resumed an old-model session: PriorSessionID=%q", claimed.PriorSessionID)
+	}
+}
+
 func TestRelayTeamBootstrap_RejectsUnusableRequests(t *testing.T) {
 	if testHandler == nil {
 		t.Skip("database not available")

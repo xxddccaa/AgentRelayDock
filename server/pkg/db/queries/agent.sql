@@ -116,10 +116,9 @@ WHERE id = $1 AND kind = 'system' AND system_key LIKE 'agent_builder:%';
 -- the whole transaction, otherwise a concurrent send can stamp a task with the
 -- pre-switch runtime after the pending-task check has already passed (MUL-5163).
 --
--- chat_session.runtime_id is deliberately left untouched: the daemon only resumes
--- a stored provider session when chat_session.runtime_id matches the claiming
--- task's runtime (see the chat claim path), so leaving the old pointer in place is
--- exactly what makes the new runtime start a fresh provider session.
+-- When this update changes the binding, the caller retires the carrier's
+-- sessions and clears its chat resume pointers in the same transaction so the
+-- next turn cannot replay a transcript from the previous runtime or model.
 UPDATE agent
 SET runtime_id = @runtime_id,
     runtime_mode = @runtime_mode,
@@ -3178,11 +3177,22 @@ SELECT (
 -- runtime-only change leaves active rows alone: they keep running on the old
 -- runtime, and the claim path already refuses to resume a session recorded on
 -- another runtime, so its retries have to keep the pointer.
+--
+-- A row that already carries a retirement marker may have recorded a different
+-- session afterwards (an old-model cold start while the previous retirement
+-- was in flight). Keep that marker and clear the newer session_id: the single
+-- marker column cannot name both sessions, and clearing it removes the
+-- old-model session from every resume-history query while the original
+-- retired ID stays excluded.
 UPDATE agent_task_queue
-SET retired_session_id = COALESCE(retired_session_id, session_id)
+SET retired_session_id = COALESCE(retired_session_id, session_id),
+    session_id = CASE
+        WHEN retired_session_id IS NOT NULL AND retired_session_id <> session_id THEN NULL
+        ELSE session_id
+    END
 WHERE agent_id = sqlc.arg('agent_id')
   AND session_id IS NOT NULL
-  AND retired_session_id IS NULL
+  AND (retired_session_id IS NULL OR retired_session_id <> session_id)
   AND COALESCE(context->>'type', '') <> 'triage'
   AND (sqlc.arg('include_active')::boolean
        OR status IN ('completed', 'failed', 'cancelled'));

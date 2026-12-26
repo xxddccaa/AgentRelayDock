@@ -773,33 +773,41 @@ func TestUpdateAgentModelDirectChatClaimSkipsRetiredSessionPointer(t *testing.T)
 		"title":      "retired chat pointer",
 		"session_id": "ses-retired-pointer",
 		"runtime_id": runtimeID,
-		"work_dir":   "/tmp/retired-chat-pointer",
 	})
+	// A healthy older session on the same runtime proves the fallback cannot
+	// replace the retired pointer with another history entry.
 	dbfx.Task(t, agentID, testutil.Cols{
 		"runtime_id":      runtimeID,
 		"chat_session_id": chatSessionID,
 		"status":          "completed",
-		"session_id":      "ses-retired-pointer",
-		"work_dir":        "/tmp/retired-chat-pointer",
-		"started_at":      testutil.Raw("now() - interval '4 minutes'"),
-		"completed_at":    testutil.Raw("now() - interval '3 minutes'"),
+		"session_id":      "ses-healthy-older",
+		"work_dir":        "/tmp/healthy-history-workdir",
+		"started_at":      testutil.Raw("now() - interval '6 minutes'"),
+		"completed_at":    testutil.Raw("now() - interval '5 minutes'"),
 	})
+	// An ordinary retirement marker must block fallback by itself; no overflow
+	// failure is present to filter older history independently.
 	dbfx.Task(t, agentID, testutil.Cols{
 		"runtime_id":         runtimeID,
 		"chat_session_id":    chatSessionID,
-		"status":             "failed",
-		"failure_reason":     "codex_resume_oversized",
+		"status":             "completed",
+		"session_id":         "ses-retired-pointer",
 		"retired_session_id": "ses-retired-pointer",
-		"started_at":         testutil.Raw("now() - interval '2 minutes'"),
-		"completed_at":       testutil.Raw("now() - interval '1 minute'"),
+		"work_dir":           "/tmp/retired-chat-pointer",
+		"started_at":         testutil.Raw("now() - interval '4 minutes'"),
+		"completed_at":       testutil.Raw("now() - interval '3 minutes'"),
 	})
 	dbfx.Task(t, agentID, testutil.Cols{
 		"runtime_id":      runtimeID,
 		"chat_session_id": chatSessionID,
 		"priority":        1000,
 	})
-	if claimed := claimOneChatTask(t, runtimeID, daemonID); claimed.PriorSessionID != "" {
-		t.Fatalf("claim resumed retired chat pointer: PriorSessionID=%q", claimed.PriorSessionID)
+	claimed := claimOneChatTask(t, runtimeID, daemonID)
+	if claimed.PriorSessionID != "" {
+		t.Fatalf("claim resumed settled session via fallback: PriorSessionID=%q", claimed.PriorSessionID)
+	}
+	if claimed.PriorWorkDir != "/tmp/healthy-history-workdir" {
+		t.Fatalf("claim lost work_dir fallback: PriorWorkDir=%q, want /tmp/healthy-history-workdir", claimed.PriorWorkDir)
 	}
 }
 

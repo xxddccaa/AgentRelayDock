@@ -524,38 +524,61 @@ func (h *Handler) SwitchAgentBuilderRuntime(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// Model ids are per-runtime, so the carrier's model is cleared rather than
-	// carried over; the new runtime resolves its own default.
-	updated, err := qtx.RebindAgentBuilderRuntime(r.Context(), db.RebindAgentBuilderRuntimeParams{
-		ID:          agent.ID,
-		RuntimeID:   runtime.ID,
-		RuntimeMode: runtime.RuntimeMode,
-	})
+	// Decide the binding change from the locked row: repeating a switch to the
+	// carrier's current runtime while it already uses the default model changes
+	// nothing and must leave healthy sessions and resume pointers intact.
+	lockedAgent, err := qtx.GetAgentForUpdate(r.Context(), agent.ID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "agent builder session not found")
+		} else {
+			writeError(w, http.StatusInternalServerError, "failed to lock agent builder carrier")
+		}
+		return
+	}
+	if !isAgentBuilderCarrier(lockedAgent) {
+		writeError(w, http.StatusNotFound, "agent builder session not found")
+		return
+	}
+	bindingChanged := lockedAgent.RuntimeID != runtime.ID ||
+		lockedAgent.RuntimeMode != runtime.RuntimeMode ||
+		(lockedAgent.Model.Valid && strings.TrimSpace(lockedAgent.Model.String) != "")
+
+	updated := lockedAgent
+	if bindingChanged {
+		// Model ids are per-runtime, so the carrier's model is cleared rather
+		// than carried over; the new runtime resolves its own default.
+		updated, err = qtx.RebindAgentBuilderRuntime(r.Context(), db.RebindAgentBuilderRuntimeParams{
+			ID:          agent.ID,
+			RuntimeID:   runtime.ID,
+			RuntimeMode: runtime.RuntimeMode,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "agent builder session not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "failed to switch agent builder runtime")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "failed to switch agent builder runtime")
-		return
-	}
-	// Retiring and clearing share the rebind transaction: a session written by
-	// the old model/runtime must never be handed back to the next turn, and a
-	// failed retirement must roll the rebind back.
-	if _, err := qtx.RetireAgentSessionsForModelChange(r.Context(), db.RetireAgentSessionsForModelChangeParams{
-		AgentID:       agent.ID,
-		IncludeActive: true,
-	}); err != nil {
-		slog.Warn("switch agent builder runtime: retire sessions failed",
-			append(logger.RequestAttrs(r), "error", err, "agent_id", uuidToString(agent.ID))...)
-		writeError(w, http.StatusInternalServerError, "failed to retire the agent's previous sessions")
-		return
-	}
-	if _, err := qtx.ClearAgentChatSessionResumePointers(r.Context(), agent.ID); err != nil {
-		slog.Warn("switch agent builder runtime: clear chat resume pointers failed",
-			append(logger.RequestAttrs(r), "error", err, "agent_id", uuidToString(agent.ID))...)
-		writeError(w, http.StatusInternalServerError, "failed to clear the agent's previous chat sessions")
-		return
+		// Retiring and clearing share the rebind transaction: a session written
+		// by the old model/runtime must never be handed back to the next turn,
+		// and a failed retirement must roll the rebind back.
+		if _, err := qtx.RetireAgentSessionsForModelChange(r.Context(), db.RetireAgentSessionsForModelChangeParams{
+			AgentID:       agent.ID,
+			IncludeActive: true,
+		}); err != nil {
+			slog.Warn("switch agent builder runtime: retire sessions failed",
+				append(logger.RequestAttrs(r), "error", err, "agent_id", uuidToString(agent.ID))...)
+			writeError(w, http.StatusInternalServerError, "failed to retire the agent's previous sessions")
+			return
+		}
+		if _, err := qtx.ClearAgentChatSessionResumePointers(r.Context(), agent.ID); err != nil {
+			slog.Warn("switch agent builder runtime: clear chat resume pointers failed",
+				append(logger.RequestAttrs(r), "error", err, "agent_id", uuidToString(agent.ID))...)
+			writeError(w, http.StatusInternalServerError, "failed to clear the agent's previous chat sessions")
+			return
+		}
 	}
 	if err := tx.Commit(r.Context()); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to commit agent builder runtime switch")

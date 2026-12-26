@@ -333,6 +333,47 @@ func TestAgentBuilderSwitchRuntimeRetiresSessions(t *testing.T) {
 	}
 }
 
+// Re-binding a builder carrier to the runtime and default model it already has
+// changes nothing and must leave healthy sessions and chat resume pointers
+// intact.
+func TestAgentBuilderSameRuntimeDefaultModelKeepsSessions(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	ctx := context.Background()
+	session := newBuilderSession(t)
+	dbfx.Exec(t, `UPDATE agent SET model = NULL WHERE id = $1`, session.BuilderAgentID)
+	dbfx.Exec(t, `
+		UPDATE chat_session SET session_id = 'ses-builder-healthy', runtime_id = $2, work_dir = '/tmp/builder-healthy'
+		WHERE id = $1
+	`, session.SessionID, testRuntimeID)
+	taskID := dbfx.Task(t, session.BuilderAgentID, testutil.Cols{
+		"runtime_id":      testRuntimeID,
+		"chat_session_id": session.SessionID,
+		"status":          "completed",
+		"session_id":      "ses-builder-healthy-task",
+		"work_dir":        "/tmp/builder-healthy",
+		"started_at":      testutil.Raw("now() - interval '2 minutes'"),
+		"completed_at":    testutil.Raw("now() - interval '1 minute'"),
+	})
+
+	if w := switchBuilderRuntime(t, session.SessionID, testRuntimeID); w.Code != http.StatusOK {
+		t.Fatalf("SwitchAgentBuilderRuntime: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if retired := retiredSessionOf(t, taskID); retired != "" {
+		t.Fatalf("unchanged binding retired session %q", retired)
+	}
+	var chatSessionValue, chatRuntimeID string
+	if err := testPool.QueryRow(ctx, `
+		SELECT COALESCE(session_id, ''), COALESCE(runtime_id::text, '') FROM chat_session WHERE id = $1
+	`, session.SessionID).Scan(&chatSessionValue, &chatRuntimeID); err != nil {
+		t.Fatalf("load chat session: %v", err)
+	}
+	if chatSessionValue != "ses-builder-healthy" || chatRuntimeID != testRuntimeID {
+		t.Fatalf("unchanged binding cleared chat pointers: session=%q runtime=%q", chatSessionValue, chatRuntimeID)
+	}
+}
+
 func TestSwitchAgentBuilderRuntimeRejectsOfflineTarget(t *testing.T) {
 	if testHandler == nil {
 		t.Skip("database not available")
