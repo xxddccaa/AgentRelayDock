@@ -18,6 +18,7 @@ const editorState = vi.hoisted(() => ({
   focused: 0,
   adopted: [] as string[],
   deferUpdates: false,
+  activeUploads: false,
 }));
 const chatStorage = vi.hoisted(() => ({
   values: new Map<string, string>(),
@@ -89,6 +90,7 @@ vi.mock("../../editor", async () => ({
     useEffect(() => {
       if (value !== undefined && value !== lastValueRef.current) {
         lastValueRef.current = value;
+        if (editorState.activeUploads) return;
         textRef.current = value;
         setTextState(value);
       }
@@ -109,7 +111,7 @@ vi.mock("../../editor", async () => ({
           if (element) element.setSelectionRange(element.value.length, element.value.length);
         }
       },
-      hasActiveUploads: () => false,
+      hasActiveUploads: () => editorState.activeUploads,
       flushPendingUpdate: () => {
         const pending = pendingUpdateRef.current;
         pendingUpdateRef.current = null;
@@ -214,6 +216,7 @@ beforeEach(async () => {
   editorState.focused = 0;
   editorState.adopted = [];
   editorState.deferUpdates = false;
+  editorState.activeUploads = false;
   chatStorage.values.clear();
   chatStorage.throwOnHistoryWrite = false;
   setCurrentWorkspace("acme", "ws_a");
@@ -247,6 +250,16 @@ function sendButton() {
 
 function pressHistoryKey(key: "ArrowUp" | "ArrowDown") {
   return fireEvent.keyDown(editor(), { key });
+}
+
+function setUploading(active: boolean) {
+  act(() => {
+    editorState.activeUploads = active;
+    const onUploadingChange = editorProps.last?.onUploadingChange as
+      | ((uploading: boolean) => void)
+      | undefined;
+    onUploadingChange?.(active);
+  });
 }
 
 async function sendFromComposer(text: string) {
@@ -437,6 +450,115 @@ describe("ChatInput workspace input history", () => {
     expect(pressHistoryKey("ArrowDown")).toBe(false);
     expect(editor().value).toBe("B original draft");
     expect(useChatStore.getState().inputDrafts["__new__"]).toBe("B original draft");
+  });
+
+  it("does not file a workspace's delayed edit into the next workspace while an upload pins the editor", async () => {
+    useChatStore.setState({
+      inputDrafts: { __new__: "A original draft" },
+      inputHistory: ["A history"],
+    });
+    chatStorage.values.set(
+      "multica:chat:drafts:beta",
+      JSON.stringify({ __new__: "B original draft" }),
+    );
+    chatStorage.values.set(
+      `${INPUT_HISTORY_STORAGE_PREFIX}:beta`,
+      JSON.stringify(["B history"]),
+    );
+    renderInput();
+    expect(editor().value).toBe("A original draft");
+
+    setUploading(true);
+    await act(async () => {
+      setCurrentWorkspace("beta", "ws_b");
+      await flush();
+    });
+    // B's draft cannot be adopted while the upload pins A's document.
+    expect(editor().value).toBe("A original draft");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("B original draft");
+
+    // A debounce fired after the switch still references the loaded A document.
+    const lateOnUpdate = editorProps.last?.onUpdate as ((md: string) => void) | undefined;
+    act(() => {
+      lateOnUpdate?.("A late edit");
+    });
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("B original draft");
+
+    setUploading(false);
+    await waitFor(() => expect(editor().value).toBe("B original draft"));
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("B original draft");
+  });
+
+  it("does not flush a late send's pending edit into the next workspace while an upload pins the editor", async () => {
+    useChatStore.setState({ inputDrafts: { __new__: "A original draft" } });
+    chatStorage.values.set(
+      "multica:chat:drafts:beta",
+      JSON.stringify({ __new__: "B original draft" }),
+    );
+    chatStorage.values.set(
+      `${INPUT_HISTORY_STORAGE_PREFIX}:beta`,
+      JSON.stringify(["B history"]),
+    );
+    let finishSend!: () => void;
+    const onSend = vi.fn<ChatInputOnSend>((_content, _ids, commitInput) =>
+      new Promise<boolean>((resolve) => {
+        finishSend = () => {
+          commitInput?.({ clearEditor: false });
+          resolve(true);
+        };
+      }),
+    );
+    renderInput({ onSend });
+
+    fireEvent.change(editor(), { target: { value: "sent from A" } });
+    await waitFor(() => expect(sendButton()).not.toBeDisabled());
+    fireEvent.click(sendButton());
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+
+    setUploading(true);
+    await act(async () => {
+      setCurrentWorkspace("beta", "ws_b");
+      await flush();
+    });
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("B original draft");
+
+    editorState.deferUpdates = true;
+    fireEvent.change(editor(), { target: { value: "A late flush" } });
+
+    await act(async () => {
+      finishSend();
+      await flush();
+    });
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("B original draft");
+    expect(useChatStore.getState().inputHistory).toEqual(["B history"]);
+
+    setUploading(false);
+    await waitFor(() => expect(editor().value).toBe("B original draft"));
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("B original draft");
+  });
+
+  it("still flushes a pinned edit to its source session when only the session changes", async () => {
+    useChatStore.getState().setActiveSession("session-a");
+    useChatStore.setState({
+      inputDrafts: { "session-a": "A base", "session-b": "B draft" },
+    });
+    renderInput();
+    expect(editor().value).toBe("A base");
+
+    setUploading(true);
+    editorState.deferUpdates = true;
+    fireEvent.change(editor(), { target: { value: "A pinned edit" } });
+
+    act(() => {
+      useChatStore.getState().setActiveSession("session-b");
+    });
+    expect(editor().value).toBe("A pinned edit");
+    expect(useChatStore.getState().inputDrafts["session-a"]).toBe("A base");
+
+    setUploading(false);
+    await waitFor(() => expect(editor().value).toBe("B draft"));
+    expect(useChatStore.getState().inputDrafts["session-a"]).toBe("A pinned edit");
+    expect(useChatStore.getState().inputDrafts["session-b"]).toBe("B draft");
   });
 
   it("keeps a stable history snapshot when another send is accepted mid-browse", () => {
@@ -812,6 +934,75 @@ describe("ChatInput workspace input history", () => {
     expect(pressHistoryKey("ArrowDown")).toBe(false);
     expect(editor().value).toBe("new draft");
     expect(useChatStore.getState().inputDrafts["__new__"]).toBe("new draft");
+  });
+
+  it("preserves a stashed draft and its attachment when a pending new-chat send opens its session", async () => {
+    const attachment = makeAttachment("att-1");
+    const newDraft = "follow-up ![shot.png](/api/attachments/att-1/download)";
+    useChatStore.setState({ inputHistory: ["old template"] });
+    let finishSend!: () => void;
+    let sendCount = 0;
+    const onSend = vi.fn<ChatInputOnSend>((_content, _ids, commitInput) => {
+      sendCount += 1;
+      if (sendCount > 1) {
+        commitInput?.();
+        return true;
+      }
+      return new Promise<boolean>((resolve) => {
+        finishSend = () => {
+          // The real owner selects the created session before committing the send.
+          useChatStore.getState().setActiveSession("session-1");
+          commitInput?.({ extraDraftKeys: ["session-1"], clearEditor: true });
+          resolve(true);
+        };
+      });
+    });
+    renderInput({ onSend });
+
+    fireEvent.change(editor(), { target: { value: "initial message" } });
+    await waitFor(() => expect(sendButton()).not.toBeDisabled());
+    fireEvent.click(sendButton());
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      useChatStore.getState().setInputDraftAttachments("__new__", [
+        attachmentToDraftUpload(attachment),
+      ]);
+    });
+    fireEvent.change(editor(), { target: { value: newDraft } });
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("old template");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("old template");
+    expect(useChatStore.getState().inputDraftAttachments["__new__"]).toHaveLength(1);
+
+    await act(async () => {
+      finishSend();
+      await flush();
+    });
+
+    expect(useChatStore.getState().activeSessionId).toBe("session-1");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe(newDraft);
+    expect(useChatStore.getState().inputDrafts["session-1"]).toBeUndefined();
+    expect(
+      useChatStore
+        .getState()
+        .inputDraftAttachments["__new__"]?.map((upload) =>
+          upload.status === "uploaded" ? upload.attachment.id : null,
+        ),
+    ).toEqual(["att-1"]);
+    await waitFor(() => expect(editor().value).toBe(""));
+
+    act(() => {
+      useChatStore.getState().setActiveSession(null);
+    });
+    await waitFor(() => expect(editor().value).toBe(newDraft));
+
+    await act(async () => {
+      fireEvent.click(sendButton());
+      await flush();
+    });
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(2));
+    expect(onSend.mock.calls[1]![1]).toEqual(["att-1"]);
   });
 
   it("keeps a stashed draft's attachments when a late send recalls the same body", async () => {

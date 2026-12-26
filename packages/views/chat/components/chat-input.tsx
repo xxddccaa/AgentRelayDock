@@ -383,6 +383,11 @@ export function ChatInput({
 
   const commitLiveEdit = useCallback(
     (key: string, markdown: string) => {
+      // An in-flight upload can pin this editor to a previous workspace's
+      // document while the store already points at the next workspace. The
+      // loaded document's bytes belong to the workspace it was loaded in, so
+      // never file them under the current store namespace.
+      if (loadedWorkspaceSlugRef.current !== getCurrentSlug()) return;
       setIsEmpty(!markdown.trim());
       if (markdown.trim() !== (lastAppliedHistoryRef.current ?? "").trim()) {
         resetHistoryNavigation();
@@ -582,9 +587,37 @@ export function ChatInput({
     const loadedKey = editorDraftKeyRef.current;
     const workspaceChanged = loadedWorkspaceSlugRef.current !== activeWorkspaceSlug;
     const draftChanged = loadedKey !== draftKey;
-    if (!workspaceChanged && !draftChanged) return;
+    if (!workspaceChanged && !draftChanged) {
+      deferredAdoptRef.current = false;
+      return;
+    }
+    if (!workspaceChanged && draftChanged) {
+      // A session switch can land while a browse session still holds a draft
+      // stashed by pressing ArrowUp (for example the owner auto-opens the
+      // session a pending new-chat send just created). Preserve that newer
+      // draft and its attachment records in the slot it was typed in before
+      // the browse session is discarded.
+      const owner = historyOwnerRef.current;
+      const stash = draftStashRef.current;
+      const hasAttachments =
+        (useChatStore.getState().inputDraftAttachments[loadedKey]?.length ?? 0) > 0;
+      if (
+        owner !== null &&
+        owner.workspaceSlug === activeWorkspaceSlug &&
+        owner.draftKey === loadedKey &&
+        stash !== null &&
+        (stash.trim() !== "" || hasAttachments)
+      ) {
+        commitDraft(loadedKey, stash, { pruneAttachments: false });
+      }
+    }
     resetHistoryNavigation();
     if (editorRef.current?.hasActiveUploads() === true) {
+      if (workspaceChanged) {
+        // Drop pending bytes from the previous workspace so a delayed
+        // debounce cannot reach the store after the namespace switched.
+        editorRef.current.flushPendingUpdate?.();
+      }
       // Pinned. Stay bound to the source draft until the upload settles.
       deferredAdoptRef.current = true;
       logger.debug("input.draft switch deferred by in-flight upload", {
