@@ -1611,11 +1611,14 @@ export function aggregateCostByModel(rows: RuntimeUsage[]): CostByKey[] {
   return Array.from(map.values()).toSorted((a, b) => b.cost - a.cost);
 }
 
-// Sum of estimated cost over the trailing window
-//   [today − offsetDays − daysBack, today − offsetDays).
-// `offsetDays = 0, daysBack = 7` → last 7 days.
-// `offsetDays = 7, daysBack = 7` → the 7 days *before* the last 7 (the
-// "previous" window for the runtime-list ↑/↓ delta).
+// Sum of estimated cost over the closed window
+//   [today − offsetDays − (daysBack − 1), today − offsetDays].
+// Both bounds are inclusive, so `offsetDays = 0` includes `today` and the
+// runtime-list cost agrees with `sliceWindow`'s runtime-detail KPIs.
+// `offsetDays = 0, daysBack = 7` → [today - 6, today].
+// `offsetDays = 7, daysBack = 7` → [today - 13, today - 7], the 7 days
+// immediately before the current window (adjacent and non-overlapping) for
+// the runtime-list ↑/↓ delta. `daysBack <= 0` returns 0.
 //
 // "Today" is read in `tz` (the viewer's timezone) so the cutoff lands on
 // the same calendar boundary the backend used when bucketing rows — the
@@ -1631,12 +1634,13 @@ export function computeCostInWindow(
   tz: string,
   offsetDays: number = 0,
 ): number {
+  if (daysBack <= 0) return 0;
   const today = todayIso(tz);
   const isoEnd = addDaysIso(today, -offsetDays);
-  const isoStart = addDaysIso(today, -offsetDays - daysBack);
+  const isoStart = addDaysIso(today, -offsetDays - (daysBack - 1));
   let total = 0;
   for (const r of rows) {
-    if (r.date >= isoStart && r.date < isoEnd) total += estimateCost(r);
+    if (r.date >= isoStart && r.date <= isoEnd) total += estimateCost(r);
   }
   return total;
 }
