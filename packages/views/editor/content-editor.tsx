@@ -43,6 +43,8 @@ import {
 import { useEditor, EditorContent, type Editor } from "@tiptap/react";
 import type { EditorProps } from "@tiptap/pm/view";
 import type { Node as PMNode } from "@tiptap/pm/model";
+import { EditorState, type Plugin } from "@tiptap/pm/state";
+import { history as createHistoryPlugin } from "@tiptap/pm/history";
 import { cn } from "@multica/ui/lib/utils";
 import type { UploadResult } from "@multica/core/hooks/use-file-upload";
 import { useWorkspaceSlug } from "@multica/core/paths";
@@ -413,8 +415,50 @@ interface ContentEditorRef {
    * The caller owns the safety the guards normally provide: only call once the
    * reason for the block is gone (upload settled) and any pending edits have
    * been flushed, or this destroys them.
+   *
+   * The replacement is never added to undo history. By default it also clears
+   * the existing stacks, treating the markdown as a new document (workspace or
+   * draft switch); pass `preserveHistory: true` only when it is a same-document
+   * preview/restore that must leave the user's edit undo intact.
    */
-  adoptContent: (markdown: string) => void;
+  adoptContent: (
+    markdown: string,
+    options?: { preserveHistory?: boolean },
+  ) => void;
+}
+
+type ExternalContentHistory = "preserve" | "reset" | "reset-on-change";
+type HistoryPlugin = Plugin & { key: string };
+
+function findHistoryPlugin(editor: Editor): HistoryPlugin | undefined {
+  const plugins = (editor.state as { plugins?: unknown } | undefined)?.plugins;
+  if (!Array.isArray(plugins)) return undefined;
+  return (plugins as HistoryPlugin[]).find((plugin) => plugin.key.startsWith("history$"));
+}
+
+function resetHistory(editor: Editor, historyPlugin: HistoryPlugin | undefined): void {
+  if (!historyPlugin) return;
+  const freshPlugin = createHistoryPlugin();
+  const freshState = freshPlugin.getState(
+    EditorState.create({ schema: editor.schema, plugins: [freshPlugin] }),
+  );
+  if (freshState === undefined) return;
+  editor.view.dispatch(
+    editor.state.tr.setMeta(historyPlugin.key, {
+      redo: false,
+      historyState: freshState,
+    }),
+  );
+}
+
+function restoreHistoryState(
+  editor: Editor,
+  historyPlugin: HistoryPlugin,
+  historyState: unknown,
+): void {
+  editor.view.dispatch(
+    editor.state.tr.setMeta(historyPlugin.key, { redo: false, historyState }),
+  );
 }
 
 // Component
@@ -906,9 +950,16 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
     // both land content identically — chunked parse for large docs, no
     // onUpdate echo, caret preserved. Callers own the decision to apply;
     // the guards live in the effect, not here.
+    //
+    // External content is never an undoable edit. `preserve` keeps the edit
+    // stacks intact for same-document history preview/restore; `reset` clears
+    // them unconditionally for a new workspace/document; `reset-on-change`
+    // clears them whenever an external value actually replaces the document.
     const applyExternalContent = useCallback(
-      (markdown: string) => {
+      (markdown: string, historyPolicy: ExternalContentHistory = "reset-on-change") => {
         if (!editor || editor.isDestroyed) return;
+        const historyPlugin = findHistoryPlugin(editor);
+        if (historyPolicy === "reset") resetHistory(editor, historyPlugin);
         documentBaseRef.current = normalizeMarkdown(markdown);
         const before = normalizeEditorMarkdown(editor);
 
@@ -928,6 +979,24 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
         // preprocessed input serializes to the document already on screen.
         if (incomingNormalized === before) return;
 
+        if (historyPolicy === "reset-on-change") resetHistory(editor, historyPlugin);
+        const preservedHistory = historyPolicy === "preserve" ? historyPlugin : undefined;
+        const historyState = preservedHistory?.getState(editor.state);
+        const setContentWithoutHistory = (
+          content: Parameters<Editor["commands"]["setContent"]>[0],
+          options: Parameters<Editor["commands"]["setContent"]>[1],
+        ) => {
+          if (typeof editor.chain !== "function") {
+            editor.commands.setContent(content, options);
+            return;
+          }
+          let chain = editor.chain().setMeta("addToHistory", false);
+          if (preservedHistory && historyState !== undefined) {
+            chain = chain.setMeta(preservedHistory.key, { redo: false, historyState });
+          }
+          chain.setContent(content, options).run();
+        };
+
         // `emitUpdate: false`. Tiptap v3's setContent defaults to
         // `emitUpdate: true`; without this we would re-trigger onUpdate →
         // server save → self-write loop.
@@ -939,11 +1008,11 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
                 .markdown?.manager
             : undefined;
         if (manager) {
-          editor.commands.setContent(parseMarkdownChunked(manager, incoming), {
+          setContentWithoutHistory(parseMarkdownChunked(manager, incoming), {
             emitUpdate: false,
           });
         } else {
-          editor.commands.setContent(incoming, {
+          setContentWithoutHistory(incoming, {
             emitUpdate: false,
             contentType: "markdown",
           });
@@ -961,6 +1030,9 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
           });
         }
 
+        if (preservedHistory && historyState !== undefined) {
+          restoreHistoryState(editor, preservedHistory, historyState);
+        }
         lastEmittedRef.current = normalizeEditorMarkdown(editor);
       },
       [editor],
@@ -1130,7 +1202,11 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
         lastEmittedRef.current = md;
         return md;
       },
-      adoptContent: (markdown: string) => applyExternalContent(markdown),
+      adoptContent: (markdown, options) =>
+        applyExternalContent(
+          markdown,
+          options?.preserveHistory ? "preserve" : "reset",
+        ),
     }));
 
     // Link hover card — disabled when BubbleMenu is active (has selection)

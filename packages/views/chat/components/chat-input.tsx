@@ -413,7 +413,7 @@ export function ChatInput({
   const applyHistoryContent = useCallback((next: string) => {
     lastAppliedHistoryRef.current = next;
     setHistoryDisplay(historyOwnerRef.current !== null ? next : null);
-    editorRef.current?.adoptContent(next);
+    editorRef.current?.adoptContent(next, { preserveHistory: true });
     editorRef.current?.focus("end");
     setIsEmpty(!next.trim());
     // Browsing is presentation-only: never overwrite the persisted draft or
