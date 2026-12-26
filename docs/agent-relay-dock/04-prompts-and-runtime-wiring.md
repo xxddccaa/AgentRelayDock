@@ -71,23 +71,27 @@ Daemon 领到 Relay 任务后，`prompt.go:397-402` 会把 `HandoffNote` 按如�
 > *"You were handed this issue with a handoff note. Treat it as the assigner's scoping instruction for this run; follow it before doing anything broader, and do not reply to it as if it were a comment:"*  
 > `> <下面的协议正文>`
 
-以下是 `server/internal/issuerelay/notes.go` 中注入的五类真实指令全文（一字不改对照源码）：
+以下是 `server/internal/issuerelay/notes.go` 中注入的真实指令协议（对应当前源码，支持 **MCP 工具 → `multica relay` CLI → 行首文本** 三重兜底回传）：
 
-### 1. 编码轮 / 修订轮（`CodingNote` / `StartNote`）
-- **首轮启动**或 Reviewer 给出 `[A]` / Lead 给出 `B1` / 人类拍板 `B2` 后注入：
+### 1. 编码轮 / 修订轮（`StartNote` / `StartNoteWithBlockers` / `CodingNote`）
+- **首轮启动**（若由依赖队列 `queued_dependency` 释放，会自动拼入前置单交付摘要）、Reviewer 给出 `[A]`、Lead 给出 `B1` 或人类拍板 `B2` 后注入：
   ```text
   Relay round <round>/<maxTotalRounds> — Coding
 
   <Start / Review feedback / Lead decision / Human decision>:
-  <裁剪后的审查意见 / 人类裁决 / 失败日志>
+  <裁剪后的前置摘要 / 审查意见 / 人类裁决 / 失败日志>
 
   Run only the focused tests, not the full suite: <focused_test_cmd>
 
+  Run every test command in the foreground and wait for it to exit before you reply. Never put one in the background (`&`, run_in_background, Monitor) and report that it is still running: a headless run ends with your answer, so the command would be killed and the result lost. Exactly one final answer, with the real output, after the command has finished.
+
+  Leave the work as a clean local git commit on the current branch once it is ready. Commit locally only — never git push.
+  If you report FULL_TEST: PASS later, add the real commit_sha, branch, diff_stat, dirty_files and test summary to relay_submit_full_test.
   When done, end with a short summary of what changed and which tests ran.
   ```
-- **工程意图**：明确告诉编码 Agent **“只跑核心定向测试，不要跑耗时全量”**，把速度拉起来。
+- **工程意图**：① 日常返工只跑核心定向测试提速；② 无头运行模式严禁后台挂测试，避免进程提前退出丢结果；③ 提前要求本地提交且严禁 `git push`，为终验交付卡铺路。
 
-### 2. 评审轮（`ReviewNote` — 含第 9 轮强制清场！）
+### 2. 评审轮（`ReviewNote` — 含第 9 轮强制清场！）与独立双审（`DualReviewNote`）
 - Coding 结束后，服务端自动生成发给 Reviewer Agent：
   ```text
   Relay round <round>/<maxTotalRounds> — Review
@@ -98,7 +102,9 @@ Daemon 领到 Relay 任务后，`prompt.go:397-402` 会把 `HandoffNote` 按如�
   Coder summary:
   <Coder 上一步输出的摘要>
 
-  Reply in exactly this format:
+  Submit this review by calling the multica-relay MCP tool relay_submit_review with the verdict, a short summary, and the items. If that MCP tool is not mounted (for example, on providers without per-run --mcp-config such as antigravity/agy), run:
+  `multica relay submit-review --verdict <APPROVE|REVISE|BLOCKED> --summary "<summary>" --items-json '<json-array>'` (use "$MULTICA_CLI_PATH" in place of multica when set).
+  If neither is available, reply in exactly this format:
   VERDICT: APPROVE | REVISE | BLOCKED
   [A] a change the coder can just make
   [B1] an engineering trade-off inside one module
@@ -111,12 +117,15 @@ Daemon 领到 Relay 任务后，`prompt.go:397-402` 会把 `HandoffNote` 按如�
     Recommended: B
   [D] a finding you are ignoring, with the reason
   Use VERDICT: APPROVE only when there is no [A], [B1] or [B2] item.
+  When a Lead agent handles [B1], reserve [B2] strictly for irreversible destructive actions or public/business redlines.
+  If you also post an issue comment, still keep these exact protocol lines, each starting at the beginning of a line, in your final reply.
   ```
+- 另提供只读独立二次双审 **`DualReviewNote`**：不绑定 `active_task_id`，明确禁止调用 `relay_submit_review` / `multica relay submit-review`，仅通过 Issue 评论与最终回复输出同格式 `[A]/[B1]/[B2]/[D]` 结论。
 - **怎么防止 Reviewer“滑过去”？**
-  服务端 `ParseReviewOutput`（`parser.go:96-260`）不只是正则扫一行，它会把**纯文本和所有 fenced JSON 块里的条款全都抽出来合并**，只要出现任意一条 `[A]`、`[B1]` 或 `[B2]`，哪怕它嘴上写了 `VERDICT: APPROVE` 也会被立刻降级拦住（`hasB2` 直接强升 `BLOCKED`）。
+  服务端优先读取结构化提交（`relay_submit_review`），缺失时由 `ParseReviewOutput`（`parser.go`）同时扫描评论与最终回复、合并纯文本和 fenced JSON 中的条款；只要出现任意一条 `[A]`、`[B1]` 或 `[B2]`，哪怕嘴上写了 `VERDICT: APPROVE` 也会被降级拦住（`hasB2` 直接强升 `BLOCKED`）。
 
-### 3. Lead 总控 B1 代决轮（`LeadNote`）
-- 当 Reviewer 提出 `[B1]` 且团队配了 `lead_agent_id` 时，发给 Lead Agent：
+### 3. Lead 总控 B1 代决轮（`LeadNote` & `envBlockedLeadNote`）
+- 当 Reviewer 提出 `[B1]` 且团队配了 `lead_agent_id` 时，发给 Lead Agent（优先调用 `relay_submit_lead_decision` MCP 工具，次选 `multica relay submit-lead`，兜底行首文本）：
   ```text
   Relay round <round>/<maxTotalRounds> — B1 decision
 
@@ -124,21 +133,25 @@ Daemon 领到 Relay 任务后，`prompt.go:397-402` 会把 `HandoffNote` 按如�
 
   <Option A / Option B / Recommended 上下文>
 
-  Reply in exactly this format:
+  Submit this decision by calling the multica-relay MCP tool relay_submit_lead_decision with the decision and rationale. If that MCP tool is not mounted (for example, on providers without per-run --mcp-config such as antigravity/agy), run:
+  `multica relay submit-lead --decision <A|B|ESCALATE_B2> --rationale "<rationale>"` (use "$MULTICA_CLI_PATH" in place of multica when set).
+  If neither is available, reply in exactly this format:
   LEAD_DECISION: A | B | ESCALATE_B2
   RATIONALE: why, citing the spec you relied on
   Reserve ESCALATE_B2 strictly for irreversible external or destructive actions, or unresolved business redlines.
+  If you also post an issue comment, still keep these exact protocol lines, each starting at the beginning of a line, in your final reply.
   ```
-- 当全量验收因宿主机环境受阻（`FULL_TEST: ENV_BLOCKED`）且配了 `lead_agent_id` 时，状态机也会转入 `b1_pending` 交由 Lead 技术队长裁决（无 Lead 时才退回 `b2_blocked` 找人）：
+- 当全量验收因宿主机环境受阻（`FULL_TEST: ENV_BLOCKED`）且配了 `lead_agent_id` 时，状态机转入 `b1_pending` 交由 Lead 技术队长裁决（无 Lead 时才退回 `b2_blocked` 找人）：
   ```text
   Relay round <round>/<maxTotalRounds> — B1 decision
 
   Decide this trade-off using the project specs: Full test blocked by environment
 
-  Current full_test_cmd: <full_test_cmd>
-  <Coder 汇报的环境阻塞原因>
+  <Current full_test_cmd 与 Coder 汇报的环境阻塞原因>
 
-  Reply in exactly this format:
+  Submit this decision by calling the multica-relay MCP tool relay_submit_lead_decision with the decision, rationale and, for UPDATE_FULL_TEST, full_test_cmd. If that MCP tool is not mounted (for example, on providers without per-run --mcp-config such as antigravity/agy), run:
+  `multica relay submit-lead --decision <UPDATE_FULL_TEST|APPROVE_AS_IS|ESCALATE_B2> --rationale "<rationale>" [--full-test-cmd "<command>"]` (use "$MULTICA_CLI_PATH" in place of multica when set).
+  If neither is available, reply in exactly this format:
   LEAD_DECISION: UPDATE_FULL_TEST | APPROVE_AS_IS | ESCALATE_B2
   RATIONALE: why, citing the spec you relied on
   With UPDATE_FULL_TEST, add a line FULL_TEST_CMD: <command> naming the replacement full test command.
@@ -146,16 +159,22 @@ Daemon 领到 Relay 任务后，`prompt.go:397-402` 会把 `HandoffNote` 按如�
 - **为什么可控？**：Lead 拿不准不可逆/业务红线时仍可输出 `ESCALATE_B2` 交回人类（`b2_blocked`）；常规权衡（`A`/`B`）与环境受阻（`UPDATE_FULL_TEST` / `APPROVE_AS_IS`）由 Lead 直接拍板，决定理由写入 `issue_relay_decision` 供人随时一键 `Override`。
 
 ### 4. 全量验收与回炉轮（`FullTestNote`）
-- 只有当 Reviewer 真正通过了所有 `A`/`B1`/`B2` 检查并给出 `VERDICT: APPROVE` 时，才触发编码 Agent 跑全量：
+- 只有当 Reviewer 真正通过了所有 `A`/`B1`/`B2` 检查并给出 `VERDICT: APPROVE` 时，才触发编码 Agent 跑全量并生成交付卡（`commit_sha` / `branch` / `diff_stat` / `dirty_files` / `test_summary`）：
   ```text
   Relay round <round>/<maxTotalRounds> — Full test
   The reviewer approved. Run the full acceptance command: <full_test_cmd>
 
-  Reply in exactly this format:
+  Run every test command in the foreground and wait for it to exit before you reply. Never put one in the background (`&`, run_in_background, Monitor) and report that it is still running: a headless run ends with your answer, so the command would be killed and the result lost. Exactly one final answer, with the real output, after the command has finished.
+
+  Before reporting FULL_TEST: PASS, commit this round's changes locally on the current branch — never git push. Keep dirty_files as the files still uncommitted after that commit.
+  Submit the result by calling the multica-relay MCP tool relay_submit_full_test with the status, a short summary, and for PASS the real commit_sha, branch, diff_stat, dirty_files and test_summary. If that MCP tool is not mounted (for example, on providers without per-run --mcp-config such as antigravity/agy), run:
+  `multica relay submit-full-test --status <PASS|FAIL|ENV_BLOCKED|FIXED_FOR_REVIEW> --summary "<summary>" [--commit-sha "<sha>" --branch "<branch>" --diff-stat "<stat>" --dirty-files "<f1,f2>" --test-summary "<tests>"]` (use "$MULTICA_CLI_PATH" in place of multica when set).
+  If neither is available, reply in exactly this format:
   FULL_TEST: PASS | FAIL | ENV_BLOCKED | FIXED_FOR_REVIEW
   Then a short summary. Use FIXED_FOR_REVIEW only if you changed code to fix a failure and the change needs another review; use FAIL if the failure still needs a coding round. Use ENV_BLOCKED when missing OS dependencies, toolchains, or unrelated baseline build failures prevent the full suite from running (not code regressions).
+  If you also post an issue comment, still keep these exact protocol lines, each starting at the beginning of a line, in your final reply.
   ```
-- 跑出 `FAIL` 或 `FIXED_FOR_REVIEW` 时，只要还没用完 10 轮上限，状态机自动把它打回 `8+2`（编码修复或直接重审）——比如第 8 轮全量失败打回后，下一轮正好撞上 **第 9 轮清场全量重审**！跑出 `ENV_BLOCKED` 时则直接交由 Lead（或无 Lead 时由人）调整 `full_test_cmd` 重跑或直接放行。
+- 跑出 `FAIL` 或 `FIXED_FOR_REVIEW` 时，只要还没用完 10 轮上限，状态机自动把它打回 `8+2`（编码修复或直接重审）——比如第 8 轮全量失败打回后，下一轮正好撞上 **第 9 轮清场全量重审**！跑出 `ENV_BLOCKED` 时则直接交由 Lead（或无 Lead 时由人）调整 `full_test_cmd` 重跑或直接放行；跑出 `PASS` 后自动写入结构化交付卡（`pending_review`），供人类在看板或 CLI 签收并一键导出 Changelog / PR / MR 描述。
 
 ### 5. 人类拍板接力轮（`HumanDecisionNote`）
 - 人类在工作台 B2 红线卡或 P3 总览弹窗点下 `Approve & Resume`（或对 B1 点 `Override`）后，服务端立刻拼接：
