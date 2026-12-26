@@ -401,6 +401,44 @@ describe("ChatInput workspace input history", () => {
     expect(useChatStore.getState().inputDrafts["__new__"]).toBe("B original draft");
   });
 
+  it("does not flush a previous workspace's pending edit into the next workspace", async () => {
+    useChatStore.setState({
+      inputDrafts: { __new__: "A draft" },
+      inputHistory: ["A history"],
+    });
+    chatStorage.values.set(
+      "multica:chat:drafts:beta",
+      JSON.stringify({ __new__: "B original draft" }),
+    );
+    chatStorage.values.set(
+      `${INPUT_HISTORY_STORAGE_PREFIX}:beta`,
+      JSON.stringify(["B history"]),
+    );
+    renderInput();
+
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("A history");
+
+    editorState.deferUpdates = true;
+    fireEvent.change(editor(), { target: { value: "A edited" } });
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("A history");
+
+    await act(async () => {
+      setCurrentWorkspace("beta", "ws_b");
+      await flush();
+    });
+    await waitFor(() => expect(editor().value).toBe("B original draft"));
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("B original draft");
+
+    // The first browse in B must start from B's loaded draft, not A's edit.
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("B history");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("B history");
+    expect(pressHistoryKey("ArrowDown")).toBe(false);
+    expect(editor().value).toBe("B original draft");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("B original draft");
+  });
+
   it("keeps a stable history snapshot when another send is accepted mid-browse", () => {
     useChatStore.setState({ inputHistory: ["newer", "older"] });
     renderInput();
@@ -643,6 +681,67 @@ describe("ChatInput workspace input history", () => {
     expect(sendButton()).toBeDisabled();
   });
 
+  it("exits history browsing when a rejected send flushes a pending edit to a recalled item", async () => {
+    useChatStore.setState({ inputHistory: ["newer", "older"] });
+    const onSend = vi.fn<ChatInputOnSend>(async () => false);
+    renderInput({ onSend });
+
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("newer");
+
+    editorState.deferUpdates = true;
+    fireEvent.change(editor(), { target: { value: "newer edited" } });
+
+    const submitFromShortcut = editorProps.last?.onSubmit as (() => Promise<void>) | undefined;
+    await act(async () => {
+      await submitFromShortcut?.();
+    });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend.mock.calls[0]![0]).toBe("newer edited");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("newer edited");
+
+    expect(pressHistoryKey("ArrowDown")).toBe(true);
+    expect(editor().value).toBe("newer edited");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("newer edited");
+    expect(useChatStore.getState().inputHistory).toEqual(["newer", "older"]);
+  });
+
+  it("exits history browsing when a late send flushes a pending edit to a recalled item", async () => {
+    useChatStore.setState({ inputHistory: ["newer", "older"] });
+    let finishSend!: () => void;
+    const onSend = vi.fn<ChatInputOnSend>((_content, _ids, commitInput) =>
+      new Promise<boolean>((resolve) => {
+        finishSend = () => {
+          commitInput?.();
+          resolve(true);
+        };
+      }),
+    );
+    renderInput({ onSend });
+
+    fireEvent.change(editor(), { target: { value: "old message" } });
+    await waitFor(() => expect(sendButton()).not.toBeDisabled());
+    fireEvent.click(sendButton());
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("newer");
+
+    editorState.deferUpdates = true;
+    fireEvent.change(editor(), { target: { value: "newer edited" } });
+
+    await act(async () => {
+      finishSend();
+      await flush();
+    });
+    expect(editor().value).toBe("newer edited");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("newer edited");
+
+    expect(pressHistoryKey("ArrowDown")).toBe(true);
+    expect(editor().value).toBe("newer edited");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("newer edited");
+  });
+
   it("does not reset another session's history browsing when a late send completes", async () => {
     useChatStore.setState({ inputHistory: ["newest"] });
     useChatStore.getState().setActiveSession("session-a");
@@ -713,6 +812,70 @@ describe("ChatInput workspace input history", () => {
     expect(pressHistoryKey("ArrowDown")).toBe(false);
     expect(editor().value).toBe("new draft");
     expect(useChatStore.getState().inputDrafts["__new__"]).toBe("new draft");
+  });
+
+  it("keeps a stashed draft's attachments when a late send recalls the same body", async () => {
+    const attachment = makeAttachment("att-1");
+    const newDraft = "fresh draft ![shot.png](/api/attachments/att-1/download)";
+    useChatStore.setState({ inputHistory: ["old message"] });
+
+    let finishSend!: () => void;
+    let sendCount = 0;
+    const onSend = vi.fn<ChatInputOnSend>((_content, _ids, commitInput) => {
+      sendCount += 1;
+      if (sendCount > 1) {
+        commitInput?.();
+        return true;
+      }
+      return new Promise<boolean>((resolve) => {
+        finishSend = () => {
+          commitInput?.();
+          resolve(true);
+        };
+      });
+    });
+    renderInput({ onSend });
+
+    fireEvent.change(editor(), { target: { value: "old message" } });
+    await waitFor(() => expect(sendButton()).not.toBeDisabled());
+    fireEvent.click(sendButton());
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      useChatStore.getState().setInputDraftAttachments("__new__", [
+        attachmentToDraftUpload(attachment),
+      ]);
+    });
+    fireEvent.change(editor(), { target: { value: newDraft } });
+    expect(pressHistoryKey("ArrowUp")).toBe(false);
+    expect(editor().value).toBe("old message");
+    expect(useChatStore.getState().inputDraftAttachments["__new__"]).toHaveLength(1);
+
+    await act(async () => {
+      finishSend();
+      await flush();
+    });
+    expect(editor().value).toBe("old message");
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("old message");
+    expect(useChatStore.getState().inputDraftAttachments["__new__"]).toHaveLength(1);
+
+    expect(pressHistoryKey("ArrowDown")).toBe(false);
+    expect(editor().value).toBe(newDraft);
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe(newDraft);
+    expect(
+      useChatStore
+        .getState()
+        .inputDraftAttachments["__new__"]?.map((upload) =>
+          upload.status === "uploaded" ? upload.attachment.id : null,
+        ),
+    ).toEqual(["att-1"]);
+
+    await act(async () => {
+      fireEvent.click(sendButton());
+      await flush();
+    });
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(2));
+    expect(onSend.mock.calls[1]![1]).toEqual(["att-1"]);
   });
 
   it("records the submitted body when a second shortcut is blocked by single-flight", async () => {

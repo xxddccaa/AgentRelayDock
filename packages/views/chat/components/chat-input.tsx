@@ -306,7 +306,7 @@ export function ChatInput({
     getCurrentSlug,
     () => null,
   );
-  const workspaceSlugRef = useRef(activeWorkspaceSlug);
+  const loadedWorkspaceSlugRef = useRef(activeWorkspaceSlug);
   const historyCursorRef = useRef(-1);
   // One browse session pins the history list it started with, so a message
   // accepted mid-browse cannot shift cursor positions or repeat an entry.
@@ -381,6 +381,17 @@ export function ChatInput({
     historyOwnerRef.current = null;
   }, []);
 
+  const commitLiveEdit = useCallback(
+    (key: string, markdown: string) => {
+      setIsEmpty(!markdown.trim());
+      if (markdown.trim() !== (lastAppliedHistoryRef.current ?? "").trim()) {
+        resetHistoryNavigation();
+      }
+      commitDraft(key, markdown);
+    },
+    [commitDraft, resetHistoryNavigation],
+  );
+
   const applyHistoryContent = useCallback(
     (next: string) => {
       lastAppliedHistoryRef.current = next;
@@ -443,7 +454,14 @@ export function ChatInput({
 
   const handleHistoryKey = useCallback<InputHistoryKeyHandler>(
     (direction, info) => {
-      if (disabled || noAgent || editorDraftKeyRef.current !== draftKey) return false;
+      if (
+        disabled ||
+        noAgent ||
+        editorDraftKeyRef.current !== draftKey ||
+        loadedWorkspaceSlugRef.current !== getCurrentSlug()
+      ) {
+        return false;
+      }
       if (gate.uploading || editorRef.current?.hasActiveUploads() === true) return false;
 
       const owner = historyOwnerRef.current;
@@ -556,18 +574,15 @@ export function ChatInput({
   // part of the commit, so no pending debounce timer can fire ahead of it.
   //
   // Workspace switches can keep this composer mounted (desktop floating chat)
-  // while both workspaces use the same draft key, so reset browsing here as
-  // well and never let the old workspace's stash restore into the new one.
-  useLayoutEffect(() => {
-    if (workspaceSlugRef.current === activeWorkspaceSlug) return;
-    workspaceSlugRef.current = activeWorkspaceSlug;
-    resetHistoryNavigation();
-  }, [activeWorkspaceSlug, resetHistoryNavigation]);
-
+  // while both workspaces use the same draft key. Treat them like a document
+  // switch: drop pending bytes from the previous workspace instead of filing
+  // them into the new one, and load the target draft before browsing resumes.
   const deferredAdoptRef = useRef(false);
   useLayoutEffect(() => {
     const loadedKey = editorDraftKeyRef.current;
-    if (loadedKey === draftKey) return;
+    const workspaceChanged = loadedWorkspaceSlugRef.current !== activeWorkspaceSlug;
+    const draftChanged = loadedKey !== draftKey;
+    if (!workspaceChanged && !draftChanged) return;
     resetHistoryNavigation();
     if (editorRef.current?.hasActiveUploads() === true) {
       // Pinned. Stay bound to the source draft until the upload settles.
@@ -578,20 +593,39 @@ export function ChatInput({
       });
       return;
     }
-    const pending = editorRef.current?.flushPendingUpdate() ?? null;
-    if (pending !== null) {
-      logger.debug("input.draft flush on key change", { from: loadedKey, to: draftKey });
-      commitDraft(loadedKey, pending);
+    if (workspaceChanged) {
+      // Pending bytes were typed in the previous workspace, so consume them
+      // without committing: the store now points at the workspace being shown.
+      editorRef.current?.flushPendingUpdate?.();
+    } else {
+      const pending = editorRef.current?.flushPendingUpdate() ?? null;
+      if (pending !== null) {
+        logger.debug("input.draft flush on key change", { from: loadedKey, to: draftKey });
+        commitDraft(loadedKey, pending);
+      }
     }
+    loadedWorkspaceSlugRef.current = activeWorkspaceSlug;
     editorDraftKeyRef.current = draftKey;
     setLoadedDraftKey(draftKey);
-    if (!deferredAdoptRef.current) return;
+    const mustAdopt = workspaceChanged || deferredAdoptRef.current;
     deferredAdoptRef.current = false;
+    if (!mustAdopt) return;
     const incoming = useChatStore.getState().inputDrafts[draftKey] ?? "";
-    logger.debug("input.draft adopting after upload settled", { key: draftKey });
+    logger.debug(
+      workspaceChanged
+        ? "input.draft adopting after workspace switch"
+        : "input.draft adopting after upload settled",
+      { key: draftKey },
+    );
     editorRef.current?.adoptContent(incoming);
     setIsEmpty(!incoming.trim());
-  }, [draftKey, uploadGate.uploading, commitDraft, resetHistoryNavigation]);
+  }, [
+    activeWorkspaceSlug,
+    commitDraft,
+    draftKey,
+    resetHistoryNavigation,
+    uploadGate.uploading,
+  ]);
 
   // Grab keyboard focus when the owner bumps `focusRequest` (a new chat was
   // started) so the user can type immediately. The editor's `focus()` latches
@@ -713,10 +747,15 @@ export function ChatInput({
       // scheduler task, so a submit can land first. Sending here would post the
       // source draft's text into the selected session and then clear the wrong
       // draft.
-      if (editorDraftKeyRef.current !== draftKey) {
+      if (
+        editorDraftKeyRef.current !== draftKey ||
+        loadedWorkspaceSlugRef.current !== getCurrentSlug()
+      ) {
         logger.debug("input.send skipped: composer still holds another draft", {
           loaded: editorDraftKeyRef.current,
           selected: draftKey,
+          loadedWorkspace: loadedWorkspaceSlugRef.current,
+          selectedWorkspace: getCurrentSlug(),
         });
         return false;
       }
@@ -737,7 +776,7 @@ export function ChatInput({
       // actually sent — text typed DURING the send (or by a reopened composer
       // after this one unmounted) survives in both the editor and the store.
       const pendingFlush = editorRef.current?.flushPendingUpdate?.();
-      if (pendingFlush != null) commitDraft(editorDraftKeyRef.current, pendingFlush);
+      if (pendingFlush != null) commitLiveEdit(editorDraftKeyRef.current, pendingFlush);
       const draftValueAtSend = useChatStore.getState().inputDrafts[keyAtSend];
       // Context is for the message it went with; the next one starts without.
       const pageKeyAtSend = attachedPage ? attachedPageKey : null;
@@ -745,7 +784,14 @@ export function ChatInput({
       const commitInput = (options?: { extraDraftKeys?: string[]; clearEditor?: boolean }) => {
         if (committed) return;
         committed = true;
-        if (workspaceSlugAtSend && getCurrentSlug() === workspaceSlugAtSend) {
+        const browseAtCommit = historyOwnerRef.current;
+        const newerBrowseForSentDraft =
+          browseAtCommit !== null &&
+          browseAtCommit !== historyBrowseAtSend &&
+          browseAtCommit.workspaceSlug === workspaceSlugAtSend &&
+          browseAtCommit.draftKey === keyAtSend;
+        const sameWorkspaceAtCommit = getCurrentSlug() === workspaceSlugAtSend;
+        if (workspaceSlugAtSend && sameWorkspaceAtCommit) {
           try {
             addInputHistory?.(rawAtSend, workspaceSlugAtSend);
           } catch (err) {
@@ -772,12 +818,15 @@ export function ChatInput({
         // Flush typing still inside the debounce window before judging: it
         // belongs to the LOADED document and must count as a mid-flight edit.
         const lateMd = editorRef.current?.flushPendingUpdate?.();
-        if (lateMd != null) {
-          setIsEmpty(!lateMd.trim());
-          commitDraft(editorDraftKeyRef.current, lateMd);
-        }
+        if (lateMd != null) commitLiveEdit(editorDraftKeyRef.current, lateMd);
         const liveDraft = useChatStore.getState().inputDrafts[keyAtSend];
-        const untouched = liveDraft === undefined || liveDraft === draftValueAtSend;
+        // A browse session opened after this send started is newer work even
+        // when its recalled text matches what was sent, so its stashed draft
+        // (and attachments) must survive this late commit.
+        const untouched =
+          sameWorkspaceAtCommit &&
+          !newerBrowseForSentDraft &&
+          (liveDraft === undefined || liveDraft === draftValueAtSend);
         if (options?.clearEditor !== false && untouched) {
           editorRef.current?.clearContent();
           // Scrubbed the document the user was looking at, so the caret belongs
@@ -1099,14 +1148,10 @@ export function ChatInput({
             value={inputDraft}
             placeholder={placeholder}
             onUpdate={(md) => {
-              setIsEmpty(!md.trim());
-              if (md.trim() !== (lastAppliedHistoryRef.current ?? "").trim()) {
-                resetHistoryNavigation();
-              }
               // The LOADED key, not the selected one: while an upload pins the
               // document this fires for the source draft's body — including the
               // upload's own completion dispatch.
-              commitDraft(editorDraftKeyRef.current, md);
+              commitLiveEdit(editorDraftKeyRef.current, md);
             }}
             onSubmit={submit}
             onHistoryKey={handleHistoryKey}
