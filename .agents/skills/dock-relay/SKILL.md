@@ -70,12 +70,13 @@ description: >
   ```bash
   node "$DOCK_REPO/scripts/dock-bridge.mjs" watch --issue AGEN-101 [--issue AGEN-102 ...] --interval 20 --timeout 3600 --json
   ```
-- **查看接力列表 / B2 阻塞 / 晨报 / 指标 / Release Notes**：
+- **查看接力列表 / B2 阻塞 / 晨报 / 指标 / Release Notes / MR 描述**：
   ```bash
   node "$DOCK_REPO/scripts/dock-bridge.mjs" relays [--stage b2_blocked] --json
   node "$DOCK_REPO/scripts/dock-bridge.mjs" digest --since 24h --json
   node "$DOCK_REPO/scripts/dock-bridge.mjs" metrics --json
   node "$DOCK_REPO/scripts/dock-bridge.mjs" release-notes --since 24h --lang zh --format changelog
+  node "$DOCK_REPO/scripts/dock-bridge.mjs" release-notes --since 24h --lang zh --format mr
   ```
 - **拍板 B2 红线（需已获用户明确授权）**：
   ```bash
@@ -185,3 +186,15 @@ bash scripts/dock-engine.sh release rollback
 ### 流程 D：看板清理 & 处理 B2 阻塞
 - **清理看板**：`ask --to "管理 AI" --body-file /tmp/cleanup.md --wait`（不传 `--project`），明令禁止启动/恢复任何 `relay_run`；收尾后将清理单本身也标为 `done`。
 - **处理 B2 阻塞**：先 `dock-bridge.mjs relays --stage b2_blocked --json` 查看卡点；获用户授权后执行 `resolve-b2 --issue <REF> --decision <ID> --choice <OPT> --confirm-human-approval`；若命中上游 429 且重置时间较长（如 5h 窗口），不要死循环重试，记录重置时间静默等待重置后再 `resolve-b2 --choice retry`。
+
+---
+
+## 6. 交付后 MR 起草与双阶段发布交接（`test` MR → `cherry-pick` 生产 MR）
+
+- **权责边界**：8+2 接力只推进到本地分支 `commit` + 评审 `APPROVE` + 全量单测 `PASS` + 生成交付卡（硬性禁止 `git push`）。之后的 `git push`、提 `test` MR、测完 `cherry-pick` 到生产分支与提生产 MR **均由人类拍板触发**；AI 仅在用户当次明确要求下协助整理本地分支与起草 MR 描述。
+- **默认 MR 描述格式**（遵循 `.agents/skills/mr-delivery/SKILL.md`）：
+  - **Why**：改动背景/目标（生产 `cherry-pick` 须标明来源 SHA 与 `test` MR 单号）；
+  - **What & How**：核心改动点与实现方式；
+  - **Impact**：影响模块、兼容性/风险/回滚点及 `test` 重点验证项；
+  - **Verification**：实跑单测/构建命令结果（生产 MR 须附 `test` 环境验证结论）。
+- **一键导出初稿**：可用 `node "$DOCK_REPO/scripts/dock-bridge.mjs" release-notes --since 24h --lang zh --format mr` 或 Dock Web 看板「MR 描述」导出已通过交付的 4 段式初稿，再补充业务背景后交由用户提 MR。
