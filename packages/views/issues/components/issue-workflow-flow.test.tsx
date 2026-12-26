@@ -225,6 +225,51 @@ function updateFullTestRetestTasks(): AgentTask[] {
   ];
 }
 
+function timelineTask(overrides: TaskOverrides = {}): AgentTask {
+  return task({ workflow_step: "in_progress", ...overrides });
+}
+
+function updateFullTestRetestTimelineTasks(): AgentTask[] {
+  return [
+    timelineTask({
+      id: "task-coding",
+      agent_id: "agent-coder",
+      status: "completed",
+      result: { comment: "implemented" },
+      created_at: "2026-12-26T00:01:00Z",
+    }),
+    timelineTask({
+      id: "task-review",
+      agent_id: "agent-reviewer",
+      status: "completed",
+      result: { comment: "no protocol lines in this reply" },
+      created_at: "2026-12-26T00:02:00Z",
+    }),
+    timelineTask({
+      id: "task-full-test",
+      agent_id: "agent-coder",
+      status: "completed",
+      result: { comment: "no protocol lines in this reply" },
+      created_at: "2026-12-26T00:03:00Z",
+    }),
+    timelineTask({
+      id: "task-lead",
+      agent_id: "agent-lead",
+      status: "completed",
+      result: { comment: "no protocol lines in this reply" },
+      created_at: "2026-12-26T00:04:00Z",
+    }),
+    timelineTask({
+      id: "task-retest",
+      agent_id: "agent-coder",
+      status: "failed",
+      result: null,
+      error: "exit status 1",
+      created_at: "2026-12-26T00:05:00Z",
+    }),
+  ];
+}
+
 function expectRelay(model: ReturnType<typeof deriveIssueWorkflowModel>) {
   if (!model || model.mode !== "relay") throw new Error("Expected a relay workflow model");
   return model;
@@ -669,6 +714,54 @@ describe("deriveIssueWorkflowModel", () => {
     expect(guarded.steps.find((step) => step.id === "full_testing")?.skipped).toBe(false);
     expect(guarded.hint).toMatchObject({ kind: "approved_pending_review", tone: "warning" });
 
+    const guardedTimeline = expectRelay(deriveIssueWorkflowModel({
+      run: relayRun({
+        stage: "approved",
+        full_test_cmd: "go test ./...",
+        delivery: delivery({
+          status: "pending_review",
+          commit_sha: "mig123",
+          branch: "selfdev/migration",
+          diff_stat: "server/migrations/001.sql | 8 ++++",
+          dirty_files: ["M server/migrations/001.sql"],
+          test_summary: "go test PASS",
+        }),
+      }),
+      tasks: [
+        timelineTask({
+          id: "task-coding",
+          agent_id: "agent-coder",
+          status: "completed",
+          result: { comment: "implemented" },
+          created_at: "2026-12-26T00:01:00Z",
+        }),
+        timelineTask({
+          id: "task-review",
+          agent_id: "agent-reviewer",
+          status: "completed",
+          result: { comment: "no protocol lines in this reply" },
+          created_at: "2026-12-26T00:02:00Z",
+        }),
+        timelineTask({
+          id: "task-full-test",
+          agent_id: "agent-coder",
+          status: "completed",
+          result: { comment: "no protocol lines in this reply" },
+          created_at: "2026-12-26T00:03:00Z",
+        }),
+      ],
+      decisions: [decision({
+        category: "b2",
+        title: "Protected path guardrail triggered",
+        status: "resolved",
+        chosen_option: "A",
+      })],
+    }));
+    expect(guardedTimeline.fullTestOutcome).toBe("passed");
+    expect(stepState(guardedTimeline, "full_testing")).toBe("done");
+    expect(guardedTimeline.steps.find((step) => step.id === "full_testing")?.skipped).toBe(false);
+    expect(guardedTimeline.hint).toMatchObject({ kind: "approved_pending_review", tone: "warning" });
+
     const passedAfterRestart = expectRelay(deriveIssueWorkflowModel({
       run: relayRun({ stage: "approved", full_test_cmd: "go test ./..." }),
       tasks: [task({
@@ -723,6 +816,87 @@ describe("deriveIssueWorkflowModel", () => {
     });
   });
 
+  it("keeps ENV_BLOCKED approval as-is waived when timeline tasks retain Git metadata", () => {
+    const run = relayRun({
+      stage: "approved",
+      full_test_cmd: "make check",
+      lead_agent_id: "agent-lead",
+      delivery: delivery({
+        status: "pending_review",
+        commit_sha: "c0ffee1234",
+        branch: "selfdev/env-blocked-delivery",
+        diff_stat: "2 files changed, 18 insertions(+)",
+        dirty_files: ["M AGENTS.md"],
+        test_summary: "go test ./internal/issuerelay/... PASS",
+      }),
+    });
+    const tasks = [
+      timelineTask({
+        id: "task-coding",
+        agent_id: "agent-coder",
+        status: "completed",
+        result: { comment: "implemented" },
+        created_at: "2026-12-26T00:01:00Z",
+      }),
+      timelineTask({
+        id: "task-review",
+        agent_id: "agent-reviewer",
+        status: "completed",
+        result: { comment: "no protocol lines in this reply" },
+        created_at: "2026-12-26T00:02:00Z",
+      }),
+      timelineTask({
+        id: "task-full-test",
+        agent_id: "agent-coder",
+        status: "completed",
+        result: { comment: "no protocol lines in this reply" },
+        created_at: "2026-12-26T00:03:00Z",
+      }),
+      timelineTask({
+        id: "task-lead",
+        agent_id: "agent-lead",
+        status: "completed",
+        result: { comment: "no protocol lines in this reply" },
+        created_at: "2026-12-26T00:04:00Z",
+      }),
+    ];
+    const decisions = [decision({
+      category: "b1",
+      title: "Full test blocked by environment",
+      options: [],
+      status: "resolved",
+      chosen_option: "APPROVE_AS_IS",
+      resolved_at: "2026-12-26T00:04:30Z",
+    })];
+
+    const model = expectRelay(deriveIssueWorkflowModel({ run, tasks, decisions }));
+    expect(model.fullTestOutcome).toBe("waived");
+    expect(stepState(model, "full_testing")).toBe("waived");
+    expect(model.steps.find((step) => step.id === "full_testing")).toMatchObject({
+      state: "waived",
+      skipped: true,
+      skipReason: "waived",
+    });
+    expect(stepState(model, "delivery")).toBe("active");
+    expect(model.hint).toMatchObject({
+      kind: "approved_waived_pending_review",
+      tone: "warning",
+    });
+
+    renderFlow({ mode: "relay", run, tasks, decisions });
+    const flow = screen.getByRole("region", { name: "Workflow flow" });
+    const fullTesting = flow.querySelector('[data-workflow-step="full_testing"]');
+    expect(fullTesting).toHaveAttribute("data-workflow-state", "waived");
+    expect(fullTesting).toHaveTextContent("Approved as-is");
+    expect(fullTesting?.querySelector("[data-workflow-check]")).toBeNull();
+    expect(fullTesting?.querySelector("[data-workflow-skip]")).toBeInTheDocument();
+    expect(flow.querySelector('[data-workflow-step="delivery"]')).toHaveAttribute("data-workflow-state", "active");
+    expect(flow.querySelector("[data-workflow-next-step]")).toHaveAttribute(
+      "data-workflow-next-kind",
+      "approved_waived_pending_review",
+    );
+  });
+
   it("reconstructs a failed full-test retest after UPDATE_FULL_TEST without a new review", () => {
     const rebuilt = expectRelay(deriveIssueWorkflowModel({
       run: relayRun({
@@ -745,6 +919,77 @@ describe("deriveIssueWorkflowModel", () => {
     expect(stepState(rebuilt, "full_testing")).toBe("danger");
     expect(stepState(rebuilt, "delivery")).toBe("pending");
     expect(rebuilt.hint).toMatchObject({ kind: "b2_blocked", tone: "danger" });
+  });
+
+  it("reconstructs timeline responses without attributing a rework failure to full testing", () => {
+    const reworkRun = relayRun({
+      stage: "b2_blocked",
+      round: 2,
+      active_task_id: null,
+      full_test_cmd: "make check",
+    });
+    const reworkDecisions = [decision({ category: "b2", status: "pending", title: "Run failed" })];
+    const reworkTasks = [
+      timelineTask({
+        id: "task-coding-1",
+        agent_id: "agent-coder",
+        status: "completed",
+        result: { comment: "implemented" },
+        created_at: "2026-12-26T00:01:00Z",
+      }),
+      timelineTask({
+        id: "task-review-1",
+        agent_id: "agent-reviewer",
+        status: "completed",
+        result: { comment: "no protocol lines in this reply" },
+        created_at: "2026-12-26T00:02:00Z",
+      }),
+      timelineTask({
+        id: "task-coding-2",
+        agent_id: "agent-coder",
+        status: "failed",
+        result: null,
+        error: "exit status 1",
+        created_at: "2026-12-26T00:03:00Z",
+      }),
+    ];
+    const failedRework = expectRelay(deriveIssueWorkflowModel({
+      run: reworkRun,
+      tasks: reworkTasks,
+      decisions: reworkDecisions,
+    }));
+    expect(stepState(failedRework, "coding")).toBe("danger");
+    expect(stepState(failedRework, "reviewing")).toBe("done");
+    expect(stepState(failedRework, "full_testing")).toBe("pending");
+    expect(stepState(failedRework, "delivery")).toBe("pending");
+    expect(failedRework.hint).toMatchObject({ kind: "b2_blocked", tone: "danger" });
+
+    renderFlow({ mode: "relay", run: reworkRun, tasks: reworkTasks, decisions: reworkDecisions });
+    const flow = screen.getByRole("region", { name: "Workflow flow" });
+    expect(flow.querySelector('[data-workflow-step="coding"]')).toHaveAttribute("data-workflow-state", "danger");
+    expect(flow.querySelector('[data-workflow-step="full_testing"]')).toHaveAttribute("data-workflow-state", "pending");
+    expect(flow.querySelector('[data-workflow-step="full_testing"] [data-workflow-check]')).toBeNull();
+
+    const rebuilt = expectRelay(deriveIssueWorkflowModel({
+      run: relayRun({
+        stage: "b2_blocked",
+        round: 2,
+        active_task_id: null,
+        full_test_cmd: "go test ./internal/issuerelay",
+        lead_agent_id: "agent-lead",
+      }),
+      tasks: updateFullTestRetestTimelineTasks(),
+      decisions: [decision({
+        category: "b1",
+        status: "resolved",
+        chosen_option: "UPDATE_FULL_TEST",
+        resolved_at: "2026-12-26T00:04:30Z",
+      })],
+    }));
+    expect(stepState(rebuilt, "coding")).toBe("done");
+    expect(stepState(rebuilt, "reviewing")).toBe("done");
+    expect(stepState(rebuilt, "full_testing")).toBe("danger");
+    expect(stepState(rebuilt, "delivery")).toBe("pending");
   });
 
   it("sorts chain steps, computes durations, collapses earlier steps, and picks the hint", () => {
@@ -1309,6 +1554,18 @@ describe("IssueWorkflowFlow", () => {
     const collapsed = flow.querySelector('[data-workflow-collapsed="1"]');
     expect(collapsed).toHaveTextContent("+1");
     expect(collapsed).toHaveAttribute("aria-label", "Show 1 more");
+    const collapsedPanel = flow.querySelector("[data-workflow-collapsed-panel]");
+    expect(collapsedPanel).toHaveClass(
+      "w-(--collapsible-panel-width)",
+      "transition-[width,opacity]",
+      "data-starting-style:w-0",
+      "data-ending-style:w-0",
+      "duration-[180ms]",
+      "motion-reduce:transition-none",
+    );
+    expect(collapsedPanel).not.toHaveClass("transition-[height,opacity]");
+    expect(flow.querySelector("[data-workflow-chain-earlier-panel]")).toBeNull();
+    expect(flow.querySelector("[data-workflow-collapsed-slot]")).toHaveAttribute("data-expanded", "false");
     const expand = screen.getByRole("button", { name: "Expand workflow details" });
     expect(expand).toHaveAttribute("aria-expanded", "false");
     expect(expand.querySelector("svg")).toHaveClass("motion-reduce:transition-none");
@@ -1333,12 +1590,18 @@ describe("IssueWorkflowFlow", () => {
     expect(flow.querySelector("[data-workflow-collapsed]")).toBeNull();
     const collapse = screen.getByRole("button", { name: "Collapse workflow details" });
     expect(collapse).toHaveAttribute("aria-expanded", "true");
-    const panel = flow.querySelector('[data-slot="collapsible-content"]');
+    expect(flow.querySelector("[data-workflow-collapsed-slot]")).toHaveAttribute("data-expanded", "true");
+    expect(flow.querySelector("[data-workflow-collapsed-panel]")).toBeNull();
+    const panel = flow.querySelector("[data-workflow-chain-earlier-panel]");
     expect(panel).toHaveClass(
-      "transition-[height,opacity]",
+      "w-(--collapsible-panel-width)",
+      "transition-[width,opacity]",
+      "data-starting-style:w-0",
+      "data-ending-style:w-0",
       "duration-[180ms]",
       "motion-reduce:transition-none",
     );
+    expect(panel).not.toHaveClass("transition-[height,opacity]");
     expect(panel?.querySelector(`[data-workflow-chain-step="${TASK_IDS.chainPlan}"]`)).toBeInTheDocument();
     const controls = collapse.getAttribute("aria-controls");
     expect(controls).toBeTruthy();
@@ -1354,6 +1617,9 @@ describe("IssueWorkflowFlow", () => {
     await userEvent.click(screen.getByRole("button", { name: "Collapse workflow details" }));
     expect(flow.querySelectorAll("[data-workflow-chain-step]")).toHaveLength(4);
     expect(flow.querySelector('[data-workflow-collapsed="1"]')).toBeInTheDocument();
+    expect(flow.querySelector("[data-workflow-chain-earlier-panel]")).toBeNull();
+    expect(flow.querySelector("[data-workflow-collapsed-panel]")).toBeInTheDocument();
+    expect(flow.querySelector("[data-workflow-collapsed-slot]")).toHaveAttribute("data-expanded", "false");
   });
 
   it("keeps the failed run visible and opens its transcript after a successful retry", async () => {
@@ -1750,6 +2016,11 @@ describe("IssueWorkflowFlow", () => {
     renderFlow({ mode: "chain", tasks });
     flow = screen.getByRole("region", { name: "Workflow flow" });
 
+    expect(flow.querySelector("[data-workflow-collapsed-panel]")).toHaveClass(
+      "transition-[width,opacity]",
+      "motion-reduce:transition-none",
+    );
+    expect(flow.querySelector("[data-workflow-chain-earlier-panel]")).toBeNull();
     const collapsed = screen.getByRole("button", { name: "Show 1 more" });
     collapsed.focus();
     await userEvent.keyboard("{Enter}");
@@ -1759,6 +2030,12 @@ describe("IssueWorkflowFlow", () => {
     ).toHaveFocus());
     expect(screen.queryByRole("button", { name: "Show 1 more" })).toBeNull();
     expect(flow.querySelector("[data-workflow-collapsed]")).toBeNull();
+    expect(flow.querySelector("[data-workflow-collapsed-slot]")).toHaveAttribute("data-expanded", "true");
+    expect(flow.querySelector("[data-workflow-collapsed-panel]")).toBeNull();
+    expect(flow.querySelector("[data-workflow-chain-earlier-panel]")).toHaveClass(
+      "transition-[width,opacity]",
+      "duration-[180ms]",
+    );
     expect(document.activeElement).not.toBe(document.body);
   });
 
@@ -1775,16 +2052,21 @@ describe("IssueWorkflowFlow", () => {
     const flow = screen.getByRole("region", { name: "Workflow flow" });
     const expand = screen.getByRole("button", { name: "Expand workflow details" });
     expect(expand.querySelector("svg")).toHaveClass("transition-none");
-    expect(flow.querySelector("[data-slot='collapsible-content']")).toBeNull();
+    expect(flow.querySelector("[data-workflow-chain-earlier-panel]")).toBeNull();
+    const collapsedPanel = flow.querySelector("[data-workflow-collapsed-panel]");
+    expect(collapsedPanel).toHaveClass("transition-none");
+    expect(collapsedPanel).not.toHaveClass("transition-[width,opacity]");
 
     const collapsed = screen.getByRole("button", { name: "Show 1 more" });
     collapsed.focus();
     await userEvent.keyboard("{Enter}");
 
-    const panel = flow.querySelector('[data-slot="collapsible-content"]');
+    const panel = flow.querySelector("[data-workflow-chain-earlier-panel]");
     expect(panel).toHaveClass("transition-none");
+    expect(panel).not.toHaveClass("transition-[width,opacity]");
     expect(panel?.querySelector('[data-workflow-chain-step="reduced-chain-1"]')).toBeInTheDocument();
     expect(flow.querySelectorAll("[data-workflow-chain-step]")).toHaveLength(5);
+    expect(flow.querySelector("[data-workflow-collapsed-panel]")).toBeNull();
     await waitFor(() => expect(
       screen.getByRole("button", { name: "Collapse workflow details" }),
     ).toHaveFocus());
@@ -1792,7 +2074,10 @@ describe("IssueWorkflowFlow", () => {
     await userEvent.click(screen.getByRole("button", { name: "Collapse workflow details" }));
     await waitFor(() => expect(flow.querySelectorAll("[data-workflow-chain-step]")).toHaveLength(4));
     expect(flow.querySelector("[data-workflow-collapsed]")).toBeInTheDocument();
-    expect(flow.querySelector("[data-slot='collapsible-content']")).toBeNull();
+    expect(flow.querySelector("[data-workflow-chain-earlier-panel]")).toBeNull();
+    const restoredPanel = flow.querySelector("[data-workflow-collapsed-panel]");
+    expect(restoredPanel).toHaveClass("transition-none");
+    expect(restoredPanel).not.toHaveClass("transition-[width,opacity]");
   });
 
   it("localizes built-in workflow step statuses in nodes, history, and hints", async () => {

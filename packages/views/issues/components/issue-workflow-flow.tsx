@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -496,7 +496,9 @@ function analyzeRelayHistory(
         : null;
       if (task.status === "completed") {
         states.reviewing = "done";
-        nextCoderStep = hasFullTestCmd && reviewVerdict !== "REVISE" && reviewVerdict !== "BLOCKED"
+        // Timeline responses strip protocol text, so only an explicit approval
+        // can advance the next coder task to full testing.
+        nextCoderStep = hasFullTestCmd && reviewVerdict === "APPROVE"
           ? "full_testing"
           : "coding";
       } else if (task.status === "failed" || task.status === "cancelled") {
@@ -599,11 +601,17 @@ function deriveFullTestOutcome(
 ): WorkflowFullTestOutcome | undefined {
   if (stage !== "approved") return undefined;
   if (!hasFullTestCmd) return "direct";
-  const accepted = evidence.fullTestVerdict === "PASS"
-    || (!evidence.fullTestVerdict && deliveryHasAcceptanceEvidence(run));
-  if (accepted) return "passed";
+  if (evidence.fullTestVerdict === "PASS") return "passed";
   if (hasB1ApproveAsIsDecision(decisions) || evidence.leadApproveAsIs) return "waived";
-  if (decisions.some(isB2ReleaseDecision)) return "waived";
+  const hasSubmissionEvidence = evidence.fullTestVerdict === null && deliveryHasAcceptanceEvidence(run);
+  const b2Releases = decisions.filter(isB2ReleaseDecision);
+  if (b2Releases.length > 0) {
+    // Only the protected-path guardrail releases a run after a passing full
+    // test; the approval card keeps that submission's Git metadata.
+    const releasedAfterFullTest = b2Releases.some((decision) => decision.title === PROTECTED_PATH_TITLE);
+    return releasedAfterFullTest && hasSubmissionEvidence ? "passed" : "waived";
+  }
+  if (hasSubmissionEvidence) return "passed";
   return "unverified";
 }
 
@@ -1333,45 +1341,64 @@ function ChainStepNode({ step, onOpen }: {
   );
 }
 
-function ChainStrip({ model, onOpen, onExpand, reduceMotion }: {
+const CHAIN_PANEL_CLASS = "shrink-0 w-(--collapsible-panel-width) h-auto transition-[width,opacity] data-starting-style:h-auto data-ending-style:h-auto data-starting-style:w-0 data-ending-style:w-0";
+
+function ChainStrip({ model, expanded, onOpen, onExpand, reduceMotion }: {
   model: WorkflowChainModel;
+  expanded: boolean;
   onOpen: (task: AgentTask, fromKeyboard: boolean) => void;
   onExpand: (fromKeyboard: boolean) => void;
   reduceMotion: boolean;
 }) {
   const { t } = useT("issues");
+  const earlierCount = model.collapsedSteps.length;
   return (
-    <div className="flex w-max items-center gap-1" data-workflow-chain-strip>
-      {model.collapsedSteps.length > 0 && (
-        <CollapsibleContent className={cn("shrink-0", reduceMotion && "transition-none")}>
-          <div className="flex items-center gap-1" data-workflow-chain-earlier>
+    <div className="flex w-max items-center" data-workflow-chain-strip>
+      {earlierCount > 0 && (
+        <CollapsibleContent
+          data-workflow-chain-earlier-panel=""
+          className={cn(CHAIN_PANEL_CLASS, reduceMotion && "transition-none")}
+        >
+          <div className="flex w-max items-center" data-workflow-chain-earlier>
             {model.collapsedSteps.map((step) => (
               <Fragment key={step.task.id}>
                 <ChainStepNode step={step} onOpen={onOpen} />
-                <ChevronRight aria-hidden data-workflow-connector className="size-3 shrink-0 text-muted-foreground/60" />
+                <ChevronRight aria-hidden data-workflow-connector className="mx-1 size-3 shrink-0 text-muted-foreground/60" />
               </Fragment>
             ))}
           </div>
         </CollapsibleContent>
       )}
-      {model.collapsedCount > 0 && (
-        <>
-          <CollapsibleTrigger
-            type="button"
-            data-workflow-collapsed={model.collapsedCount}
-            aria-label={t(($) => $.relay_workbench.flow.show_earlier, { count: model.collapsedCount })}
-            onClick={(event) => onExpand(event.detail === 0)}
-            className="shrink-0 rounded-md border border-dashed px-2 py-1 text-caption text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring motion-reduce:transition-none"
+      {earlierCount > 0 && (
+        <Collapsible
+          open={!expanded}
+          className="shrink-0"
+          data-workflow-collapsed-slot=""
+          data-expanded={expanded ? "true" : "false"}
+        >
+          <CollapsibleContent
+            data-workflow-collapsed-panel=""
+            className={cn(CHAIN_PANEL_CLASS, reduceMotion && "transition-none")}
           >
-            {t(($) => $.relay_workbench.flow.collapsed_more, { count: model.collapsedCount })}
-          </CollapsibleTrigger>
-          <ChevronRight aria-hidden data-workflow-connector className="size-3 shrink-0 text-muted-foreground/60" />
-        </>
+            <div className="flex w-max items-center">
+              <button
+                type="button"
+                data-workflow-collapsed={earlierCount}
+                aria-label={t(($) => $.relay_workbench.flow.show_earlier, { count: earlierCount })}
+                onClick={(event) => onExpand(event.detail === 0)}
+                className="shrink-0 rounded-md border border-dashed px-2 py-1 text-caption text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-ring motion-reduce:transition-none"
+              >
+                {t(($) => $.relay_workbench.flow.collapsed_more, { count: earlierCount })}
+              </button>
+              <ChevronRight aria-hidden data-workflow-connector className="mx-1 size-3 shrink-0 text-muted-foreground/60" />
+            </div>
+          </CollapsibleContent>
+        </Collapsible>
       )}
       {model.tailSteps.map((step, index) => (
         <Fragment key={step.task.id}>
           {index > 0 && (
-            <ChevronRight aria-hidden data-workflow-connector className="size-3 shrink-0 text-muted-foreground/60" />
+            <ChevronRight aria-hidden data-workflow-connector className="mx-1 size-3 shrink-0 text-muted-foreground/60" />
           )}
           <ChainStepNode step={step} onOpen={onOpen} />
         </Fragment>
@@ -1618,7 +1645,7 @@ export function IssueWorkflowFlow({
     () => deriveIssueWorkflowModel({ mode, run, tasks, decisions, expanded }),
     [mode, run, tasks, decisions, expanded],
   );
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (expanded && focusExpandRef.current) {
       focusExpandRef.current = false;
       expandRef.current?.focus();
@@ -1658,6 +1685,7 @@ export function IssueWorkflowFlow({
           {model.mode === "chain" && (
             <ChainStrip
               model={model}
+              expanded={expanded}
               onOpen={openTranscript}
               onExpand={expandFromKeyboard}
               reduceMotion={reduceMotion}
