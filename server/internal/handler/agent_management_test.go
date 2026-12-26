@@ -70,8 +70,8 @@ func TestManagementRunPermissionsAndToolCalls(t *testing.T) {
 	testutil.Call(t, router.ServeHTTP, wrongWorkspace).Want(http.StatusForbidden)
 	var listed managementTestResponse
 	testutil.Call(t, router.ServeHTTP, request(managerToken, "tools/list", nil)).Want(http.StatusOK).JSON(&listed)
-	if len(listed.Result.Tools) != 44 {
-		t.Fatalf("got %d management tools, want 44", len(listed.Result.Tools))
+	if len(listed.Result.Tools) != 45 {
+		t.Fatalf("got %d management tools, want 45", len(listed.Result.Tools))
 	}
 	listedNames := make(map[string]bool, len(listed.Result.Tools))
 	for _, tool := range listed.Result.Tools {
@@ -79,7 +79,7 @@ func TestManagementRunPermissionsAndToolCalls(t *testing.T) {
 	}
 	for _, name := range []string{
 		"project_resources", "project_resource_add", "project_resource_remove", "issue_get", "issue_update",
-		"comment_list", "squad_list", "task_list", "task_messages", "runtime_update", "relay_update_commands", "relay_metrics",
+		"comment_list", "squad_list", "task_list", "task_messages", "runtime_update", "agent_archive", "relay_update_commands", "relay_metrics",
 		"relay_queue_list", "relay_queue_reorder", "relay_queue_skip", "relay_batch_action",
 		"autopilot_list", "autopilot_get", "autopilot_create", "autopilot_update", "autopilot_trigger", "autopilot_runs",
 		"usage_summary",
@@ -160,6 +160,211 @@ func TestManagementRunPermissionsAndToolCalls(t *testing.T) {
 	}
 	testutil.Call(t, testHandler.SetAgentManagement, setManagement(false)).Want(http.StatusOK)
 	testutil.Call(t, router.ServeHTTP, request(managerToken, "tools/list", nil)).Want(http.StatusForbidden)
+}
+
+// agent_create accepts the agent's run settings in the same call, and the
+// runtime's thinking-level validation still applies.
+func TestManagementAgentCreateOptions(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	manager := createHandlerTestAgent(t, "Create options management agent", nil)
+	tokenIssue := dbfx.Issue(t, "Create options management token issue")
+	tools := newManagementToolClient(t, manager, managementTaskToken(t, manager, tokenIssue, testUserID))
+	runtimeID := createClaudeProviderRuntime(t)
+
+	var created AgentResponse
+	if err := json.Unmarshal([]byte(tools.success("agent_create", map[string]any{
+		"name":                 "Create options target",
+		"runtime_id":           runtimeID,
+		"model":                "claude-opus-5-5",
+		"thinking_level":       "high",
+		"max_concurrent_tasks": 7,
+	})), &created); err != nil {
+		t.Fatalf("decode agent_create: %v", err)
+	}
+	dbfx.Cleanup(t, `DELETE FROM agent WHERE id = $1`, created.ID)
+	if created.ID == "" || created.Model != "claude-opus-5-5" || created.ThinkingLevel != "high" || created.MaxConcurrentTasks != 7 {
+		t.Fatalf("agent_create returned id=%q model=%q thinking_level=%q max_concurrent_tasks=%d",
+			created.ID, created.Model, created.ThinkingLevel, created.MaxConcurrentTasks)
+	}
+	var stored struct {
+		Model              pgtype.Text
+		ThinkingLevel      pgtype.Text
+		MaxConcurrentTasks int32
+	}
+	dbfx.QueryRow(t, `SELECT model, thinking_level, max_concurrent_tasks FROM agent WHERE id = $1`, created.ID).Scan(
+		&stored.Model, &stored.ThinkingLevel, &stored.MaxConcurrentTasks,
+	)
+	if !stored.Model.Valid || stored.Model.String != "claude-opus-5-5" ||
+		!stored.ThinkingLevel.Valid || stored.ThinkingLevel.String != "high" ||
+		stored.MaxConcurrentTasks != 7 {
+		t.Fatalf("agent_create stored model=%+v thinking_level=%+v max_concurrent_tasks=%d",
+			stored.Model, stored.ThinkingLevel, stored.MaxConcurrentTasks)
+	}
+
+	tools.refusedWith("agent_create", map[string]any{
+		"name": "Create options invalid thinking", "runtime_id": runtimeID,
+		"model": "claude-opus-5-5", "thinking_level": "warp-speed",
+	}, "thinking_level")
+}
+
+// A management agent may soft-archive ordinary temporary agents, but never
+// itself, another management-enabled agent, a built-in system role, or an
+// agent that still has active work.
+func TestManagementAgentArchive(t *testing.T) {
+	if testHandler == nil || testPool == nil {
+		t.Skip("database not available")
+	}
+	manager := createHandlerTestAgent(t, "Archive management agent", nil)
+	tokenIssue := dbfx.Issue(t, "Archive management token issue")
+	tools := newManagementToolClient(t, manager, managementTaskToken(t, manager, tokenIssue, testUserID))
+	runtimeID := handlerTestRuntimeID(t)
+
+	archivedAt := func(id string) pgtype.Timestamptz {
+		t.Helper()
+		var value pgtype.Timestamptz
+		dbfx.QueryRow(t, `SELECT archived_at FROM agent WHERE id = $1`, id).Scan(&value)
+		return value
+	}
+	agentListed := func(id string) bool {
+		t.Helper()
+		var agents []struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal([]byte(tools.success("agent_list", nil)), &agents); err != nil {
+			t.Fatalf("decode agent_list: %v", err)
+		}
+		for _, agent := range agents {
+			if agent.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+
+	target := dbfx.Agent(t, "Archive plain target", runtimeID)
+	if !agentListed(target) {
+		t.Fatal("plain target was not in agent_list before archiving")
+	}
+	var archived AgentResponse
+	if err := json.Unmarshal([]byte(tools.success("agent_archive", map[string]string{"agent_id": target})), &archived); err != nil {
+		t.Fatalf("decode agent_archive: %v", err)
+	}
+	if archived.ID != target || archived.ArchivedAt == nil || *archived.ArchivedAt == "" {
+		t.Fatalf("agent_archive returned id=%q archived_at=%v, want the archived target", archived.ID, archived.ArchivedAt)
+	}
+	if !archivedAt(target).Valid {
+		t.Fatal("agent_archive left archived_at NULL")
+	}
+	if agentListed(target) {
+		t.Fatal("agent_list still returned an archived agent")
+	}
+	tools.refusedWith("agent_archive", map[string]string{"agent_id": target}, "already archived")
+
+	tools.refusedWith("agent_archive", map[string]string{"agent_id": manager}, "itself")
+	if archivedAt(manager).Valid {
+		t.Fatal("management agent archived itself")
+	}
+
+	managementPeer := dbfx.Agent(t, "Archive management peer", runtimeID, testutil.Cols{"management_enabled": true})
+	tools.refusedWith("agent_archive", map[string]string{"agent_id": managementPeer}, "management")
+	if archivedAt(managementPeer).Valid {
+		t.Fatal("archive guard let a management-enabled agent through")
+	}
+
+	systemRole := dbfx.Agent(t, "Archive relay coder", runtimeID, testutil.Cols{"system_key": "relay_coder"})
+	tools.refusedWith("agent_archive", map[string]string{"agent_id": systemRole}, "system")
+	if archivedAt(systemRole).Valid {
+		t.Fatal("archive guard let a built-in system role through")
+	}
+
+	foreignWorkspace := dbfx.Workspace(t, "Archive foreign workspace", "archive-management-foreign")
+	foreignRuntime := dbfx.Runtime(t, "Archive foreign runtime", testutil.Cols{"workspace_id": foreignWorkspace})
+	foreignAgent := dbfx.Agent(t, "Archive foreign agent", foreignRuntime, testutil.Cols{"workspace_id": foreignWorkspace})
+	tools.refusedWith("agent_archive", map[string]string{"agent_id": foreignAgent}, "agent not found")
+	if archivedAt(foreignAgent).Valid {
+		t.Fatal("archive guard reached an agent in another workspace")
+	}
+
+	for _, status := range []string{"queued", "dispatched", "running", "waiting_local_directory"} {
+		busy := dbfx.Agent(t, "Archive busy task "+status, runtimeID)
+		task := dbfx.Task(t, busy, testutil.Cols{"runtime_id": runtimeID, "status": status})
+		tools.refusedWith("agent_archive", map[string]string{"agent_id": busy}, "active tasks")
+		if archivedAt(busy).Valid {
+			t.Fatalf("archive guard archived an agent with a %s task", status)
+		}
+		var gotStatus string
+		dbfx.QueryRow(t, `SELECT status FROM agent_task_queue WHERE id = $1`, task).Scan(&gotStatus)
+		if gotStatus != status {
+			t.Fatalf("refused archive changed task status %q -> %q", status, gotStatus)
+		}
+	}
+
+	for _, tc := range []struct{ stage, role string }{
+		{"coding", "coder"},
+		{"paused", "reviewer"},
+		{"b2_blocked", "lead"},
+		{"queued_dependency", "coder"},
+	} {
+		relayAgent := dbfx.Agent(t, "Archive relay "+tc.stage+" "+tc.role, runtimeID)
+		otherCoder := dbfx.Agent(t, "Archive relay other coder "+tc.stage+tc.role, runtimeID)
+		otherReviewer := dbfx.Agent(t, "Archive relay other reviewer "+tc.stage+tc.role, runtimeID)
+		relayIssue := dbfx.Issue(t, "Archive relay issue "+tc.stage+" "+tc.role)
+		cols := testutil.Cols{
+			"id":                 uuid.NewString(),
+			"workspace_id":       testWorkspaceID,
+			"issue_id":           relayIssue,
+			"coder_agent_id":     otherCoder,
+			"reviewer_agent_id":  otherReviewer,
+			"stage":              tc.stage,
+			"round":              1,
+			"created_by_user_id": testUserID,
+		}
+		switch tc.role {
+		case "coder":
+			cols["coder_agent_id"] = relayAgent
+		case "reviewer":
+			cols["reviewer_agent_id"] = relayAgent
+		case "lead":
+			cols["lead_agent_id"] = relayAgent
+		}
+		dbfx.Insert(t, "issue_relay_run", cols)
+		tools.refusedWith("agent_archive", map[string]string{"agent_id": relayAgent}, "relay")
+		if archivedAt(relayAgent).Valid {
+			t.Fatalf("archive guard archived an agent in a %s relay", tc.stage)
+		}
+	}
+
+	done := dbfx.Agent(t, "Archive finished target", runtimeID)
+	partner := dbfx.Agent(t, "Archive finished partner", runtimeID)
+	doneTask := dbfx.Task(t, done, testutil.Cols{"runtime_id": runtimeID, "status": "completed", "completed_at": testutil.Raw("now()")})
+	for _, stage := range []string{"approved", "failed"} {
+		terminalIssue := dbfx.Issue(t, "Archive terminal relay issue "+stage)
+		dbfx.Insert(t, "issue_relay_run", testutil.Cols{
+			"id":                 uuid.NewString(),
+			"workspace_id":       testWorkspaceID,
+			"issue_id":           terminalIssue,
+			"coder_agent_id":     done,
+			"reviewer_agent_id":  partner,
+			"lead_agent_id":      done,
+			"stage":              stage,
+			"round":              1,
+			"created_by_user_id": testUserID,
+		})
+	}
+	var finished AgentResponse
+	if err := json.Unmarshal([]byte(tools.success("agent_archive", map[string]string{"agent_id": done})), &finished); err != nil {
+		t.Fatalf("decode terminal agent_archive: %v", err)
+	}
+	if finished.ArchivedAt == nil || *finished.ArchivedAt == "" || !archivedAt(done).Valid {
+		t.Fatal("agent_archive refused an agent whose only tasks and relays are terminal")
+	}
+	var doneTaskStatus string
+	dbfx.QueryRow(t, `SELECT status FROM agent_task_queue WHERE id = $1`, doneTask).Scan(&doneTaskStatus)
+	if doneTaskStatus != "completed" {
+		t.Fatalf("archive changed a completed task status to %q", doneTaskStatus)
+	}
 }
 
 func TestManagementRelayTools(t *testing.T) {

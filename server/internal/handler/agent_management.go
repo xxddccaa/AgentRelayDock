@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -85,8 +86,9 @@ var managementTools = []managementTool{
 	newManagementTool("issue_assign", "Assign an issue without starting a run. Use a UUID for the assignee and a type of agent, member, or squad.", map[string]string{"issue_id": "string", "assignee_id": "string", "assignee_type": "string"}, "issue_id", "assignee_id", "assignee_type"),
 	newManagementTool("comment_post", "Post a comment as this agent. Existing issue mention and notification rules apply.", map[string]string{"issue_id": "string", "content": "string"}, "issue_id", "content"),
 	newManagementTool("agent_list", "List available agents and their runtime IDs.", nil),
-	newManagementTool("agent_create", "Create a workspace agent on an existing runtime UUID.", map[string]string{"name": "string", "description": "string", "instructions": "string", "runtime_id": "string"}, "name", "runtime_id"),
+	newManagementTool("agent_create", "Create a workspace agent on an existing runtime UUID. Optional model, thinking_level, and max_concurrent_tasks configure the new agent in the same call.", map[string]string{"name": "string", "description": "string", "instructions": "string", "runtime_id": "string", "model": "string", "thinking_level": "string", "max_concurrent_tasks": "integer"}, "name", "runtime_id"),
 	newManagementTool("agent_update", "Update an agent's name, description, instructions, runtime UUID, model, thinking level, or max concurrent tasks (1-100). An empty model or thinking level clears it.", map[string]string{"agent_id": "string", "name": "string", "description": "string", "instructions": "string", "runtime_id": "string", "model": "string", "thinking_level": "string", "max_concurrent_tasks": "integer"}, "agent_id"),
+	newManagementTool("agent_archive", "Soft-archive an agent: it leaves active agent lists while its historical tasks and billing are kept. Refuses to archive yourself, a management-enabled agent, a built-in system role, or an agent with active tasks or a non-terminal 8+2 relay; stop or finish that work first.", map[string]string{"agent_id": "string"}, "agent_id"),
 	newManagementTool("squad_list", "List squads in the current workspace and their UUIDs.", nil),
 	newManagementTool("squad_bind_roles", "Bind one agent to a role in an existing squad. Call separately for each agent.", map[string]string{"squad_id": "string", "agent_id": "string", "role": "string"}, "squad_id", "agent_id", "role"),
 	newManagementTool("run_trigger", "Start a run for the issue's current agent or squad assignee.", map[string]string{"issue_id": "string"}, "issue_id"),
@@ -478,6 +480,8 @@ func (h *Handler) callManagementTool(r *http.Request, name string, args map[stri
 		h.CreateAgent(result, request)
 	case "agent_update":
 		h.UpdateAgent(result, request)
+	case "agent_archive":
+		h.managementArchiveAgent(result, request)
 	case "squad_list":
 		h.ListSquads(result, request)
 	case "squad_bind_roles":
@@ -634,6 +638,62 @@ func (h *Handler) managementRunStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"id": uuidToString(task.ID), "status": task.Status})
+}
+
+func (h *Handler) managementArchiveAgent(w http.ResponseWriter, r *http.Request) {
+	target, ok := h.loadAgentForUser(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	if uuidToString(target.ID) == strings.TrimSpace(r.Header.Get("X-Agent-ID")) {
+		writeError(w, http.StatusForbidden, "a management agent cannot archive itself")
+		return
+	}
+	if target.ManagementEnabled {
+		writeError(w, http.StatusForbidden, "cannot archive an agent with management access")
+		return
+	}
+	if target.SystemKey.Valid && strings.TrimSpace(target.SystemKey.String) != "" {
+		writeError(w, http.StatusForbidden, "cannot archive a built-in system agent")
+		return
+	}
+
+	// agent_task_queue carries no workspace_id; target.ID was just loaded from
+	// this workspace, so the agent-scoped lookup cannot cross workspaces.
+	var hasActiveTasks bool
+	if err := h.DB.QueryRow(r.Context(), `
+		SELECT EXISTS(
+			SELECT 1 FROM agent_task_queue
+			WHERE agent_id = $1
+			  AND status IN ('queued', 'dispatched', 'running', 'waiting_local_directory')
+		)
+	`, target.ID).Scan(&hasActiveTasks); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to check active tasks for agent")
+		return
+	}
+	if hasActiveTasks {
+		writeError(w, http.StatusConflict, "agent has active tasks; cancel or wait for them to finish before archiving")
+		return
+	}
+
+	var hasActiveRelay bool
+	if err := h.DB.QueryRow(r.Context(), `
+		SELECT EXISTS(
+			SELECT 1 FROM issue_relay_run
+			WHERE workspace_id = $1
+			  AND (coder_agent_id = $2 OR reviewer_agent_id = $2 OR lead_agent_id = $2)
+			  AND stage NOT IN ('approved', 'failed')
+		)
+	`, target.WorkspaceID, target.ID).Scan(&hasActiveRelay); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to check active relays for agent")
+		return
+	}
+	if hasActiveRelay {
+		writeError(w, http.StatusConflict, "agent belongs to an active 8+2 relay; finish or stop the relay before archiving")
+		return
+	}
+
+	h.ArchiveAgent(w, r)
 }
 
 const managementUSDTicksPerDollar = 1e10
