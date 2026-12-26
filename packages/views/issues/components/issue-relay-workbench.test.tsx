@@ -828,6 +828,85 @@ describe("8+2 relay", () => {
     expect(dialog).toHaveAttribute("data-transcript-live", "false");
   });
 
+  it("preserves cached terminal evidence when a stage transition stops history fetching", async () => {
+    const b2Run = relayRun({
+      stage: "b2_blocked",
+      round: 1,
+      active_task_id: null,
+      full_test_cmd: "make check",
+    });
+    const approved: IssueRelayState = {
+      run: relayRun({ stage: "approved", active_task_id: null, full_test_cmd: "make check" }),
+      decisions: [],
+    };
+    const timelineTasks = [
+      task({
+        id: "task-code", agent_id: "agent-1", status: "completed",
+        workflow_step: "in_progress", result: { comment: "implemented" },
+        created_at: "2026-09-07T00:01:00Z",
+      }),
+      task({
+        id: "task-review", agent_id: "agent-2", status: "completed",
+        workflow_step: "in_progress", result: { comment: "no protocol lines in this reply" },
+        created_at: "2026-09-07T00:02:00Z",
+      }),
+      task({
+        id: "task-full", agent_id: "agent-1", status: "running",
+        workflow_step: "in_progress", started_at: "2026-09-07T00:03:00Z",
+        completed_at: null, result: null, error: null,
+        created_at: "2026-09-07T00:03:00Z",
+      }),
+    ];
+    const historyTasks = timelineTasks.map((item) => item.id === "task-full"
+      ? task({
+          id: item.id, agent_id: item.agent_id, status: "failed",
+          workflow_step: "in_progress",
+          handoff_note: "Relay round 1/10 — Full test\nRun the full acceptance command: make check",
+          started_at: "2026-09-07T00:03:00Z", completed_at: "2026-09-07T00:06:00Z",
+          result: null, error: "exit status 1", created_at: item.created_at,
+        })
+      : item);
+    vi.mocked(api.listTaskMessages).mockResolvedValue([]);
+    vi.mocked(api.resolveIssueRelayDecision).mockImplementation(async () => {
+      vi.mocked(api.getIssueRelay).mockResolvedValue(approved);
+      return approved;
+    });
+
+    setup(timelineTasks, {
+      relay: {
+        run: b2Run,
+        decisions: [decision({ category: "b2", status: "pending", title: "Run failed" })],
+      },
+      historyTasks,
+    });
+
+    const flow = await screen.findByRole("region", { name: "Workflow flow" });
+    await waitFor(() => expect(flow.querySelector('[data-workflow-step="full_testing"]'))
+      .toHaveAttribute("data-workflow-state", "danger"));
+    expect(await workbench()).toHaveTextContent("Failed");
+
+    const card = await screen.findByTestId("relay-b2-card");
+    await userEvent.click(within(card).getByRole("button", { name: "Accept & mark approved" }));
+    await waitFor(() => expect(api.resolveIssueRelayDecision).toHaveBeenCalledWith("issue-1", "decision-1", {
+      chosen_option: "approve_as_is",
+      resolution_note: "",
+      override: false,
+      accept_approved: true,
+    }));
+    await waitFor(() => expect(document.querySelector("[data-relay-panel] [data-relay-stage]"))
+      .toHaveAttribute("data-relay-stage", "approved"));
+
+    const bench = await workbench();
+    expect(bench).toHaveAttribute("data-relay-workbench", "task-full");
+    expect(bench.querySelector("[data-workbench-status]")).toHaveTextContent("Failed");
+    expect(within(bench).queryByRole("button", { name: "Stop" })).not.toBeInTheDocument();
+    await userEvent.click(within(bench).getByRole("button", { name: "Transcript" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveAttribute("data-transcript-task", "task-full");
+    expect(dialog).toHaveAttribute("data-transcript-status", "failed");
+    expect(dialog).toHaveAttribute("data-transcript-live", "false");
+  });
+
   it("shows the round, fresh round-9 review, and pause/resume controls", async () => {
     const paused: IssueRelayState = { run: relayRun({ stage: "paused", round: 9, can_resume: true }), decisions: [] };
     vi.mocked(api.pauseIssueRelay).mockImplementation(async () => {

@@ -39,7 +39,7 @@ import { ActorAvatar } from "../../common/actor-avatar";
 import { TranscriptButton } from "../../common/task-transcript";
 import { useT } from "../../i18n";
 import { compareActiveIssueTasks } from "./active-task-order";
-import { computeRelayHeartbeat, formatRelayElapsedSeconds } from "./issue-relay-meta";
+import { computeRelayHeartbeat, formatRelayElapsedSeconds, relayHistoryTasks } from "./issue-relay-meta";
 import { IssueRelayPanel } from "./issue-relay-panel";
 import { IssueRelayStartBar } from "./issue-relay-start-form";
 import { IssueWorkflowFlow, relayNeedsHistoryEvidence } from "./issue-workflow-flow";
@@ -107,28 +107,50 @@ function mergeRelayTaskEvidence(
   return [
     ...history.map((full) => {
       const current = timelineById.get(full.id);
-      if (!current) return full;
-      const timelineTerminal = isTerminalTaskStatus(current.status);
-      const historyTerminal = isTerminalTaskStatus(full.status);
-      const historyLeads = historyTerminal && !timelineTerminal;
-      const winner = historyLeads ? full : current;
-      const supplement = historyLeads ? current : full;
-      const handoffNote = taskHandoffNote(winner) || taskHandoffNote(supplement);
-      const merged: AgentTask & { handoff_note?: string } = {
-        ...winner,
-        status: winner.status,
-        completed_at: timelineTerminal
-          ? (current.completed_at ?? full.completed_at)
-          : historyTerminal
-            ? (full.completed_at ?? current.completed_at)
-            : null,
-        result: mergeProtocolResult(winner.result, supplement.result),
-      };
-      if (handoffNote) merged.handoff_note = handoffNote;
-      return merged;
+      return current ? mergeMatchedRelayTask(current, full) : full;
     }),
     ...timeline.filter((task) => !historyIds.has(task.id)),
   ];
+}
+
+function mergeMatchedRelayTask(current: AgentTask, full: AgentTask): AgentTask {
+  const timelineTerminal = isTerminalTaskStatus(current.status);
+  const historyTerminal = isTerminalTaskStatus(full.status);
+  const historyLeads = historyTerminal && !timelineTerminal;
+  const winner = historyLeads ? full : current;
+  const supplement = historyLeads ? current : full;
+  const handoffNote = taskHandoffNote(winner) || taskHandoffNote(supplement);
+  const merged: AgentTask & { handoff_note?: string } = {
+    ...winner,
+    status: winner.status,
+    completed_at: timelineTerminal
+      ? (current.completed_at ?? full.completed_at)
+      : historyTerminal
+        ? (full.completed_at ?? current.completed_at)
+        : null,
+    result: mergeProtocolResult(winner.result, supplement.result),
+  };
+  if (handoffNote) merged.handoff_note = handoffNote;
+  return merged;
+}
+
+/**
+ * After a stage transition stops the history query, cached history still beats
+ * a stale live timeline row for the same task until the timeline catches up.
+ */
+function preserveRelayTerminalEvidence(
+  timeline: readonly AgentTask[],
+  history: readonly AgentTask[],
+): AgentTask[] {
+  if (history.length === 0) return [...timeline];
+  const historyById = new Map(history.map((task) => [task.id, task]));
+  return timeline.map((current) => {
+    const full = historyById.get(current.id);
+    if (!full || !isTerminalTaskStatus(full.status) || isTerminalTaskStatus(current.status)) {
+      return current;
+    }
+    return mergeMatchedRelayTask(current, full);
+  });
 }
 
 export function IssueRelayWorkbench({ issueId, blockers = [] }: { issueId: string; blockers?: IssueBlocker[] }) {
@@ -156,12 +178,15 @@ function IssueWorkbench({ issueId, blockers }: { issueId: string; blockers: Issu
     ...issueTasksOptions(issueId, false, "history"),
     enabled: needsHistoryEvidence,
   });
-  const workflowTasks = useMemo(
-    () => (needsHistoryEvidence
-      ? mergeRelayTaskEvidence(tasks ?? [], historyTasks ?? [])
-      : (tasks ?? [])),
-    [needsHistoryEvidence, tasks, historyTasks],
+  const relayHistory = useMemo(
+    () => (run ? relayHistoryTasks(historyTasks ?? [], run) : []),
+    [run, historyTasks],
   );
+  const workflowTasks = useMemo(() => {
+    if (!run) return tasks ?? [];
+    if (needsHistoryEvidence) return mergeRelayTaskEvidence(tasks ?? [], relayHistory);
+    return preserveRelayTerminalEvidence(tasks ?? [], relayHistory);
+  }, [run, needsHistoryEvidence, tasks, relayHistory]);
   const task = useMemo(() => pickWorkbenchTask(workflowTasks), [workflowTasks]);
   const visibleTasks = useMemo(
     () => workflowTasks.filter((candidate) => !candidate.restricted),
