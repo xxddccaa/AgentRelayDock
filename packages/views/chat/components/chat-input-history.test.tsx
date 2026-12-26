@@ -353,6 +353,13 @@ async function typeInRealEditor(editor: Editor, text: string) {
   });
 }
 
+async function typeAtStartInRealEditor(editor: Editor, text: string) {
+  await act(async () => {
+    editor.commands.setTextSelection(1);
+    editor.view.dispatch(editor.state.tr.insertText(text));
+  });
+}
+
 async function replaceInRealEditor(editor: Editor, text: string) {
   await act(async () => {
     const end = editor.state.doc.content.size - 1;
@@ -1583,6 +1590,30 @@ describe("ChatInput history undo isolation (real editor)", () => {
     await waitFor(() => expect(useChatStore.getState().inputDrafts["__new__"]).toBe("base!"));
   });
 
+  it("restores the exact draft document before reapplying undo after history browsing", async () => {
+    useChatStore.setState({
+      inputHistory: ["recalled message"],
+      inputDrafts: { __new__: "base" },
+    });
+    const { dom, editor } = await mountRealComposer();
+    expect(editor.getText()).toBe("base");
+
+    await typeAtStartInRealEditor(editor, " ");
+    expect(editor.getText()).toBe(" base");
+
+    pressRealHistory(dom, "ArrowUp");
+    await waitFor(() => expect(editor.getText()).toBe("recalled message"));
+
+    pressRealHistory(dom, "ArrowDown");
+    await waitFor(() => expect(editor.getText()).toBe(" base"));
+
+    pressRealUndo(dom);
+    await waitFor(() => expect(editor.getText()).toBe("base"));
+    expect(editor.getText()).not.toBe("ase");
+    await waitForDebounce(200);
+    expect(useChatStore.getState().inputDrafts["__new__"]).toBe("base");
+  });
+
   it("ignores Undo and Redo while a history preview is displayed", async () => {
     useChatStore.setState({
       inputHistory: ["recalled message"],
@@ -1748,5 +1779,37 @@ describe("ChatInput history undo isolation (real editor)", () => {
 
     pressRealUndo(dom);
     await waitFor(() => expect(editor.getText()).toBe("base!"));
+  });
+
+  it("resets undo history when a history restore target no longer matches the stashed draft", async () => {
+    const ref = createRef<ContentEditorRef>();
+    const client = makeQueryClient();
+    const { container } = render(
+      <QueryClientProvider client={client}>
+        <I18nProvider locale="en" resources={TEST_RESOURCES}>
+          <RealContentEditor ref={ref} defaultValue="base" onUpdate={vi.fn()} debounceMs={10} />
+        </I18nProvider>
+      </QueryClientProvider>,
+    );
+    const dom = await waitForEditorDom(container);
+    const editor = dom.editor;
+    expect(editor.getText()).toBe("base");
+
+    await typeInRealEditor(editor, "!");
+    await waitForDebounce(150);
+
+    act(() => {
+      ref.current?.adoptContent("recalled message", { history: "preview" });
+    });
+    await waitFor(() => expect(editor.getText()).toBe("recalled message"));
+
+    act(() => {
+      ref.current?.adoptContent("different target", { history: "restore" });
+    });
+    await waitFor(() => expect(editor.getText()).toBe("different target"));
+
+    pressRealUndo(dom);
+    await waitForDebounce(200);
+    expect(editor.getText()).toBe("different target");
   });
 });

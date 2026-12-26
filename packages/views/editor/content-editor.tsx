@@ -43,7 +43,7 @@ import {
 import { useEditor, EditorContent, type Editor } from "@tiptap/react";
 import type { EditorProps } from "@tiptap/pm/view";
 import type { Node as PMNode } from "@tiptap/pm/model";
-import { EditorState, type Plugin } from "@tiptap/pm/state";
+import { EditorState, Selection, type Plugin } from "@tiptap/pm/state";
 import { history as createHistoryPlugin } from "@tiptap/pm/history";
 import { cn } from "@multica/ui/lib/utils";
 import type { UploadResult } from "@multica/core/hooks/use-file-upload";
@@ -419,8 +419,8 @@ interface ContentEditorRef {
    * The default replacement behaves like any other external edit and stays in
    * undo history. Chat opts into an explicit policy: `reset` clears both stacks
    * for a new document (draft or workspace switch), `preview` banks the current
-   * stacks and isolates the preview while it is shown, and `restore` puts the
-   * banked stacks back after the original draft returns.
+   * document, selection and stacks while isolating the preview, and `restore`
+   * puts them back only when the original draft returns unchanged.
    */
   adoptContent: (
     markdown: string,
@@ -432,6 +432,13 @@ interface ContentEditorRef {
 
 type ExternalContentHistory = "default" | "reset" | "preview" | "restore";
 type HistoryPlugin = Plugin & { key: string };
+
+type PreviewHistorySnapshot = {
+  doc: PMNode;
+  selection: Selection;
+  historyState: unknown;
+  markdown: string;
+};
 
 function findHistoryPlugin(editor: Editor): HistoryPlugin | undefined {
   const plugins = (editor.state as { plugins?: unknown } | undefined)?.plugins;
@@ -454,14 +461,20 @@ function resetHistory(editor: Editor, historyPlugin: HistoryPlugin | undefined):
   );
 }
 
-function restoreHistoryState(
+function restorePreviewSnapshot(
   editor: Editor,
-  historyPlugin: HistoryPlugin,
-  historyState: unknown,
+  historyPlugin: HistoryPlugin | undefined,
+  snapshot: PreviewHistorySnapshot,
 ): void {
-  editor.view.dispatch(
-    editor.state.tr.setMeta(historyPlugin.key, { redo: false, historyState }),
-  );
+  const tr = editor.state.tr;
+  tr.replaceWith(0, editor.state.doc.content.size, snapshot.doc.content);
+  tr.setSelection(Selection.fromJSON(tr.doc, snapshot.selection.toJSON()));
+  tr.setMeta("addToHistory", false);
+  tr.setMeta("preventUpdate", true);
+  if (historyPlugin && snapshot.historyState !== undefined) {
+    tr.setMeta(historyPlugin.key, { redo: false, historyState: snapshot.historyState });
+  }
+  editor.view.dispatch(tr);
 }
 
 // Component
@@ -535,9 +548,9 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
     // mounts. Track later changes separately so the sync effect does not parse
     // the initial document twice when Markdown serialization canonicalizes it.
     const lastSyncedValueRef = useRef(value);
-    // Undo/redo stacks banked while a history preview replaces the draft
-    // document. Restored only when the original draft comes back.
-    const previewHistoryStateRef = useRef<unknown>(undefined);
+    // Original document, selection and undo/redo stacks banked while a history
+    // preview replaces the draft. Restored only when that draft comes back.
+    const previewHistorySnapshotRef = useRef<PreviewHistorySnapshot | undefined>(undefined);
     // Authoritative Markdown behind the document the user is editing. Keep the
     // raw controlled value rather than the editor serialization: Tiptap may
     // omit invisible channel-media provenance comments while retaining the
@@ -961,33 +974,44 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
       (markdown: string, historyPolicy: ExternalContentHistory = "default") => {
         if (!editor || editor.isDestroyed) return;
         const historyPlugin = findHistoryPlugin(editor);
-        let restoreHistory: unknown;
+        let restoreSnapshot: PreviewHistorySnapshot | undefined;
         if (historyPolicy === "reset") {
-          previewHistoryStateRef.current = undefined;
+          previewHistorySnapshotRef.current = undefined;
           resetHistory(editor, historyPlugin);
         } else if (historyPolicy === "preview") {
-          if (previewHistoryStateRef.current === undefined && historyPlugin) {
-            previewHistoryStateRef.current = historyPlugin.getState(editor.state);
+          if (previewHistorySnapshotRef.current === undefined) {
+            previewHistorySnapshotRef.current = {
+              doc: editor.state.doc,
+              selection: editor.state.selection,
+              historyState: historyPlugin?.getState(editor.state),
+              markdown: normalizeEditorMarkdown(editor),
+            };
           }
           resetHistory(editor, historyPlugin);
         } else if (historyPolicy === "restore") {
-          restoreHistory = previewHistoryStateRef.current;
-          previewHistoryStateRef.current = undefined;
-          if (restoreHistory === undefined) resetHistory(editor, historyPlugin);
+          const stashed = previewHistorySnapshotRef.current;
+          previewHistorySnapshotRef.current = undefined;
+          if (stashed !== undefined && normalizeMarkdown(markdown) === stashed.markdown) {
+            restoreSnapshot = stashed;
+          } else {
+            resetHistory(editor, historyPlugin);
+          }
         }
         documentBaseRef.current = normalizeMarkdown(markdown);
+
+        if (restoreSnapshot) {
+          restorePreviewSnapshot(editor, historyPlugin, restoreSnapshot);
+          lastEmittedRef.current = normalizeEditorMarkdown(editor);
+          return;
+        }
+
         const before = normalizeEditorMarkdown(editor);
 
         // A controlled host commonly echoes the exact Markdown this editor
         // just emitted. Recognize that acknowledgment before preprocessing:
         // preprocessing a half-typed token can change its meaning (for
         // example `dev.de` used to become a link during a debounce pause).
-        if (normalizeMarkdown(markdown) === before) {
-          if (restoreHistory !== undefined && historyPlugin) {
-            restoreHistoryState(editor, historyPlugin, restoreHistory);
-          }
-          return;
-        }
+        if (normalizeMarkdown(markdown) === before) return;
 
         const incoming = markdown
           ? preprocessMarkdown(markdown, {
@@ -997,12 +1021,7 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
         const incomingNormalized = normalizeMarkdown(incoming);
         // Normalized-equal short-circuit. Avoids a no-op transaction when the
         // preprocessed input serializes to the document already on screen.
-        if (incomingNormalized === before) {
-          if (restoreHistory !== undefined && historyPlugin) {
-            restoreHistoryState(editor, historyPlugin, restoreHistory);
-          }
-          return;
-        }
+        if (incomingNormalized === before) return;
 
         const replaceContent = (
           content: Parameters<Editor["commands"]["setContent"]>[0],
@@ -1012,11 +1031,7 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
             editor.commands.setContent(content, options);
             return;
           }
-          let chain = editor.chain().setMeta("addToHistory", false);
-          if (restoreHistory !== undefined && historyPlugin) {
-            chain = chain.setMeta(historyPlugin.key, { redo: false, historyState: restoreHistory });
-          }
-          chain.setContent(content, options).run();
+          editor.chain().setMeta("addToHistory", false).setContent(content, options).run();
         };
 
         // `emitUpdate: false`. Tiptap v3's setContent defaults to
@@ -1052,10 +1067,8 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
           });
         }
 
-        if (historyPolicy === "reset" || historyPolicy === "preview") {
+        if (historyPolicy !== "default") {
           resetHistory(editor, historyPlugin);
-        } else if (restoreHistory !== undefined && historyPlugin) {
-          restoreHistoryState(editor, historyPlugin, restoreHistory);
         }
         lastEmittedRef.current = normalizeEditorMarkdown(editor);
       },
@@ -1229,7 +1242,7 @@ const ContentEditor = forwardRef<ContentEditorRef, ContentEditorProps>(
       adoptContent: (markdown, options) =>
         applyExternalContent(markdown, options?.history ?? "default"),
       discardHistoryPreview: () => {
-        previewHistoryStateRef.current = undefined;
+        previewHistorySnapshotRef.current = undefined;
       },
     }));
 
