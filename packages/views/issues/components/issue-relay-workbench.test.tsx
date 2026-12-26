@@ -40,12 +40,12 @@ vi.mock("../../common/task-transcript/agent-transcript-dialog", () => ({
   AgentTranscriptDialog: () => <div role="dialog">Full transcript</div>,
 }));
 
-function task(overrides: Partial<AgentTask> = {}): AgentTask {
+function task(overrides: Partial<AgentTask> & { handoff_note?: string } = {}): AgentTask {
   return {
     id: "task-1", agent_id: "agent-1", runtime_id: "runtime-1", issue_id: "issue-1", status: "completed",
     priority: 0, created_at: "2026-09-07T00:00:00Z", started_at: null, dispatched_at: null,
     completed_at: null, result: null, error: null, ...overrides,
-  };
+  } as AgentTask;
 }
 
 function agent(overrides: Partial<Agent> = {}): Agent {
@@ -99,9 +99,18 @@ function decision(overrides: Partial<RelayDecision> = {}): RelayDecision {
 
 function setup(
   tasks: AgentTask[],
-  options: { relay?: IssueRelayState; agents?: Agent[]; runtimes?: AgentRuntime[]; blockers?: IssueBlocker[] } = {},
+  options: {
+    relay?: IssueRelayState;
+    agents?: Agent[];
+    runtimes?: AgentRuntime[];
+    blockers?: IssueBlocker[];
+    historyTasks?: AgentTask[];
+  } = {},
 ): { container: HTMLElement; client: QueryClient } {
-  vi.mocked(api.listTasksByIssue).mockResolvedValue(tasks);
+  const historyTasks = options.historyTasks ?? tasks;
+  vi.mocked(api.listTasksByIssue).mockImplementation(async (_issueId, _includeDescendants, query) =>
+    query?.view === "timeline" ? tasks : historyTasks,
+  );
   vi.mocked(api.listAgents).mockResolvedValue(options.agents ?? []);
   vi.mocked(api.listRuntimes).mockResolvedValue(options.runtimes ?? []);
   vi.mocked(api.getIssueRelay).mockResolvedValue(options.relay ?? { run: null, decisions: [] });
@@ -596,6 +605,55 @@ describe("8+2 relay", () => {
       full_test_cmd: "make check",
     }));
     expect(await screen.findByTestId("relay-round-badge")).toHaveTextContent("R1/10 (8+2)");
+  });
+
+  it("loads full task history to attribute a timeline full-test failure", async () => {
+    const run = relayRun({
+      stage: "b2_blocked",
+      round: 1,
+      active_task_id: null,
+      full_test_cmd: "make check",
+    });
+    const timelineTasks = [
+      task({
+        id: "task-code", agent_id: "agent-1", status: "completed",
+        workflow_step: "in_progress", result: { comment: "implemented" },
+        created_at: "2026-09-07T00:01:00Z",
+      }),
+      task({
+        id: "task-review", agent_id: "agent-2", status: "completed",
+        workflow_step: "in_progress", result: { comment: "no protocol lines in this reply" },
+        created_at: "2026-09-07T00:02:00Z",
+      }),
+      task({
+        id: "task-full", agent_id: "agent-1", status: "failed",
+        workflow_step: "in_progress", result: null, error: "exit status 1",
+        created_at: "2026-09-07T00:03:00Z",
+      }),
+    ];
+    const historyTasks = timelineTasks.map((item) => item.id === "task-full"
+      ? task({
+          id: item.id, agent_id: item.agent_id, status: "failed",
+          workflow_step: "in_progress",
+          handoff_note: "Relay round 1/10 — Full test\nRun the full acceptance command: make check",
+          result: null, error: "exit status 1", created_at: item.created_at,
+        })
+      : item);
+
+    setup(timelineTasks, {
+      relay: {
+        run,
+        decisions: [decision({ category: "b2", status: "pending", title: "Run failed" })],
+      },
+      historyTasks,
+    });
+
+    const flow = await screen.findByRole("region", { name: "Workflow flow" });
+    await waitFor(() => expect(api.listTasksByIssue).toHaveBeenCalledWith("issue-1", false));
+    await waitFor(() => expect(flow.querySelector('[data-workflow-step="full_testing"]'))
+      .toHaveAttribute("data-workflow-state", "danger"));
+    expect(flow.querySelector('[data-workflow-step="coding"]')).toHaveAttribute("data-workflow-state", "done");
+    expect(flow.querySelector('[data-workflow-step="reviewing"]')).toHaveAttribute("data-workflow-state", "done");
   });
 
   it("shows the round, fresh round-9 review, and pause/resume controls", async () => {

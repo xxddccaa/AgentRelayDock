@@ -921,7 +921,7 @@ describe("deriveIssueWorkflowModel", () => {
     expect(rebuilt.hint).toMatchObject({ kind: "b2_blocked", tone: "danger" });
   });
 
-  it("reconstructs timeline responses without attributing a rework failure to full testing", () => {
+  it("keeps a verdict-less timeline failure unconfirmed instead of marking coding red", () => {
     const reworkRun = relayRun({
       stage: "b2_blocked",
       round: 2,
@@ -958,17 +958,127 @@ describe("deriveIssueWorkflowModel", () => {
       tasks: reworkTasks,
       decisions: reworkDecisions,
     }));
-    expect(stepState(failedRework, "coding")).toBe("danger");
+    expect(stepState(failedRework, "coding")).toBe("done");
     expect(stepState(failedRework, "reviewing")).toBe("done");
-    expect(stepState(failedRework, "full_testing")).toBe("pending");
+    expect(stepState(failedRework, "full_testing")).toBe("warning");
     expect(stepState(failedRework, "delivery")).toBe("pending");
     expect(failedRework.hint).toMatchObject({ kind: "b2_blocked", tone: "danger" });
 
     renderFlow({ mode: "relay", run: reworkRun, tasks: reworkTasks, decisions: reworkDecisions });
     const flow = screen.getByRole("region", { name: "Workflow flow" });
-    expect(flow.querySelector('[data-workflow-step="coding"]')).toHaveAttribute("data-workflow-state", "danger");
-    expect(flow.querySelector('[data-workflow-step="full_testing"]')).toHaveAttribute("data-workflow-state", "pending");
+    expect(flow.querySelector('[data-workflow-step="coding"]')).toHaveAttribute("data-workflow-state", "done");
+    expect(flow.querySelector('[data-workflow-step="full_testing"]')).toHaveAttribute("data-workflow-state", "warning");
     expect(flow.querySelector('[data-workflow-step="full_testing"] [data-workflow-check]')).toBeNull();
+  });
+
+  it("resolves rework and full-test failures from history evidence and keeps timeline retest attribution", () => {
+    const reworkRun = relayRun({
+      stage: "b2_blocked",
+      round: 2,
+      active_task_id: null,
+      full_test_cmd: "make check",
+    });
+    const reworkHistory = [
+      task({
+        id: "task-coding-1",
+        agent_id: "agent-coder",
+        status: "completed",
+        workflow_step: "in_progress",
+        handoff_note: "Relay round 1/10 — Coding\nImplement this issue.",
+        result: { comment: "implemented" },
+        created_at: "2026-12-26T00:01:00Z",
+      }),
+      task({
+        id: "task-review-1",
+        agent_id: "agent-reviewer",
+        status: "completed",
+        workflow_step: "in_progress",
+        handoff_note: "Relay round 1/10 — Review\nReview the diff.",
+        result: { comment: "no protocol lines in this reply" },
+        created_at: "2026-12-26T00:02:00Z",
+      }),
+      task({
+        id: "task-coding-2",
+        agent_id: "agent-coder",
+        status: "failed",
+        workflow_step: "in_progress",
+        handoff_note: "Relay round 2/10 — Coding\nReviewer findings",
+        result: null,
+        error: "exit status 1",
+        created_at: "2026-12-26T00:03:00Z",
+      }),
+    ];
+    const resolvedRework = expectRelay(deriveIssueWorkflowModel({
+      run: reworkRun,
+      tasks: reworkHistory,
+      decisions: [decision({ category: "b2", status: "pending", title: "Run failed" })],
+    }));
+    expect(stepState(resolvedRework, "coding")).toBe("danger");
+    expect(stepState(resolvedRework, "reviewing")).toBe("done");
+    expect(stepState(resolvedRework, "full_testing")).toBe("pending");
+    expect(stepState(resolvedRework, "delivery")).toBe("pending");
+
+    const fullTestRun = relayRun({
+      stage: "b2_blocked",
+      round: 1,
+      active_task_id: null,
+      full_test_cmd: "make check",
+    });
+    const fullTestTasks = [
+      timelineTask({
+        id: "task-coding-1",
+        agent_id: "agent-coder",
+        status: "completed",
+        result: { comment: "implemented" },
+        created_at: "2026-12-26T00:01:00Z",
+      }),
+      timelineTask({
+        id: "task-review-1",
+        agent_id: "agent-reviewer",
+        status: "completed",
+        result: { comment: "no protocol lines in this reply" },
+        created_at: "2026-12-26T00:02:00Z",
+      }),
+      timelineTask({
+        id: "task-full-test",
+        agent_id: "agent-coder",
+        status: "failed",
+        result: null,
+        error: "exit status 1",
+        created_at: "2026-12-26T00:03:00Z",
+      }),
+    ];
+    const timelineFullTest = expectRelay(deriveIssueWorkflowModel({
+      run: fullTestRun,
+      tasks: fullTestTasks,
+      decisions: [decision({ category: "b2", status: "pending", title: "Run failed" })],
+    }));
+    expect(stepState(timelineFullTest, "coding")).toBe("done");
+    expect(stepState(timelineFullTest, "reviewing")).toBe("done");
+    expect(stepState(timelineFullTest, "full_testing")).toBe("warning");
+
+    const historyFullTest = fullTestTasks.map((item) => item.id === "task-full-test"
+      ? task({
+          id: item.id,
+          agent_id: item.agent_id,
+          status: "failed",
+          workflow_step: "in_progress",
+          handoff_note: "Relay round 1/10 — Full test\nRun the full acceptance command: make check",
+          result: null,
+          error: "exit status 1",
+          created_at: item.created_at,
+        })
+      : item);
+    const resolvedFullTest = expectRelay(deriveIssueWorkflowModel({
+      run: fullTestRun,
+      tasks: historyFullTest,
+      decisions: [decision({ category: "b2", status: "pending", title: "Run failed" })],
+    }));
+    expect(stepState(resolvedFullTest, "coding")).toBe("done");
+    expect(stepState(resolvedFullTest, "reviewing")).toBe("done");
+    expect(stepState(resolvedFullTest, "full_testing")).toBe("danger");
+    expect(stepState(resolvedFullTest, "delivery")).toBe("pending");
+    expect(resolvedFullTest.hint).toMatchObject({ kind: "b2_blocked", tone: "danger" });
 
     const rebuilt = expectRelay(deriveIssueWorkflowModel({
       run: relayRun({

@@ -42,7 +42,7 @@ import { compareActiveIssueTasks } from "./active-task-order";
 import { computeRelayHeartbeat, formatRelayElapsedSeconds } from "./issue-relay-meta";
 import { IssueRelayPanel } from "./issue-relay-panel";
 import { IssueRelayStartBar } from "./issue-relay-start-form";
-import { IssueWorkflowFlow } from "./issue-workflow-flow";
+import { IssueWorkflowFlow, relayNeedsHistoryEvidence } from "./issue-workflow-flow";
 import { TaskStatusIcon } from "./task-status-icon";
 import { useStatusLabel } from "./task-run-labels";
 import { TerminateTaskConfirmDialog } from "./terminate-task-confirm-dialog";
@@ -67,6 +67,36 @@ function shortSessionId(sessionId: string): string {
   return sessionId.length > SHORT_SESSION_ID_LENGTH ? sessionId.slice(0, SHORT_SESSION_ID_LENGTH) : sessionId;
 }
 
+/**
+ * Timeline responses strip handoffs and protocol text. Fill those evidence
+ * fields from the full history row while keeping the fresher timeline status.
+ */
+function mergeRelayTaskEvidence(
+  timeline: readonly AgentTask[],
+  history: readonly AgentTask[],
+): AgentTask[] {
+  if (history.length === 0) return [...timeline];
+  const timelineById = new Map(timeline.map((task) => [task.id, task]));
+  const historyIds = new Set(history.map((task) => task.id));
+  return [
+    ...history.map((full) => {
+      const current = timelineById.get(full.id);
+      if (!current) return full;
+      return {
+        ...full,
+        status: current.status,
+        dispatched_at: current.dispatched_at ?? full.dispatched_at,
+        started_at: current.started_at ?? full.started_at,
+        completed_at: current.completed_at ?? full.completed_at,
+        result: full.result ?? current.result,
+        error: current.error ?? full.error,
+        usage: current.usage ?? full.usage,
+      };
+    }),
+    ...timeline.filter((task) => !historyIds.has(task.id)),
+  ];
+}
+
 export function IssueRelayWorkbench({ issueId, blockers = [] }: { issueId: string; blockers?: IssueBlocker[] }) {
   // Keyed by issue only: a steer draft has to outlive the run that ended
   // under it, so it must not reset when the workbench switches runs.
@@ -89,6 +119,14 @@ function IssueWorkbench({ issueId, blockers }: { issueId: string; blockers: Issu
   const activeAgents = useMemo(() => agentRows.filter((agent) => !agent.archived_at), [agentRows]);
   const run = relay?.run ?? null;
   const decisions = relay?.decisions ?? [];
+  const { data: historyTasks } = useQuery({
+    ...issueTasksOptions(issueId, false, "history"),
+    enabled: run !== null && relayNeedsHistoryEvidence(run),
+  });
+  const workflowTasks = useMemo(
+    () => mergeRelayTaskEvidence(tasks ?? [], historyTasks ?? []),
+    [tasks, historyTasks],
+  );
   const canStart = activeAgents.length >= 2;
   const [draft, setDraft] = useState("");
   // One id per draft keeps a resend after a lost response idempotent; editing
@@ -106,7 +144,7 @@ function IssueWorkbench({ issueId, blockers }: { issueId: string; blockers: Issu
     if (!run) return null;
     return (
       <IssueRelayPanel issueId={issueId} run={run} decisions={decisions}
-        agents={agentRows} runtimes={runtimes} tasks={tasks ?? []} blockers={blockers} marker="relay" />
+        agents={agentRows} runtimes={runtimes} tasks={workflowTasks} blockers={blockers} marker="relay" />
     );
   }
   const pending = draft.trim() !== "";
@@ -119,7 +157,7 @@ function IssueWorkbench({ issueId, blockers }: { issueId: string; blockers: Issu
     <>
       {run ? (
         <IssueRelayPanel issueId={issueId} run={run} decisions={decisions} agents={agentRows}
-          runtimes={runtimes} tasks={tasks ?? []} blockers={blockers} />
+          runtimes={runtimes} tasks={workflowTasks} blockers={blockers} />
       ) : canStart ? (
         <IssueRelayStartBar issueId={issueId} agents={activeAgents} runtimes={runtimes} blockers={blockers} />
       ) : null}

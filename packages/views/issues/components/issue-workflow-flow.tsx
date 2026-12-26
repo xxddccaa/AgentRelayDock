@@ -101,6 +101,7 @@ export type WorkflowFullTestOutcome = "passed" | "direct" | "waived" | "unverifi
 type RelayStageStates = Record<"coding" | "reviewing" | "full_testing" | "delivery", WorkflowStepState>;
 
 type RelayPipelineStep = "coding" | "reviewing" | "full_testing";
+type RelayCoderStep = "coding" | "full_testing" | "unknown";
 
 export interface WorkflowRelayStep {
   id: WorkflowRelayStepId;
@@ -461,7 +462,7 @@ function analyzeRelayHistory(
     delivery: "pending",
   };
   const hasFullTestCmd = Boolean(run.full_test_cmd?.trim());
-  let nextCoderStep: RelayPipelineStep = "coding";
+  let nextCoderStep: RelayCoderStep = "coding";
   let lastPipelineStep: RelayPipelineStep | null = null;
   let lastFullTestVerdict: RelayFullTestVerdict | null = null;
   let leadApproveAsIs = false;
@@ -496,11 +497,16 @@ function analyzeRelayHistory(
         : null;
       if (task.status === "completed") {
         states.reviewing = "done";
-        // Timeline responses strip protocol text, so only an explicit approval
-        // can advance the next coder task to full testing.
-        nextCoderStep = hasFullTestCmd && reviewVerdict === "APPROVE"
-          ? "full_testing"
-          : "coding";
+        if (!hasFullTestCmd || reviewVerdict === "REVISE" || reviewVerdict === "BLOCKED") {
+          nextCoderStep = "coding";
+        } else if (reviewVerdict === "APPROVE") {
+          nextCoderStep = "full_testing";
+        } else {
+          // Timeline responses strip protocol text, so a structured APPROVE
+          // and a structured REVISE look identical here. Wait for a handoff
+          // or result line before attributing the next coder task.
+          nextCoderStep = "unknown";
+        }
       } else if (task.status === "failed" || task.status === "cancelled") {
         states.reviewing = "danger";
       } else if (LIVE_TASK_STATUSES.has(task.status)) {
@@ -522,7 +528,7 @@ function analyzeRelayHistory(
       && lastPipelineStep === "full_testing"
       && lastFullTestVerdict === "ENV_BLOCKED"
       && normalizeDecisionChoice(latestResolvedDecision(decisions, "b1")?.chosen_option) === "update_full_test";
-    let step: RelayPipelineStep;
+    let step: RelayCoderStep;
     if (task.id === run.active_task_id && stage === "full_testing") step = "full_testing";
     else if (task.id === run.active_task_id && stage === "coding") step = "coding";
     else if (explicitCoding) step = "coding";
@@ -530,8 +536,7 @@ function analyzeRelayHistory(
     else if (fullTestVerdict !== null) step = "full_testing";
     else if (hasFullTestCmd && (nextCoderStep === "full_testing" || pendingRetest || decisionRequestsRetest)) {
       step = "full_testing";
-    }
-    else step = "coding";
+    } else step = nextCoderStep;
 
     const recordedVerdict = task.status === "completed" ? fullTestVerdict : null;
     if (step === "full_testing") {
@@ -548,13 +553,26 @@ function analyzeRelayHistory(
       }
       nextCoderStep = "coding";
       lastPipelineStep = "full_testing";
-    } else {
+    } else if (step === "coding") {
       pendingRetest = false;
       if (task.status === "completed") states.coding = "done";
       else if (task.status === "failed" || task.status === "cancelled") states.coding = "danger";
       else if (LIVE_TASK_STATUSES.has(task.status)) states.coding = "active";
       nextCoderStep = "coding";
       lastPipelineStep = "coding";
+    } else {
+      pendingRetest = false;
+      // A failed coder task after a verdict-less review could be a rework
+      // failure or a full-test failure. Keep the stage unconfirmed instead of
+      // marking coding red until history evidence identifies it.
+      if (
+        states.full_testing === "pending"
+        && (task.status === "failed" || task.status === "cancelled" || LIVE_TASK_STATUSES.has(task.status))
+      ) {
+        states.full_testing = "warning";
+      }
+      nextCoderStep = "unknown";
+      lastPipelineStep = null;
     }
   }
   return { states, fullTestVerdict: lastFullTestVerdict, leadApproveAsIs };
@@ -727,6 +745,14 @@ function deriveRelayHint(
   }
 }
 
+/** Blocked or failed runs reconstruct stage progress from task evidence. */
+export function relayNeedsHistoryEvidence(
+  run: Pick<RelayRun, "stage" | "paused_from_stage">,
+): boolean {
+  const stage = run.stage === "paused" ? run.paused_from_stage : run.stage;
+  return stage === "b1_pending" || stage === "b2_blocked" || stage === "failed";
+}
+
 function deriveRelayModel(
   run: RelayRun,
   tasks: readonly AgentTask[],
@@ -745,8 +771,7 @@ function deriveRelayModel(
     decisions,
     evidence,
   );
-  const blockedOrFailed =
-    effectiveStage === "b1_pending" || effectiveStage === "b2_blocked" || effectiveStage === "failed";
+  const blockedOrFailed = relayNeedsHistoryEvidence(run);
   const storedStates = blockedOrFailed
     ? evidence.states
     : relayProgressStates(effectiveStage, hasFullTestCmd, fullTestOutcome);
